@@ -179,18 +179,16 @@ def _admin_write_guard(request: Request) -> JSONResponse | None:
             headers={"Cache-Control": "private, no-store"},
         )
 
-    origin = request.headers.get("origin")
-    if origin:
-        from resolver import admin_security
+    from resolver import admin_security
 
-        if not admin_security.write_authorized(
-            request, blocked=False, public=admin_module.ADMIN_PUBLIC
-        ):
-            return JSONResponse(
-                {"error": "Matching Origin required.", **caps},
-                status_code=status.HTTP_403_FORBIDDEN,
-                headers={"Cache-Control": "private, no-store"},
-            )
+    if not admin_security.write_authorized(
+        request, blocked=False, public=admin_module.ADMIN_PUBLIC
+    ):
+        return JSONResponse(
+            {"error": "Matching Origin required.", **caps},
+            status_code=status.HTTP_403_FORBIDDEN,
+            headers={"Cache-Control": "private, no-store"},
+        )
 
     return None
 
