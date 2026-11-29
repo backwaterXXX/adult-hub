@@ -1,5 +1,4 @@
 """Shared access policy for management routes, separate from playback routes."""
-import hmac
 from urllib.parse import urlsplit
 
 
