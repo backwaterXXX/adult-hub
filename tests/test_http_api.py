@@ -334,6 +334,16 @@ class TestResolverHttpApi(BaseHttpApiTestCase):
                     self.assertEqual(response.status_code, 403, response.text)
 
 
+    def test_internal_mutations_accept_service_token_without_origin(self):
+        with patch.dict("os.environ", {"INTERNAL_API_TOKEN": "test-service-token"}):
+            headers = {"X-Internal-Token": "test-service-token"}
+            cache = self.request("POST", "/admin/internal/catalog/cache/clear", headers=headers)
+            self.assertEqual(cache.status_code, 200, cache.text)
+            channel = self.request("POST", "/admin/internal/telegram/channels/check",
+                                   headers=headers, json={})
+            self.assertEqual(channel.status_code, 400, channel.text)
+            self.assertEqual(channel.json()["error"], "source_id is required.")
+
     def test_empty_token_allows_writes_with_same_origin(self):
         for public, base in ((False, "http://localhost"), (True, "https://media.example.org")):
             with self.subTest(public=public), tempfile.TemporaryDirectory() as directory, self.admin_config(token="", public=public):

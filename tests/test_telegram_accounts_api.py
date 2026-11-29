@@ -76,7 +76,7 @@ class TestTelegramAccountsApi(unittest.TestCase):
         self.assertEqual(accounts[0]["label"], "First Account")
         self.assertEqual(accounts[0]["phone_mask"], "+48 123 *** 789")
         self.assertEqual(len(accounts[0]["channels"]), 1)
-        self.assertEqual(accounts[0]["channels"][0]["channel_id"], "-100123")
+        self.assertEqual(accounts[0]["channels"][0]["channel_id"], "123")
 
     def test_add_account_success_and_validation(self):
         # Invalid account ID
@@ -278,8 +278,8 @@ class TestTelegramAccountsApi(unittest.TestCase):
         channels = res.json()["channels"]
         self.assertEqual(len(channels), 2)
         statuses = {c["channel_id"]: c["access_status"] for c in channels}
-        self.assertEqual(statuses["-100111"], "accessible")
-        self.assertEqual(statuses["-100222"], "inaccessible")
+        self.assertEqual(statuses["111"], "accessible")
+        self.assertEqual(statuses["222"], "inaccessible")
 
 
 if __name__ == "__main__":
