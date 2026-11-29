@@ -721,7 +721,7 @@ def _extract_disabled_channel_ids(
 # Shared Visibility Logic
 # ---------------------------------------------------------------------------
 
-def _build_visibility_conditions(
+def _build_visibility_conditions(  # noqa: C901 - SQL branches are kept together for one visibility contract
     tables: set[str],
     columns: set[str],
     *,
@@ -791,6 +791,119 @@ def _build_visibility_conditions(
             else:
                 conditions.append(f"{table_alias}.id NOT LIKE ANY(%s)")
                 params.append(disabled_patterns)
+
+    # 6. Persisted unavailable (hidden/withdrawn) Telegram channels with confirmed accessible alternate source
+    if "telegram_channel_access" in tables:
+        if has_sources:
+            conditions.append(
+                f"""NOT (
+                    EXISTS (
+                        SELECT 1 FROM telegram_channel_access tca
+                        WHERE tca.status IN ('hidden', 'withdrawn')
+                          AND (
+                              {table_alias}.id LIKE ('telegram:' || tca.channel_id || ':%%')
+                              OR {table_alias}.id LIKE ('telegram:-100' || tca.channel_id || ':%%')
+                          )
+                    )
+                    AND NOT EXISTS (
+                        SELECT 1 FROM video_sources vs
+                        JOIN telegram_channel_access tca2
+                          ON tca2.channel_id = CASE
+                              WHEN btrim(vs.channel_id) LIKE '-100%%' THEN substr(btrim(vs.channel_id), 5)
+                              ELSE ltrim(btrim(vs.channel_id), '-')
+                          END
+                        WHERE vs.video_id = {table_alias}.id
+                          AND vs.provider = 'telegram'
+                          AND vs.is_active = 1
+                          AND vs.source_id != {table_alias}.id
+                          AND tca2.status = 'accessible'
+                    )
+                )"""
+            )
+            # Also hide videos whose primary source was deactivated unless a confirmed accessible backup exists.
+            conditions.append(
+                f"""NOT (
+                    EXISTS (
+                        SELECT 1 FROM video_sources vs_self
+                        WHERE vs_self.video_id = {table_alias}.id
+                          AND vs_self.source_id = {table_alias}.id
+                          AND vs_self.provider = 'telegram'
+                          AND vs_self.is_active = 0
+                    )
+                    AND NOT EXISTS (
+                        SELECT 1 FROM video_sources vs
+                        JOIN telegram_channel_access tca2
+                          ON tca2.channel_id = CASE
+                              WHEN btrim(vs.channel_id) LIKE '-100%%' THEN substr(btrim(vs.channel_id), 5)
+                              ELSE ltrim(btrim(vs.channel_id), '-')
+                          END
+                        WHERE vs.video_id = {table_alias}.id
+                          AND vs.provider = 'telegram'
+                          AND vs.is_active = 1
+                          AND vs.source_id != {table_alias}.id
+                          AND tca2.status = 'accessible'
+                    )
+                )"""
+            )
+        else:
+            conditions.append(
+                f"""NOT EXISTS (
+                    SELECT 1 FROM telegram_channel_access tca
+                    WHERE tca.status IN ('hidden', 'withdrawn')
+                      AND (
+                          {table_alias}.id LIKE ('telegram:' || tca.channel_id || ':%%')
+                          OR {table_alias}.id LIKE ('telegram:-100' || tca.channel_id || ':%%')
+                      )
+                )"""
+            )
+
+    # 7. Quarantined unavailable Telegram items unless a confirmed accessible alternate source is available
+    if "telegram_unavailable_quarantine" in tables:
+        if has_sources and "telegram_channel_access" in tables:
+            conditions.append(
+                f"""NOT (
+                    EXISTS (
+                        SELECT 1 FROM telegram_unavailable_quarantine tuq
+                        WHERE tuq.video_id = {table_alias}.id
+                          AND tuq.status = 'quarantined'
+                    )
+                    AND NOT EXISTS (
+                        SELECT 1 FROM video_sources vs
+                        JOIN telegram_channel_access tca2
+                          ON tca2.channel_id = CASE
+                              WHEN btrim(vs.channel_id) LIKE '-100%%' THEN substr(btrim(vs.channel_id), 5)
+                              ELSE ltrim(btrim(vs.channel_id), '-')
+                          END
+                        WHERE vs.video_id = {table_alias}.id
+                          AND vs.provider = 'telegram'
+                          AND vs.is_active = 1
+                          AND vs.source_id != {table_alias}.id
+                          AND tca2.status = 'accessible'
+                    )
+                )"""
+            )
+        elif has_sources:
+            conditions.append(
+                f"""NOT (
+                    EXISTS (
+                        SELECT 1 FROM telegram_unavailable_quarantine tuq
+                        WHERE tuq.video_id = {table_alias}.id
+                          AND tuq.status = 'quarantined'
+                    )
+                    AND NOT EXISTS (
+                        SELECT 1 FROM video_sources vs
+                        WHERE vs.video_id = {table_alias}.id
+                          AND vs.provider = 'telegram'
+                          AND vs.is_active = 1
+                          AND vs.source_id != {table_alias}.id
+                    )
+                )"""
+            )
+        else:
+            conditions.append(
+                f"NOT EXISTS (SELECT 1 FROM telegram_unavailable_quarantine tuq "
+                f"WHERE tuq.video_id = {table_alias}.id AND tuq.status = 'quarantined')"
+            )
 
     return conditions, params
 

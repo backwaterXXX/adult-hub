@@ -97,22 +97,156 @@ def _probe_availability_status(services, video_id: str) -> str:
     return 'available' if result is True else 'unavailable' if result is False else 'unknown'
 
 
-def _store_availability_status(conn, job_id: str, video_id: str, status: str) -> None:
-    evidence = {'available': 'A media byte range was served by the resolver playback chain.', 'unavailable': 'The resolver confirmed a missing or non-playable upstream item.', 'transient_error': 'The playback probe failed because of a transient network error.', 'unknown': 'The playback probe was inconclusive; no availability change was made.'}[status]
+def _probe_telegram_metadata_only(conn, services, video_id: str) -> tuple[str, str | None, str | None]:
+    """Verify Telegram sources using metadata-only message-check (never fetching media bytes).
+
+    Returns (status, confirmed_source_id, confirmed_channel_id).
+    Never deactivates a source on a single miss or on transient/inconclusive errors.
+    """
+    from sync.telegram_unavailable import _canon_channel, _exact_message_check_url, _fetch_message_status, _ref
+
+    resolver_url = getattr(_core, 'RESOLVER_API_URL', '') or getattr(services, 'resolver_api_url', '') or ''
+    fetch_fn = getattr(_core, 'fetch_json_with_retry', None)
+    if not resolver_url or not callable(fetch_fn):
+        return 'unknown', None, None
+
+    sources = conn.execute(
+        "SELECT source_id, channel_id FROM video_sources "
+        "WHERE video_id=%s AND provider='telegram' AND is_active=1 ORDER BY priority ASC, id ASC",
+        (video_id,),
+    ).fetchall()
+    candidates = [s for s, _ch in sources if s] or [video_id]
+    unavailable_channels: set[str] = set()
+    try:
+        unavailable_channels = {
+            _canon_channel(r[0])
+            for r in conn.execute(
+                "SELECT channel_id FROM telegram_channel_access WHERE status IN ('hidden', 'withdrawn')"
+            ).fetchall()
+            if r and r[0]
+        }
+    except Exception:
+        pass
+
+    saw_inconclusive = False
+    missed_candidates: list[str] = []
+    for cand_id in candidates:
+        ref = _ref(cand_id)
+        if ref is None:
+            continue
+        channel_ref, message_id, unique_id = ref
+        if _canon_channel(channel_ref) in unavailable_channels:
+            continue
+        url = _exact_message_check_url(resolver_url, channel_ref, message_id, unique_id)
+        try:
+            msg_status = _fetch_message_status(url, fetch_fn)
+        except Exception as exc:
+            _core.logger.debug("Metadata-only message check inconclusive for %s: %s", cand_id, exc)
+            saw_inconclusive = True
+            continue
+        if msg_status == 'available':
+            return 'available', cand_id, channel_ref
+        missed_candidates.append(cand_id)
+
+    if saw_inconclusive or not missed_candidates:
+        return 'unknown', None, None
+
+    # Require two misses before deactivating sources / marking unavailable.
+    old_row = conn.execute(
+        "SELECT miss_count FROM telegram_unavailable_quarantine WHERE video_id=%s",
+        (video_id,),
+    ).fetchone()
+    misses = int(old_row[0] or 0) + 1 if old_row else 1
+    ref0 = _ref(video_id)
+    now = int(_core.time.time())
+    if misses < 2:
+        if ref0 is not None:
+            with conn:
+                conn.execute(
+                    """
+                    INSERT INTO telegram_unavailable_quarantine
+                        (video_id, channel_id, message_id, file_unique_id, status, miss_count, last_checked_at, files, last_error)
+                    VALUES (%s, %s, %s, %s, 'suspect', %s, to_timestamp(%s), '[]'::jsonb, '')
+                    ON CONFLICT (video_id) DO UPDATE SET
+                        status='suspect',
+                        miss_count=EXCLUDED.miss_count,
+                        last_checked_at=EXCLUDED.last_checked_at
+                    """,
+                    (video_id, ref0[0], ref0[1], ref0[2], misses, now),
+                )
+        return 'unknown', None, None
+
+    with conn:
+        for cand_id in missed_candidates:
+            conn.execute(
+                "UPDATE video_sources SET is_active=0 WHERE video_id=%s AND source_id=%s",
+                (video_id, cand_id),
+            )
+    return 'unavailable', None, None
+
+
+def _store_availability_status(
+    conn,
+    job_id: str,
+    video_id: str,
+    status: str,
+    *,
+    metadata_only: bool = False,
+    confirmed_source_id: str | None = None,
+    confirmed_channel_id: str | None = None,
+) -> None:
+    if metadata_only:
+        evidence = {
+            'available': 'Telegram message-check confirmed an active metadata copy without reading media bytes.',
+            'unavailable': 'Telegram message-check confirmed no active copy remains.',
+            'transient_error': 'Telegram message-check failed because of a transient error.',
+            'unknown': 'Telegram message-check was inconclusive; no availability change was made.',
+        }[status]
+    else:
+        evidence = {'available': 'A media byte range was served by the resolver playback chain.', 'unavailable': 'The resolver confirmed a missing or non-playable upstream item.', 'transient_error': 'The playback probe failed because of a transient network error.', 'unknown': 'The playback probe was inconclusive; no availability change was made.'}[status]
     now = int(_core.time.time())
     with conn:
         conn.execute('INSERT INTO video_availability_checks (job_id,video_id,status,checked_at,evidence) VALUES (%s,%s,%s,to_timestamp(%s),%s) ON CONFLICT(job_id,video_id) DO UPDATE SET status=EXCLUDED.status,checked_at=EXCLUDED.checked_at,evidence=EXCLUDED.evidence', (job_id, video_id, status, now, evidence))
         if status == 'available':
             conn.execute('UPDATE videos SET playable=1 WHERE id=%s', (video_id,))
             conn.execute('DELETE FROM dead_streams WHERE video_id=%s', (video_id,))
+            if confirmed_source_id:
+                try:
+                    conn.execute(
+                        'UPDATE video_sources SET is_active=1 WHERE video_id=%s AND source_id=%s',
+                        (video_id, confirmed_source_id),
+                    )
+                except Exception as exc:
+                    _core.logger.warning("Could not reactivate confirmed source %s: %s", confirmed_source_id, exc)
+            if confirmed_channel_id:
+                try:
+                    from resolver.providers.telegram_account_store import mark_channel_read_confirmed
+                    mark_channel_read_confirmed(confirmed_channel_id, conn=conn)
+                except Exception as exc:
+                    _core.logger.warning("Could not mark confirmed read for channel %s: %s", confirmed_channel_id, exc)
+            try:
+                q_row = conn.execute(
+                    'SELECT files FROM telegram_unavailable_quarantine WHERE video_id=%s',
+                    (video_id,),
+                ).fetchone()
+                if q_row is not None:
+                    from sync.telegram_unavailable import _restore_files
+                    _restore_files(q_row[0])
+                    conn.execute('DELETE FROM telegram_unavailable_quarantine WHERE video_id=%s', (video_id,))
+            except Exception as exc:
+                _core.logger.warning("Could not restore quarantined files for %s: %s", video_id, exc)
         elif status == 'unavailable':
             conn.execute('UPDATE videos SET playable=0 WHERE id=%s', (video_id,))
             conn.execute('INSERT INTO dead_streams (video_id,reason,detected_at) VALUES (%s,%s,%s) ON CONFLICT(video_id) DO UPDATE SET reason=EXCLUDED.reason,detected_at=EXCLUDED.detected_at', (video_id, 'availability check confirmed unavailable', now))
+    if status in ('available', 'unavailable'):
+        from sync.telegram_unavailable import _notify_cache_clear
+        _notify_cache_clear(getattr(_core, 'RESOLVER_API_URL', None), _core.logger)
 
 
 def _availability_check(conn, job_id: str, payload: dict, services) -> dict:
-    """Probe at most 20 playback chains, recording only bounded evidence."""
+    """Probe at most 20 items, using metadata-only message checks when requested."""
     video_ids = _validate_video_ids(payload)
+    metadata_only = bool(payload.get('metadata_only'))
     completed = {'available': 0, 'unavailable': 0, 'transient_error': 0, 'unknown': 0, 'skipped': 0}
     for index, video_id in enumerate(video_ids, start=1):
         _core._record_job_progress(conn, job_id, 'checking_availability', completed=index - 1, total=len(video_ids))
@@ -121,8 +255,18 @@ def _availability_check(conn, job_id: str, payload: dict, services) -> dict:
             completed['skipped'] += 1
             _core._record_job_progress(conn, job_id, 'checking_availability', completed=index, total=len(video_ids))
             continue
-        status = _probe_availability_status(services, video_id)
-        _store_availability_status(conn, job_id, video_id, status)
+        confirmed_source_id = None
+        confirmed_channel_id = None
+        if metadata_only and str(video_id).startswith('telegram:'):
+            status, confirmed_source_id, confirmed_channel_id = _probe_telegram_metadata_only(conn, services, video_id)
+        else:
+            status = _probe_availability_status(services, video_id)
+        _store_availability_status(
+            conn, job_id, video_id, status,
+            metadata_only=metadata_only,
+            confirmed_source_id=confirmed_source_id,
+            confirmed_channel_id=confirmed_channel_id,
+        )
         completed[status] += 1
         _core._record_job_progress(conn, job_id, 'checking_availability', completed=index, total=len(video_ids))
     return {'checked': sum(completed.values()) - completed['skipped'], 'counts': completed, 'local_state': 'availability_checked'}

@@ -80,7 +80,7 @@ class TestActiveMigrationValidation(unittest.TestCase):
             _validate_active_migrations((self._migration(2), self._migration(1)))
 
     def test_chain_is_the_baseline_plus_appended_migrations(self):
-        self.assertEqual([migration.version for migration in MIGRATIONS], [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13])
+        self.assertEqual([migration.version for migration in MIGRATIONS], [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 15, 16, 17])
         self.assertEqual(MIGRATIONS[0].name, "0001_baseline")
         self.assertIs(MIGRATIONS[0], baseline)
         self.assertEqual(MIGRATIONS[1].name, "0002_catalog_sort_indexes")
@@ -192,12 +192,12 @@ class TestTitleSortColumn(PgTestCase):
 class TestMigrationsEngine(PgTestCase):
     def test_fresh_database_applies_the_chain_and_is_then_up_to_date(self):
         applied = recreate_database(self.conn)
-        self.assertEqual([m.version for m in applied], [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13])
+        self.assertEqual([m.version for m in applied], [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 15, 16, 17])
         self.assertEqual(applied[0].name, "0001_baseline")
 
         status = get_migration_status(self.conn)
         self.assertTrue(status.is_up_to_date)
-        self.assertEqual(status.current_version, 13)
+        self.assertEqual(status.current_version, 17)
         self.assertEqual(status.pending, [])
 
         records = get_applied_migrations(self.conn)
@@ -212,7 +212,10 @@ class TestMigrationsEngine(PgTestCase):
                       (10, "0010_catalog_search_trigram_favorites_index"),
                       (11, "0011_video_title_sort"),
                       (12, "0012_duplicate_job_lease"),
-                      (13, "0013_duplicate_job_dedupe_key")])
+                      (13, "0013_duplicate_job_dedupe_key"),
+                      (15, "0015_visual_archive_skip"),
+                      (16, "0016_visual_archive_safe"),
+                      (17, "0017_telegram_channel_access_state")])
 
         existing_tables = db.table_names(self.conn)
         for table in APPLICATION_TABLES:
@@ -247,7 +250,7 @@ class TestMigrationsEngine(PgTestCase):
         _drop_everything(self.conn)
         self.addCleanup(recreate_database, self.conn)
         applied = apply_migrations(self.conn)
-        self.assertEqual([m.version for m in applied], [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13])
+        self.assertEqual([m.version for m in applied], [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 15, 16, 17])
 
     def test_concurrent_apply_migrations_is_serialized(self):
         # Containers starting together may both call apply_migrations on an
@@ -288,7 +291,7 @@ class TestMigrationsEngine(PgTestCase):
             self.conn.execute("SELECT id FROM videos WHERE id='v-test-1'").fetchone())
 
         applied = recreate_database(self.conn)
-        self.assertEqual([m.version for m in applied], [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13])
+        self.assertEqual([m.version for m in applied], [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 15, 16, 17])
         self.assertIsNone(
             self.conn.execute("SELECT id FROM videos WHERE id='v-test-1'").fetchone())
 
@@ -304,25 +307,63 @@ class TestMigrationsEngine(PgTestCase):
         self.assertNotIn(14, versions)
         self.assertNotIn(77, versions)
         status = get_migration_status(self.conn)
-        self.assertEqual(status.current_version, 13)
+        self.assertEqual(status.current_version, 17)
         self.assertTrue(status.is_up_to_date)
+
+    def test_migration_0017_normalizes_channel_aliases_and_clears_historical_denials(self):
+        _drop_everything(self.conn)
+        self.addCleanup(recreate_database, self.conn)
+        with mock.patch("common.migrations.runner.MIGRATIONS", MIGRATIONS[:-1]):
+            pre_applied = apply_migrations(self.conn)
+            self.assertEqual(pre_applied[-1].version, 16)
+
+        with self.conn:
+            self.conn.execute(
+                "INSERT INTO telegram_accounts (account_id, label, enabled, session_file) "
+                "VALUES ('acc_a', 'A', true, '/tmp/a.session'), ('acc_b', 'B', true, '/tmp/b.session')"
+            )
+            self.conn.execute(
+                "INSERT INTO telegram_account_channels "
+                "(account_id, channel_id, access_status, last_checked_at, error_detail) VALUES "
+                "('acc_a', '-1001618765010', 'no_access', '2026-11-28 10:00:00+00', 'Could not find the input entity'), "
+                "('acc_a', '1618765010', 'accessible', '2026-11-27 10:00:00+00', ''), "
+                "('acc_b', '-1001618765010', 'inaccessible', '2026-11-28 11:00:00+00', 'ChannelPrivateError'), "
+                "('acc_b', '-100999888777', 'accessible', '2026-11-28 12:00:00+00', '')"
+            )
+
+        applied = apply_migrations(self.conn)
+        self.assertEqual([m.version for m in applied], [17])
+
+        rows = self.conn.execute(
+            "SELECT account_id, channel_id, access_status, reason_code, recheck_required "
+            "FROM telegram_account_channels ORDER BY account_id, channel_id"
+        ).fetchall()
+        self.assertEqual(
+            rows,
+            [
+                ("acc_a", "1618765010", "unknown", "legacy_unverified_denial", True),
+                ("acc_b", "1618765010", "unknown", "legacy_unverified_denial", True),
+                ("acc_b", "999888777", "accessible", "", False),
+            ],
+        )
+        self.assertIn("telegram_channel_access", db.table_names(self.conn))
 
     def test_a_new_migration_takes_over_a_number_the_removed_chain_held(self):
         recreate_database(self.conn)
         self.addCleanup(recreate_database, self.conn)
         with self.conn:
-            _record(self.conn, 14, "0014_admin_operation_plans")
+            _record(self.conn, 18, "0018_admin_operation_plans")
 
         def _add_marker(conn, **_kwargs):
             conn.execute("ALTER TABLE videos ADD COLUMN IF NOT EXISTS test_marker integer")
 
-        fake = Migration(version=14, name="0014_test_marker", description="fixture",
+        fake = Migration(version=18, name="0018_test_marker", description="fixture",
                          apply_fn=_add_marker)
         with mock.patch("common.migrations.runner.MIGRATIONS", MIGRATIONS + (fake,)):
             applied = apply_migrations(self.conn)
 
-        self.assertEqual([record.version for record in applied], [14])
-        self.assertEqual(applied[0].name, "0014_test_marker")
+        self.assertEqual([record.version for record in applied], [18])
+        self.assertEqual(applied[0].name, "0018_test_marker")
         self.assertIn("test_marker", db.table_columns(self.conn, "videos"))
 
     def test_catalog_sort_indexes_exist_after_the_chain(self):

@@ -99,6 +99,34 @@ def channel_aliases(channel_id: str) -> set[str]:
     return values
 
 
+def filter_playable_telegram_candidates(conn, canonical_id: str, candidates: list[str], tables) -> list[str]:
+    """Filter out deactivated sources and hidden/withdrawn channels, prioritizing accessible channels."""
+    result = list(candidates)
+    if "video_sources" in tables:
+        inactive_rows = conn.execute(
+            "SELECT source_id FROM video_sources WHERE video_id=%s AND is_active=0",
+            (canonical_id,),
+        ).fetchall()
+        inactive = {str(r[0]) for r in inactive_rows if r and r[0]}
+        if inactive:
+            result = [c for c in result if c not in inactive]
+
+    if "telegram_channel_access" in tables and result:
+        access_rows = conn.execute(
+            "SELECT channel_id, status FROM telegram_channel_access"
+        ).fetchall()
+        status_map = {str(ch): str(st) for ch, st in access_rows if ch}
+
+        def _cand_channel(cid: str) -> str:
+            if cid.startswith("telegram:"):
+                return canonical_channel_id(cid.split(":", 2)[1])
+            return ""
+
+        result = [c for c in result if status_map.get(_cand_channel(c)) not in ("hidden", "withdrawn")]
+        result.sort(key=lambda c: 0 if status_map.get(_cand_channel(c)) == "accessible" else 1)
+    return result
+
+
 def channel_lock_path(channel_id: str, path: str | Path | None = None) -> Path:
     target = overrides_path(path)
     clean = canonical_channel_id(channel_id)

@@ -273,6 +273,11 @@
       contextualActions.append(check, outcome);
     }
     if (contextualActions.childElementCount) host.append(contextualActions);
+    if (item.accessState && (item.accessState.reason_code || item.accessState.decision_at)) {
+      const reason = scrub(item.accessState.reason_code || item.accessState.status || 'unknown');
+      const when = displayTime(item.accessState.decision_at || item.accessState.last_checked_at);
+      host.append(create('p', 'detail-note', `Access state: ${scrub(item.accessState.status || 'unknown')} (${reason})${when === '—' ? '' : ` · Decision ${when}`}`));
+    }
     if (item.provider === 'telegram' && state.settingsAvailable) {
       const editName = create('button', 'button button-quiet source-name-edit-open', 'Edit channel name');
       editName.type = 'button';

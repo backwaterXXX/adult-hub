@@ -52,6 +52,17 @@ CREATE OR REPLACE FUNCTION public.archive_video_visual_row() RETURNS trigger
     LANGUAGE plpgsql
     AS $$
     BEGIN
+      -- Monthly maintenance clears old contact sheets. Skip the archive copy in
+      -- that path so retention actually frees storage instead of duplicating it.
+      IF TG_OP = 'UPDATE' AND TG_TABLE_NAME = 'video_visual_signatures' THEN
+        IF NEW.contact_sheet IS NULL AND OLD.contact_sheet IS NOT NULL
+           AND NEW.signature IS NOT DISTINCT FROM OLD.signature
+           AND NEW.source_key IS NOT DISTINCT FROM OLD.source_key
+           AND NEW.algorithm_version IS NOT DISTINCT FROM OLD.algorithm_version
+           AND current_setting('adult_hub.suppress_visual_archive', true) = 'on' THEN
+          RETURN NEW;
+        END IF;
+      END IF;
       IF TG_TABLE_NAME = 'video_visual_signatures' THEN
         INSERT INTO video_visual_history(kind,record,image)
           VALUES ('signature', to_jsonb(OLD) - 'contact_sheet', OLD.contact_sheet);
@@ -517,7 +528,25 @@ CREATE TABLE public.telegram_account_channels (
     channel_id text NOT NULL,
     access_status text DEFAULT 'unknown'::text NOT NULL,
     last_checked_at timestamp with time zone,
-    error_detail text DEFAULT ''::text NOT NULL
+    error_detail text DEFAULT ''::text NOT NULL,
+    reason_code text DEFAULT ''::text NOT NULL,
+    recheck_required boolean DEFAULT false NOT NULL
+);
+
+CREATE TABLE public.telegram_channel_access (
+    channel_id text NOT NULL,
+    status text DEFAULT 'unknown'::text NOT NULL,
+    reason_code text DEFAULT ''::text NOT NULL,
+    reason_detail text DEFAULT ''::text NOT NULL,
+    consecutive_full_denials integer DEFAULT 0 NOT NULL,
+    first_denial_at timestamp with time zone,
+    last_denial_at timestamp with time zone,
+    last_confirmed_at timestamp with time zone,
+    last_checked_at timestamp with time zone,
+    next_retry_at timestamp with time zone,
+    withdrawn_at timestamp with time zone,
+    updated_at timestamp with time zone DEFAULT CURRENT_TIMESTAMP NOT NULL,
+    CONSTRAINT telegram_channel_access_status_check CHECK ((status = ANY (ARRAY['accessible'::text, 'hidden'::text, 'withdrawn'::text, 'unknown'::text])))
 );
 
 CREATE TABLE public.telegram_channel_state (
@@ -1013,6 +1042,9 @@ ALTER TABLE ONLY public.telegram_accounts
 ALTER TABLE ONLY public.telegram_account_channels
     ADD CONSTRAINT telegram_account_channels_pkey PRIMARY KEY (account_id, channel_id);
 
+ALTER TABLE ONLY public.telegram_channel_access
+    ADD CONSTRAINT telegram_channel_access_pkey PRIMARY KEY (channel_id);
+
 ALTER TABLE ONLY public.telegram_channel_state
     ADD CONSTRAINT telegram_channel_state_pkey PRIMARY KEY (channel_id);
 
@@ -1183,6 +1215,8 @@ CREATE INDEX idx_stream_cache_expire ON public.stream_cache USING btree (expire_
 CREATE INDEX idx_stream_cache_lru ON public.stream_cache USING btree (last_accessed);
 
 CREATE INDEX idx_telegram_account_channels_lookup ON public.telegram_account_channels USING btree (channel_id, access_status);
+
+CREATE INDEX idx_telegram_channel_access_status ON public.telegram_channel_access USING btree (status, next_retry_at);
 
 CREATE INDEX idx_telegram_performer_proposals_status ON public.telegram_performer_proposals USING btree (status, created_at);
 

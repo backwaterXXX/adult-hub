@@ -193,8 +193,12 @@ class _FakeAccountStoreConn:
             existed = self._uncommitted_accounts.pop(account_id, None)
             return _FakeAccountStoreCursor([(account_id,)] if existed else [])
         if sql_norm.startswith("insert into public.telegram_account_channels"):
-            account_id, channel_id, status, last_checked, error_detail = params_list
-            row = (account_id, channel_id, status, last_checked, error_detail)
+            if len(params_list) >= 7:
+                account_id, channel_id, status, last_checked, error_detail, reason_code, recheck_required = params_list[:7]
+                row = (account_id, channel_id, status, last_checked, error_detail, reason_code, recheck_required)
+            else:
+                account_id, channel_id, status, last_checked, error_detail = params_list[:5]
+                row = (account_id, channel_id, status, last_checked, error_detail)
             self._uncommitted_channel_access[(account_id, channel_id)] = row
             return _FakeAccountStoreCursor([(account_id, channel_id)])
         if sql_norm.startswith("select") and "join public.telegram_account_channels" in sql_norm:

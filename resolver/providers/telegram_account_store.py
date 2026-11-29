@@ -10,6 +10,7 @@ from datetime import datetime, timezone
 from typing import Any, Iterator, List, Optional
 
 from common import db
+from common.managed_sources import canonical_channel_id
 from resolver.providers.telegram_account import DEFAULT_ACCOUNT_ID, TelegramAccountContext, validate_account_id
 
 logger = logging.getLogger(__name__)
@@ -62,6 +63,8 @@ class TelegramChannelAccessRecord:
     access_status: str = "unknown"  # 'accessible' | 'no_access' | 'temporary_error' | 'flood_wait' | 'unknown'
     last_checked_at: Optional[datetime] = None
     error_detail: str = ""
+    reason_code: str = ""
+    recheck_required: bool = False
 
     def to_dict(self) -> dict:
         return {
@@ -70,12 +73,48 @@ class TelegramChannelAccessRecord:
             "access_status": self.access_status,
             "last_checked_at": self.last_checked_at.isoformat() if self.last_checked_at else None,
             "error_detail": self.error_detail,
+            "reason_code": self.reason_code,
+            "recheck_required": self.recheck_required,
+        }
+
+
+@dataclass
+class TelegramChannelStateRecord:
+    channel_id: str
+    status: str = "unknown"  # 'accessible' | 'hidden' | 'withdrawn' | 'unknown'
+    reason_code: str = ""
+    reason_detail: str = ""
+    consecutive_full_denials: int = 0
+    first_denial_at: Optional[datetime] = None
+    last_denial_at: Optional[datetime] = None
+    last_confirmed_at: Optional[datetime] = None
+    last_checked_at: Optional[datetime] = None
+    next_retry_at: Optional[datetime] = None
+    withdrawn_at: Optional[datetime] = None
+    updated_at: Optional[datetime] = None
+
+    def to_dict(self) -> dict:
+        decision_at = self.withdrawn_at or self.last_denial_at or self.last_confirmed_at or self.last_checked_at
+        return {
+            "channel_id": self.channel_id,
+            "status": self.status,
+            "reason_code": self.reason_code,
+            "reason_detail": self.reason_detail,
+            "consecutive_full_denials": self.consecutive_full_denials,
+            "first_denial_at": self.first_denial_at.isoformat() if self.first_denial_at else None,
+            "last_denial_at": self.last_denial_at.isoformat() if self.last_denial_at else None,
+            "last_confirmed_at": self.last_confirmed_at.isoformat() if self.last_confirmed_at else None,
+            "last_checked_at": self.last_checked_at.isoformat() if self.last_checked_at else None,
+            "next_retry_at": self.next_retry_at.isoformat() if self.next_retry_at else None,
+            "withdrawn_at": self.withdrawn_at.isoformat() if self.withdrawn_at else None,
+            "decision_at": decision_at.isoformat() if decision_at else None,
         }
 
 
 # In-memory fallback cache when PostgreSQL is unavailable or in offline test fixtures
 _MEMORY_ACCOUNTS: dict[str, TelegramAccountRecord] = {}
 _MEMORY_CHANNEL_ACCESS: dict[tuple[str, str], TelegramChannelAccessRecord] = {}
+_MEMORY_CHANNEL_STATES: dict[str, TelegramChannelStateRecord] = {}
 _MEMORY_ONLY_MODE: bool = False
 
 
@@ -607,13 +646,26 @@ def delete_account(account_id: str, conn=None) -> bool:
     return True
 
 
+def _canonical_channel_key(channel_id: str) -> str:
+    return canonical_channel_id(str(channel_id or "").strip())
+
+
+def _invalidate_catalog_caches() -> None:
+    try:
+        from resolver.catalog_cache import clear_query_caches
+        clear_query_caches()
+    except Exception:
+        pass
+
+
 def _list_memory_channel_access(
     account_id: Optional[str],
     channel_id: Optional[str],
 ) -> List[TelegramChannelAccessRecord]:
+    canon = _canonical_channel_key(channel_id) if channel_id is not None else None
     results = []
     for (a_id, c_id), rec in _MEMORY_CHANNEL_ACCESS.items():
-        if (account_id is None or a_id == account_id) and (channel_id is None or c_id == channel_id):
+        if (account_id is None or a_id == account_id) and (canon is None or _canonical_channel_key(c_id) == canon):
             results.append(rec)
     results.sort(key=lambda r: (r.channel_id, r.account_id))
     return results
@@ -635,9 +687,13 @@ def list_channel_access(
             params.append(validate_account_id(account_id))
         if channel_id is not None:
             conditions.append("channel_id = %s")
-            params.append(str(channel_id).strip())
+            params.append(_canonical_channel_key(channel_id))
 
-        sql = "SELECT account_id, channel_id, access_status, last_checked_at, error_detail FROM public.telegram_account_channels"
+        sql = (
+            "SELECT account_id, channel_id, access_status, last_checked_at, "
+            "error_detail, reason_code, recheck_required "
+            "FROM public.telegram_account_channels"
+        )
         if conditions:
             sql += f" WHERE {' AND '.join(conditions)}"
         sql += " ORDER BY channel_id, account_id"
@@ -650,6 +706,8 @@ def list_channel_access(
                 access_status=r[2] or "unknown",
                 last_checked_at=_normalize_datetime(r[3]),
                 error_detail=r[4] or "",
+                reason_code=r[5] or "" if len(r) > 5 else "",
+                recheck_required=bool(r[6]) if len(r) > 6 else False,
             )
             for r in rows
         ]
@@ -680,13 +738,17 @@ def set_channel_access(
     access_status: str,
     error_detail: str = "",
     conn=None,
+    *,
+    reason_code: str = "",
+    recheck_required: bool = False,
 ) -> None:
     valid_id = validate_account_id(account_id)
-    clean_channel = str(channel_id).strip()
+    clean_channel = _canonical_channel_key(channel_id)
     status = access_status.lower()
     if status not in VALID_ACCESS_STATUSES:
         status = "unknown"
     now = datetime.now(timezone.utc)
+    clean_reason = str(reason_code or "").strip()[:64]
 
     rec = TelegramChannelAccessRecord(
         account_id=valid_id,
@@ -694,6 +756,8 @@ def set_channel_access(
         access_status=status,
         last_checked_at=now,
         error_detail=error_detail[:500] if error_detail else "",
+        reason_code=clean_reason,
+        recheck_required=bool(recheck_required),
     )
     _MEMORY_CHANNEL_ACCESS[(valid_id, clean_channel)] = rec
 
@@ -703,13 +767,15 @@ def set_channel_access(
     def _execute(c):
         c.execute(
             "INSERT INTO public.telegram_account_channels "
-            "(account_id, channel_id, access_status, last_checked_at, error_detail) "
-            "VALUES (%s, %s, %s, %s, %s) "
+            "(account_id, channel_id, access_status, last_checked_at, error_detail, reason_code, recheck_required) "
+            "VALUES (%s, %s, %s, %s, %s, %s, %s) "
             "ON CONFLICT (account_id, channel_id) DO UPDATE SET "
             "access_status = EXCLUDED.access_status, "
             "last_checked_at = EXCLUDED.last_checked_at, "
-            "error_detail = EXCLUDED.error_detail",
-            (valid_id, clean_channel, status, now, rec.error_detail),
+            "error_detail = EXCLUDED.error_detail, "
+            "reason_code = EXCLUDED.reason_code, "
+            "recheck_required = EXCLUDED.recheck_required",
+            (valid_id, clean_channel, status, now, rec.error_detail, clean_reason, bool(recheck_required)),
         )
 
     try:
@@ -723,12 +789,212 @@ def set_channel_access(
 
 
 def _get_memory_accessible_accounts(clean_channel: str) -> List[str]:
+    canon = _canonical_channel_key(clean_channel)
     accessible = []
     for (a_id, c_id), rec in _MEMORY_CHANNEL_ACCESS.items():
-        if c_id == clean_channel and rec.access_status == "accessible":
+        if _canonical_channel_key(c_id) == canon and rec.access_status == "accessible":
             acc = _MEMORY_ACCOUNTS.get(a_id)
             if acc and acc.enabled:
                 accessible.append(a_id)
     accessible.sort()
     return accessible
+
+
+def get_channel_access_state(channel_id: str, conn=None) -> Optional[TelegramChannelStateRecord]:
+    canon = _canonical_channel_key(channel_id)
+    if not canon:
+        return None
+    if is_memory_only_mode() and conn is None:
+        return _MEMORY_CHANNEL_STATES.get(canon)
+
+    def _execute(c):
+        row = c.execute(
+            "SELECT channel_id, status, reason_code, reason_detail, consecutive_full_denials, "
+            "first_denial_at, last_denial_at, last_confirmed_at, last_checked_at, "
+            "next_retry_at, withdrawn_at, updated_at "
+            "FROM public.telegram_channel_access WHERE channel_id = %s",
+            (canon,),
+        ).fetchone()
+        if not row:
+            return None
+        return TelegramChannelStateRecord(
+            channel_id=row[0],
+            status=row[1] or "unknown",
+            reason_code=row[2] or "",
+            reason_detail=row[3] or "",
+            consecutive_full_denials=int(row[4] or 0),
+            first_denial_at=_normalize_datetime(row[5]),
+            last_denial_at=_normalize_datetime(row[6]),
+            last_confirmed_at=_normalize_datetime(row[7]),
+            last_checked_at=_normalize_datetime(row[8]),
+            next_retry_at=_normalize_datetime(row[9]),
+            withdrawn_at=_normalize_datetime(row[10]),
+            updated_at=_normalize_datetime(row[11]),
+        )
+
+    try:
+        if conn is not None:
+            return _execute(conn)
+        with _read_connection(connect_timeout=3) as c:
+            return _execute(c)
+    except Exception as exc:
+        logger.debug("Database get_channel_access_state failed for %s: %s", canon, exc)
+        return _MEMORY_CHANNEL_STATES.get(canon)
+
+
+def list_channel_access_states(
+    status: Optional[str] = None,
+    conn=None,
+) -> List[TelegramChannelStateRecord]:
+    if is_memory_only_mode() and conn is None:
+        items = list(_MEMORY_CHANNEL_STATES.values())
+        if status is not None:
+            items = [item for item in items if item.status == status]
+        items.sort(key=lambda r: r.channel_id)
+        return items
+
+    def _execute(c):
+        sql = (
+            "SELECT channel_id, status, reason_code, reason_detail, consecutive_full_denials, "
+            "first_denial_at, last_denial_at, last_confirmed_at, last_checked_at, "
+            "next_retry_at, withdrawn_at, updated_at "
+            "FROM public.telegram_channel_access"
+        )
+        params: list[Any] = []
+        if status is not None:
+            sql += " WHERE status = %s"
+            params.append(status)
+        sql += " ORDER BY channel_id"
+        rows = c.execute(sql, tuple(params)).fetchall()
+        return [
+            TelegramChannelStateRecord(
+                channel_id=r[0],
+                status=r[1] or "unknown",
+                reason_code=r[2] or "",
+                reason_detail=r[3] or "",
+                consecutive_full_denials=int(r[4] or 0),
+                first_denial_at=_normalize_datetime(r[5]),
+                last_denial_at=_normalize_datetime(r[6]),
+                last_confirmed_at=_normalize_datetime(r[7]),
+                last_checked_at=_normalize_datetime(r[8]),
+                next_retry_at=_normalize_datetime(r[9]),
+                withdrawn_at=_normalize_datetime(r[10]),
+                updated_at=_normalize_datetime(r[11]),
+            )
+            for r in rows
+        ]
+
+    try:
+        if conn is not None:
+            return _execute(conn)
+        with _read_connection(connect_timeout=3) as c:
+            return _execute(c)
+    except Exception as exc:
+        logger.debug("Database list_channel_access_states failed: %s", exc)
+        items = list(_MEMORY_CHANNEL_STATES.values())
+        if status is not None:
+            items = [item for item in items if item.status == status]
+        items.sort(key=lambda r: r.channel_id)
+        return items
+
+
+def get_unavailable_channel_ids(conn=None) -> set[str]:
+    """Return canonical channel IDs that are currently hidden or withdrawn."""
+    hidden = list_channel_access_states(status="hidden", conn=conn)
+    withdrawn = list_channel_access_states(status="withdrawn", conn=conn)
+    return {rec.channel_id for rec in (*hidden, *withdrawn) if rec.channel_id}
+
+
+def save_channel_access_state(rec: TelegramChannelStateRecord, conn=None) -> None:
+    canon = _canonical_channel_key(rec.channel_id)
+    prev = get_channel_access_state(canon, conn=conn)
+    rec.channel_id = canon
+
+    if not (is_memory_only_mode() and conn is None):
+        def _execute(c):
+            c.execute(
+                "INSERT INTO public.telegram_channel_access "
+                "(channel_id, status, reason_code, reason_detail, consecutive_full_denials, "
+                "first_denial_at, last_denial_at, last_confirmed_at, last_checked_at, "
+                "next_retry_at, withdrawn_at, updated_at) "
+                "VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, (%s)::timestamptz) "
+                "ON CONFLICT (channel_id) DO UPDATE SET "
+                "status = EXCLUDED.status, "
+                "reason_code = EXCLUDED.reason_code, "
+                "reason_detail = EXCLUDED.reason_detail, "
+                "consecutive_full_denials = EXCLUDED.consecutive_full_denials, "
+                "first_denial_at = EXCLUDED.first_denial_at, "
+                "last_denial_at = EXCLUDED.last_denial_at, "
+                "last_confirmed_at = EXCLUDED.last_confirmed_at, "
+                "last_checked_at = EXCLUDED.last_checked_at, "
+                "next_retry_at = EXCLUDED.next_retry_at, "
+                "withdrawn_at = EXCLUDED.withdrawn_at, "
+                "updated_at = EXCLUDED.updated_at",
+                (
+                    canon,
+                    rec.status,
+                    rec.reason_code[:64],
+                    rec.reason_detail[:500],
+                    int(rec.consecutive_full_denials),
+                    rec.first_denial_at,
+                    rec.last_denial_at,
+                    rec.last_confirmed_at,
+                    rec.last_checked_at,
+                    rec.next_retry_at,
+                    rec.withdrawn_at,
+                    rec.updated_at or datetime.now(timezone.utc),
+                ),
+            )
+
+        try:
+            if conn is not None:
+                _execute(conn)
+            else:
+                with _write_connection(connect_timeout=3) as c:
+                    _execute(c)
+        except Exception as exc:
+            logger.warning("Database save_channel_access_state failed for %s: %s", canon, exc)
+            raise
+
+    _MEMORY_CHANNEL_STATES[canon] = rec
+    prev_status = prev.status if prev else "unknown"
+    if prev_status != rec.status:
+        _invalidate_catalog_caches()
+
+
+def mark_channel_read_confirmed(
+    channel_id: str,
+    *,
+    account_id: Optional[str] = None,
+    conn=None,
+) -> None:
+    """Record a confirmed successful read from normal sync or message-check.
+
+    Resets any pending denial counter and restores 'accessible' unless the channel
+    was permanently withdrawn.
+    """
+    canon = _canonical_channel_key(channel_id)
+    if not canon:
+        return
+    now_dt = datetime.now(timezone.utc)
+    if account_id:
+        set_channel_access(account_id, canon, "accessible", "", conn=conn, reason_code="", recheck_required=False)
+    prev = get_channel_access_state(canon, conn=conn)
+    if prev and prev.status == "withdrawn":
+        return
+    next_state = TelegramChannelStateRecord(
+        channel_id=canon,
+        status="accessible",
+        reason_code="",
+        reason_detail="",
+        consecutive_full_denials=0,
+        first_denial_at=None,
+        last_denial_at=prev.last_denial_at if prev else None,
+        last_confirmed_at=now_dt,
+        last_checked_at=now_dt,
+        next_retry_at=None,
+        withdrawn_at=None,
+        updated_at=now_dt,
+    )
+    save_channel_access_state(next_state, conn=conn)
 

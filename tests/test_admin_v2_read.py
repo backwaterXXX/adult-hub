@@ -247,7 +247,8 @@ class TestCatalogReadContract(unittest.TestCase):
         conn = Connection()
         with patch.object(admin_library_v2.db, "connect", return_value=conn), \
              patch.object(admin_library_v2.db, "table_names", return_value={"videos"}), \
-             patch.object(admin_library_v2.db, "table_columns", return_value=columns):
+             patch.object(admin_library_v2.db, "table_columns", return_value=columns), \
+             patch("resolver.client_catalog._extract_disabled_channel_ids", return_value=set()):
             admin_library_v2._run_catalog_query("unused", {
                 "q": "", "channel_id": "", "studio": "", "performer": "", "tag": "",
                 "availability": "all", "missing": [], "sort": "last_seen", "offset": 0, "limit": 50,
@@ -469,6 +470,51 @@ class TestCatalogMetadataOverrides(PgTestCase):
         self.assertEqual(second_ids, ["telegram:page:c"])
         self.assertTrue(set(first_ids).isdisjoint(second_ids))
         self.assertEqual(first["page"]["total"], 3)
+
+    def test_library_channel_filter_excludes_disabled_channel_with_active_backup(self):
+        with self.conn:
+            self.conn.execute(
+                "INSERT INTO videos (id, provider, title) VALUES ('telegram:backup:12','telegram','Backup channel')"
+            )
+            self.conn.execute(
+                "INSERT INTO videos (id, provider, title) VALUES ('telegram:10:missing','telegram','No backup')"
+            )
+            self.conn.execute(
+                "INSERT INTO video_sources (video_id, source_id, provider, channel_id, is_active, created_at) "
+                "VALUES ('telegram:10:override','telegram:backup:14','telegram','backup',1,CURRENT_TIMESTAMP)"
+            )
+            self.conn.execute(
+                "INSERT INTO telegram_channel_access (channel_id, status) VALUES ('backup','accessible')"
+            )
+        admin = admin_stub()
+        admin.HUB_DB_URL = self.db_url
+        endpoint = admin_library_v2.build_router(admin).routes[0].endpoint
+        configured = [{"id": "-10010", "enabled": False}, {"id": "backup", "enabled": True}]
+        with patch("resolver.client_catalog._get_configured_channel_metadata", return_value=configured):
+            disabled = asyncio.run(endpoint(request(), channel_id="10", sort="first_seen"))
+            paginated = asyncio.run(endpoint(request(), channel_id="telegram:-10010", exact_total="false"))
+            mixed = asyncio.run(endpoint(request(), channel_id="10,backup"))
+            library = asyncio.run(endpoint(request()))
+        self.assertEqual(disabled["items"], [])
+        self.assertEqual(disabled["page"]["total"], 0)
+        self.assertEqual(paginated["items"], [])
+        self.assertFalse(paginated["page"]["has_more"])
+        self.assertEqual({item["id"] for item in mixed["items"]},
+                         {"telegram:10:override", "telegram:backup:12"})
+        self.assertEqual(mixed["page"]["total"], 2)
+        self.assertEqual(library["page"]["total"], 2)
+        self.assertEqual({item["id"] for item in library["items"]},
+                         {"telegram:10:override", "telegram:backup:12"})
+
+        with self.conn:
+            self.conn.execute(
+                "INSERT INTO telegram_channel_access (channel_id, status) VALUES ('10','hidden')"
+            )
+        with patch("resolver.client_catalog._get_configured_channel_metadata", return_value=[]):
+            automatic = asyncio.run(endpoint(request(), channel_id="-10010"))
+            unknown = asyncio.run(endpoint(request(), availability="unknown"))
+        self.assertEqual(automatic["page"]["total"], 0)
+        self.assertNotIn("telegram:10:missing", {item["id"] for item in unknown["items"]})
 
 
 

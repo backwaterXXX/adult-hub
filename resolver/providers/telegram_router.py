@@ -404,7 +404,7 @@ class TelegramAccountRouter:
         if not os.path.isfile(session_path) or os.path.getsize(session_path) == 0:
             return False
         acc_rec = access_map.get(a_id)
-        if acc_rec and acc_rec.access_status in ("inaccessible", "no_access"):
+        if acc_rec and acc_rec.access_status in ("inaccessible", "no_access") and not acc_rec.recheck_required:
             last_checked = acc_rec.last_checked_at
             if last_checked and (now_ts - last_checked.timestamp()) < CHANNEL_ACCESS_RECHECK_SECONDS:
                 return False
@@ -684,73 +684,107 @@ class TelegramAccountRouter:
         exc_type = type(exc).__name__
         self.record_error(valid_id, exc_type, str(exc))
 
+        from resolver.providers.telegram_channel_access import (
+            classify_telegram_access_exception,
+            _previous_account_status,
+        )
+        from common.managed_sources import canonical_channel_id
+
+        canon_channel = canonical_channel_id(clean_channel) if clean_channel else ""
+        status, code, _channel_wide, safe_msg = classify_telegram_access_exception(exc)
+
         # Check FloodWait
         seconds = getattr(exc, "seconds", None)
-        if "floodwait" in exc_type.casefold() or seconds is not None:
+        if status == "flood_wait":
             wait_time = int(seconds) if seconds else 30
             self.record_flood_wait(valid_id, wait_time)
-            if clean_channel:
-                set_channel_access(valid_id, clean_channel, "flood_wait", str(exc))
+            if canon_channel:
+                prev_status = _previous_account_status(valid_id, canon_channel)
+                kept = "accessible" if prev_status == "accessible" else "flood_wait"
+                set_channel_access(valid_id, canon_channel, kept, safe_msg, reason_code=code, recheck_required=True)
             return
 
-        # Check Access / Permissions
-        is_access_error = (
-            exc_type in ACCESS_ERROR_NAMES
-            or (isinstance(exc, ValueError) and "could not find the input entity" in str(exc).casefold())
-        )
-        if is_access_error:
-            logger.warning(
-                "Channel %s is inaccessible for account %s: %s",
-                clean_channel or "<general>",
-                valid_id,
-                exc,
-            )
-            if clean_channel:
-                set_channel_access(valid_id, clean_channel, "no_access", str(exc))
-            return
-
-        # Check Network / Transport errors
-        if isinstance(exc, (OSError, asyncio.TimeoutError)) or exc_type in NETWORK_ERROR_NAMES:
+        # Local validation errors (ValueError without unknown-entity marker, TypeError),
+        # expired/invalid file references, and other non-network exceptions must NOT alter
+        # channel access visibility!
+        is_unknown_entity = code == "entity_unresolved"
+        if exc_type not in {
+            "ChannelPrivateError", "ChatAdminRequiredError", "UserNotParticipantError",
+            "ChannelInvalidError", "UserBannedInChannelError", "ChannelBannedError",
+            "UserKickedError", "ChatForbiddenError", "PeerIdInvalidError",
+            "UsernameInvalidError", "UsernameNotOccupiedError", "ChannelPublicGroupNaError",
+            "ChannelRestrictedError", "ChatRestrictedError",
+            "AuthKeyUnregisteredError", "SessionRevokedError", "UserDeactivatedError",
+            "UserDeactivatedBanError", "UnauthorizedError",
+        } and not is_unknown_entity and not (
+            isinstance(exc, (OSError, asyncio.TimeoutError, TimeoutError)) or exc_type in NETWORK_ERROR_NAMES
+        ):
             logger.debug(
-                "Channel %s network/transient error for account %s: %s",
-                clean_channel or "<general>",
+                "Channel %s local or reference exception for account %s (%s: %s), access status unchanged",
+                clean_channel,
                 valid_id,
+                exc_type,
                 exc,
             )
-            if clean_channel:
-                set_channel_access(valid_id, clean_channel, "temporary_error", str(exc))
             return
 
-        # Local validation errors (ValueError, TypeError), expired/invalid file references,
-        # and other non-network exceptions must NOT alter channel access visibility!
+        if status == "no_access":
+            logger.warning(
+                "Channel %s is inaccessible for account %s (%s): %s",
+                clean_channel or "<general>",
+                valid_id,
+                code,
+                exc,
+            )
+            if canon_channel:
+                set_channel_access(valid_id, canon_channel, "no_access", safe_msg, reason_code=code)
+            return
+
+        if is_unknown_entity:
+            logger.info(
+                "Channel %s entity unresolved for account %s; preserving last confirmed state",
+                clean_channel or "<general>",
+                valid_id,
+            )
+            if canon_channel:
+                prev_status = _previous_account_status(valid_id, canon_channel)
+                kept = "accessible" if prev_status == "accessible" else "unknown"
+                set_channel_access(
+                    valid_id, canon_channel, kept, safe_msg,
+                    reason_code="entity_unresolved", recheck_required=True,
+                )
+            return
+
+        # Check Network / Transport / Session errors — preserve last confirmed 'accessible' state
         logger.debug(
-            "Channel %s local or reference exception for account %s (%s: %s), access status unchanged",
-            clean_channel,
+            "Channel %s network/transient error for account %s (%s): %s",
+            clean_channel or "<general>",
             valid_id,
-            exc_type,
+            code,
             exc,
         )
+        if canon_channel:
+            prev_status = _previous_account_status(valid_id, canon_channel)
+            kept = "accessible" if prev_status == "accessible" else "temporary_error"
+            set_channel_access(valid_id, canon_channel, kept, safe_msg, reason_code=code, recheck_required=True)
 
     async def verify_channel_access(self, account_id: str, channel_id: str) -> str:
         """Verify read access for an account against a channel using metadata only (no media download)."""
+        from resolver.providers.telegram_channel_access import (
+            classify_telegram_access_exception,
+            probe_single_account_channel_access,
+        )
+
         valid_id = validate_account_id(account_id)
         clean_channel = str(channel_id).strip()
         try:
             client = await self.get_client_for_account(valid_id)
-            entity = await client.get_entity(_entity_ref(clean_channel))
-            await client.get_messages(entity, limit=1)
-            set_channel_access(valid_id, clean_channel, "accessible", "")
-            return "accessible"
         except Exception as exc:
             self.handle_request_exception(valid_id, clean_channel, exc)
-            exc_type = type(exc).__name__
-            if "floodwait" in exc_type.casefold() or getattr(exc, "seconds", None) is not None:
-                return "flood_wait"
-            if exc_type in ACCESS_ERROR_NAMES or (
-                isinstance(exc, ValueError) and "could not find the input entity" in str(exc).casefold()
-            ):
-                return "no_access"
-            return "temporary_error"
+            status, _code, _cw, _msg = classify_telegram_access_exception(exc)
+            return status
+        result = await probe_single_account_channel_access(client, valid_id, clean_channel, router=self)
+        return result["status"]
 
     async def reset_account_client(self, account_id: str) -> None:
         valid_id = validate_account_id(account_id)

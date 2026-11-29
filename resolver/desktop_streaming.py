@@ -64,7 +64,8 @@ def _collect_stream_candidate_ids(conn: db.Connection, requested_id: str, canoni
                 candidates.append(s)
     if requested_id not in candidates:
         candidates.append(requested_id)
-    return candidates
+    from common.managed_sources import filter_playable_telegram_candidates
+    return filter_playable_telegram_candidates(conn, canonical_id, candidates, tables)
 
 
 def _get_stream_candidate_ids(requested_id: str, conn: db.Connection | None = None) -> list[str]:

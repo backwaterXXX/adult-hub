@@ -186,6 +186,8 @@
         const id = safeId(channel.id);
         if (!id) return;
         const channelEnabled = channel.enabled !== false;
+        const accessState = channel.access_state && typeof channel.access_state === 'object' ? channel.access_state : null;
+        const disabledByAccess = ['hidden', 'withdrawn'].includes(accessState?.status);
         items.push({
           provider,
           providerLabel: titleCase(provider || 'source'),
@@ -193,11 +195,27 @@
           id,
           channelEnabled,
           sourceEnabled,
-          enabled: channelEnabled && sourceEnabled,
+          enabled: channelEnabled && sourceEnabled && !disabledByAccess,
           effective: readEffectiveSettings(channel, provider),
           sourceDefaults: readProviderDefaults(group, provider),
+          accessState,
           latest: state.historyAvailable ? latestForChannel(index, provider, id) : null
         });
+        const built = items[items.length - 1];
+        if (built.accessState && !state.accessChecks.has(itemKey(built))) {
+          const st = built.accessState.status === 'accessible'
+            ? 'accessible'
+            : ((built.accessState.status === 'hidden' || built.accessState.status === 'withdrawn') ? 'inaccessible' : 'unknown');
+          const detail = built.accessState.reason_detail || built.accessState.reason_code || '';
+          state.accessChecks.set(itemKey(built), {
+            status: st,
+            channelStatus: built.accessState.status || st,
+            reasonCode: built.accessState.reason_code || '',
+            decisionAt: built.accessState.decision_at || null,
+            message: detail ? `${built.accessState.status}: ${detail}` : `Channel access state: ${built.accessState.status || st}`,
+            checkedAt: built.accessState.decision_at || built.accessState.last_checked_at || null,
+          });
+        }
       });
       const configuration = group.configuration && typeof group.configuration === 'object' ? group.configuration : null;
       if (!channels.length && provider !== 'telegram' && configuration) {

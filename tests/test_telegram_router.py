@@ -307,7 +307,7 @@ class TestTelegramAccountRouter(unittest.IsolatedAsyncioTestCase):
 
             # Record no_access checked 2 hours ago (> 3600s TTL)
             set_channel_access("acc_recheck", "-100555", "no_access")
-            rec = _MEMORY_CHANNEL_ACCESS[("acc_recheck", "-100555")]
+            rec = _MEMORY_CHANNEL_ACCESS[("acc_recheck", "555")]
             rec.last_checked_at = datetime.now(timezone.utc) - timedelta(hours=2)
 
             # Because > 1h has elapsed, bounded recheck policy permits selection for revalidation
@@ -351,32 +351,39 @@ class TestTelegramAccountRouter(unittest.IsolatedAsyncioTestCase):
 
         # 1. ValueError (local validation) must NOT change status
         self.router.handle_request_exception("acc_flt", "-100888", ValueError("Invalid param"))
-        self.assertEqual(_MEMORY_CHANNEL_ACCESS[("acc_flt", "-100888")].access_status, "accessible")
+        self.assertEqual(_MEMORY_CHANNEL_ACCESS[("acc_flt", "888")].access_status, "accessible")
 
         # 2. FileReferenceExpiredError must NOT change status
         class FileReferenceExpiredError(Exception):
             pass
 
         self.router.handle_request_exception("acc_flt", "-100888", FileReferenceExpiredError("Expired"))
-        self.assertEqual(_MEMORY_CHANNEL_ACCESS[("acc_flt", "-100888")].access_status, "accessible")
+        self.assertEqual(_MEMORY_CHANNEL_ACCESS[("acc_flt", "888")].access_status, "accessible")
 
-        # 3. Network error MUST mark temporary_error
+        # 3. Network error MUST preserve 'accessible' on an accessible account, and mark temporary_error otherwise
         self.router.handle_request_exception("acc_flt", "-100888", ConnectionResetError("Peer reset"))
-        self.assertEqual(_MEMORY_CHANNEL_ACCESS[("acc_flt", "-100888")].access_status, "temporary_error")
+        self.assertEqual(_MEMORY_CHANNEL_ACCESS[("acc_flt", "888")].access_status, "accessible")
+        self.assertEqual(_MEMORY_CHANNEL_ACCESS[("acc_flt", "888")].reason_code, "transient_error")
+        self.assertTrue(_MEMORY_CHANNEL_ACCESS[("acc_flt", "888")].recheck_required)
+        self.router.handle_request_exception("acc_flt_new", "-100888", ConnectionResetError("Peer reset"))
+        self.assertEqual(_MEMORY_CHANNEL_ACCESS[("acc_flt_new", "888")].access_status, "temporary_error")
 
-        # 4. Access error MUST mark no_access
+        # 4. Access error MUST mark no_access with safe reason_code
         class ChannelPrivateError(Exception):
             pass
 
         self.router.handle_request_exception("acc_flt", "-100888", ChannelPrivateError("Forbidden"))
-        self.assertEqual(_MEMORY_CHANNEL_ACCESS[("acc_flt", "-100888")].access_status, "no_access")
+        self.assertEqual(_MEMORY_CHANNEL_ACCESS[("acc_flt", "888")].access_status, "no_access")
+        self.assertEqual(_MEMORY_CHANNEL_ACCESS[("acc_flt", "888")].reason_code, "channel_private_unknown")
 
-        # 5. ValueError with "Could not find the input entity" MUST mark no_access
+        # 5. ValueError with "Could not find the input entity" MUST preserve last confirmed status
         set_channel_access("acc_flt", "-100888", "accessible")
         self.router.handle_request_exception(
             "acc_flt", "-100888", ValueError("Could not find the input entity for PeerChannel(channel_id=100888)")
         )
-        self.assertEqual(_MEMORY_CHANNEL_ACCESS[("acc_flt", "-100888")].access_status, "no_access")
+        self.assertEqual(_MEMORY_CHANNEL_ACCESS[("acc_flt", "888")].access_status, "accessible")
+        self.assertTrue(_MEMORY_CHANNEL_ACCESS[("acc_flt", "888")].recheck_required)
+        self.assertEqual(_MEMORY_CHANNEL_ACCESS[("acc_flt", "888")].reason_code, "entity_unresolved")
 
 
 if __name__ == "__main__":
