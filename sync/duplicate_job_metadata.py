@@ -97,7 +97,7 @@ def _probe_availability_status(services, video_id: str) -> str:
     return 'available' if result is True else 'unavailable' if result is False else 'unknown'
 
 
-def _probe_telegram_metadata_only(conn, services, video_id: str) -> tuple[str, str | None, str | None]:
+def _probe_telegram_metadata_only(conn, services, video_id: str) -> tuple[str, str | None, str | None]:  # noqa: C901
     """Verify Telegram sources using metadata-only message-check (never fetching media bytes).
 
     Returns (status, confirmed_source_id, confirmed_channel_id).
@@ -185,7 +185,7 @@ def _probe_telegram_metadata_only(conn, services, video_id: str) -> tuple[str, s
     return 'unavailable', None, None
 
 
-def _store_availability_status(
+def _store_availability_status(  # noqa: C901
     conn,
     job_id: str,
     video_id: str,

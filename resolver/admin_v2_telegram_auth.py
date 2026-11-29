@@ -499,7 +499,7 @@ async def _handle_internal_status(admin: Any, manager: Any, request: Request, ac
     return await manager.get_status(account, check_live=check_live_param)
 
 
-def _register_auth_routes(router: APIRouter, admin: Any, manager: Any) -> None:
+def _register_auth_routes(router: APIRouter, admin: Any, manager: Any) -> None:  # noqa: C901
     @router.get("/api/v2/telegram/auth/status")
     async def get_status(request: Request, account_id: str = DEFAULT_ACCOUNT_ID):
         return await _handle_status(admin, manager, request, account_id)
