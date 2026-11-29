@@ -701,7 +701,7 @@ async def _probe_channel_access(admin, channel_id):
     except Exception as exc:
         inaccessible = type(exc).__name__ in {
             "ChannelPrivateError", "ChannelInvalidError", "UsernameInvalidError",
-            "PeerIdInvalidError",
+            "PeerIdInvalidError", "ChannelRestrictedError",
         }
         return "inaccessible" if inaccessible else "unknown"
     return "accessible"
