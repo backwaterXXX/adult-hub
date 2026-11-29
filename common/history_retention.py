@@ -112,6 +112,16 @@ def prune_history(conn: db.Connection | None = None) -> dict[str, int]:
                 )
                 DELETE FROM video_visual_history h USING expired e WHERE h.id=e.id
             """,
+            "video_visual_signatures_contact_sheets": """
+                WITH expired AS (
+                    SELECT video_id FROM video_visual_signatures
+                    WHERE contact_sheet IS NOT NULL
+                      AND updated_at < now() - interval '1 month'
+                    ORDER BY updated_at,video_id LIMIT %s FOR UPDATE SKIP LOCKED
+                )
+                UPDATE video_visual_signatures s SET contact_sheet=NULL
+                FROM expired e WHERE s.video_id=e.video_id
+            """,
             "video_duplicate_jobs": """
                 WITH expired AS (
                     SELECT j.id FROM video_duplicate_jobs j
