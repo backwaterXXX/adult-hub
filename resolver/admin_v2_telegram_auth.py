@@ -96,13 +96,8 @@ def _verify_write_access(admin: Any, request: Request):
     if admin._admin_blocked(request):
         return _json_resp(admin, {"error": "Admin is only available locally."}, status_code=403)
 
-    token = admin._write_token()
-    if token is None:
-        return _json_resp(
-            admin,
-            {"error": "Admin write token configuration is invalid.", "read_only": True},
-            status_code=403,
-        )
+    if not getattr(admin, "ENABLE_ADMIN", True):
+        return _json_resp(admin, {"error": "Admin actions are disabled.", "read_only": True}, status_code=403)
 
     from resolver import admin_security
 
@@ -110,10 +105,8 @@ def _verify_write_access(admin: Any, request: Request):
         request,
         blocked=admin._admin_blocked(request),
         public=admin.ADMIN_PUBLIC,
-        token=token,
     ):
-        message = "Authorization and matching Origin required." if token else "Matching Origin required."
-        return _json_resp(admin, {"error": message, "read_only": False}, status_code=403)
+        return _json_resp(admin, {"error": "Matching Origin required.", "read_only": False}, status_code=403)
 
     return None
 

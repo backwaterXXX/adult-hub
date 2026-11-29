@@ -123,30 +123,11 @@ class TestTelegramWebAuthApi(unittest.TestCase):
             self.assertEqual(res.status_code, 200)
             self.assertEqual(res.json()["phone_mask"], "+48 *** *** 789")
 
-    def test_bearer_write_token_enforcement(self):
-        # When ADMIN_WRITE_TOKEN is configured:
+    def test_passwordless_write_access_with_matching_origin(self):
+        # Even when ADMIN_WRITE_TOKEN is configured or missing, matching Origin suffices.
         self.mock_admin._write_token = lambda: "configured_secret_token"
 
         headers_no_token = {"Origin": "http://testserver"}
-        res = self.client.post(
-            "/api/v2/telegram/auth/code",
-            json={"code": "12345"},
-            headers=headers_no_token,
-        )
-        self.assertEqual(res.status_code, 403)
-
-        headers_bad_token = {"Origin": "http://testserver", "Authorization": "Bearer wrong_token"}
-        res = self.client.post(
-            "/api/v2/telegram/auth/code",
-            json={"code": "12345"},
-            headers=headers_bad_token,
-        )
-        self.assertEqual(res.status_code, 403)
-
-        headers_valid = {
-            "Origin": "http://testserver",
-            "Authorization": "Bearer configured_secret_token",
-        }
         with patch.object(
             admin_v2_telegram_auth.get_telegram_login_manager(),
             "submit_code",
@@ -156,7 +137,7 @@ class TestTelegramWebAuthApi(unittest.TestCase):
             res = self.client.post(
                 "/api/v2/telegram/auth/code",
                 json={"code": "12345"},
-                headers=headers_valid,
+                headers=headers_no_token,
             )
             self.assertEqual(res.status_code, 200)
             self.assertEqual(res.json()["state"], "authorized")
@@ -178,16 +159,21 @@ class TestTelegramWebAuthApi(unittest.TestCase):
             # Response must NEVER reflect back raw password
             self.assertNotIn("super_secret_password_123", res.text)
 
-    def test_invalid_whitespace_token_fails_closed(self):
-        self.mock_admin._write_token = lambda: None  # Invalid token
+    def test_missing_or_none_token_does_not_block(self):
+        self.mock_admin._write_token = lambda: None
         headers = self.headers
-        res = self.client.post(
-            "/api/v2/telegram/auth/start",
-            json={"phone": "+48123456789"},
-            headers=headers,
-        )
-        self.assertEqual(res.status_code, 403)
-        self.assertIn("Admin write token configuration is invalid", res.json()["error"])
+        with patch.object(
+            admin_v2_telegram_auth.get_telegram_login_manager(),
+            "start_login",
+            new_callable=AsyncMock,
+        ) as mock_start:
+            mock_start.return_value = {"ok": True, "state": "code_sent"}
+            res = self.client.post(
+                "/api/v2/telegram/auth/start",
+                json={"phone": "+48123456789"},
+                headers=headers,
+            )
+            self.assertEqual(res.status_code, 200)
 
     def test_resend_code_endpoint(self):
         headers = self.headers

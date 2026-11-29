@@ -595,7 +595,7 @@
     return body;
   }
   const getJson = (url, signal) => requestJson(url, { signal });
-  async function postJson(url, payload) {
+  async function sendMutation(url, method, payload) {
     const capabilities = await getJson(`${V2_API}/capabilities`);
     if (capabilities.actions_enabled !== true) {
       if (['worker_unavailable', 'worker_incompatible'].includes(capabilities.read_only_reason)) {
@@ -606,79 +606,11 @@
         : 'This panel is read-only.');
     }
     const headers = new Headers({ 'Accept': 'application/json' });
-    if (capabilities.token_required === true) {
-      let token = sessionStorage.getItem('adminWriteToken') || sessionStorage.getItem('duplicateActionToken') || '';
-      if (!token) token = prompt('Enter the admin write token:') || '';
-      token = token.trim();
-      if (!token) throw new Error('An admin write token is required.');
-      sessionStorage.setItem('adminWriteToken', token);
-      headers.set('Authorization', `Bearer ${token}`);
-    }
-    try {
-      return await requestJson(url, { method: 'POST', payload, headers });
-    } catch (error) {
-      if (error.status === 403 && capabilities.token_required === true) {
-        sessionStorage.removeItem('adminWriteToken');
-        sessionStorage.removeItem('duplicateActionToken');
-      }
-      throw error;
-    }
+    return await requestJson(url, { method, payload, headers });
   }
-  async function putJson(url, payload) {
-    const capabilities = await getJson(`${V2_API}/capabilities`);
-    if (capabilities.actions_enabled !== true) {
-      if (['worker_unavailable', 'worker_incompatible'].includes(capabilities.read_only_reason)) {
-        throw new Error('Admin actions are paused because the sync worker is unavailable or does not support all required actions.');
-      }
-      throw new Error(capabilities.read_only_reason === 'admin_disabled'
-        ? 'Admin actions are disabled.' : 'This panel is read-only.');
-    }
-    const headers = new Headers({ Accept: 'application/json' });
-    if (capabilities.token_required === true) {
-      let token = sessionStorage.getItem('adminWriteToken') || sessionStorage.getItem('duplicateActionToken') || '';
-      if (!token) token = prompt('Enter the admin write token:') || '';
-      token = token.trim();
-      if (!token) throw new Error('An admin write token is required.');
-      sessionStorage.setItem('adminWriteToken', token);
-      headers.set('Authorization', `Bearer ${token}`);
-    }
-    try {
-      return await requestJson(url, { method: 'PUT', payload, headers });
-    } catch (error) {
-      if (error.status === 403 && capabilities.token_required === true) {
-        sessionStorage.removeItem('adminWriteToken');
-        sessionStorage.removeItem('duplicateActionToken');
-      }
-      throw error;
-    }
-  }
-  async function deleteJson(url) {
-    const capabilities = await getJson(`${V2_API}/capabilities`);
-    if (capabilities.actions_enabled !== true) {
-      if (['worker_unavailable', 'worker_incompatible'].includes(capabilities.read_only_reason)) {
-        throw new Error('Admin actions are paused because the sync worker is unavailable or does not support all required actions.');
-      }
-      throw new Error(capabilities.read_only_reason === 'admin_disabled' ? 'Admin actions are disabled.' : 'This panel is read-only.');
-    }
-    const headers = new Headers({ 'Accept': 'application/json' });
-    if (capabilities.token_required === true) {
-      let token = sessionStorage.getItem('adminWriteToken') || sessionStorage.getItem('duplicateActionToken') || '';
-      if (!token) token = prompt('Enter the admin write token:') || '';
-      token = token.trim();
-      if (!token) throw new Error('An admin write token is required.');
-      sessionStorage.setItem('adminWriteToken', token);
-      headers.set('Authorization', `Bearer ${token}`);
-    }
-    try {
-      return await requestJson(url, { method: 'DELETE', headers });
-    } catch (error) {
-      if (error.status === 403 && capabilities.token_required === true) {
-        sessionStorage.removeItem('adminWriteToken');
-        sessionStorage.removeItem('duplicateActionToken');
-      }
-      throw error;
-    }
-  }
+  const postJson = (url, payload) => sendMutation(url, 'POST', payload);
+  const putJson = (url, payload) => sendMutation(url, 'PUT', payload);
+  const deleteJson = (url) => sendMutation(url, 'DELETE');
   const dialogOpeners = new WeakMap();
   const dialogCloseHandlers = new WeakSet();
   function openDialog(dialog, opener = document.activeElement) {
