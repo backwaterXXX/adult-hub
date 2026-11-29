@@ -381,6 +381,10 @@ def _map_history_messages(messages, category_id, title, kp, am, prepared_catalog
     return videos
 
 
+class ChannelRestrictedError(Exception):
+    """Raised when Telegram marks a channel entity as restricted."""
+
+
 class TelegramProvider(BaseProvider):
     """Provider MTProto: prywatne kanaly jako kategorie (etap 1, bez hashtagow)."""
 
@@ -474,6 +478,8 @@ class TelegramProvider(BaseProvider):
         """
         async with _acquire_client_lease(str(channel_ref)) as (_account_id, client):
             entity = await client.get_entity(_entity_ref(channel_ref))
+            if getattr(entity, "restricted", False):
+                raise ChannelRestrictedError(f"Channel {channel_ref} is restricted on Telegram.")
             await client.get_messages(entity, limit=1)
 
     async def check_message_metadata(self, channel_ref: str, message_id: int,

@@ -347,6 +347,23 @@ class TestTelegramProvider(unittest.TestCase):
         client.iter_messages.assert_not_called()
         client.download_media.assert_not_called()
 
+    def test_access_check_rejects_restricted_channel(self):
+        provider = TelegramProvider()
+        client = Mock()
+        entity = types.SimpleNamespace(restricted=True)
+        client.get_entity = AsyncMock(return_value=entity)
+        client.get_messages = AsyncMock(return_value=[])
+
+        @asynccontextmanager
+        async def fake_lease(channel_ref=None, affinity_account=None):
+            yield ("default", client)
+
+        with patch.object(tg_module, "_CLIENT_LEASE_SEAM", fake_lease), \
+             patch.object(tg_module, "_entity_ref", return_value="naughtyandhorny"):
+            with self.assertRaises(tg_module.ChannelRestrictedError):
+                asyncio.run(provider.check_configured_channel_access("naughtyandhorny"))
+        client.get_messages.assert_not_called()
+
     def test_missing_session_check_does_not_create_a_new_session(self):
         with tempfile.TemporaryDirectory() as directory:
             missing_session = Path(directory) / "not-logged-in.session"
