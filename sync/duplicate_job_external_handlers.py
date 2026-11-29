@@ -460,9 +460,79 @@ def _action_artwork_generate(conn, job_id, payload, media_dir, services):
         except Exception:
             pass
         raise RuntimeError(f"Failed to generate artwork: {error}")
+    if _artwork_repeats_start_screen(dest):
+        _retry_beyond_the_intro(conn, video_id, dest, stream_url, extract_video_frame,
+                                offset=offset, timeout=timeout)
     _prewarm_artwork_derivatives(dest)
     return {"local_state": "artwork_generated",
             "variant": str(variant or "original")}, True
+
+
+# A start screen the channel puts in front of a film is still on the frame the
+# schedule asks for when the intro runs long; go deeper before calling it artwork.
+ARTWORK_DEEPER_OFFSET_STEP_SECONDS = 60
+ARTWORK_FRAME_EDGE_MARGIN_SECONDS = 30
+
+
+def _artwork_repeats_start_screen(dest) -> bool:
+    """True when the poster just written matches a known channel start screen.
+
+    The bumper cache holds the hashes of posters that repeat across the library,
+    so a frame that matches one of them is the branded card again rather than a
+    frame of the film.
+    """
+    from pathlib import Path
+
+    from common.image_utils import compute_dhash, is_bumper_hash
+    from sync.thumbnails import known_bumper_hashes
+
+    path = Path(dest)
+    try:
+        if not path.is_file():
+            return False
+        known = known_bumper_hashes()
+        if not known:
+            return False
+        return is_bumper_hash(compute_dhash(path), known, max_distance=4)
+    except Exception:
+        logger.debug("Could not classify extracted artwork %s", path, exc_info=True)
+        return False
+
+
+def _video_duration(conn, video_id: str) -> int:
+    """Return the stored duration in seconds, or zero when it is unknown."""
+    try:
+        row = conn.execute("SELECT duration FROM videos WHERE id=%s", (video_id,)).fetchone()
+    except Exception:
+        logger.debug("Could not read the duration of %s", video_id, exc_info=True)
+        return 0
+    try:
+        return int(row[0] or 0) if row else 0
+    except (TypeError, ValueError):
+        return 0
+
+
+def _deeper_artwork_offset(conn, video_id: str, offset: int) -> int | None:
+    """Return a deeper offset that stays inside the film, or None when there is no room."""
+    duration = _video_duration(conn, video_id)
+    candidate = max(offset * 2, offset + ARTWORK_DEEPER_OFFSET_STEP_SECONDS)
+    if duration > 0:
+        candidate = min(candidate, duration - ARTWORK_FRAME_EDGE_MARGIN_SECONDS)
+    return candidate if candidate > offset else None
+
+
+def _retry_beyond_the_intro(conn, video_id, dest, stream_url, extract, *, offset, timeout) -> None:
+    """Extract a deeper frame when the first one is still the channel's start screen."""
+    deeper = _deeper_artwork_offset(conn, video_id, offset)
+    if deeper is not None:
+        success, error = _extract_artwork_frame(extract, stream_url, dest,
+                                                offset=deeper, timeout=timeout)
+        if success and not _artwork_repeats_start_screen(dest):
+            return
+        detail = error or f"the frame at {deeper}s is still a start screen"
+    else:
+        detail = f"no room past {offset}s"
+    raise RuntimeError(f"Failed to generate artwork: {detail}")
 
 
 def _action_artwork_download(conn, job_id, payload, media_dir, services):

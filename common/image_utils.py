@@ -28,6 +28,35 @@ KNOWN_BLACK_IMAGE_MD5S = {
 DEFAULT_FRAME_EXTRACTION_TIMEOUT = 20.0
 DEFAULT_ARTWORK_EXTRACTION_TIMEOUT = 90.0
 
+BUMPER_CACHE_FILENAME = "bumper_dhashes.json"
+REPO_ROOT = Path(__file__).resolve().parent.parent
+
+
+def bumper_cache_candidates() -> Tuple[Path, ...]:
+    """Return the places the bumper cache may live, most specific first."""
+    explicit = os.getenv("BUMPER_CACHE_FILE")
+    if explicit:
+        return (Path(explicit),)
+    return (
+        Path("/data/cache") / BUMPER_CACHE_FILENAME,
+        Path("data/cache") / BUMPER_CACHE_FILENAME,
+        REPO_ROOT / "data" / "cache" / BUMPER_CACHE_FILENAME,
+    )
+
+
+def resolve_bumper_cache_path(*, for_write: bool = False) -> Optional[Path]:
+    """Return the bumper cache file in use, or where a new one should be written.
+
+    Readers and writers share this lookup so the sync pass and the artwork
+    checks cannot end up on two different files.
+    """
+    candidates = bumper_cache_candidates()
+    existing = next((candidate for candidate in candidates if candidate.is_file()), None)
+    if existing is not None or not for_write:
+        return existing
+    usable = next((candidate for candidate in candidates if candidate.parent.is_dir()), None)
+    return usable or candidates[0]
+
 
 def _open_image_for_black_check(data_or_path: Union[bytes, str, Path, Image.Image]) -> Optional[Image.Image]:
     """Return an opened image for black-frame inspection, or None when there is nothing to inspect."""

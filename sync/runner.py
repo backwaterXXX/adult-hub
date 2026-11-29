@@ -323,8 +323,9 @@ def _dispatch_artwork_batch() -> tuple[bool, int]:
         queued = len(result.get("job_ids") or [])
         LOGGER.info(
             "[sync-daemon] Daily artwork generation queued %s job(s) from %s candidate(s); "
-            "%s stale artwork finding(s) resolved.",
+            "%s stale artwork finding(s) resolved; %s repeated poster hash(es) in %s cluster(s) known.",
             queued, result.get("candidates", 0), result.get("artwork_findings_resolved", 0),
+            result.get("repeated_artwork_hashes", 0), result.get("repeated_artwork_clusters", 0),
         )
         try:
             from resolver.artwork_derivatives import prewarm_directory

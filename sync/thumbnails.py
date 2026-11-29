@@ -68,16 +68,9 @@ _BUMPER_HASHES_MTIME: float = 0.0
 
 def _get_cached_bumper_hashes() -> Set[int]:
     global _BUMPER_HASHES_CACHE, _BUMPER_HASHES_MTIME
-    cache_path_env = os.getenv("BUMPER_CACHE_FILE")
-    cache_file = Path(cache_path_env) if cache_path_env else None
-    if not cache_file or not cache_file.is_file():
-        # Check default paths: data/cache/bumper_dhashes.json
-        candidates = (
-            Path("/data/cache/bumper_dhashes.json"),
-            Path("data/cache/bumper_dhashes.json"),
-            Path(__file__).resolve().parent.parent / "data" / "cache" / "bumper_dhashes.json",
-        )
-        cache_file = next((candidate for candidate in candidates if candidate.is_file()), None)
+    from common.image_utils import resolve_bumper_cache_path
+
+    cache_file = resolve_bumper_cache_path()
     if not cache_file or not cache_file.is_file():
         return set()
 

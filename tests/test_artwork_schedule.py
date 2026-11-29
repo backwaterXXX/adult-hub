@@ -6,15 +6,19 @@ import json
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 from PIL import Image
 
 from pg_helper import PgTestCase
 
 from common.image_utils import compute_dhash
+from sync import artwork_schedule
 from sync.artwork_schedule import (
     ARTWORK_FRAME_FAILURE_LIMIT,
+    ARTWORK_GENERATION_OFFSET_SECONDS,
     MAX_ARTWORK_GENERATION_ITEMS,
+    artwork_generation_offset,
     artwork_needs_generation,
     build_artwork_generation_jobs,
     resolve_stale_artwork_findings,
@@ -68,6 +72,25 @@ class ArtworkScheduleTests(unittest.TestCase):
                          ["telegram:1", "telegram:2", "telegram:3"])
         self.assertTrue(all(action == "artwork_generate" for action, _payload in jobs))
         self.assertTrue(all(payload["only_if_artwork_invalid"] for _action, payload in jobs))
+
+    def test_the_frame_offset_skips_a_branded_intro(self):
+        """A fixed offset landed on the channel card, so the frame comes from deeper."""
+        self.assertEqual(artwork_generation_offset(0), ARTWORK_GENERATION_OFFSET_SECONDS)
+        self.assertEqual(artwork_generation_offset(None), ARTWORK_GENERATION_OFFSET_SECONDS)
+        self.assertEqual(artwork_generation_offset(120), ARTWORK_GENERATION_OFFSET_SECONDS)
+        self.assertEqual(artwork_generation_offset(1503), 450)
+
+    def test_jobs_ask_for_a_frame_from_inside_the_film(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            media = Path(temp_dir)
+            (media / "missing.strm").write_text("stream", encoding="utf-8")
+
+            jobs = build_artwork_generation_jobs(
+                FakeConnection([("telegram:1", 1500, "missing.strm")]), media,
+                limit=5, bumper_hashes=set(),
+            )
+
+        self.assertEqual(jobs[0][1]["offset_seconds"], 450)
 
     def test_limit_is_hard_capped_at_the_batch_size(self):
         with tempfile.TemporaryDirectory() as temp_dir:
@@ -143,6 +166,47 @@ class ArtworkScheduleTests(unittest.TestCase):
             build_artwork_generation_jobs(conn, media, limit=5, bumper_hashes=set())
 
         self.assertNotIn("artwork_frame_extraction_failed", conn.sql)
+
+class ArtworkBatchWiringTests(unittest.TestCase):
+    """Repeated posters are refreshed into the bumper cache before the batch runs."""
+
+    def _queue(self, refresh):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            media = Path(temp_dir)
+            conn = mock.Mock()
+            with mock.patch("common.db.connect", return_value=conn), \
+                    mock.patch("common.job_queue.enqueue_jobs_batch", return_value=["job-1"]), \
+                    mock.patch("sync.artwork_repeats.refresh_repeated_artwork",
+                               side_effect=refresh) as refresh_mock, \
+                    mock.patch.object(artwork_schedule, "build_artwork_generation_jobs",
+                                      return_value=[("artwork_generate", {})]) as build, \
+                    mock.patch.object(artwork_schedule, "resolve_stale_artwork_findings",
+                                      return_value=2), \
+                    mock.patch.object(artwork_schedule, "_default_bumper_hashes",
+                                      return_value={7}):
+                result = artwork_schedule.queue_artwork_generation_batch("db", media, limit=5)
+        return result, refresh_mock, build, conn
+
+    def test_the_batch_uses_the_refreshed_bumper_hashes(self):
+        result, refresh, build, conn = self._queue(
+            lambda _media: {"hashes": 12, "clusters": 3, "known": 40},
+        )
+
+        refresh.assert_called_once()
+        self.assertEqual(build.call_args.kwargs["bumper_hashes"], {7})
+        self.assertEqual(result["candidates"], 1)
+        self.assertEqual(result["artwork_findings_resolved"], 2)
+        self.assertEqual(result["repeated_artwork_hashes"], 12)
+        self.assertEqual(result["repeated_artwork_clusters"], 3)
+        conn.close.assert_called_once()
+
+    def test_a_failing_scan_does_not_block_the_batch(self):
+        result, refresh, build, _conn = self._queue(RuntimeError("unreadable volume"))
+
+        refresh.assert_called_once()
+        self.assertTrue(build.called)
+        self.assertEqual(result["repeated_artwork_hashes"], 0)
+
 
 class ArtworkScheduleDatabaseTests(PgTestCase):
     """Selection against a real schema, where the failure history lives."""
