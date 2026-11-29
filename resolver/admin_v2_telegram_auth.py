@@ -58,7 +58,7 @@ def _internal_token(admin: Any) -> str:
     return str(raw).strip()
 
 
-def _verify_internal_access(admin: Any, request: Request):
+def _verify_internal_access(admin: Any, request: Request, *, require_token: bool = False):
     """Authorize a call from another service (sync) to an internal route.
 
     The internal routes expose account/session state and used to be reachable
@@ -82,7 +82,7 @@ def _verify_internal_access(admin: Any, request: Request):
             status_code=403,
         )
     client = getattr(getattr(request, "client", None), "host", "") or ""
-    if client in ("127.0.0.1", "::1", "localhost", "testclient", "testserver"):
+    if not require_token and client in ("127.0.0.1", "::1", "localhost", "testclient", "testserver"):
         return None
     return _json_resp(
         admin,
@@ -517,7 +517,7 @@ def _register_auth_routes(router: APIRouter, admin: Any, manager: Any) -> None: 
 
     @router.post("/internal/telegram/channels/check")
     async def internal_check_channel_access(request: Request):
-        denied = _verify_internal_access(admin, request)
+        denied = _verify_internal_access(admin, request, require_token=True)
         if denied:
             return denied
         body = await request.json()
@@ -540,7 +540,7 @@ def _register_auth_routes(router: APIRouter, admin: Any, manager: Any) -> None: 
 
     @router.post("/internal/catalog/cache/clear")
     async def internal_clear_catalog_cache(request: Request):
-        denied = _verify_internal_access(admin, request)
+        denied = _verify_internal_access(admin, request, require_token=True)
         if denied:
             return denied
         from resolver.catalog_cache import clear_query_caches

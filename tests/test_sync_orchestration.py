@@ -287,6 +287,10 @@ class SyncPassHarness(unittest.TestCase):
         # The catalog cache refresh talks to the database; a pass harness has none.
         self.stack.enter_context(
             patch.object(sync_orchestration, "_refresh_catalog_caches", lambda conn: None))
+        self.stack.enter_context(
+            patch.object(sync_orchestration, "_probe_channel_via_resolver", return_value={"status": "accessible"}))
+        self.stack.enter_context(patch("sync.telegram_unavailable.reconcile_channel_strm_exports"))
+        self.stack.enter_context(patch("resolver.providers.telegram_account_store.mark_channel_read_confirmed"))
         self.use_core(config=self.config)
 
     def use_core(self, **overrides):
