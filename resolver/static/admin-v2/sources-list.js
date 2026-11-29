@@ -188,9 +188,17 @@
     try {
       const result = await window.AdminV2.postJson(SOURCE_CHECK_URL, { source_id: id });
       const status = ['accessible', 'inaccessible', 'unknown'].includes(result.status) ? result.status : 'unknown';
+      const accounts = Array.isArray(result.accounts) ? result.accounts : [];
+      const accountSummary = accounts.length
+        ? ` [${accounts.map(acc => `${acc.label || acc.account_id}: ${acc.status}${acc.reason_code ? ` (${acc.reason_code})` : ''}`).join('; ')}]`
+        : '';
       const outcome = {
         status,
-        message: scrub(result.message) || 'Telegram could not confirm read access to this channel.',
+        channelStatus: result.channel_status || status,
+        reasonCode: result.reason_code || '',
+        decisionAt: result.decision_at || null,
+        accounts,
+        message: `${scrub(result.message) || 'Telegram could not confirm read access to this channel.'}${scrub(accountSummary)}`,
         checkedAt: result.checked_at,
       };
       state.accessChecks.set(itemKey(item), outcome);

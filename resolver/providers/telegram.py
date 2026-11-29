@@ -482,6 +482,11 @@ class TelegramProvider(BaseProvider):
                 raise ChannelRestrictedError(f"Channel {channel_ref} is restricted on Telegram.")
             await client.get_messages(entity, limit=1)
 
+    async def check_configured_channel_access_report(self, channel_ref: Any) -> dict:
+        """Check read access across all enabled Telegram accounts and persist channel state."""
+        from resolver.providers.telegram_channel_access import probe_channel_access_across_accounts
+        return await probe_channel_access_across_accounts(str(channel_ref))
+
     async def check_message_metadata(self, channel_ref: str, message_id: int,
                                     unique_id: str) -> str:
         """Check one exact message using metadata only; never fetch media bytes."""
@@ -656,8 +661,12 @@ class TelegramProvider(BaseProvider):
         limit: int,
         cfg: Any,
     ) -> dict:
+        from resolver.providers.telegram_message_cache import _client_session_key, _resolve_channel_entity
+
         async with _acquire_client_lease(category_id) as (_account_id, client):
-            entity = await client.get_entity(_entity_ref(category_id))
+            entity = await _resolve_channel_entity(
+                client, category_id, _client_session_key(client, _account_id), force_warmup=False
+            )
             ch_cfg = cfg.get_telegram_channel(category_id) if cfg else None
             title = await self._resolve_channel_title(client, category_id, entity=entity, cfg=cfg)
             messages = await _fetch_history(client, entity, offset_id=offset_id, limit=limit)

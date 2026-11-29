@@ -76,7 +76,7 @@ def _is_unknown_entity_error(exc: BaseException) -> bool:
     return _UNKNOWN_ENTITY_MARKER in str(exc or "")
 
 
-async def _warm_dialog_entities(client, client_key: str) -> None:
+async def _warm_dialog_entities(client, client_key: str, *, force: bool = False) -> None:
     """Fill the client's entity cache once so numeric channel refs resolve.
 
     Archived channels live in a separate dialog folder, so both are read; a failing
@@ -84,7 +84,7 @@ async def _warm_dialog_entities(client, client_key: str) -> None:
     """
     last = _DIALOG_WARMED.get(client_key)
     now = time.monotonic()
-    if last is not None and now - last < _DIALOG_WARMUP_COOLDOWN:
+    if not force and last is not None and now - last < _DIALOG_WARMUP_COOLDOWN:
         return
     _DIALOG_WARMED[client_key] = now
     for archived in (False, True):
@@ -98,7 +98,7 @@ async def _warm_dialog_entities(client, client_key: str) -> None:
                          client_key, archived, exc_info=True)
 
 
-async def _resolve_channel_entity(client, channel_ref: str, client_key: str):
+async def _resolve_channel_entity(client, channel_ref: str, client_key: str, *, force_warmup: bool = False):
     """Resolve a channel ref, warming the dialog cache when the client is cold."""
     ref = _entity_ref(channel_ref)
     try:
@@ -113,7 +113,7 @@ async def _resolve_channel_entity(client, channel_ref: str, client_key: str):
         if not _is_unknown_entity_error(exc):
             raise
         logger.info("Telegram channel %s is not cached yet; warming dialogs once", channel_ref)
-        await _warm_dialog_entities(client, client_key)
+        await _warm_dialog_entities(client, client_key, force=force_warmup)
         for attempt in range(2):
             if attempt:
                 # The warmed access hash can land a moment after the dialog call returns.

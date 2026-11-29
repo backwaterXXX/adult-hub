@@ -31,9 +31,10 @@ def safe_error_detail(error: BaseException, limit: int = 600) -> str:
 
 class TelegramSyncResult(set):
     """Synced IDs and resumable warnings; incomplete sources are excluded from cleanup."""
-    def __init__(self, values, warnings=()):
+    def __init__(self, values, warnings=(), *, head_has_videos: bool | None = None):
         super().__init__(values)
         self.warnings = list(warnings)
+        self.head_has_videos = head_has_videos
 
 
 @dataclass(frozen=True)
@@ -149,6 +150,7 @@ class _ChannelSync:
         self.to_purge: list = []
         self.kept = 0
         self.synced_ids: set[str] = set()
+        self.head_has_videos: bool | None = None
 
     def run(self) -> TelegramSyncResult:
         self._load_channel_state()
@@ -181,7 +183,7 @@ class _ChannelSync:
                 + "; ".join(self.failures[:8])
             )
         self._apply_filter_outcome()
-        return TelegramSyncResult(self.synced_ids, self.resumable_warnings)
+        return TelegramSyncResult(self.synced_ids, self.resumable_warnings, head_has_videos=self.head_has_videos)
 
     def _load_channel_state(self) -> None:
         row = self.conn.execute("""SELECT last_min_duration, last_tags_whitelist,
@@ -308,6 +310,8 @@ class _ChannelSync:
                 url, timeout=20.0, desc=f"category/telegram/{self.channel_id}/p.{page}"
             )
             count = batch["message_count"]
+            if page == 1 and self.latest_cursor is None:
+                self.head_has_videos = bool(batch["videos"])
             next_id = batch["next_offset_id"]
             head = batch["highest_id"]
             if count and (head is None or next_id is None or head < next_id or

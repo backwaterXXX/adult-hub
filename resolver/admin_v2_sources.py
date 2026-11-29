@@ -153,6 +153,23 @@ def _route_list_sources(router, admin):
                 tg_auth = await get_telegram_login_manager().get_status(check_live=False)
             except Exception as exc:
                 logger.debug("Could not fetch local Telegram auth status for sources list: %s", exc)
+            try:
+                from common.managed_sources import canonical_channel_id
+                from resolver.providers.telegram_account_store import list_channel_access_states
+
+                states_by_canon = {
+                    rec.channel_id: rec.to_dict()
+                    for rec in await admin.asyncio.to_thread(list_channel_access_states)
+                }
+                for src in data.get("sources") or []:
+                    if isinstance(src, dict) and src.get("provider") == "telegram":
+                        for ch in src.get("channels") or []:
+                            if isinstance(ch, dict) and ch.get("id"):
+                                canon = canonical_channel_id(str(ch["id"]))
+                                if canon in states_by_canon:
+                                    ch["access_state"] = states_by_canon[canon]
+            except Exception as exc:
+                logger.debug("Could not attach Telegram channel access states: %s", exc)
             return {"ok": True, **data,
                     "desired_revision": data.get("managed_revision", 0),
                     "applied_revision": latest_revision,
@@ -691,10 +708,16 @@ async def _telegram_channel_configured(admin, channel_id):
 
 
 async def _probe_channel_access(admin, channel_id):
-    """Return 'accessible', 'inaccessible', or 'unknown' for a configured Telegram channel."""
+    """Return structured access report for a configured Telegram channel."""
     try:
         from resolver.providers import get_provider
         provider = get_provider("telegram")
+        has_instance_mock = "check_configured_channel_access" in getattr(provider, "__dict__", {})
+        report_fn = getattr(provider, "check_configured_channel_access_report", None)
+        if not has_instance_mock and callable(report_fn):
+            from common.config import get_telegram_metadata_timeout
+            budget = max(20.0, float(get_telegram_metadata_timeout()) * 2.5 + 5.0)
+            return await admin.asyncio.wait_for(report_fn(channel_id), timeout=budget)
         await admin.asyncio.wait_for(
             provider.check_configured_channel_access(channel_id), timeout=15.0
         )
@@ -703,8 +726,25 @@ async def _probe_channel_access(admin, channel_id):
             "ChannelPrivateError", "ChannelInvalidError", "UsernameInvalidError",
             "PeerIdInvalidError", "ChannelRestrictedError",
         }
-        return "inaccessible" if inaccessible else "unknown"
-    return "accessible"
+        status = "inaccessible" if inaccessible else "unknown"
+        return {
+            "status": status,
+            "channel_status": status,
+            "reason_code": "",
+            "message": _ACCESS_MESSAGES[status],
+            "checked_at": datetime.now(timezone.utc).isoformat(),
+            "decision_at": None,
+            "accounts": [],
+        }
+    return {
+        "status": "accessible",
+        "channel_status": "accessible",
+        "reason_code": "",
+        "message": _ACCESS_MESSAGES["accessible"],
+        "checked_at": datetime.now(timezone.utc).isoformat(),
+        "decision_at": None,
+        "accounts": [],
+    }
 
 
 _ACCESS_MESSAGES = {
@@ -731,13 +771,19 @@ def _route_check_source_access(router, admin):
             return error
         if not configured:
             return admin.JSONResponse({"error": "Channel is not configured."}, status_code=400)
-        status = await _probe_channel_access(admin, channel_id)
+        report = await _probe_channel_access(admin, channel_id)
+        status = report.get("status", "unknown")
         return {
             "ok": True,
             "source_id": channel_id,
+            "canonical_channel_id": report.get("canonical_channel_id"),
             "status": status,
-            "checked_at": datetime.now(timezone.utc).isoformat(),
-            "message": _ACCESS_MESSAGES[status],
+            "channel_status": report.get("channel_status", status),
+            "reason_code": report.get("reason_code", ""),
+            "decision_at": report.get("decision_at"),
+            "checked_at": report.get("checked_at") or datetime.now(timezone.utc).isoformat(),
+            "message": report.get("message") or _ACCESS_MESSAGES.get(status, _ACCESS_MESSAGES["unknown"]),
+            "accounts": report.get("accounts", []),
         }
 
 

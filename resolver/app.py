@@ -587,7 +587,8 @@ def _get_stream_candidate_ids(requested_id: str) -> list[str]:
                         candidates.append(s)
             if requested_id not in candidates:
                 candidates.append(requested_id)
-            return candidates
+            from common.managed_sources import filter_playable_telegram_candidates
+            return filter_playable_telegram_candidates(conn, canonical_id, candidates, tables)
         finally:
             conn.close()
     except Exception as exc:

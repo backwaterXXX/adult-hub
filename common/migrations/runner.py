@@ -31,6 +31,9 @@ from common.migrations.m0010_catalog_search_trigram_favorites_index import migra
 from common.migrations.m0011_video_title_sort import migration as video_title_sort
 from common.migrations.m0012_duplicate_job_lease import migration as duplicate_job_lease
 from common.migrations.m0013_duplicate_job_dedupe_key import migration as duplicate_job_dedupe_key
+from common.migrations.m0015_visual_archive_skip import migration as visual_archive_skip
+from common.migrations.m0016_visual_archive_safe import migration as visual_archive_safe
+from common.migrations.m0017_telegram_channel_access_state import migration as telegram_channel_access_state
 
 logger = logging.getLogger(__name__)
 
@@ -51,6 +54,9 @@ MIGRATIONS: tuple[Migration, ...] = (
     video_title_sort,
     duplicate_job_lease,
     duplicate_job_dedupe_key,
+    visual_archive_skip,
+    visual_archive_safe,
+    telegram_channel_access_state,
 )
 
 
@@ -109,6 +115,7 @@ APPLICATION_TABLES: tuple[str, ...] = (
     "video_duplicate_dismissals",
     "telegram_accounts",
     "telegram_account_channels",
+    "telegram_channel_access",
     "telegram_channel_state",
     "performer_aliases",
     "performer_bios",

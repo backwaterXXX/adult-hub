@@ -257,6 +257,123 @@ def _record_channel_failure(sp: _SyncPass, source_key: str, label: str, error: E
     sp.source_error_details[source_key] = detail
 
 
+def _channel_access_row(conn, channel_id: str) -> tuple | None:
+    try:
+        from common.managed_sources import canonical_channel_id
+        canon = canonical_channel_id(channel_id)
+        return conn.execute(
+            "SELECT status, reason_code, reason_detail, next_retry_at, withdrawn_at "
+            "FROM telegram_channel_access WHERE channel_id = %s",
+            (canon,),
+        ).fetchone()
+    except Exception:
+        return None
+
+
+def _probe_channel_via_resolver(channel_id: str) -> dict | None:
+    base_url = getattr(_core, "RESOLVER_API_URL", "") or ""
+    if not base_url:
+        return None
+    try:
+        import httpx
+        from common.config import get_internal_api_token, get_telegram_metadata_timeout
+        budget = max(25.0, float(get_telegram_metadata_timeout()) * 2.5 + 10.0)
+        token = get_internal_api_token()
+        headers = {"X-Internal-Token": token} if token else {}
+        url = f"{base_url.rstrip('/')}/admin/internal/telegram/channels/check"
+        with httpx.Client(timeout=budget) as client:
+            resp = client.post(url, json={"source_id": channel_id}, headers=headers)
+            if resp.status_code == 200:
+                data = resp.json()
+                return data if isinstance(data, dict) else None
+            _core.logger.warning("Resolver channel access probe for %s returned HTTP %s", channel_id, resp.status_code)
+    except Exception:
+        _core.logger.warning("Resolver channel access probe failed for %s", channel_id, exc_info=True)
+    return None
+
+
+def _enqueue_unconfirmed_backup_checks(conn, channel_id: str) -> int:
+    """Queue bounded metadata-only message checks for videos whose backup channel is not yet confirmed."""
+    try:
+        from common.job_queue import enqueue_job
+        from common.managed_sources import channel_aliases
+
+        aliases = sorted(channel_aliases(channel_id))
+        patterns = [f"telegram:{a}:%" for a in aliases]
+        rows = conn.execute(
+            """
+            SELECT DISTINCT v.id
+            FROM videos v
+            JOIN video_sources vs ON vs.video_id = v.id
+            LEFT JOIN telegram_channel_access tca ON tca.channel_id = CASE
+                WHEN btrim(vs.channel_id) LIKE '-100%%' THEN substr(btrim(vs.channel_id), 5)
+                ELSE ltrim(btrim(vs.channel_id), '-')
+            END
+            WHERE v.provider = 'telegram'
+              AND v.id LIKE ANY(%s)
+              AND vs.provider = 'telegram'
+              AND vs.is_active = 1
+              AND vs.source_id != v.id
+              AND COALESCE(tca.status, 'unknown') IN ('unknown', 'accessible')
+            ORDER BY v.id
+            LIMIT 100
+            """,
+            (patterns,),
+        ).fetchall()
+        video_ids = [r[0] for r in rows if r and r[0]]
+        if not video_ids:
+            return 0
+        db_url = getattr(_core, "DB_URL", None) or os.getenv("DATABASE_URL")
+        if not db_url:
+            return 0
+        queued = 0
+        for i in range(0, len(video_ids), 20):
+            batch = video_ids[i:i + 20]
+            enqueue_job(db_url, "availability_check", {"video_ids": batch, "metadata_only": True})
+            queued += len(batch)
+        return queued
+    except Exception:
+        _core.logger.debug("Could not enqueue backup source checks for %s", channel_id, exc_info=True)
+        return 0
+
+
+def _should_skip_channel_before_sync(sp: _SyncPass, ch) -> bool:
+    row = _channel_access_row(sp.conn, ch.id)
+    if not row:
+        return False
+    status, reason_code, reason_detail, next_retry_at, _withdrawn_at = row
+    source_key = f"telegram:{ch.id}"
+    if status == "withdrawn":
+        reason = reason_code or "channel_restricted"
+        sp.source_warnings[source_key] = [f"withdrawn:{reason}"]
+        sp.source_error_details[source_key] = f"Withdrawn ({reason}): {reason_detail or reason}"
+        _core.logger.info("Skipping withdrawn Telegram channel %s (%s)", ch.id, reason)
+        _enqueue_unconfirmed_backup_checks(sp.conn, ch.id)
+        return True
+
+    now_ts = _core.time.time()
+    retry_ts = next_retry_at.timestamp() if hasattr(next_retry_at, "timestamp") else None
+    if retry_ts is not None and retry_ts > now_ts:
+        reason = reason_code or ("channel_private_unknown" if status == "hidden" else "transient_error")
+        sp.source_warnings[source_key] = [f"{status}:{reason}"]
+        sp.source_error_details[source_key] = f"Deferred ({status}, {reason}) until retry window"
+        _core.logger.info("Deferring Telegram channel %s until retry window (%s: %s)", ch.id, status, reason)
+        if status == "hidden":
+            _enqueue_unconfirmed_backup_checks(sp.conn, ch.id)
+        return True
+
+    if status == "hidden":
+        probe = _probe_channel_via_resolver(ch.id)
+        if probe and probe.get("channel_status") == "accessible":
+            return False
+        reason = (probe or {}).get("reason_code") or reason_code or "channel_private_unknown"
+        sp.source_warnings[source_key] = [f"{(probe or {}).get('channel_status', 'hidden')}:{reason}"]
+        sp.source_error_details[source_key] = f"Unavailable ({reason}): {(probe or {}).get('message', reason_detail)}"
+        _enqueue_unconfirmed_backup_checks(sp.conn, ch.id)
+        return True
+    return False
+
+
 def _scan_configured_telegram_channels(sp: _SyncPass, tg_src, telegram_channel_filter, availability_active: bool) -> None:
     enabled_channels = [ch for ch in tg_src.channels if ch.enabled]
     _core.logger.info("Syncing Telegram (%s enabled channel(s))...", len(enabled_channels))
@@ -270,12 +387,36 @@ def _scan_configured_telegram_channels(sp: _SyncPass, tg_src, telegram_channel_f
             break
         source_started = _core.time.monotonic()
         try:
+            if _should_skip_channel_before_sync(sp, ch):
+                continue
             _sync_configured_channel(sp, ch, availability_active)
         except Exception as e:
             _record_channel_failure(sp, f"telegram:{ch.id}", ch.id, e)
+            row = _channel_access_row(sp.conn, ch.id)
+            retry_ts = row[3].timestamp() if (row and hasattr(row[3], "timestamp")) else None
+            if retry_ts is None or retry_ts <= _core.time.time():
+                probe = _probe_channel_via_resolver(ch.id)
+                if probe:
+                    reason = probe.get("reason_code") or ""
+                    if reason:
+                        sp.source_error_details[f"telegram:{ch.id}"] = f"{probe.get('channel_status', probe.get('status'))} ({reason}): {probe.get('message', '')}"
+                    if probe.get("channel_status") in ("hidden", "withdrawn"):
+                        _enqueue_unconfirmed_backup_checks(sp.conn, ch.id)
         finally:
             sp.source_durations[f"telegram:{ch.id}"] = round(_core.time.monotonic() - source_started, 3)
         _run_duplicate_jobs_checkpoint(sp.conn, sp.collected)
+    try:
+        from sync.telegram_unavailable import reconcile_channel_strm_exports
+        reconcile_channel_strm_exports(
+            sp.conn,
+            _core.MEDIA_DIR,
+            _core.DATA_DIR / "telegram-unavailable-quarantine",
+            _core.logger,
+            now=int(_core.time.time()),
+            resolver_api_url=getattr(_core, "RESOLVER_API_URL", None),
+        )
+    except Exception as exc:
+        _core.logger.warning("Channel STRM export reconciliation failed: %s", exc)
 
 
 def _sync_configured_channel(sp: _SyncPass, ch, availability_active: bool) -> None:
@@ -284,7 +425,24 @@ def _sync_configured_channel(sp: _SyncPass, ch, availability_active: bool) -> No
     if warnings:
         sp.source_warnings[f"telegram:{ch.id}"] = warnings
     else:
+        head = getattr(synced_ids, "head_has_videos", None)
+        row = _channel_access_row(sp.conn, ch.id)
+        if (not synced_ids and head is not True) or (row and row[1] == "empty_media_confirmed"):
+            report = _probe_channel_via_resolver(ch.id)
+            if not report or report.get("status") != "accessible":
+                reason = (report or {}).get("reason_code") or "empty_media_probe_inconclusive"
+                key = f"telegram:{ch.id}"
+                sp.source_warnings[key] = [reason]
+                sp.source_error_details[key] = (report or {}).get("message") or reason
+                if (report or {}).get("channel_status") in ("hidden", "withdrawn"):
+                    _enqueue_unconfirmed_backup_checks(sp.conn, ch.id)
+                return
         sp.providers_succeeded.add(f"telegram:{ch.id}")
+        try:
+            from resolver.providers.telegram_account_store import mark_channel_read_confirmed
+            mark_channel_read_confirmed(ch.id, conn=sp.conn)
+        except Exception:
+            _core.logger.debug("Could not record confirmed read for channel %s", ch.id, exc_info=True)
     if availability_active and sp.sync_mode == "scheduled" and not warnings:
         _reconcile_channel_availability(sp, ch, synced_ids)
 

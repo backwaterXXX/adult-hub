@@ -515,6 +515,38 @@ def _register_auth_routes(router: APIRouter, admin: Any, manager: Any) -> None:
             return denied
         return await _handle_internal_any_authorized(admin)
 
+    @router.post("/internal/telegram/channels/check")
+    async def internal_check_channel_access(request: Request):
+        denied = _verify_internal_access(admin, request)
+        if denied:
+            return denied
+        body = await request.json()
+        channel_id = str((body or {}).get("source_id") or "").strip()
+        if not channel_id:
+            return _json_resp(admin, {"error": "source_id is required."}, status_code=400)
+        from common.config import get_telegram_metadata_timeout
+        from common.config_loader import load_config
+        from common.managed_sources import canonical_channel_id
+        from resolver.providers.telegram_channel_access import probe_channel_access_across_accounts
+        import asyncio
+        cfg = await asyncio.to_thread(load_config, str(admin.CONFIG_PATH))
+        tg = cfg.get_source("telegram") if cfg else None
+        canon = canonical_channel_id(channel_id)
+        if not tg or not any(canonical_channel_id(ch.id) == canon for ch in tg.channels):
+            return _json_resp(admin, {"error": "Channel is not configured."}, status_code=400)
+        budget = max(20.0, float(get_telegram_metadata_timeout()) * 2.5 + 5.0)
+        report = await asyncio.wait_for(probe_channel_access_across_accounts(channel_id), timeout=budget)
+        return _json_resp(admin, {"ok": True, **report})
+
+    @router.post("/internal/catalog/cache/clear")
+    async def internal_clear_catalog_cache(request: Request):
+        denied = _verify_internal_access(admin, request)
+        if denied:
+            return denied
+        from resolver.catalog_cache import clear_query_caches
+        clear_query_caches()
+        return _json_resp(admin, {"ok": True})
+
     @router.post("/api/v2/telegram/auth/start")
     async def start_login(request: Request):
         return await _handle_start(admin, manager, request)

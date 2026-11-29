@@ -69,6 +69,8 @@ class BaseHttpApiTestCase(unittest.TestCase):
         ("POST", "/admin/api/v2/performers/proposal-groups/{reason}/{key}"),
         ("POST", "/admin/api/v2/performers/collision-groups/{signature}"),
         ("POST", "/admin/api/v2/alerts/{kind}/snooze"),
+        ("POST", "/admin/internal/telegram/channels/check"),
+        ("POST", "/admin/internal/catalog/cache/clear"),
         ("POST", "/admin/api/v2/pairing/approve"),
         ("PUT", "/admin/api/v2/organize/people/{name}/profile"),
         ("POST", "/admin/api/v2/library/videos/{video_id}/generate-artwork"),

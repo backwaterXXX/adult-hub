@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import shutil
 from pathlib import Path
 from typing import Any, Callable
@@ -36,15 +37,14 @@ _MANIFEST_NAME = ".quarantine-manifest.json"
 
 
 def _write_quarantine_manifest(folder: Path, video_id: str, moved: list[dict]) -> None:
-    """Journal the move so a crash before the DB write can be undone on restart."""
-    try:
-        folder.mkdir(parents=True, exist_ok=True)
-        (folder / _MANIFEST_NAME).write_text(
-            json.dumps({"video_id": video_id, "files": moved}, ensure_ascii=False),
-            encoding="utf-8",
-        )
-    except OSError:
-        pass
+    """Atomically journal the move so a crash before/during DB write can be recovered on restart."""
+    folder.mkdir(parents=True, exist_ok=True)
+    tmp_path = folder / f"{_MANIFEST_NAME}.tmp"
+    tmp_path.write_text(
+        json.dumps({"video_id": video_id, "files": moved}, ensure_ascii=False),
+        encoding="utf-8",
+    )
+    os.replace(tmp_path, folder / _MANIFEST_NAME)
 
 
 def _clear_quarantine_manifest(folder: Path) -> None:
@@ -84,7 +84,7 @@ def _quarantine_files(conn, video_id: str, media_dir: Path, quarantine_dir: Path
         "SELECT file_path FROM synced_files WHERE video_id=%s ORDER BY file_path", (video_id,)
     ).fetchall()
     folder = _quarantine_folder(quarantine_dir, video_id)
-    moved = []
+    moved: list[dict] = []
     try:
         for (relative_name,) in rows:
             stream = _safe_quarantine_stream(media_dir, relative_name)
@@ -92,16 +92,25 @@ def _quarantine_files(conn, video_id: str, media_dir: Path, quarantine_dir: Path
                 continue
             for suffix in (".strm", ".jpg", ".thumb_fail"):
                 source = stream.with_suffix(suffix)
-                if source.is_symlink() or not source.is_file():
-                    continue
                 destination = folder / source.name
+                if source.is_symlink():
+                    continue
+                if not source.is_file():
+                    if destination.is_file():
+                        moved.append({"source": str(source), "quarantine": str(destination)})
+                    continue
+                entry = {"source": str(source), "quarantine": str(destination)}
                 destination.parent.mkdir(parents=True, exist_ok=True)
+                # Write the manifest atomically BEFORE moving the file so a crash
+                # between move and DB commit never strands an unindexed file.
+                _write_quarantine_manifest(folder, video_id, moved + [entry])
                 shutil.move(str(source), str(destination))
-                moved.append({"source": str(source), "quarantine": str(destination)})
+                moved.append(entry)
     except Exception:
         _restore_files(moved)
         raise
-    _write_quarantine_manifest(folder, video_id, moved)
+    if moved:
+        _write_quarantine_manifest(folder, video_id, moved)
     return moved
 
 
@@ -204,7 +213,21 @@ def reconcile_telegram_channel(
         misses = int(old_misses or 0) + 1
         next_status = "quarantined" if misses >= 2 else "suspect"
         files = old_files or []
+        has_working_backup = False
         try:
+            has_working_backup = _video_has_other_working_source(conn, video_id)
+        except Exception:
+            has_working_backup = False
+        try:
+            if next_status == "quarantined" and has_working_backup:
+                # Deactivate the missing source only; keep the video's .strm export because
+                # another active source in an available channel still serves this video.
+                conn.execute(
+                    "UPDATE video_sources SET is_active=0 WHERE video_id=%s AND source_id=%s",
+                    (video_id, video_id),
+                )
+                counts["suspect"] += 1
+                continue
             if next_status == "quarantined" and old_status != "quarantined":
                 files = _quarantine_files(conn, video_id, media_dir, quarantine_dir)
             conn.execute("""
@@ -218,6 +241,10 @@ def reconcile_telegram_channel(
                   misses, now, json.dumps(files)))
             counts[next_status] += 1
         except Exception as exc:
+            try:
+                conn.rollback()
+            except Exception:
+                pass
             if next_status == "quarantined" and old_status != "quarantined":
                 try:
                     _restore_files(files)
@@ -226,6 +253,8 @@ def reconcile_telegram_channel(
             counts["errors"] += 1
             logger.warning("Could not quarantine unavailable Telegram item %s: %s", video_id, exc)
     conn.commit()
+    if counts["quarantined"] or counts["restored"] or counts["available"]:
+        _notify_cache_clear(resolver_api_url, logger)
     return counts
 
 
@@ -261,11 +290,217 @@ def _retain_inconclusive(conn, video_id, channel_id, message_id, unique_id,
                        "the quarantine row was not updated", video_id, exc_info=True)
 
 
+def _notify_cache_clear(resolver_api_url: str | None = None, logger: Any = None) -> None:
+    try:
+        from resolver.catalog_cache import clear_query_caches
+        clear_query_caches()
+    except Exception as exc:
+        if logger:
+            logger.debug("Local catalog cache clear failed: %s", exc)
+    base_url = (resolver_api_url or "").strip()
+    if base_url:
+        try:
+            import httpx
+            from common.config import get_internal_api_token
+            token = get_internal_api_token()
+            headers = {"X-Internal-Token": token} if token else {}
+            with httpx.Client(timeout=5.0) as client:
+                resp = client.post(
+                    f"{base_url.rstrip('/')}/admin/internal/catalog/cache/clear",
+                    headers=headers,
+                )
+                if resp.status_code != 200 and logger:
+                    logger.warning("Resolver catalog cache clear returned HTTP %s", resp.status_code)
+        except Exception as exc:
+            if logger:
+                logger.debug("Resolver catalog cache clear notification failed: %s", exc)
+
+
+def _canon_channel(channel_id: str) -> str:
+    clean = str(channel_id or "").strip()
+    if clean.startswith("-100"):
+        return clean[4:]
+    return clean.lstrip("-")
+
+
+def _video_has_other_working_source(conn, video_id: str) -> bool:
+    """Return True if video_id has another active Telegram source in a confirmed accessible channel."""
+    tables = {
+        r[0]
+        for r in conn.execute(
+            "SELECT tablename FROM pg_tables WHERE schemaname = current_schema()"
+        ).fetchall()
+    }
+    if "video_sources" not in tables:
+        return False
+    has_access_table = "telegram_channel_access" in tables
+    access_map: dict[str, str] = {}
+    if has_access_table:
+        access_map = {
+            _canon_channel(r[0]): str(r[1] or "")
+            for r in conn.execute("SELECT channel_id, status FROM telegram_channel_access").fetchall()
+            if r and r[0]
+        }
+    rows = conn.execute(
+        "SELECT source_id, channel_id FROM video_sources "
+        "WHERE video_id=%s AND provider='telegram' AND is_active=1 AND source_id != %s",
+        (video_id, video_id),
+    ).fetchall()
+    for _sid, ch_id in rows:
+        canon = _canon_channel(ch_id)
+        if has_access_table:
+            if access_map.get(canon) == "accessible":
+                return True
+        else:
+            return True
+    return False
+
+
+def reconcile_channel_strm_exports(
+    conn,
+    media_dir: Path,
+    quarantine_dir: Path,
+    logger: Any,
+    *,
+    now: int,
+    resolver_api_url: str | None = None,
+) -> dict[str, int]:
+    """Suspend .strm exports for videos with no working Telegram channel and restore recovered ones.
+
+    Crash/restart-safe: recovers any orphaned .quarantine-manifest.json moves first,
+    then commits per-video so a mid-loop error never leaves moved files out of sync with DB.
+    """
+    recovered = _recover_orphaned_quarantine(conn, quarantine_dir, logger)
+    counts = {"recovered": recovered, "quarantined": 0, "restored": 0, "errors": 0}
+    tables = {
+        r[0]
+        for r in conn.execute(
+            "SELECT tablename FROM pg_tables WHERE schemaname = current_schema()"
+        ).fetchall()
+    }
+    if "telegram_channel_access" not in tables:
+        return counts
+
+    has_sources = "video_sources" in tables
+    unavailable_rows = conn.execute(
+        "SELECT channel_id, status, reason_code FROM telegram_channel_access WHERE status IN ('hidden', 'withdrawn')"
+    ).fetchall()
+    unavailable_info = {_canon_channel(ch): (str(st), rc or "channel_unavailable") for ch, st, rc in unavailable_rows if ch}
+
+    # 1. Restore videos previously quarantined for channel unavailability that now have a working source.
+    if "telegram_unavailable_quarantine" in tables:
+        q_rows = conn.execute(
+            "SELECT video_id, files FROM telegram_unavailable_quarantine "
+            "WHERE status='quarantined' AND last_error LIKE 'channel_unavailable:%%'"
+        ).fetchall()
+        for video_id, files in q_rows:
+            ref = _ref(video_id)
+            primary_unavailable = bool(ref and _canon_channel(ref[0]) in unavailable_info)
+            primary_inactive = False
+            if has_sources:
+                self_row = conn.execute(
+                    "SELECT is_active FROM video_sources WHERE video_id=%s AND source_id=%s",
+                    (video_id, video_id),
+                ).fetchone()
+                primary_inactive = bool(self_row is not None and int(self_row[0] or 0) == 0)
+            has_backup = _video_has_other_working_source(conn, video_id)
+            if (not primary_unavailable and not primary_inactive) or has_backup:
+                try:
+                    _restore_files(files)
+                    conn.execute(
+                        "DELETE FROM telegram_unavailable_quarantine WHERE video_id=%s",
+                        (video_id,),
+                    )
+                    conn.commit()
+                    counts["restored"] += 1
+                except Exception as exc:
+                    conn.rollback()
+                    counts["errors"] += 1
+                    logger.warning("Could not restore channel-suspended STRM for %s: %s", video_id, exc)
+
+    # 2. Suspend .strm exports for videos with no working source (channel unavailable or primary deactivated).
+    video_rows = conn.execute(
+        "SELECT DISTINCT v.id FROM videos v "
+        "JOIN synced_files sf ON sf.video_id = v.id "
+        "WHERE v.provider = 'telegram'"
+    ).fetchall()
+    for (video_id,) in video_rows:
+        ref = _ref(video_id)
+        if ref is None:
+            continue
+        canon_ch = _canon_channel(ref[0])
+        ch_info = unavailable_info.get(canon_ch)
+        primary_inactive = False
+        if has_sources:
+            self_row = conn.execute(
+                "SELECT is_active FROM video_sources WHERE video_id=%s AND source_id=%s",
+                (video_id, video_id),
+            ).fetchone()
+            primary_inactive = bool(self_row is not None and int(self_row[0] or 0) == 0)
+        if ch_info is None and not primary_inactive:
+            continue
+        if _video_has_other_working_source(conn, video_id):
+            continue
+        already = conn.execute(
+            "SELECT status, last_error FROM telegram_unavailable_quarantine WHERE video_id=%s",
+            (video_id,),
+        ).fetchone()
+        ch_status, reason = ch_info if ch_info else ("inactive", "primary_source_missing")
+        if already and already[0] == "quarantined":
+            if ch_status == "withdrawn" and not str(already[1] or "").startswith("channel_unavailable:"):
+                try:
+                    conn.execute(
+                        "UPDATE telegram_unavailable_quarantine SET last_error=%s WHERE video_id=%s",
+                        (f"channel_unavailable:{reason}"[:500], video_id),
+                    )
+                    conn.commit()
+                except Exception:
+                    conn.rollback()
+            continue
+        try:
+            files = _quarantine_files(conn, video_id, media_dir, quarantine_dir)
+            conn.execute(
+                """
+                INSERT INTO telegram_unavailable_quarantine
+                    (video_id, channel_id, message_id, file_unique_id, status, miss_count, last_checked_at, files, last_error)
+                VALUES (%s, %s, %s, %s, 'quarantined', 2, to_timestamp(%s), %s::jsonb, %s)
+                ON CONFLICT (video_id) DO UPDATE SET
+                    status='quarantined',
+                    last_checked_at=EXCLUDED.last_checked_at,
+                    files=EXCLUDED.files,
+                    last_error=EXCLUDED.last_error
+                """,
+                (
+                    video_id,
+                    ref[0],
+                    ref[1],
+                    ref[2],
+                    now,
+                    json.dumps(files),
+                    f"channel_unavailable:{reason}"[:500],
+                ),
+            )
+            conn.commit()
+            counts["quarantined"] += 1
+        except Exception as exc:
+            conn.rollback()
+            counts["errors"] += 1
+            logger.warning("Could not suspend STRM for unavailable channel video %s: %s", video_id, exc)
+
+    if counts["quarantined"] or counts["restored"] or counts["recovered"]:
+        _notify_cache_clear(resolver_api_url, logger)
+    return counts
+
+
 def _restore_available(conn, video_id, old_status, old_files, now, counts, logger) -> None:
     """Move files back from quarantine and clear the quarantine row for a Telegram item that answered."""
     try:
         _restore_files(old_files)
         conn.execute("UPDATE videos SET last_seen=GREATEST(COALESCE(last_seen, to_timestamp(%s)), to_timestamp(%s)) WHERE id=%s", (now, now, video_id))
+        try:
+            conn.execute("UPDATE video_sources SET is_active=1 WHERE video_id=%s AND source_id=%s", (video_id, video_id))
+        except Exception:
+            pass
         conn.execute("DELETE FROM telegram_unavailable_quarantine WHERE video_id=%s", (video_id,))
         counts["available"] += 1
         if old_status == "quarantined":

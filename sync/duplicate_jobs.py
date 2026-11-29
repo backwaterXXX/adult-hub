@@ -4,6 +4,7 @@ import contextvars
 import hashlib  # noqa: F401 -- duplicate_job_metadata reads this through the compatibility facade
 import json
 import os
+import logging
 import threading
 import time
 from collections import deque
@@ -15,6 +16,7 @@ from common import db
 from common.job_queue import WORKER_ACTIONS  # noqa: F401 -- exposed to duplicate_job_worker
 from common.job_stages import WORKING_STAGES
 from psycopg.types.json import Jsonb  # noqa: F401 -- job handlers read this through the facade
+logger = logging.getLogger(__name__)
 
 
 _JOB_STAGES = WORKING_STAGES

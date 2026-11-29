@@ -9,6 +9,7 @@ from typing import Any
 import logging
 
 from common import db
+from common.managed_sources import canonical_channel_id
 from resolver.admin_catalog_serialization import (
     _local_file_status,
     _resolve_local_artwork_path,
@@ -229,6 +230,7 @@ def _query_catalog_page(conn, query: dict[str, Any], media_root) -> dict[str, An
         conditions, params, query, columns, has_overrides, has_dead, None,
         skip_missing={"thumbnail"} if local_artwork_requested else (),
     )
+    _add_channel_condition(conn, conditions, params, query, tables)
     if local_artwork_requested:
         join_dead = " LEFT JOIN dead_streams d ON d.video_id = v.id" if has_dead else ""
         join_overrides = " LEFT JOIN video_metadata_overrides mo ON mo.video_id = v.id" if has_overrides else ""
@@ -346,7 +348,6 @@ def _add_filter_conditions(conditions: list[str], params: list[Any], query: dict
                            columns: set[str], has_overrides: bool, has_dead: bool,
                            missing_local_artwork, *, skip_missing=()) -> None:
     _add_search_condition(conditions, params, query["q"], columns, has_overrides)
-    _add_channel_condition(conditions, params, query)
     _add_text_condition(conditions, params, "studio", query["studio"], columns, has_overrides)
     _add_text_condition(conditions, params, "performers", query["performer"], columns, has_overrides)
     _add_tag_condition(conditions, params, query["tag"], columns, has_overrides)
@@ -416,13 +417,53 @@ def _escape_channel_like_pattern(cid: str) -> str:
     return f"telegram:{escaped}:%"
 
 
-def _add_channel_condition(conditions: list[str], params: list[Any], query: dict[str, Any]) -> None:
+def _add_channel_condition(conn, conditions: list[str], params: list[Any], query: dict[str, Any],
+                           tables: set[str]) -> None:
     raw_channels = query.get("channel_ids") or ([query["channel_id"]] if query.get("channel_id") else [])
-    if not raw_channels:
+    has_access = "telegram_channel_access" in tables
+    from resolver.client_catalog import _extract_disabled_channel_ids
+
+    disabled = {canonical_channel_id(channel).lstrip("@").casefold()
+                for channel in _extract_disabled_channel_ids()}
+    if has_access:
+        disabled.update(str(row[0]).lstrip("@").casefold() for row in conn.execute(
+            "SELECT channel_id FROM telegram_channel_access WHERE status IN ('hidden','withdrawn')"
+        ).fetchall())
+    blocked_ids = sorted(disabled)
+    primary = "regexp_replace(lower(split_part(v.id, ':', 2)), '^(-100|-|@)', '')"
+    alternate = "regexp_replace(lower(btrim(vs.channel_id)), '^(-100|-|@)', '')"
+    has_backups = "video_sources" in tables
+    access_join = f""" JOIN telegram_channel_access access
+        ON regexp_replace(lower(access.channel_id), '^(-100|-|@)', '') = {alternate}
+        AND access.status = 'accessible'""" if has_access else ""
+    backup_query = f"""SELECT 1 FROM video_sources vs{access_join}
+        WHERE vs.video_id = v.id AND vs.source_id <> v.id AND vs.provider = 'telegram'
+            AND vs.is_active = 1"""
+    if raw_channels:
+        channel_ids = [
+            channel for channel in list(dict.fromkeys(raw_channels))[:50]
+            if canonical_channel_id(channel).lstrip("@").casefold() not in disabled
+        ]
+        if not channel_ids:
+            conditions.append("FALSE")
+            return
+        condition = "v.id LIKE ANY(%s)"
+        params.append([_escape_channel_like_pattern(cid) for cid in channel_ids])
+        if blocked_ids and has_backups:
+            condition = (f"({condition} OR ({primary} = ANY(%s) "
+                         f"AND EXISTS ({backup_query} AND {alternate} = ANY(%s))))")
+            params.extend((blocked_ids, sorted({canonical_channel_id(cid).lstrip("@").casefold()
+                                               for cid in channel_ids})))
+        conditions.append(condition)
         return
-    channel_ids = list(dict.fromkeys(raw_channels))[:50]
-    conditions.append("v.id LIKE ANY(%s)")
-    params.append([_escape_channel_like_pattern(cid) for cid in channel_ids])
+    if not disabled:
+        return
+    condition = f"(split_part(v.id, ':', 1) <> 'telegram' OR NOT ({primary} = ANY(%s))"
+    params.append(blocked_ids)
+    if has_backups:
+        condition += f" OR EXISTS ({backup_query} AND NOT ({alternate} = ANY(%s)))"
+        params.append(blocked_ids)
+    conditions.append(condition + ")")
 
 
 def _add_text_condition(conditions: list[str], params: list[Any], field: str, value,
