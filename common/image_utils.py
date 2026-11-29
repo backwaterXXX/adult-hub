@@ -380,6 +380,12 @@ def save_bumper_hashes(
 
     tmp = path.with_suffix(".tmp")
     tmp.write_text(json.dumps(payload, indent=2), encoding="utf-8")
+    # Sync runs as its own user and shares the cache with the host tooling, so the
+    # replaced file must stay readable outside the container.
+    try:
+        os.chmod(tmp, 0o644)
+    except OSError:
+        logger.debug("Could not make %s readable", path, exc_info=True)
     tmp.replace(path)
 
 

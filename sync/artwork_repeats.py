@@ -223,6 +223,10 @@ def _write_hash_cache(cache_path: Path, entries: dict[str, tuple[int, int]],
         path.parent.mkdir(parents=True, exist_ok=True)
         temporary = path.with_suffix(".tmp")
         temporary.write_text(json.dumps(payload), encoding="utf-8")
+        try:
+            os.chmod(temporary, 0o644)
+        except OSError:
+            logger.debug("Could not make %s readable", path, exc_info=True)
         temporary.replace(path)
     except OSError:
         logger.warning("Could not write the artwork hash cache to %s", cache_path, exc_info=True)
