@@ -21,7 +21,22 @@ MAX_ARTWORK_GENERATION_ITEMS = 800
 # consumed by fresh arrivals and replacements, so those items never got a slot.
 ARTWORK_BACKLOG_SHARE_NUMERATOR = 1
 ARTWORK_BACKLOG_SHARE_DENOMINATOR = 2
+# A frame taken at a fixed offset landed on the branded start screen channels put
+# in front of their films, so the poster was the channel card again. Take the
+# frame a third of the way in: past the intro, still inside the film.
 ARTWORK_GENERATION_OFFSET_SECONDS = 60
+ARTWORK_GENERATION_OFFSET_SHARE = 0.3
+
+
+def artwork_generation_offset(duration) -> int:
+    """Return the frame offset that skips a branded intro for this duration."""
+    try:
+        seconds = int(duration or 0)
+    except (TypeError, ValueError):
+        seconds = 0
+    if seconds <= 0:
+        return ARTWORK_GENERATION_OFFSET_SECONDS
+    return max(ARTWORK_GENERATION_OFFSET_SECONDS, int(seconds * ARTWORK_GENERATION_OFFSET_SHARE))
 
 
 def artwork_needs_generation(path: Path, *, bumper_hashes=None) -> bool:
@@ -85,7 +100,7 @@ def build_artwork_generation_jobs(conn, media_dir: Path, *, limit: int = MAX_ART
         if len(jobs) >= limit:
             break
         target = min(budget, limit)
-        for video_id, _duration, stored_path in _candidate_rows(conn, oldest_first=oldest_first):
+        for video_id, duration, stored_path in _candidate_rows(conn, oldest_first=oldest_first):
             if len(jobs) >= target:
                 break
             video_id = str(video_id or "")
@@ -96,7 +111,7 @@ def build_artwork_generation_jobs(conn, media_dir: Path, *, limit: int = MAX_ART
                 continue
             jobs.append(("artwork_generate", {
                 "video_id": video_id,
-                "offset_seconds": ARTWORK_GENERATION_OFFSET_SECONDS,
+                "offset_seconds": artwork_generation_offset(duration),
                 "only_if_artwork_invalid": True,
                 "file_path": stored_path,
             }))
@@ -213,16 +228,45 @@ def resolve_stale_artwork_findings(conn, media_dir: Path, *, bumper_hashes=None)
 
 
 def queue_artwork_generation_batch(db_url: str | None, media_dir: Path, *, limit: int = MAX_ARTWORK_GENERATION_ITEMS) -> dict:
-    """Enqueue the next bounded batch of artwork generation jobs."""
+    """Enqueue the next bounded batch of artwork generation jobs.
+
+    The batch first refreshes the repeated-poster cache: a whole channel can share
+    one branded start screen, and those items only stop looking finished artwork
+    once their hash is known as a bumper.
+    """
     from common import db
     from common.job_queue import enqueue_jobs_batch
 
+    repeated = _refresh_repeated_artwork(media_dir)
+    bumper_hashes = _default_bumper_hashes()
     conn = db.connect(db_url)
     try:
-        resolved = resolve_stale_artwork_findings(conn, media_dir)
-        jobs = build_artwork_generation_jobs(conn, media_dir, limit=limit)
+        resolved = resolve_stale_artwork_findings(conn, media_dir, bumper_hashes=bumper_hashes)
+        jobs = build_artwork_generation_jobs(conn, media_dir, limit=limit,
+                                             bumper_hashes=bumper_hashes)
     finally:
         conn.close()
     job_ids = enqueue_jobs_batch(db_url, jobs)
     return {"candidates": len(jobs), "job_ids": job_ids,
-            "artwork_findings_resolved": resolved}
+            "artwork_findings_resolved": resolved,
+            "repeated_artwork_hashes": repeated.get("hashes", 0),
+            "repeated_artwork_clusters": repeated.get("clusters", 0)}
+
+
+def _refresh_repeated_artwork(media_dir: Path) -> dict:
+    """Refresh the bumper cache from the library, never failing the batch over it."""
+    from sync.artwork_repeats import refresh_repeated_artwork
+
+    try:
+        result = refresh_repeated_artwork(media_dir)
+    except Exception:
+        logger.warning("Could not refresh repeated artwork hashes", exc_info=True)
+        return {}
+    if not result.get("skipped"):
+        logger.info(
+            "Repeated artwork scan: %s poster(s) checked (%s hashed), %s cluster(s) "
+            "covering %s hash(es); bumper cache now holds %s hash(es).",
+            result.get("scanned", 0), result.get("hashed", 0), result.get("clusters", 0),
+            result.get("hashes", 0), result.get("known", 0),
+        )
+    return result
