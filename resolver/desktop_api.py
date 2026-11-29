@@ -1662,13 +1662,37 @@ def _parse_stream_request_params(request: Request, video_id: str, rendition_id: 
     return token, clean_id, clean_rendition
 
 
+def _library_video_id(conn: db.Connection, requested_id: str, candidates: list[str]) -> str:
+    """Return the library row id that a requested video belongs to.
+
+    The first playable candidate can be a *source* id: a channel that re-added a
+    film keeps its own id in ``video_sources`` and has no ``videos`` row, because
+    the library item kept the name of the channel that indexed it first. Playback
+    identity and visibility have to stay on the library row, otherwise the player
+    asks for a video that does not exist and gets a 404 it cannot recover from.
+    """
+    from resolver.desktop_streaming import _pick_canonical_stream_id
+
+    fallback = candidates[0] if candidates else requested_id
+    try:
+        tables = db.table_names(conn)
+        canonical_id = str(_pick_canonical_stream_id(conn, requested_id, tables) or "")
+        if not canonical_id or "videos" not in tables:
+            return fallback
+        row = conn.execute("SELECT 1 FROM videos WHERE id = %s", (canonical_id,)).fetchone()
+    except Exception:
+        logger.debug("Could not resolve the library id for %s", requested_id, exc_info=True)
+        return fallback
+    return canonical_id if row else fallback
+
+
 def _load_stream_candidates(request: Request, token: str, clean_id: str) -> tuple[str, list[str]] | None:
     """Verify the session and return the canonical ID with its candidate sources, or None when the video is unavailable."""
     conn = _db_connection(request)
     try:
         _verify_client_session(conn, token)
         candidates = _get_stream_candidate_ids(clean_id, conn)
-        canonical_id = candidates[0] if candidates else clean_id
+        canonical_id = _library_video_id(conn, clean_id, candidates)
         if not _is_video_visible_and_playable(conn, canonical_id):
             return None
         return canonical_id, candidates
@@ -1909,7 +1933,7 @@ def _load_descriptor_context(request: Request, token: str, clean_id: str) -> tup
     try:
         _verify_client_session(conn, token)
         candidates = _get_stream_candidate_ids(clean_id, conn)
-        canonical_id = candidates[0] if candidates else clean_id
+        canonical_id = _library_video_id(conn, clean_id, candidates)
         if not _is_video_visible_and_playable(conn, canonical_id):
             return None
         return canonical_id, candidates, _descriptor_meta(conn, canonical_id)

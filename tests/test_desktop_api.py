@@ -2556,3 +2556,127 @@ class TestDesktopApiPostgresLive(PgTestCase):
         self.assertEqual(res_vid_pname["total_count"], 2)
 
 
+
+class _SourceOnlyConnection:
+    """PostgreSQL stand-in where the only playable candidate is a source id.
+
+    This is the shape of the library after a channel re-adds a film: the item keeps
+    the id of the channel that indexed it first, and ``video_sources`` carries the
+    accessible channel under its own id.
+    """
+
+    TABLES = ("videos", "video_sources", "telegram_channel_access",
+              "dead_streams", "video_duplicate_decisions")
+
+    def __init__(self, *, library_row: bool = True):
+        self.library_row = library_row
+        self.statements: list[str] = []
+        self._rows: list = []
+
+    def execute(self, sql, params=()):
+        self.statements.append(sql)
+        self._rows = self._answer(sql)
+        return self
+
+    def fetchone(self):
+        return self._rows[0] if self._rows else None
+
+    def fetchall(self):
+        return self._rows
+
+    def close(self):
+        return None
+
+    def _answer(self, sql):
+        if "pg_catalog.pg_tables" in sql:
+            return [(name,) for name in self.TABLES]
+        if "SELECT video_id FROM video_sources WHERE source_id" in sql:
+            return []
+        if "SELECT 1 FROM videos WHERE id" in sql:
+            return [(1,)] if self.library_row else []
+        if "SELECT playable FROM videos WHERE id" in sql:
+            return [(None,)]
+        if "SELECT 1 FROM dead_streams" in sql:
+            return []
+        if "SELECT 1 FROM video_duplicate_decisions" in sql:
+            return []
+        if "SELECT duration, file_size_bytes FROM videos" in sql:
+            return [(1560.0, 266522809)]
+        return []
+
+
+class _SourceOnlyProvider:
+    """Telegram double answering only for the channel that carries the film now."""
+
+    def __init__(self, media: bytes = b"0123456789ABCDEF" * 8):
+        self.media = media
+        self.calls: list[str] = []
+
+    def is_channel_authorized(self, channel_ref: str) -> bool:
+        return channel_ref == "hotguysonly"
+
+    async def get_video_variants(self, ref: str) -> dict:
+        self.calls.append(ref)
+        return {"status": "original_only", "video_processing_pending": False,
+                "has_variants": False, "variants": []}
+
+    async def file_size(self, ref: str) -> int:
+        return len(self.media)
+
+    async def resolve_stream(self, raw_id: str, variant: str | None = None) -> str:
+        self.calls.append(raw_id)
+        return f"tg://{raw_id}"
+
+    async def download_range(self, ref: str, offset: int, length: int | None):
+        data = self.media
+
+        async def _gen():
+            yield data
+
+        return _gen()
+
+
+class TestPlaybackLibraryIdentity(unittest.TestCase):
+    """A film whose channel was re-added still plays under its library id."""
+
+    LIBRARY_ID = "telegram:naughtyandhorny:5689:5924578897143273622"
+    SOURCE_ID = "telegram:hotguysonly:15276:5924578897143273622"
+
+    def _client(self):
+        return TestClient(desktop_test_app)
+
+    def test_the_descriptor_keeps_the_library_id_when_only_a_source_is_playable(self):
+        client = self._client()
+        with patch("resolver.desktop_api._db_connection", return_value=_SourceOnlyConnection()), \
+                patch("resolver.desktop_api._verify_client_session", return_value={"user_id": "usr_1"}), \
+                patch("resolver.desktop_api._get_stream_candidate_ids", return_value=[self.SOURCE_ID]), \
+                patch("resolver.providers.get_provider", return_value=_SourceOnlyProvider()):
+            res = client.get(f"/api/v1/playback/{self.LIBRARY_ID}",
+                             headers={"Authorization": "Bearer ah_tok_test_dummy"})
+
+        self.assertEqual(res.status_code, 200)
+        data = res.json()
+        self.assertEqual(data["video_id"], self.LIBRARY_ID)
+        self.assertEqual(data["stream_path"], f"/api/v1/playback/stream/{self.LIBRARY_ID}")
+        self.assertEqual(data["duration_seconds"], 1560.0)
+
+    def test_the_stream_is_proxied_from_the_source_that_carries_the_film(self):
+        client = self._client()
+        provider = _SourceOnlyProvider()
+        with patch("resolver.desktop_api._db_connection", return_value=_SourceOnlyConnection()), \
+                patch("resolver.desktop_api._verify_client_session", return_value={"user_id": "usr_1"}), \
+                patch("resolver.desktop_api._get_stream_candidate_ids", return_value=[self.SOURCE_ID]), \
+                patch("resolver.providers.get_provider", return_value=provider):
+            res = client.get(f"/api/v1/playback/stream/{self.LIBRARY_ID}",
+                             headers={"Authorization": "Bearer ah_tok_test_dummy"})
+
+        self.assertEqual(res.status_code, 200)
+        self.assertEqual(res.content, provider.media)
+        self.assertTrue(all(ref.startswith("hotguysonly") for ref in provider.calls))
+
+    def test_a_video_without_a_library_row_falls_back_to_the_playable_candidate(self):
+        from resolver.desktop_api import _library_video_id
+
+        conn = _SourceOnlyConnection(library_row=False)
+
+        self.assertEqual(_library_video_id(conn, self.LIBRARY_ID, [self.SOURCE_ID]), self.SOURCE_ID)
