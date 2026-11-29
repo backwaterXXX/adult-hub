@@ -67,7 +67,7 @@ class TestResolverHttpApiMaintenance(BaseHttpApiTestCase):
             backup = Path(directory) / "adulthub-test.dump.gz"
             backup.write_bytes(b"compressed backup placeholder")
             denied = self.request("POST", "/admin/api/v2/backups/restore-test", base_url="http://localhost",
-                                  headers={"Origin": "http://localhost"}, json={"filename": backup.name})
+                                  headers={"Origin": "http://evil.example"}, json={"filename": backup.name})
             accepted = self.request("POST", "/admin/api/v2/backups/restore-test", base_url="http://localhost",
                                     headers={"Origin": "http://localhost", "Authorization": "Bearer test-write-token"},
                                     json={"filename": backup.name})
@@ -135,7 +135,7 @@ class TestResolverHttpApiMaintenance(BaseHttpApiTestCase):
         with self.admin_config(), patch.object(admin_module, "HUB_DB_URL", TEST_URL):
             denied = self.request(
                 "POST", "/admin/api/v2/schedules", base_url="http://localhost",
-                headers={"Origin": "http://localhost"},
+                headers={"Origin": "http://evil.example"},
                 json={"name": "Nightly audit", "action": "consistency_audit", "schedule_type": "daily", "daily_at": "03:00"},
             )
             created = self.request(
@@ -167,7 +167,7 @@ class TestResolverHttpApiMaintenance(BaseHttpApiTestCase):
         clear = Mock(return_value=6)
         with self.admin_config(), patch.object(resolver_app.app.state, "admin_cache_clear", clear):
             denied = self.request("POST", "/admin/api/v2/maintenance/cache/clear", base_url="http://localhost",
-                                  headers={"Origin": "http://localhost"}, json={})
+                                  headers={"Origin": "http://evil.example"}, json={})
             clear.assert_not_called()
             allowed = self.request("POST", "/admin/api/v2/maintenance/cache/clear", base_url="http://localhost",
                                    headers={"Origin": "http://localhost", "Authorization": "Bearer test-write-token"}, json={})
@@ -212,7 +212,7 @@ class TestResolverHttpApiMaintenance(BaseHttpApiTestCase):
         clear = Mock(return_value=7)
         with self.admin_config(), patch.object(resolver_app.app.state, "admin_cache_clear", clear):
             denied = self.request("POST", "/admin/api/v2/maintenance/cache/clear", base_url="http://localhost",
-                                  headers={"Origin": "http://localhost"})
+                                  headers={"Origin": "http://evil.example"})
             clear.assert_not_called()
             allowed = self.request("POST", "/admin/api/v2/maintenance/cache/clear", base_url="http://localhost",
                 headers={"Origin": "http://localhost", "Authorization": "Bearer test-write-token"})

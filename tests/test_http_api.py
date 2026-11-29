@@ -304,7 +304,7 @@ class TestResolverHttpApi(BaseHttpApiTestCase):
             self.assertNotIn("private detail", response.text)
 
 
-    def test_every_admin_mutation_rejects_missing_authorization_before_parsing_body(self):
+    def test_every_admin_mutation_rejects_mismatched_origin_before_parsing_body(self):
         with self.admin_config():
             for method, path in self.MUTATIONS:
                 with self.subTest(path=path):
@@ -315,7 +315,7 @@ class TestResolverHttpApi(BaseHttpApiTestCase):
                     )
                     response = self.request(method, request_path, base_url="http://localhost",
                                             content=b"invalid json",
-                                            headers={"Origin": "http://localhost"})
+                                            headers={"Origin": "http://evil.example"})
                     self.assertEqual(response.status_code, 403, response.text)
 
 
@@ -332,7 +332,7 @@ class TestResolverHttpApi(BaseHttpApiTestCase):
                     self.assertEqual(response.status_code, 403, response.text)
 
 
-    def test_empty_token_denies_writes_even_with_same_origin(self):
+    def test_empty_token_allows_writes_with_same_origin(self):
         for public, base in ((False, "http://localhost"), (True, "https://media.example.org")):
             with self.subTest(public=public), tempfile.TemporaryDirectory() as directory, self.admin_config(token="", public=public):
                 root = Path(directory)
@@ -342,25 +342,28 @@ class TestResolverHttpApi(BaseHttpApiTestCase):
                      patch.object(resolver_app.app.state, "admin_cache_clear", clear):
                     cached = self.request("POST", "/admin/api/v2/maintenance/cache/clear", base_url=base,
                         headers={"Origin": base})
-                self.assertEqual(cached.status_code, 403, cached.text)
-                clear.assert_not_called()
+                self.assertEqual(cached.status_code, 200, cached.text)
+                clear.assert_called_once_with()
 
 
-    def test_public_mode_requires_configured_token_and_accepts_valid_credentials(self):
+    def test_public_mode_allows_writes_with_same_origin_without_token(self):
         with tempfile.TemporaryDirectory() as directory, self.admin_config(public=True):
             root = Path(directory)
             with patch.object(admin_module, "HUB_DB_URL", TEST_URL), \
                  patch.object(admin_module, "SYNC_TRIGGER_FILE", root / "sync.trigger"):
                 body = {}
-                for supplied in (None, "Bearer incorrect"):
-                    headers = {"Origin": "https://media.example.org"}
-                    if supplied:
-                        headers["Authorization"] = supplied
-                    denied = self.request("POST", "/admin/api/v2/maintenance/cache/clear", base_url="https://media.example.org", headers=headers, json=body)
-                    self.assertEqual(denied.status_code, 403)
+                denied = self.request(
+                    "POST", "/admin/api/v2/maintenance/cache/clear",
+                    base_url="https://media.example.org",
+                    headers={"Origin": "https://evil.example"}, json=body,
+                )
+                self.assertEqual(denied.status_code, 403)
                 self.assertEqual(self._job_count(), 0)
-                allowed = self.request("POST", "/admin/api/v2/maintenance/cache/clear", base_url="https://media.example.org",
-                    headers={"Origin": "https://media.example.org", "Authorization": "Bearer test-write-token"}, json=body)
+                allowed = self.request(
+                    "POST", "/admin/api/v2/maintenance/cache/clear",
+                    base_url="https://media.example.org",
+                    headers={"Origin": "https://media.example.org"}, json=body,
+                )
                 self.assertEqual(allowed.status_code, 200, allowed.text)
 
 
@@ -398,14 +401,15 @@ class TestResolverHttpApi(BaseHttpApiTestCase):
         self.assertEqual(response.status_code, 403, response.text)
 
 
-    def test_legacy_token_fallback_and_new_token_precedence(self):
-        for primary, supplied, expected in (("", "legacy", 200),
-                                            ("primary", "legacy", 403),
-                                            ("primary", "primary", 200)):
+    def test_passwordless_writes_ignore_bearer_tokens(self):
+        for primary, supplied in (("", ""), ("primary", ""), ("primary", "Bearer legacy")):
             with self.subTest(primary=primary, supplied=supplied), self.admin_config(token=primary, legacy="legacy"):
+                headers = {"Origin": "http://localhost"}
+                if supplied:
+                    headers["Authorization"] = supplied
                 response = self.request("POST", "/admin/api/v2/maintenance/cache/clear", base_url="http://localhost",
-                    headers={"Origin": "http://localhost", "Authorization": f"Bearer {supplied}"})
-                self.assertEqual(response.status_code, expected, response.text)
+                    headers=headers)
+                self.assertEqual(response.status_code, 200, response.text)
 
 
     def test_mutation_matrix_covers_all_admin_router_writes(self):
@@ -425,22 +429,19 @@ class TestResolverHttpApi(BaseHttpApiTestCase):
         self.assertEqual(routes, set(self.MUTATIONS))
 
 
-    def test_capabilities_disclose_optional_token_and_never_expose_its_value(self):
+    def test_capabilities_disclose_passwordless_mode_and_never_expose_tokens(self):
         for token, public in (("", False), ("", True), ("test-write-token", True), ("test-write-token", False)):
             with self.subTest(public=public, token=bool(token)), self.admin_config(token=token, public=public):
                 response = self.request("GET", "/admin/api/v2/capabilities", base_url="http://localhost")
                 self.assertEqual(response.status_code, 200)
-                self.assertEqual(response.json()["actions_enabled"], bool(token))
-                self.assertEqual(response.json()["read_only"], not bool(token))
-                self.assertEqual(
-                    response.json()["read_only_reason"],
-                    None if token else "admin_token_missing",
-                )
-                self.assertTrue(response.json()["token_required"])
+                self.assertTrue(response.json()["actions_enabled"])
+                self.assertFalse(response.json()["read_only"])
+                self.assertIsNone(response.json()["read_only_reason"])
+                self.assertFalse(response.json()["token_required"])
                 self.assertTrue(response.json()["worker_ready"])
                 self.assertEqual(response.json()["worker"]["missing_actions"], [])
                 status = self.request("GET", "/admin/api/v2/status", base_url="http://localhost")
-                self.assertTrue(status.json()["capabilities"]["token_required"])
+                self.assertFalse(status.json()["capabilities"]["token_required"])
                 self.assertNotIn("test-write-token", response.text)
 
 

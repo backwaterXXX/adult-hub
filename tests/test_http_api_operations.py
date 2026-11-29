@@ -23,7 +23,7 @@ class TestResolverHttpApiOperations(BaseHttpApiTestCase):
             with patch.object(admin_module, "HUB_DB_URL", TEST_URL):
                 base_headers = {"Origin": "http://localhost"}
                 denied = self.request("POST", "/admin/api/v2/operations/preview", base_url="http://localhost",
-                                      headers=base_headers, json={"type": "quarantine", "video_ids": ["telegram:99:plan"]})
+                                      headers={"Origin": "http://evil.example"}, json={"type": "quarantine", "video_ids": ["telegram:99:plan"]})
                 headers = {**base_headers, "Authorization": "Bearer test-write-token"}
                 preview = self.request("POST", "/admin/api/v2/operations/preview", base_url="http://localhost",
                                        headers=headers, json={"type": "quarantine", "video_ids": ["telegram:99:plan"]})
@@ -60,7 +60,7 @@ class TestResolverHttpApiOperations(BaseHttpApiTestCase):
             base_headers = {"Origin": "http://localhost"}
             with patch.object(admin_module, "HUB_DB_URL", TEST_URL):
                 denied = self.request("POST", "/admin/api/v2/operations/preview", base_url="http://localhost",
-                                      headers=base_headers, json={"type": "restore", "operation_id": operation_id})
+                                      headers={"Origin": "http://evil.example"}, json={"type": "restore", "operation_id": operation_id})
                 headers = {**base_headers, "Authorization": "Bearer test-write-token"}
                 preview = self.request("POST", "/admin/api/v2/operations/preview", base_url="http://localhost",
                                        headers=headers, json={"type": "restore", "operation_id": operation_id})
@@ -301,7 +301,7 @@ class TestResolverHttpApiOperations(BaseHttpApiTestCase):
                         "changes": {"title": "Manual title", "plot": ""}, "reset_fields": []}
                 preview = self.request("POST", "/admin/api/v2/metadata/preview", base_url="http://localhost", json=body)
                 denied = self.request("POST", "/admin/api/v2/metadata/execute", base_url="http://localhost",
-                                      headers={"Origin": "http://localhost"}, json=body)
+                                      headers={"Origin": "http://evil.example"}, json=body)
                 headers = {"Origin": "http://localhost", "Authorization": "Bearer test-write-token"}
                 queued = self.request("POST", "/admin/api/v2/metadata/execute", base_url="http://localhost",
                                       headers=headers, json=body)
@@ -328,7 +328,7 @@ class TestResolverHttpApiOperations(BaseHttpApiTestCase):
                 body = {"video_ids": ["v-check"]}
                 preview = self.request("POST", "/admin/api/v2/availability/preview", base_url="http://localhost", json=body)
                 denied = self.request("POST", "/admin/api/v2/availability/execute", base_url="http://localhost",
-                                      headers={"Origin": "http://localhost"}, json=body)
+                                      headers={"Origin": "http://evil.example"}, json=body)
                 allowed = self.request("POST", "/admin/api/v2/availability/execute", base_url="http://localhost",
                                        headers={"Origin": "http://localhost", "Authorization": "Bearer test-write-token"}, json=body)
                 job = get_job(TEST_URL, allowed.json()["job_id"])

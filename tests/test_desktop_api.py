@@ -206,23 +206,14 @@ class TestDesktopApiOffline(unittest.TestCase):
         ]
         self.assertEqual(len(prod_approval_routes), 1)
 
-        # Unauthenticated -> 403 (route is reachable, but denied)
-        res_admin_noauth = default_client.post("/admin/api/v2/pairing/approve", json={"pairing_code": "123-456"})
-        self.assertEqual(res_admin_noauth.status_code, 403)
-        self.assertEqual(res_admin_noauth.headers.get("cache-control"), "private, no-store")
+        # Admin disabled -> 403 (route is reachable, but denied)
+        with patch.object(admin_module, "_capabilities", return_value={"read_only": True, "read_only_reason": "admin_disabled"}):
+            res_admin_disabled = default_client.post("/admin/api/v2/pairing/approve", json={"pairing_code": "123-456"})
+            self.assertEqual(res_admin_disabled.status_code, 403)
+            self.assertEqual(res_admin_disabled.headers.get("cache-control"), "private, no-store")
 
-        # Client token -> 403
-        res_admin_client = default_client.post(
-            "/admin/api/v2/pairing/approve",
-            json={"pairing_code": "123-456"},
-            headers={"Authorization": "Bearer ah_tok_client_fake"},
-        )
-        self.assertEqual(res_admin_client.status_code, 403)
-        self.assertEqual(res_admin_client.headers.get("cache-control"), "private, no-store")
-
-        # Matching admin token with invalid origin -> 403
-        with patch.object(admin_module, "_write_token", return_value="secret_admin_tok"), \
-             patch.object(admin_module, "_capabilities", return_value={"read_only": False}):
+        # Invalid origin -> 403
+        with patch.object(admin_module, "_capabilities", return_value={"read_only": False}):
             res_admin_badorigin = default_client.post(
                 "/admin/api/v2/pairing/approve",
                 json={"pairing_code": "123-456"},

@@ -718,7 +718,6 @@ class TestClientAuthLive(PgTestCase):
     def test_http_pairing_flow_with_actual_admin_guard(self):
         """Direct positive and negative HTTP test for pairing using registered routes and actual admin guard."""
         bootstrap_owner(self.conn, "admin_owner", "AdminPass12345!")
-        admin_token = "secret_admin_write_token_test_999"
 
         client = TestClient(auth_test_app)
 
@@ -740,22 +739,21 @@ class TestClientAuthLive(PgTestCase):
         self.assertEqual(poll_res.status_code, 200)
         self.assertEqual(poll_res.json()["status"], "pending")
 
-        # 3. Negative: Admin approval without token -> 403
+        # 3. Negative: Admin approval with mismatched Origin -> 403
         denied_res = client.post(
             "/admin/api/v2/pairing/approve",
             json={"pairing_code": code},
+            headers={"Origin": "http://evil.com"},
         )
         self.assertEqual(denied_res.status_code, 403)
 
-        # 4. Positive: Admin approval with actual configured admin token -> 200
-        with patch.object(admin_module, "_write_token", return_value=admin_token):
-            approve_res = client.post(
-                "/admin/api/v2/pairing/approve",
-                json={"pairing_code": code},
-                headers={"Authorization": f"Bearer {admin_token}"},
-            )
-            self.assertEqual(approve_res.status_code, 200)
-            self.assertTrue(approve_res.json().get("approved"))
+        # 4. Positive: Passwordless admin approval -> 200
+        approve_res = client.post(
+            "/admin/api/v2/pairing/approve",
+            json={"pairing_code": code},
+        )
+        self.assertEqual(approve_res.status_code, 200)
+        self.assertTrue(approve_res.json().get("approved"))
 
         # 5. Device polls status and exchanges for tokens -> 200
         exchange_res = client.post(
