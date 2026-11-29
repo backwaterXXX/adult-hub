@@ -22,7 +22,7 @@ export APP_VERSION
 # counters from leaking between concurrent suites.
 TEST_ENV = ADULT_HUB_REQUIRE_TEST_DATABASE=1 ADULT_HUB_TEST_PROFILE=full CONFIG_PATH=tests/fixtures/config_telegram_only.yaml TELEGRAM_FINGERPRINT_USAGE_PATH=/tmp/adulthub-test-fingerprint-usage-$$.json
 
-.PHONY: help install-dev lock test python-test coverage ui-contracts js-check proxy-origin lint deploy dev dev-down dev-logs setup update package-release metadata-report db-usage
+.PHONY: help install-dev lock test python-test coverage ui-contracts js-check proxy-origin lint deploy dev dev-down dev-logs setup update package-release metadata-report db-usage perf-report
 
 help:
 	@printf '%s\n' \
@@ -43,7 +43,8 @@ help:
 	  'dev-down       Stop the isolated development stack' \
 	  'dev-logs       Follow the isolated development resolver logs' \
 	  'metadata-report Show metadata coverage overall and by channel' \
-	  'db-usage       Show database size and the largest tables'
+	  'db-usage       Show database size and the largest tables' \
+	  'perf-report    Show slow SQL statements and table scan pressure'
 
 install-dev:
 	uv pip install -r requirements-dev.lock
@@ -102,6 +103,9 @@ metadata-report:
 
 db-usage:
 	PYTHONPATH=. $(PYTHON) scripts/database_usage.py --limit 20
+
+perf-report:
+	PYTHONPATH=. $(PYTHON) scripts/performance.py --limit 20
 
 setup:
 	@scripts/setup.sh

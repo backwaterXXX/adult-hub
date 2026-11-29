@@ -522,6 +522,38 @@ def _action_performer_merge(conn, job_id, payload, media_dir, services):
     return result, False
 
 
+def _prune_audit_findings(conn) -> int:
+    try:
+        from common.audit_finding_retention import prune_superseded_findings
+        return int(prune_superseded_findings(conn) or 0)
+    except Exception:
+        logger.debug("Audit finding retention skipped", exc_info=True)
+        return 0
+
+
+def _analyze_housekeeping_tables(conn) -> bool:
+    """Refresh planner statistics after a prune without holding a transaction."""
+    from common import db
+
+    url = getattr(conn, "_url", None) or _core.os.getenv("DATABASE_URL")
+    if not isinstance(url, str) or not url.strip():
+        return False
+    try:
+        vacuum_conn = db.connect(url)
+        try:
+            vacuum_conn.autocommit = True
+            vacuum_conn.execute(
+                "VACUUM (ANALYZE) video_visual_history, video_visual_signatures, "
+                "admin_audit_items, external_metadata_attempts, video_duplicate_jobs"
+            )
+        finally:
+            vacuum_conn.close()
+        return True
+    except Exception:
+        logger.debug("Housekeeping ANALYZE skipped", exc_info=True)
+        return False
+
+
 def _action_history_cleanup(conn, job_id, payload, media_dir, services):
     _core._record_job_progress(conn, job_id, "pruning_history")
     from common.history_retention import prune_history
@@ -536,7 +568,11 @@ def _action_history_cleanup(conn, job_id, payload, media_dir, services):
     # cleanup: the history prune above already did its work.
     auth_counts = (prune_retired_auth_data(conn)
                    if "client_auth_rate_limits" in db.table_names(conn) else {})
+    audit_findings_removed = _prune_audit_findings(conn)
+    analyzed = _analyze_housekeeping_tables(conn)
     return {"history_rows_removed": counts, "auth_rows_removed": auth_counts,
+            "audit_findings_removed": audit_findings_removed,
+            "housekeeping_analyzed": analyzed,
             "local_state": "history_cleanup_completed"}, False
 
 

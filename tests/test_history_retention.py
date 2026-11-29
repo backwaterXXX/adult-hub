@@ -90,24 +90,35 @@ class HistoryRetentionTest(PgTestCase):
             "SELECT last_job_id FROM admin_schedules WHERE id='sch-1'").fetchone()[0])
 
     def test_expired_visual_history_is_pruned_but_current_signatures_survive(self):
-        video_id = self._video("telegram:-100:10:visual")
+        old_video = self._video("telegram:-100:10:visual-old")
+        recent_video = self._video("telegram:-100:10:visual-recent")
         self.conn.execute(
             "INSERT INTO video_visual_history (kind,record,archived_at)"
             f" VALUES ('signature','{{}}',{OLD}), ('comparison','{{}}',{RECENT})"
         )
         self.conn.execute(
             "INSERT INTO video_visual_signatures "
-            "(video_id,algorithm_version,source_key,duration_seconds,signature) "
-            "VALUES (%s,'v1','current',600,'{}')", (video_id,)
+            "(video_id,algorithm_version,source_key,duration_seconds,signature,contact_sheet,updated_at) "
+            f"VALUES (%s,'v1','old',600,'{{}}',%s,{OLD}), (%s,'v1','recent',600,'{{}}',%s,{RECENT})",
+            (old_video, b"old-sheet", recent_video, b"recent-sheet"),
         )
         self.conn.commit()
 
         counts = prune_history(self.conn)
 
         self.assertEqual(counts["video_visual_history"], 1)
-        rows = self.conn.execute("SELECT record FROM video_visual_history").fetchall()
-        self.assertEqual(len(rows), 1)
-        self.assertIn(video_id, self._ids("video_visual_signatures", "video_id"))
+        self.assertEqual(counts["video_visual_signatures_contact_sheets"], 1)
+        old_rows = self.conn.execute(
+            "SELECT record FROM video_visual_history "
+            "WHERE archived_at < now() - interval '1 month'"
+        ).fetchall()
+        self.assertEqual(old_rows, [])
+        old_sheet, recent_sheet = self.conn.execute(
+            "SELECT contact_sheet FROM video_visual_signatures ORDER BY video_id"
+        ).fetchall()
+        self.assertIsNone(old_sheet[0])
+        self.assertEqual(bytes(recent_sheet[0]), b"recent-sheet")
+        self.assertIn(old_video, self._ids("video_visual_signatures", "video_id"))
 
     def test_active_and_reversible_history_is_kept(self):
         running = self._job("job-running", "processing")
