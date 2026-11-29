@@ -190,8 +190,7 @@ class TestClientAuthOffline(unittest.TestCase):
         for ep in endpoints:
             for p in non_dict_payloads:
                 if ep == "/admin/api/v2/pairing/approve":
-                    with patch.object(admin_module, "_write_token", return_value="tok"):
-                        res = client.post(ep, json=p, headers={"Authorization": "Bearer tok"})
+                    res = client.post(ep, json=p, headers={"Origin": "http://testserver"})
                 else:
                     res = client.post(ep, json=p)
                 self.assertEqual(
@@ -293,7 +292,12 @@ class TestClientAuthOffline(unittest.TestCase):
             self.assertEqual(res.status_code, 403)
 
         # 2. Strict read-only panel (admin_disabled) -> 403
-        req_local = Request({"type": "http", "method": "POST", "path": "/admin/api/v2/pairing/approve", "headers": []})
+        req_local = Request({
+            "type": "http",
+            "method": "POST",
+            "path": "/admin/api/v2/pairing/approve",
+            "headers": [(b"origin", b"http://localhost"), (b"host", b"localhost")],
+        })
         with patch.object(admin_module, "_admin_blocked", return_value=False), \
              patch.object(admin_module, "_capabilities", return_value={"read_only": True, "read_only_reason": "admin_disabled"}):
             res = _admin_write_guard(req_local)
@@ -344,11 +348,12 @@ class TestClientAuthOffline(unittest.TestCase):
             )
             self.assertEqual(res_disabled.status_code, 403)
 
-        # 3. No auth header and unconfigured token -> not blocked by 403 (reaches route handler)
+        # 3. No auth header and unconfigured token with matching Origin -> not blocked by 403 (reaches route handler)
         with patch.object(admin_module, "_write_token", return_value=""):
             res_no_token = client.post(
                 "/admin/api/v2/pairing/approve",
                 json={"pairing_code": "invalid"},
+                headers={"Origin": "http://testserver"},
             )
             self.assertNotEqual(res_no_token.status_code, 403)
 
@@ -751,6 +756,7 @@ class TestClientAuthLive(PgTestCase):
         approve_res = client.post(
             "/admin/api/v2/pairing/approve",
             json={"pairing_code": code},
+            headers={"Origin": "http://testserver"},
         )
         self.assertEqual(approve_res.status_code, 200)
         self.assertTrue(approve_res.json().get("approved"))
