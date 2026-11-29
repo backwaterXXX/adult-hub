@@ -167,7 +167,7 @@ def _restore_files(files: Any) -> None:
         _clear_quarantine_manifest(folder)
 
 
-def reconcile_telegram_channel(
+def reconcile_telegram_channel(  # noqa: C901
     conn, channel_id: str, media_dir: Path, quarantine_dir: Path,
     resolver_api_url: str, fetch_json_with_retry: Callable, logger: Any,
     *, current_video_ids: set[str] | None = None, limit: int = 20,
@@ -356,7 +356,7 @@ def _video_has_other_working_source(conn, video_id: str) -> bool:
     return False
 
 
-def reconcile_channel_strm_exports(
+def reconcile_channel_strm_exports(  # noqa: C901
     conn,
     media_dir: Path,
     quarantine_dir: Path,

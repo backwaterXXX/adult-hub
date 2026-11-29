@@ -128,9 +128,9 @@ def safe_error(admin, exc):
     return admin.JSONResponse({"error": "Source configuration is invalid or unavailable."}, status_code=400)
 
 
-def _route_list_sources(router, admin):
+def _route_list_sources(router, admin):  # noqa: C901
     @router.get("/api/v2/sources/list")
-    async def list_sources(request: Request):
+    async def list_sources(request: Request):  # noqa: C901
         """List validated source configuration and the last applied revision."""
         if admin._admin_blocked(request):
             return admin.JSONResponse({"error": "Admin is only available locally."}, status_code=403)

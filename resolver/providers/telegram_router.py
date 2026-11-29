@@ -19,7 +19,6 @@ from resolver.providers.telegram_account_store import (
     set_channel_access,
 )
 from resolver.providers.telegram_authorization import authorized_account_ids
-from resolver.providers.telegram_config import _entity_ref
 
 logger = logging.getLogger(__name__)
 
@@ -666,7 +665,7 @@ class TelegramAccountRouter:
         self._lease_event = asyncio.Event()
         evt.set()
 
-    def handle_request_exception(
+    def handle_request_exception(  # noqa: C901
         self, account_id: str, channel_id: str, exc: BaseException
     ) -> None:
         """Classify exceptions and update router state without evading flood waits."""

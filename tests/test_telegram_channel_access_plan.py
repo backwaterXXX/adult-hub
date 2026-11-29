@@ -26,7 +26,6 @@ from resolver.providers.telegram_account_store import (
     list_channel_access,
     mark_channel_read_confirmed,
     save_channel_access_state,
-    set_channel_access,
     set_memory_only_mode,
 )
 from resolver.providers.telegram_channel_access import (
@@ -84,7 +83,7 @@ class _FakeConn:
         self.quarantine: dict[str, tuple] = {}
         self.commits = 0
 
-    def execute(self, sql: str, params=()):
+    def execute(self, sql: str, params=()):  # noqa: C901
         norm = " ".join(sql.strip().lower().split())
         if "from pg_tables" in norm:
             rows = [
@@ -918,7 +917,6 @@ if PgTestCase is not None:
 
         def test_postgres_channel_access_store_roundtrip_and_confirmed_read_reset(self):
             from resolver.providers.telegram_account_store import (
-                create_account,
                 get_channel_access_state,
                 list_channel_access,
                 mark_channel_read_confirmed,

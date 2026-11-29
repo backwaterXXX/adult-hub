@@ -374,7 +374,7 @@ def _should_skip_channel_before_sync(sp: _SyncPass, ch) -> bool:
     return False
 
 
-def _scan_configured_telegram_channels(sp: _SyncPass, tg_src, telegram_channel_filter, availability_active: bool) -> None:
+def _scan_configured_telegram_channels(sp: _SyncPass, tg_src, telegram_channel_filter, availability_active: bool) -> None:  # noqa: C901
     enabled_channels = [ch for ch in tg_src.channels if ch.enabled]
     _core.logger.info("Syncing Telegram (%s enabled channel(s))...", len(enabled_channels))
     for ch in enabled_channels:

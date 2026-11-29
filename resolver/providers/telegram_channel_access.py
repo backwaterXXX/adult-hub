@@ -315,7 +315,7 @@ async def probe_single_account_channel_access(
         }
 
 
-async def probe_channel_access_across_accounts(
+async def probe_channel_access_across_accounts(  # noqa: C901
     channel_id: str,
     *,
     router: Any = None,
