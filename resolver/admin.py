@@ -133,14 +133,10 @@ def _write_token() -> str | None:
 
 
 def _capabilities() -> dict:
-    token = _write_token()
     result = admin_security.capabilities(
         enabled=ENABLE_ADMIN,
         public=ADMIN_PUBLIC,
-        token="" if token is None else token,
     )
-    if token is None:
-        result.update(actions_enabled=False, read_only=True, read_only_reason="invalid_admin_token", token_required=True)
     try:
         from common.worker_capabilities import read_worker_capabilities
         worker = read_worker_capabilities(WORKER_CAPABILITIES_FILE)
@@ -163,21 +159,12 @@ def _capabilities() -> dict:
 
 
 def _write_denied(request: Request):
-    token = _write_token()
     capabilities = _capabilities()
-    if token is None:
-        return JSONResponse({"error": "Admin write token configuration is invalid.", **capabilities}, status_code=403)
-    if not token:
-        return JSONResponse(
-            {"error": "Admin write token is not configured; the panel is read-only.", **capabilities},
-            status_code=403,
-        )
+    if not ENABLE_ADMIN:
+        return JSONResponse({"error": "Admin actions are disabled.", **capabilities}, status_code=403)
     if not admin_security.write_authorized(
-            request, blocked=_admin_blocked(request), public=ADMIN_PUBLIC, token=token):
-        if capabilities["read_only"]:
-            message = "This panel is read-only."
-        else:
-            message = "Authorization and matching Origin required."
+            request, blocked=_admin_blocked(request), public=ADMIN_PUBLIC):
+        message = "This panel is read-only." if capabilities["read_only"] else "Matching Origin required."
         return JSONResponse({"error": message, **capabilities}, status_code=403)
     if capabilities.get("read_only_reason") in {"worker_unavailable", "worker_incompatible"}:
         reason = capabilities["read_only_reason"]

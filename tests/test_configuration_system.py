@@ -159,23 +159,20 @@ class TestConfigDefaultsAndValidation(unittest.TestCase):
                 get_admin_write_token()
             self.assertIn("cannot be whitespace-only", str(ctx.exception))
 
-    def test_admin_security_write_authorized_fails_closed_when_token_is_none(self):
+    def test_admin_security_write_authorized_allows_matching_origin_without_token(self):
         import resolver.admin_security as admin_security
 
         class DummyRequest:
             headers = {
                 "origin": "http://localhost:8090",
                 "host": "localhost:8090",
-                "authorization": "Bearer __FAIL_CLOSED_INVALID_TOKEN__",
             }
             url = "http://localhost:8090/admin/sources"
 
         req = DummyRequest()
-        # When token is None (indicating invalid / fail-closed token configuration),
-        # write_authorized MUST return False unconditionally even if Bearer token matches.
-        self.assertFalse(admin_security.write_authorized(req, blocked=False, public=False, token=None))
-        # Sentinel strings cannot authenticate against valid tokens
-        self.assertFalse(admin_security.write_authorized(req, blocked=False, public=False, token="secret_token"))
+        self.assertTrue(admin_security.write_authorized(req, blocked=False, public=False, token=None))
+        self.assertTrue(admin_security.write_authorized(req, blocked=False, public=False, token=""))
+        self.assertFalse(admin_security.write_authorized(req, blocked=True, public=False, token=None))
 
     def test_watchdog_default_failures_is_three(self):
         self.assertEqual(DEFAULT_RESOLVER_WATCHDOG_FAILURES, 3)

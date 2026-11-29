@@ -161,10 +161,8 @@ def _admin_write_guard(request: Request) -> JSONResponse | None:
 
     Enforces:
     - Admin surface blocked checks
-    - Panel read-only enforcement
-    - Mandatory nonempty configured admin write token (denies if absent or empty)
-    - Strict constant-time Bearer token authorization
-    - Never accepts client authentication or Origin only
+    - Panel read-only enforcement (e.g., admin_disabled)
+    - Matching Origin CSRF check when Origin is provided
     """
     if admin_module._admin_blocked(request):
         return JSONResponse(
@@ -182,39 +180,15 @@ def _admin_write_guard(request: Request) -> JSONResponse | None:
             headers={"Cache-Control": "private, no-store"},
         )
 
-    token = admin_module._write_token()
-    if not token or not str(token).strip():
-        return JSONResponse(
-            {"error": "Admin write token configuration is missing or invalid.", **caps},
-            status_code=status.HTTP_403_FORBIDDEN,
-            headers={"Cache-Control": "private, no-store"},
-        )
-
-    auth_header = request.headers.get("authorization", "")
-    scheme, _, supplied = auth_header.partition(" ")
-    if scheme.lower() != "bearer" or not supplied.strip():
-        return JSONResponse(
-            {"error": "Admin write Bearer token required.", **caps},
-            status_code=status.HTTP_403_FORBIDDEN,
-            headers={"Cache-Control": "private, no-store"},
-        )
-
-    if not hmac.compare_digest(supplied.strip().encode("utf-8"), token.strip().encode("utf-8")):
-        return JSONResponse(
-            {"error": "Invalid admin authorization token.", **caps},
-            status_code=status.HTTP_403_FORBIDDEN,
-            headers={"Cache-Control": "private, no-store"},
-        )
-
     origin = request.headers.get("origin")
     if origin:
         from resolver import admin_security
 
         if not admin_security.write_authorized(
-            request, blocked=False, public=admin_module.ADMIN_PUBLIC, token=token
+            request, blocked=False, public=admin_module.ADMIN_PUBLIC
         ):
             return JSONResponse(
-                {"error": "Authorization and matching Origin required.", **caps},
+                {"error": "Matching Origin required.", **caps},
                 status_code=status.HTTP_403_FORBIDDEN,
                 headers={"Cache-Control": "private, no-store"},
             )

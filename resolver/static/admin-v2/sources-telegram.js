@@ -6,7 +6,6 @@
     TELEGRAM_AUTH_PASSWORD_URL, TELEGRAM_AUTH_RESEND_URL, TELEGRAM_AUTH_START_URL,
     TELEGRAM_AUTH_STATUS_URL, V2_API, create, isValidTelegramAccountId, scrub, setNotice, state } = SRC;
   const loadSources = (...args) => SRC.loadSources(...args);
-  let wizardWriteToken = '';
 
   function extractErrorMessage(err, fallback = '') {
     const visited = new Set();
@@ -82,20 +81,10 @@
 
   async function requestTelegramAuth(url, payload, method = 'POST') {
     const capabilities = await window.AdminV2.getJson(`${V2_API}/capabilities`);
-    if (capabilities.read_only_reason === 'invalid_admin_token') {
-      throw new Error('Admin write token configuration is invalid.');
-    }
     if (capabilities.read_only_reason === 'admin_disabled') {
       throw new Error('Admin actions are disabled.');
     }
     const headers = new Headers({ 'Accept': 'application/json', 'Content-Type': 'application/json' });
-    if (capabilities.token_required === true) {
-      if (!wizardWriteToken) {
-        wizardWriteToken = (prompt('Enter the admin write token:') || '').trim();
-      }
-      if (!wizardWriteToken) throw new Error('An admin write token is required.');
-      headers.set('Authorization', `Bearer ${wizardWriteToken}`);
-    }
     const bodyPayload = { ...(payload || {}) };
     if (!bodyPayload.account_id && state.activeAuthAccountId) {
       bodyPayload.account_id = state.activeAuthAccountId;
@@ -107,9 +96,6 @@
     });
     const result = await response.json().catch(() => ({}));
     if (!response.ok) {
-      if (response.status === 403 && capabilities.token_required === true) {
-        wizardWriteToken = '';
-      }
       const floodWait = result.flood_wait_seconds || (result.error && typeof result.error === 'object' ? result.error.flood_wait_seconds : undefined);
       const fallback = floodWait
         ? `Please wait ${floodWait}s before requesting a code.`

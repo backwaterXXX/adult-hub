@@ -284,7 +284,7 @@ class TestClientAuthOffline(unittest.TestCase):
             set_test_db_url(None)
 
     def test_admin_write_guard_strict_checks(self):
-        """Strict Admin V2 write guard enforces read-only restrictions and valid tokens."""
+        """Admin V2 write guard enforces read-only/blocked/origin checks without requiring a password token."""
         # 1. Admin blocked on public domain -> 403
         req_blocked = Request({"type": "http", "method": "POST", "path": "/admin/api/v2/pairing/approve", "headers": []})
         with patch.object(admin_module, "_admin_blocked", return_value=True):
@@ -292,8 +292,8 @@ class TestClientAuthOffline(unittest.TestCase):
             self.assertIsNotNone(res)
             self.assertEqual(res.status_code, 403)
 
-        # 2. Strict read-only panel (admin_disabled or invalid_admin_token) -> 403
-        req_local = Request({"type": "http", "method": "POST", "path": "/admin/api/v2/pairing/approve", "headers": [(b"authorization", b"Bearer some_tok")]})
+        # 2. Strict read-only panel (admin_disabled) -> 403
+        req_local = Request({"type": "http", "method": "POST", "path": "/admin/api/v2/pairing/approve", "headers": []})
         with patch.object(admin_module, "_admin_blocked", return_value=False), \
              patch.object(admin_module, "_capabilities", return_value={"read_only": True, "read_only_reason": "admin_disabled"}):
             res = _admin_write_guard(req_local)
@@ -301,78 +301,58 @@ class TestClientAuthOffline(unittest.TestCase):
             self.assertEqual(res.status_code, 403)
             self.assertIn("read-only", res.body.decode())
 
-        # 3. Unconfigured or whitespace token -> 403
+        # 3. Unconfigured token -> Allowed (returns None)
         with patch.object(admin_module, "_admin_blocked", return_value=False), \
              patch.object(admin_module, "_capabilities", return_value={"read_only": False}), \
              patch.object(admin_module, "_write_token", return_value=""):
             res = _admin_write_guard(req_local)
-            self.assertIsNotNone(res)
-            self.assertEqual(res.status_code, 403)
-
-        # 4. Valid token with matching Bearer -> Allowed (returns None)
-        valid_req = Request({"type": "http", "method": "POST", "path": "/admin/api/v2/pairing/approve", "headers": [(b"authorization", b"Bearer super_admin_secret")]})
-        with patch.object(admin_module, "_admin_blocked", return_value=False), \
-             patch.object(admin_module, "_capabilities", return_value={"read_only": False}), \
-             patch.object(admin_module, "_write_token", return_value="super_admin_secret"):
-            res = _admin_write_guard(valid_req)
             self.assertIsNone(res)
 
-        # 5. Matching token with mismatching origin -> 403
+        # 4. Mismatching origin -> 403
         req_bad_origin = Request({
             "type": "http",
             "method": "POST",
             "path": "/admin/api/v2/pairing/approve",
             "headers": [
-                (b"authorization", b"Bearer super_admin_secret"),
                 (b"origin", b"http://evil.com"),
                 (b"host", b"localhost:8080"),
             ],
         })
         with patch.object(admin_module, "_admin_blocked", return_value=False), \
-             patch.object(admin_module, "_capabilities", return_value={"read_only": False}), \
-             patch.object(admin_module, "_write_token", return_value="super_admin_secret"):
+             patch.object(admin_module, "_capabilities", return_value={"read_only": False}):
             res = _admin_write_guard(req_bad_origin)
             self.assertIsNotNone(res)
             self.assertEqual(res.status_code, 403)
 
     def test_admin_pairing_approval_strict_guard(self):
-        """Admin pairing approval strictly enforces nonempty token, denying client tokens or missing auth."""
+        """Admin pairing approval allows passwordless local access while enforcing Origin and admin_disabled."""
         client = TestClient(auth_test_app)
 
-        # 1. No auth header -> 403
-        res = client.post(
+        # 1. Mismatched Origin -> 403
+        res_bad_origin = client.post(
             "/admin/api/v2/pairing/approve",
             json={"pairing_code": "842-195"},
+            headers={"Origin": "http://evil.com"},
         )
-        self.assertEqual(res.status_code, 403)
+        self.assertEqual(res_bad_origin.status_code, 403)
 
-        # 2. Client auth token (ah_tok_...) -> 403
-        res_client_auth = client.post(
-            "/admin/api/v2/pairing/approve",
-            json={"pairing_code": "842-195"},
-            headers={"Authorization": "Bearer ah_tok_client_token_attempting_admin"},
-        )
-        self.assertEqual(res_client_auth.status_code, 403)
-
-        # 3. Wrong admin token -> 403
-        with patch.object(admin_module, "_write_token", return_value="configured_admin_token_xyz"):
-            res_wrong = client.post(
+        # 2. Admin disabled -> 403
+        with patch.object(admin_module, "_capabilities", return_value={"read_only": True, "read_only_reason": "admin_disabled"}):
+            res_disabled = client.post(
                 "/admin/api/v2/pairing/approve",
                 json={"pairing_code": "842-195"},
-                headers={"Authorization": "Bearer wrong_token"},
             )
-            self.assertEqual(res_wrong.status_code, 403)
+            self.assertEqual(res_disabled.status_code, 403)
 
-        # 4. Denies when admin write token is unconfigured (empty)
+        # 3. No auth header and unconfigured token -> not blocked by 403 (reaches route handler)
         with patch.object(admin_module, "_write_token", return_value=""):
-            res_unconfigured = client.post(
+            res_no_token = client.post(
                 "/admin/api/v2/pairing/approve",
-                json={"pairing_code": "842-195"},
-                headers={"Authorization": "Bearer some_token"},
+                json={"pairing_code": "invalid"},
             )
-            self.assertEqual(res_unconfigured.status_code, 403)
+            self.assertNotEqual(res_no_token.status_code, 403)
 
-        # 5. Compatibility alias /api/v2/admin/pairing/approve is removed (not a mounted POST route;
+        # 4. Compatibility alias /api/v2/admin/pairing/approve is removed (not a mounted POST route;
         # returns 405 due to legacy /api/{rest:path} GET catch-all, or 404 if unrouted)
         res_compat = client.post(
             "/api/v2/admin/pairing/approve",
@@ -391,7 +371,11 @@ class TestClientAuthOffline(unittest.TestCase):
         self.assertIn(res_login.status_code, (404, 405))
         res_pair = client.post("/api/v1/auth/pair/init", json={"device_name": "tv"})
         self.assertIn(res_pair.status_code, (404, 405))
-        res_approve = client.post("/admin/api/v2/pairing/approve", json={"pairing_code": "123-456"})
+        res_approve = client.post(
+            "/admin/api/v2/pairing/approve",
+            json={"pairing_code": "123-456"},
+            headers={"Origin": "http://evil.com"},
+        )
         self.assertEqual(res_approve.status_code, 403)
         self.assertEqual(res_approve.headers.get("cache-control"), "private, no-store")
 
