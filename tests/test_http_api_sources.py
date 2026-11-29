@@ -67,7 +67,7 @@ class TestResolverHttpApiSources(BaseHttpApiTestCase):
         path = "/admin/api/v2/performers/proposals/not-an-id"
         with self.admin_config():
             denied = self.request("POST", path, base_url="http://localhost",
-                                  headers={"Origin": "http://localhost"}, json={"action": "reject"})
+                                  headers={"Origin": "http://evil.example"}, json={"action": "reject"})
             allowed = self.request("POST", path, base_url="http://localhost",
                 headers={"Origin": "http://localhost", "Authorization": "Bearer test-write-token"},
                 json={"action": "reject"})
@@ -275,7 +275,7 @@ class TestResolverHttpApiSources(BaseHttpApiTestCase):
                 preview = self.request("POST", "/admin/api/v2/sources/preview", base_url="http://localhost", json=body)
                 self.assertFalse(overlay.exists(), "Preview must not write the settings file")
                 denied = self.request("POST", "/admin/api/v2/sources/save", base_url="http://localhost",
-                                      headers={"Origin": "http://localhost"}, json=body)
+                                      headers={"Origin": "http://evil.example"}, json=body)
                 headers = {"Origin": "http://localhost", "Authorization": "Bearer test-write-token"}
                 saved = self.request("POST", "/admin/api/v2/sources/save", base_url="http://localhost",
                                      headers=headers, json=body)
