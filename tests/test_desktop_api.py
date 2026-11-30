@@ -987,6 +987,8 @@ class TestDesktopApiOffline(unittest.TestCase):
 
     def test_playback_stream_proxy_error_does_not_echo_raw_exception(self):
         """Stream proxy errors return fixed detail and strictly omit raw tg://, paths, or credentials."""
+        from resolver.playback_diagnostics import last_playback_attempt
+
         client = TestClient(desktop_test_app)
         auth = {"Authorization": "Bearer ah_tok_test_dummy"}
 
@@ -1025,6 +1027,14 @@ class TestDesktopApiOffline(unittest.TestCase):
             self.assertEqual(prob.get("status"), 502)
             self.assertEqual(prob.get("code"), "STREAM_PROXY_ERROR")
             self.assertEqual(prob.get("detail"), "Failed to proxy media stream from upstream provider.")
+            attempt = last_playback_attempt("telegram:cand_stream_1")
+            self.assertEqual(attempt["status"], 502)
+            self.assertEqual(attempt["reason"], "Source could not deliver the stream")
+            self.assertNotIn("super_secret_tg_key", str(attempt))
+
+            head = client.head("/api/v1/playback/stream/telegram:cand_stream_1", headers=auth)
+            self.assertEqual(head.status_code, 502)
+            self.assertEqual(last_playback_attempt("telegram:cand_stream_1"), attempt)
 
     def test_playback_stream_rendition_id_validation_and_not_found(self):
         """Rendition ID rejects invalid characters with 400 and returns 404 if rendition is not found."""
@@ -1935,6 +1945,8 @@ class TestDesktopApiPostgresLive(PgTestCase):
         self.assertEqual(len(desc_data["renditions"]), 2)
 
     def _assert_stream_fails_over(self, auth_header, prov, dummy_media):
+        from resolver.admin_catalog_queries import _get_video
+
         # Stream with pre-play source failover (primary keeper_vid fails -> secondary_source plays)
         res_stream = self.client.get("/api/v1/playback/stream/telegram:loser_alias", headers=auth_header)
         self.assertEqual(res_stream.status_code, 200)
@@ -1942,6 +1954,11 @@ class TestDesktopApiPostgresLive(PgTestCase):
         self.assertEqual(res_stream.headers.get("cache-control"), "private, no-store")
         self.assertIn("keeper_vid", prov.calls)
         self.assertIn("secondary_source", prov.calls)
+        diagnostics = _get_video(self.db_url, "telegram:keeper_vid")["playback_diagnostics"]
+        attempt = diagnostics["last_attempt"]
+        self.assertEqual(attempt["source_id"], "telegram:secondary_source")
+        self.assertIsNone(attempt["reason"])
+        self.assertIn("telegram:secondary_source", diagnostics["fallback_candidates"])
 
     def _assert_dead_stream_rejected(self, auth_header):
         # Dead stream is rejected with 404

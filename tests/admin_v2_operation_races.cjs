@@ -144,6 +144,18 @@ const textOf = node => `${node.textContent || ''} ${(node.children || []).map(te
       'selection must describe the shared bulk-action scope, not one specific operation');
   }
 
+  context.detailFieldValue = (label, value) => context.create('div', '', `${label}: ${value}`);
+  const playbackFields = new Element();
+  const renderPlaybackFields = runSync('renderPlaybackFields');
+  renderPlaybackFields(playbackFields, {
+    last_attempt: { at: 1760000000, status: 504, reason: 'Source timed out' },
+    fallback_candidates: ['telegram:-1008:43'],
+  });
+  assert.match(textOf(playbackFields), /Source timed out \(HTTP 504\)/);
+  assert.match(textOf(playbackFields), /Fallback candidates: telegram:-1008:43/);
+  renderPlaybackFields(playbackFields, {});
+  assert.match(textOf(playbackFields), /No request recorded/);
+
   // Closing and reopening the same video must invalidate its older history request.
   state.detailId = 'same-video';
   const historyA = deferred(), historyB = deferred();

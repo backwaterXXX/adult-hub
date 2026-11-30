@@ -45,6 +45,16 @@
   function localFileLabel(value) {
     return ({ present: 'Present', missing: 'Missing', unknown: 'Unknown' })[value] || 'Unknown';
   }
+  function renderPlaybackFields(fields, diagnostics) {
+    const attempt = diagnostics?.last_attempt;
+    const fallback = diagnostics?.fallback_candidates || [];
+    fields.replaceChildren(
+      detailFieldValue('Last stream request', attempt ? new Date(attempt.at * 1000).toLocaleString() : 'No request recorded'),
+      detailFieldValue('Result', attempt ? `${attempt.reason || 'Stream opened'} (HTTP ${attempt.status})` : '—'),
+      detailFieldValue('Source used', attempt?.source_id || '—'),
+      detailFieldValue('Fallback candidates', fallback.length ? fallback.join(', ') : 'None available in the catalog'),
+    );
+  }
   function renderDetail(video) {
     const isCurrentDetail = () => state.detailVideo === video && (state.detailId === video.id || state.sideDetailId === video.id);
     state.availabilityHistorySeq += 1;
@@ -74,6 +84,25 @@
     play.type = 'button';
     play.disabled = !playableId;
     const playerHost = create('div', 'detail-preview-player');
+    const playback = create('section', 'detail-section');
+    playback.setAttribute('aria-labelledby', 'detailPlaybackHeading');
+    const playbackHeading = create('h3', '', 'Playback diagnostics'); playbackHeading.id = 'detailPlaybackHeading';
+    const playbackFields = create('dl', 'detail-fields');
+    playbackFields.setAttribute('aria-live', 'polite');
+    renderPlaybackFields(playbackFields, video.playback_diagnostics);
+    playback.append(playbackHeading, playbackFields);
+    let playbackRefresh = 0;
+    async function refreshPlaybackDiagnostics() {
+      const refresh = ++playbackRefresh;
+      try {
+        const { video: updated } = await getJson(`${V2_API}/library/videos/${encodeURIComponent(video.id)}`);
+        if (isCurrentDetail() && refresh === playbackRefresh && updated) {
+          renderPlaybackFields(playbackFields, updated.playback_diagnostics);
+        }
+      } catch {
+        // Keep the last displayed diagnostics if the refresh fails.
+      }
+    }
     play.addEventListener('click', async () => {
       if (!playerHost.querySelector('video')) {
         const player = document.createElement('video');
@@ -83,7 +112,9 @@
         player.preload = 'metadata';
         if (artwork) player.poster = artwork;
         player.src = `/admin/play/${encodeURIComponent(String(playableId))}/stream?mode=proxy`;
+        player.addEventListener('loadedmetadata', refreshPlaybackDiagnostics, { once: true });
         player.addEventListener('error', () => {
+          void refreshPlaybackDiagnostics();
           player.pause();
           player.removeAttribute('src');
           player.load();
@@ -100,7 +131,7 @@
       play.textContent = '▶ Play preview';
     });
     preview.append(play, playerHost);
-    host.append(preview);
+    host.append(preview, playback);
     const overview = create('section', 'detail-section');
     overview.setAttribute('aria-labelledby', 'detailOverviewHeading');
     const overviewHeading = create('h3', '', 'Overview'); overviewHeading.id = 'detailOverviewHeading';

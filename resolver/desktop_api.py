@@ -55,6 +55,7 @@ from common.client_auth.service import (
     verify_access_token,
 )
 from resolver import artwork_derivatives
+from resolver.playback_diagnostics import record_playback_attempt
 from resolver.desktop_streaming import (
     _build_playback_descriptor,
     _fetch_telegram_variants,
@@ -1715,10 +1716,10 @@ def _telegram_cache_key(raw_id: str, chosen_variant: str | None) -> str:
     return active_cache_key
 
 
-async def _pre_play_telegram_stream(candidates: list[str], chosen_variant: str | None) -> tuple[str | None, str | None, Any]:
-    """Resolve the first authorized Telegram candidate to a stream URL, returning the URL, cache key, and last error."""
-    stream_url = None
-    active_cache_key = None
+async def _pre_play_telegram_stream(
+    candidates: list[str], chosen_variant: str | None,
+) -> tuple[str | None, str | None, str | None, Any]:
+    """Return the stream URL, cache key, selected source ID, and last error."""
     last_error = None
     for cand_id in candidates:
         try:
@@ -1747,15 +1748,13 @@ async def _pre_play_telegram_stream(candidates: list[str], chosen_variant: str |
         try:
             cand_stream = await _resolve_telegram_stream(tg_prov, raw_id, chosen_variant)
             if cand_stream:
-                stream_url = cand_stream
-                active_cache_key = _telegram_cache_key(raw_id, chosen_variant)
-                break
+                return cand_stream, _telegram_cache_key(raw_id, chosen_variant), cand_id, None
         except Exception as exc:
             logger.warning("Pre-play stream resolution failed for candidate %s: %s", cand_id, type(exc).__name__)
             last_error = exc
             continue
 
-    return stream_url, active_cache_key, last_error
+    return None, None, None, last_error
 
 
 def _pre_play_error_response(last_error: Any, chosen_variant: str | None, clean_id: str) -> JSONResponse:
@@ -1887,6 +1886,7 @@ async def play_stream_direct(
         )
 
     if db_res is None:
+        record_playback_attempt(request.method, clean_id, 404)
         return _api_response(
             {"error": "Video not found or unavailable"},
             status_code=status.HTTP_404_NOT_FOUND,
@@ -1896,17 +1896,28 @@ async def play_stream_direct(
     canonical_id, candidates = db_res
 
     chosen_variant = clean_rendition
-    stream_url, active_cache_key, last_error = await _pre_play_telegram_stream(candidates, chosen_variant)
+    stream_url, active_cache_key, source_id, last_error = await _pre_play_telegram_stream(
+        candidates, chosen_variant,
+    )
     if not stream_url:
-        return _pre_play_error_response(last_error, chosen_variant, clean_id)
+        response = _pre_play_error_response(last_error, chosen_variant, clean_id)
+        record_playback_attempt(request.method, canonical_id, response.status_code, error=last_error)
+        return response
 
+    error = None
     try:
-        return await _proxy_telegram_stream(request, stream_url, active_cache_key)
+        response = await _proxy_telegram_stream(request, stream_url, active_cache_key)
     except HTTPException as exc:
-        return _proxy_http_error_response(request, exc)
+        error = exc.__cause__
+        response = _proxy_http_error_response(request, exc)
     except Exception as exc:
         logger.warning("Unexpected error proxying stream for %s: %s", clean_id, type(exc).__name__)
-        return _proxy_failure_response(request)
+        error = exc
+        response = _proxy_failure_response(request)
+    record_playback_attempt(
+        request.method, canonical_id, response.status_code, source_id=source_id, error=error,
+    )
+    return response
 
 
 def _descriptor_meta(conn: db.Connection, canonical_id: str) -> dict[str, Any]:
