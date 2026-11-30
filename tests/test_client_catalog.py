@@ -480,6 +480,20 @@ class TestClientCatalogUnit(unittest.TestCase):
 class TestClientCatalogPostgresIntegration(PgTestCase):
     """PostgreSQL integration tests against disposable database using repo wrapper and fixture conventions."""
 
+    def test_video_pagination_uses_rows_when_cached_total_is_stale(self):
+        with self.conn:
+            self.conn.execute(
+                "INSERT INTO videos (id, provider, duration, playable) "
+                "VALUES ('one', 'telegram', 900, 1), ('two', 'telegram', 900, 1)"
+            )
+        with patch("resolver.client_catalog._catalog_total", return_value=1):
+            first = query_catalog_videos(self.conn, limit=1)
+            last = query_catalog_videos(self.conn, limit=1, offset=1)
+
+        self.assertEqual(len(first.items), 1)
+        self.assertTrue(first.has_more)
+        self.assertFalse(last.has_more)
+
     def test_similar_videos_query_uses_real_postgres_and_visible_candidates(self):
         with self.conn:
             self.conn.execute("""

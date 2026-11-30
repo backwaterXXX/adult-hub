@@ -1630,7 +1630,9 @@ def query_catalog_videos(
         ORDER BY {sort_sql}
         LIMIT %s OFFSET %s
     """
-    rows = conn.execute(query_sql, [*params, safe_limit, safe_offset]).fetchall()
+    rows = conn.execute(query_sql, [*params, safe_limit + 1, safe_offset]).fetchall()
+    has_more = len(rows) > safe_limit
+    rows = rows[:safe_limit]
 
     # Performer names and raw IDs batch lookup
     all_perf_names, all_perf_ids = _performer_lookup_keys(rows)
@@ -1651,8 +1653,6 @@ def query_catalog_videos(
         )
         for row in rows
     ]
-
-    has_more = (safe_offset + len(items)) < total_count
 
     return PaginatedVideos(
         items=items,
