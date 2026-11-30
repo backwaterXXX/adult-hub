@@ -17,6 +17,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import os
+import threading
 import time
 from typing import Callable, Optional
 
@@ -95,17 +96,72 @@ class ReconnectTracker:
         self._drops = []
 
 
+class WatchdogStats:
+    """Process counters the scrape endpoint reports, so a silent watchdog is visible.
+
+    Without them an operator cannot tell "no resets were needed" from "the watchdog
+    never saw a drop", which is the difference between a healthy client and a
+    watchdog that is not wired in.
+    """
+
+    def __init__(self, *, clock: Callable[[], float] = time.time) -> None:
+        self._lock = threading.Lock()
+        self._clock = clock
+        self._drops = 0
+        self._resets = 0
+        self._last_reset = 0.0
+
+    def note_drop(self) -> None:
+        """Count one connection the server closed."""
+        with self._lock:
+            self._drops += 1
+
+    def note_reset(self) -> None:
+        """Count one client rebuild that completed."""
+        with self._lock:
+            self._resets += 1
+            self._last_reset = float(self._clock())
+
+    def snapshot(self) -> dict[str, float]:
+        """Return the counters as a plain mapping."""
+        with self._lock:
+            return {"drops": float(self._drops), "resets": float(self._resets),
+                    "last_reset": self._last_reset}
+
+    def render(self) -> list[str]:
+        """Return this watchdog's Prometheus exposition lines."""
+        snapshot = self.snapshot()
+        return [
+            "# HELP adult_hub_telegram_connection_drops_total MTProto connections the server closed.",
+            "# TYPE adult_hub_telegram_connection_drops_total counter",
+            f"adult_hub_telegram_connection_drops_total {int(snapshot['drops'])}",
+            "# HELP adult_hub_telegram_watchdog_resets_total Telegram client rebuilds the watchdog completed.",
+            "# TYPE adult_hub_telegram_watchdog_resets_total counter",
+            f"adult_hub_telegram_watchdog_resets_total {int(snapshot['resets'])}",
+            "# HELP adult_hub_telegram_watchdog_last_reset_timestamp_seconds Unix time of the last rebuild, 0 before the first.",
+            "# TYPE adult_hub_telegram_watchdog_last_reset_timestamp_seconds gauge",
+            f"adult_hub_telegram_watchdog_last_reset_timestamp_seconds {snapshot['last_reset']:.3f}",
+        ]
+
+
+WATCHDOG_STATS = WatchdogStats()
+METRICS_COLLECTOR_NAME = "telegram_watchdog"
+
+
 class ReconnectLogHandler(logging.Handler):
     """Feed one tracker from Telethon's reconnect log lines."""
 
-    def __init__(self, tracker: ReconnectTracker) -> None:
+    def __init__(self, tracker: ReconnectTracker, stats: Optional[WatchdogStats] = None) -> None:
         super().__init__(level=logging.INFO)
         self.tracker = tracker
+        self.stats = stats
 
     def emit(self, record: logging.LogRecord) -> None:
         try:
             if record.getMessage().startswith(RECONNECT_LOG_PREFIX):
                 self.tracker.record()
+                if self.stats is not None:
+                    self.stats.note_drop()
         except Exception:
             pass
 
@@ -123,6 +179,7 @@ async def watch_telegram_connections(
     reset: Callable[[], object] = _reset_telegram_clients,
     interval: float = CHECK_INTERVAL_SECONDS,
     sleep: Callable[[float], object] = asyncio.sleep,
+    stats: WatchdogStats = WATCHDOG_STATS,
 ) -> None:
     """Check the tracker every interval and rebuild the clients when it fires."""
     while True:
@@ -139,6 +196,7 @@ async def watch_telegram_connections(
             result = reset()
             if asyncio.iscoroutine(result):
                 await result
+            stats.note_reset()
         except asyncio.CancelledError:
             raise
         except Exception:
@@ -157,12 +215,13 @@ def start_telegram_watchdog() -> Optional[asyncio.Task]:
         logger.info("Telegram connection watchdog is disabled by %s", DISABLE_ENV)
         return None
     tracker = ReconnectTracker()
-    handler = ReconnectLogHandler(tracker)
+    handler = ReconnectLogHandler(tracker, WATCHDOG_STATS)
     telethon_logger = logging.getLogger(TELEGRAM_LOGGER_NAME)
     for installed in telethon_logger.handlers:
         if isinstance(installed, ReconnectLogHandler):
             telethon_logger.removeHandler(installed)
     telethon_logger.addHandler(handler)
+    _publish_metrics()
     logger.info(
         "Telegram connection watchdog armed: %s drop(s) in %ss rebuilds the client, at most once per %ss",
         tracker.threshold, int(tracker.window_seconds), int(tracker.cooldown_seconds),
@@ -172,3 +231,13 @@ def start_telegram_watchdog() -> Optional[asyncio.Task]:
     )
     task.add_done_callback(lambda _task: telethon_logger.removeHandler(handler))
     return task
+
+
+def _publish_metrics() -> None:
+    """Expose the watchdog counters on the shared scrape endpoint."""
+    try:
+        from resolver.metrics import resolver_metrics
+
+        resolver_metrics.register_collector(METRICS_COLLECTOR_NAME, WATCHDOG_STATS.render)
+    except Exception:
+        logger.debug("Could not publish watchdog metrics", exc_info=True)
