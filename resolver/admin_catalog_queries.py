@@ -26,7 +26,7 @@ from resolver.admin_catalog_pagination import (
 )
 from resolver.desktop_streaming import _collect_stream_candidate_ids
 from resolver.catalog_search import append_name_search
-from resolver.playback_diagnostics import last_playback_attempt
+from resolver.playback_attempts import last_playback_attempt
 
 logger = logging.getLogger(__name__)
 

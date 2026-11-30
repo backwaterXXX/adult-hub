@@ -987,7 +987,7 @@ class TestDesktopApiOffline(unittest.TestCase):
 
     def test_playback_stream_proxy_error_does_not_echo_raw_exception(self):
         """Stream proxy errors return fixed detail and strictly omit raw tg://, paths, or credentials."""
-        from resolver.playback_diagnostics import last_playback_attempt
+        from resolver.playback_attempts import last_playback_attempt
 
         client = TestClient(desktop_test_app)
         auth = {"Authorization": "Bearer ah_tok_test_dummy"}

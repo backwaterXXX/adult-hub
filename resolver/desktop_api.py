@@ -55,7 +55,7 @@ from common.client_auth.service import (
     verify_access_token,
 )
 from resolver import artwork_derivatives
-from resolver.playback_diagnostics import record_playback_attempt
+from resolver.playback_attempts import record_playback_attempt
 from resolver.desktop_streaming import (
     _build_playback_descriptor,
     _fetch_telegram_variants,

@@ -4,7 +4,7 @@ import unittest
 
 from fastapi import HTTPException
 from fastapi.responses import Response
-from resolver.playback_diagnostics import last_playback_attempt
+from resolver.playback_attempts import last_playback_attempt
 
 try:
     from tests.test_resolver_http import (
