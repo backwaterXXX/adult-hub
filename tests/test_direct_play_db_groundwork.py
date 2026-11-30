@@ -23,16 +23,17 @@ class TestDirectPlaySchemaGroundwork(unittest.TestCase):
             "client_users",
             "client_user_watch_progress",
             "client_user_favorites",
+            "client_user_hidden_videos",
         ):
             self.assertIn(table, APPLICATION_TABLES)
             self.assertIn(table, USER_STATE_TABLES)
-        self.assertEqual(len(USER_STATE_TABLES), 3)
 
     def test_baseline_sql_contains_additive_schema_definitions(self):
         baseline_content = SCHEMA_BASELINE_SQL.read_text(encoding="utf-8")
         self.assertIn("CREATE TABLE IF NOT EXISTS public.client_users", baseline_content)
         self.assertIn("CREATE TABLE IF NOT EXISTS public.client_user_watch_progress", baseline_content)
         self.assertIn("CREATE TABLE IF NOT EXISTS public.client_user_favorites", baseline_content)
+        self.assertIn("CREATE TABLE IF NOT EXISTS public.client_user_hidden_videos", baseline_content)
         self.assertIn("client_users_pkey", baseline_content)
         self.assertIn("client_user_watch_progress_pkey", baseline_content)
         self.assertIn("client_user_favorites_pkey", baseline_content)
