@@ -14,7 +14,15 @@ import unittest
 from unittest import mock
 
 from resolver import telegram_watchdog
-from resolver.telegram_watchdog import ReconnectLogHandler, ReconnectTracker
+from resolver.metrics import resolver_metrics
+from resolver.telegram_watchdog import ReconnectLogHandler, ReconnectTracker, WatchdogStats
+
+
+def _reconnect_record() -> logging.LogRecord:
+    return logging.LogRecord(
+        name="telethon.network.mtprotosender", level=logging.INFO, pathname=__file__,
+        lineno=1, msg="Closing current connection to begin reconnect...", args=(), exc_info=None,
+    )
 
 
 class ManualClock:
@@ -78,6 +86,59 @@ class ReconnectTrackerTests(unittest.TestCase):
             ReconnectTracker(threshold=0)
 
 
+class WatchdogStatsTests(unittest.TestCase):
+    """The scrape endpoint reports the watchdog, so a silent one is visible."""
+
+    def _stats(self):
+        clock = ManualClock()
+        return WatchdogStats(clock=clock), clock
+
+    def test_the_counters_start_at_zero(self):
+        stats, _clock = self._stats()
+
+        rendered = "\n".join(stats.render())
+
+        self.assertIn("adult_hub_telegram_connection_drops_total 0", rendered)
+        self.assertIn("adult_hub_telegram_watchdog_resets_total 0", rendered)
+        self.assertIn("adult_hub_telegram_watchdog_last_reset_timestamp_seconds 0.000", rendered)
+
+    def test_the_log_handler_counts_every_drop(self):
+        stats, _clock = self._stats()
+        handler = ReconnectLogHandler(ReconnectTracker(clock=ManualClock()), stats)
+
+        handler.emit(_reconnect_record())
+        handler.emit(_reconnect_record())
+
+        self.assertEqual(stats.snapshot()["drops"], 2)
+        self.assertIn("adult_hub_telegram_connection_drops_total 2", "\n".join(stats.render()))
+
+    def test_a_rebuild_records_its_timestamp(self):
+        stats, clock = self._stats()
+        clock.advance(1234)
+
+        stats.note_reset()
+
+        snapshot = stats.snapshot()
+        self.assertEqual(snapshot["resets"], 1)
+        self.assertAlmostEqual(snapshot["last_reset"], 1234.0)
+        self.assertIn(
+            "adult_hub_telegram_watchdog_last_reset_timestamp_seconds 1234.000",
+            "\n".join(stats.render()),
+        )
+
+    def test_the_handler_counts_only_reconnect_lines(self):
+        stats, _clock = self._stats()
+        handler = ReconnectLogHandler(ReconnectTracker(clock=ManualClock()), stats)
+        record = logging.LogRecord(
+            name="telethon.network.mtprotosender", level=logging.INFO, pathname=__file__,
+            lineno=1, msg="Connecting to 149.154.167.41:443/TcpFull...", args=(), exc_info=None,
+        )
+
+        handler.emit(record)
+
+        self.assertEqual(stats.snapshot()["drops"], 0)
+
+
 class ReconnectLogHandlerTests(unittest.TestCase):
     def _record(self, message: str) -> logging.LogRecord:
         return logging.LogRecord(
@@ -133,6 +194,32 @@ class TelegramWatchdogLoopTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(resets), 2)
         self.assertGreaterEqual(resets[1] - resets[0], telegram_watchdog.RESET_COOLDOWN_SECONDS)
 
+    async def test_completed_rebuilds_are_counted_but_failed_ones_are_not(self):
+        clock = ManualClock()
+        tracker = ReconnectTracker(clock=clock)
+        stats = WatchdogStats(clock=clock)
+        results = [None, RuntimeError("telegram is angry")]
+
+        async def reset():
+            outcome = results.pop(0)
+            if outcome is not None:
+                raise outcome
+
+        async def fake_sleep(seconds):
+            clock.advance(seconds)
+            tracker.record()
+            tracker.record()
+            if not results:
+                raise _StopLoop
+
+        with self.assertLogs("adult_hub.telegram_watchdog", level="WARNING"):
+            with self.assertRaises(_StopLoop):
+                await telegram_watchdog.watch_telegram_connections(
+                    tracker, reset=reset, interval=60, sleep=fake_sleep, stats=stats,
+                )
+
+        self.assertEqual(stats.snapshot()["resets"], 1)
+
     async def test_a_failing_reset_is_logged_and_survived(self):
         clock = ManualClock()
         tracker = ReconnectTracker(clock=clock)
@@ -167,6 +254,7 @@ class StartWatchdogTests(unittest.IsolatedAsyncioTestCase):
         for handler in list(telethon_logger.handlers):
             if isinstance(handler, ReconnectLogHandler):
                 telethon_logger.removeHandler(handler)
+        resolver_metrics.unregister_collector(telegram_watchdog.METRICS_COLLECTOR_NAME)
 
     async def test_the_watchdog_can_be_disabled(self):
         with mock.patch.dict("os.environ", {telegram_watchdog.DISABLE_ENV: "0"}):
@@ -186,6 +274,34 @@ class StartWatchdogTests(unittest.IsolatedAsyncioTestCase):
         first.cancel()
         second.cancel()
         await asyncio.gather(first, second, return_exceptions=True)
+
+
+class WatchdogMetricsRegistrationTests(unittest.IsolatedAsyncioTestCase):
+    def setUp(self) -> None:
+        resolver_metrics.unregister_collector(telegram_watchdog.METRICS_COLLECTOR_NAME)
+        super().setUp()
+
+    def tearDown(self) -> None:
+        resolver_metrics.unregister_collector(telegram_watchdog.METRICS_COLLECTOR_NAME)
+        super().tearDown()
+
+    async def test_starting_the_watchdog_publishes_its_counters(self):
+        with mock.patch.dict("os.environ", {telegram_watchdog.DISABLE_ENV: "1"}):
+            task = telegram_watchdog.start_telegram_watchdog()
+        try:
+            rendered = resolver_metrics.render()
+        finally:
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+
+        self.assertIn("adult_hub_telegram_connection_drops_total", rendered)
+        self.assertIn("adult_hub_telegram_watchdog_resets_total", rendered)
+
+    async def test_a_disabled_watchdog_publishes_nothing(self):
+        with mock.patch.dict("os.environ", {telegram_watchdog.DISABLE_ENV: "0"}):
+            self.assertIsNone(telegram_watchdog.start_telegram_watchdog())
+
+        self.assertNotIn("adult_hub_telegram_watchdog_resets_total", resolver_metrics.render())
 
 
 class LifespanWiringTests(unittest.IsolatedAsyncioTestCase):
