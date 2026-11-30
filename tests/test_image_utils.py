@@ -221,43 +221,63 @@ class TestImageUtils(unittest.TestCase):
             self.assertEqual(mock_run.call_args.kwargs.get("timeout"), 90.0)
 
     @patch("subprocess.run")
-    def test_extract_video_frame_fast_seek_timeout_sequential_fallback_with_same_timeout(self, mock_run):
+    def test_extract_video_frame_retries_a_hung_seek_as_a_non_seekable_read(self, mock_run):
+        """A stream that hangs on its keyframe index still yields the frame.
+
+        ffmpeg spends the whole timeout searching for a keyframe over HTTP on those
+        documents. Told the input cannot seek, it reads from the start and reaches
+        the same offset, so the second attempt must be that one.
+        """
         with tempfile.TemporaryDirectory() as tmp_dir:
             dest = Path(tmp_dir) / "output.jpg"
 
             def fake_run(cmd, **kwargs):
                 if mock_run.call_count == 1:
-                    # Fast seek timed out at 90s
                     raise subprocess.TimeoutExpired(cmd, 90.0)
-                # Fallback sequential seek succeeds
                 self._write_dummy_jpeg(cmd[-1])
                 return subprocess.CompletedProcess(cmd, 0)
 
             mock_run.side_effect = fake_run
 
             success, err = extract_video_frame("http://example.test/stream", dest, timeout=90.0)
+
             self.assertTrue(success)
             self.assertEqual(err, "")
             self.assertTrue(dest.exists())
             self.assertEqual(mock_run.call_count, 2)
-
-            # Both fast seek and sequential fallback attempts received timeout=90.0
             call1, call2 = mock_run.call_args_list
             self.assertEqual(call1.kwargs.get("timeout"), 90.0)
             self.assertEqual(call2.kwargs.get("timeout"), 90.0)
-
-            # Verify call1 was fast input seeking (-ss before -i)
             cmd1 = call1.args[0]
-            self.assertIn("-ss", cmd1)
+            self.assertNotIn("-seekable", cmd1)
             self.assertLess(cmd1.index("-ss"), cmd1.index("-i"))
-
-            # Verify call2 was sequential fallback seeking (-i before -ss)
             cmd2 = call2.args[0]
-            self.assertIn("-ss", cmd2)
-            self.assertLess(cmd2.index("-i"), cmd2.index("-ss"))
+            self.assertIn("-seekable", cmd2)
+            self.assertEqual(cmd2[cmd2.index("-seekable") + 1], "0")
+            self.assertLess(cmd2.index("-ss"), cmd2.index("-i"))
 
     @patch("subprocess.run")
-    def test_extract_video_frame_both_attempts_timeout_returns_error(self, mock_run):
+    def test_extract_video_frame_falls_back_to_sequential_seek_last(self, mock_run):
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            dest = Path(tmp_dir) / "output.jpg"
+
+            def fake_run(cmd, **kwargs):
+                if "-seekable" in cmd or mock_run.call_count == 1:
+                    raise subprocess.TimeoutExpired(cmd, 90.0)
+                self._write_dummy_jpeg(cmd[-1])
+                return subprocess.CompletedProcess(cmd, 0)
+
+            mock_run.side_effect = fake_run
+
+            success, _err = extract_video_frame("http://example.test/stream", dest, timeout=90.0)
+
+            self.assertTrue(success)
+            self.assertEqual(mock_run.call_count, 3)
+            cmd3 = mock_run.call_args_list[2].args[0]
+            self.assertLess(cmd3.index("-i"), cmd3.index("-ss"))
+
+    @patch("subprocess.run")
+    def test_extract_video_frame_every_attempt_timing_out_returns_error(self, mock_run):
         with tempfile.TemporaryDirectory() as tmp_dir:
             dest = Path(tmp_dir) / "output.jpg"
             mock_run.side_effect = subprocess.TimeoutExpired(["ffmpeg"], 90.0)
@@ -266,7 +286,7 @@ class TestImageUtils(unittest.TestCase):
             self.assertFalse(success)
             self.assertEqual(err, "ffmpeg failed to extract a video frame from stream.")
             self.assertFalse(dest.exists())
-            self.assertEqual(mock_run.call_count, 2)
+            self.assertEqual(mock_run.call_count, 3)
             for c in mock_run.call_args_list:
                 self.assertEqual(c.kwargs.get("timeout"), 90.0)
             # ffmpeg's placeholder must not survive a failed extraction.

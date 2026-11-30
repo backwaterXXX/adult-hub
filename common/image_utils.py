@@ -466,9 +466,10 @@ def extract_video_frame(
 ) -> Tuple[bool, str]:
     """Extract a representative artwork frame from video stream using ffmpeg.
 
-    Applies fast input seeking first (offset_seconds, e.g. 60s), falling back to
-    sequential output seeking (fallback_seconds, e.g. 15s) if seeking fails.
-    If the extracted frame is still black, attempts offset_seconds + 30s.
+    Applies fast input seeking first (offset_seconds, e.g. 60s); when that fails it
+    re-reads the stream as non-seekable input, and falls back to sequential output
+    seeking (fallback_seconds, e.g. 15s) as the last resort. If the extracted frame
+    is still black, attempts offset_seconds + 30s.
     """
     dest = Path(dest_path)
     dest.parent.mkdir(parents=True, exist_ok=True)
@@ -483,50 +484,24 @@ def extract_video_frame(
     # NamedTemporaryFile creates 0600; the published artwork must stay readable by the media server.
     os.chmod(tmp_path, 0o644)
     try:
-        scale_filter = "scale='min(640,iw)':-2"
-        # Step 1: Fast input seeking (-ss before -i) to offset_seconds
-        success = _run_ffmpeg([
-            "-ss", str(offset_seconds),
-            "-i", stream_url,
-            "-frames:v", "1",
-            "-update", "1",
-            "-vf", scale_filter,
-            "-q:v", "3",
-            str(tmp_path),
-        ], stream_url, timeout)
-
-        # Step 2: Fallback for non-seekable streams (-i before -ss)
-        if _frame_missing(success, tmp_path):
-            logger.info("Fast seek failed for %s, trying sequential fallback at %ss", stream_url, fallback_seconds)
-            success = _run_ffmpeg([
-                "-i", stream_url,
-                "-ss", str(fallback_seconds),
-                "-frames:v", "1",
-                "-update", "1",
-                "-vf", scale_filter,
-                "-q:v", "3",
-                str(tmp_path),
-            ], stream_url, timeout)
-
+        success = _extract_frame_at(
+            stream_url, tmp_path, offset=offset_seconds,
+            fallback=fallback_seconds, timeout=timeout,
+        )
         if _frame_missing(success, tmp_path):
             # ffmpeg leaves an empty placeholder behind; a failed attempt must not
             # litter the media directory with .artwork-gen-* files.
             tmp_path.unlink(missing_ok=True)
             return False, "ffmpeg failed to extract a video frame from stream."
 
-        # Step 3: Check if frame is black; if so, retry with offset + 30s
+        # Check if the frame is black; if so, retry with offset + 30s
         if is_black_image(tmp_path):
             alt_offset = offset_seconds + 30
             logger.info("Frame at %ss was black, trying %ss", offset_seconds, alt_offset)
-            alt_success = _run_ffmpeg([
-                "-ss", str(alt_offset),
-                "-i", stream_url,
-                "-frames:v", "1",
-                "-update", "1",
-                "-vf", scale_filter,
-                "-q:v", "3",
-                str(tmp_path),
-            ], stream_url, timeout)
+            alt_success = _extract_frame_at(
+                stream_url, tmp_path, offset=alt_offset,
+                fallback=fallback_seconds, timeout=timeout,
+            )
             if alt_success and tmp_path.exists() and not is_black_image(tmp_path):
                 success = True
 
@@ -536,6 +511,33 @@ def extract_video_frame(
         if tmp_path.exists():
             tmp_path.unlink(missing_ok=True)
         return False, str(exc)
+
+
+FRAME_SCALE_FILTER = "scale='min(640,iw)':-2"
+
+
+def _extract_frame_at(stream_url: str, dest: Path, *, offset: int, fallback: int,
+                      timeout: float) -> bool:
+    """Write one frame at the offset, trying the seek strategies a server allows.
+
+    Fast input seeking is what a healthy stream answers, but a Telegram document can
+    carry an index whose keyframes sit too far apart: ffmpeg then spends the whole
+    timeout looking for one over HTTP and exits empty. Telling it the input cannot
+    seek makes it read from the start and decode up to the offset, which reaches the
+    frame the fast seek never found.
+    """
+    output = ["-frames:v", "1", "-update", "1", "-vf", FRAME_SCALE_FILTER, "-q:v", "3", str(dest)]
+    strategies = (
+        ("fast seek", ["-ss", str(offset), "-i", stream_url]),
+        ("non-seekable read", ["-seekable", "0", "-ss", str(offset), "-i", stream_url]),
+        ("sequential seek", ["-i", stream_url, "-ss", str(fallback)]),
+    )
+    for name, args in strategies:
+        if not _frame_missing(_run_ffmpeg(args + output, stream_url, timeout), dest):
+            if name != "fast seek":
+                logger.info("Frame at %ss needed the %s path", offset, name)
+            return True
+    return False
 
 
 def _run_ffmpeg(args: list[str], stream_url: str, timeout: float) -> bool:
