@@ -1434,7 +1434,7 @@ CREATE UNIQUE INDEX IF NOT EXISTS uq_admin_audit_items_open_video
     WHERE ((status = 'open'::text) AND (video_id IS NOT NULL));
 
 --
--- Catalog read path (migrations 0010 and 0011)
+-- Catalog read path (migrations 0010, 0011 and 0018)
 --
 CREATE EXTENSION IF NOT EXISTS pg_trgm;
 CREATE INDEX IF NOT EXISTS idx_videos_title_trgm ON public.videos USING gin (title gin_trgm_ops);
@@ -1445,6 +1445,14 @@ CREATE INDEX IF NOT EXISTS idx_video_performers_name_lower ON public.video_perfo
 CREATE INDEX IF NOT EXISTS idx_video_categories_category_lower ON public.video_categories (lower(category), video_id);
 CREATE INDEX IF NOT EXISTS idx_videos_title_sort ON public.videos (title_sort, id);
 CREATE INDEX IF NOT EXISTS idx_videos_title_sort_desc ON public.videos (title_sort DESC, id ASC);
+
+CREATE EXTENSION IF NOT EXISTS unaccent WITH SCHEMA public;
+CREATE OR REPLACE FUNCTION public.catalog_search_normalize(value text)
+RETURNS text LANGUAGE sql IMMUTABLE STRICT PARALLEL SAFE AS $$
+    SELECT lower(public.unaccent('public.unaccent'::regdictionary, normalize(value)))
+$$;
+CREATE INDEX IF NOT EXISTS idx_videos_normalized_title_trgm
+    ON public.videos USING gin (public.catalog_search_normalize(title) gin_trgm_ops);
 
 CREATE OR REPLACE FUNCTION public.set_video_title_sort() RETURNS trigger
     LANGUAGE plpgsql

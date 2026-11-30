@@ -25,6 +25,7 @@ from resolver.admin_catalog_pagination import (
     sort_value_expression as _sort_value_expression_impl,
 )
 from resolver.desktop_streaming import _collect_stream_candidate_ids
+from resolver.catalog_search import append_name_search
 from resolver.playback_diagnostics import last_playback_attempt
 
 logger = logging.getLogger(__name__)
@@ -228,6 +229,7 @@ def _query_catalog_page(conn, query: dict[str, Any], media_root) -> dict[str, An
     local_artwork_requested = (
         "thumbnail" in query["missing"] and has_files and media_root is not None
     )
+    _add_search_condition(conditions, params, query["q"], columns, has_overrides, conn, tables)
     _add_filter_conditions(
         conditions, params, query, columns, has_overrides, has_dead, None,
         skip_missing={"thumbnail"} if local_artwork_requested else (),
@@ -349,7 +351,6 @@ def _row_projection(columns: set[str], query: dict[str, Any], has_files: bool, h
 def _add_filter_conditions(conditions: list[str], params: list[Any], query: dict[str, Any],
                            columns: set[str], has_overrides: bool, has_dead: bool,
                            missing_local_artwork, *, skip_missing=()) -> None:
-    _add_search_condition(conditions, params, query["q"], columns, has_overrides)
     _add_text_condition(conditions, params, "studio", query["studio"], columns, has_overrides)
     _add_text_condition(conditions, params, "performers", query["performer"], columns, has_overrides)
     _add_tag_condition(conditions, params, query["tag"], columns, has_overrides)
@@ -385,7 +386,7 @@ def _add_duration_conditions(conditions: list[str], params: list[Any], query: di
 
 
 def _add_search_condition(conditions: list[str], params: list[Any], q, columns: set[str],
-                          has_overrides: bool) -> None:
+                          has_overrides: bool, conn, tables) -> None:
     if not q:
         return
     pattern = f"%{q}%"
@@ -410,6 +411,7 @@ def _add_search_condition(conditions: list[str], params: list[Any], q, columns: 
         if name in columns:
             clauses.append(f"COALESCE({_effective_value(name, columns, has_overrides)}::text, '') ILIKE %s")
             params.append(pattern)
+    append_name_search(clauses, params, q, tables, columns, has_overrides, conn)
     if clauses:
         conditions.append("(" + " OR ".join(clauses) + ")")
 

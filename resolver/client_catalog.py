@@ -48,6 +48,7 @@ from resolver.catalog_cache import (
     clear_query_caches,
 )
 from resolver.catalog_user_state import _lookup_progress_map, _lookup_user_states
+from resolver.catalog_search import append_name_search
 
 # The catalog schema is fixed for the life of a deployment, but every read
 # previously asked pg_catalog and information_schema for it again (two queries,
@@ -1118,17 +1119,12 @@ def _append_search_filter(
     conditions: list[str],
     params: list[Any],
     q: str | None,
+    tables: set[str],
     columns: set[str],
     has_overrides: bool,
     conn: Any,
 ) -> None:
-    """Append a literal, case-insensitive search over public text fields only.
-
-    The base columns carry trigram indexes, so the predicate stays on them and
-    rows with a metadata override are matched by their override value resolved
-    up front. Search deliberately covers title, plot, studio and the exact id;
-    performer and tag JSON stay out of it so non-public fields cannot leak.
-    """
+    """Search public text, exact IDs, tolerant titles and vetted cast names."""
     if not q or not str(q).strip():
         return
     search_term = str(q).strip()
@@ -1155,6 +1151,7 @@ def _append_search_filter(
         if override_ids:
             search_parts.append("v.id = ANY(%s)")
             search_params.append(override_ids)
+    append_name_search(search_parts, search_params, search_term, tables, columns, has_overrides, conn)
     if not search_parts:
         return
     conditions.append("(" + " OR ".join(search_parts) + ")")
@@ -1575,7 +1572,7 @@ def query_catalog_videos(
     _append_channel_name_filter(conditions, params, channel, columns, conn, has_sources)
 
     # 3. Search Query (q) with literal LIKE wildcard escaping
-    _append_search_filter(conditions, params, q, columns, has_overrides, conn)
+    _append_search_filter(conditions, params, q, tables, columns, has_overrides, conn)
 
     # 4. Exact Filter Semantics
     _append_exact_filters(

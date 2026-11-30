@@ -480,6 +480,48 @@ class TestClientCatalogUnit(unittest.TestCase):
 class TestClientCatalogPostgresIntegration(PgTestCase):
     """PostgreSQL integration tests against disposable database using repo wrapper and fixture conventions."""
 
+    def test_title_search_tolerates_diacritics_and_transposition(self):
+        with self.conn:
+            self.conn.execute(
+                "INSERT INTO videos (id, provider, title, duration, playable) VALUES "
+                "('one', 'telegram', 'Łódź Mountain', 900, 1), "
+                "('hidden', 'telegram', 'Łódź Mountain', 900, 0), "
+                "('other', 'telegram', 'City Lights', 900, 1)"
+            )
+        for term in ("lodz", "mountian", "ŁÓDŹ"):
+            with self.subTest(term=term):
+                result = query_catalog_videos(self.conn, q=term)
+                self.assertEqual([item.id for item in result.items], ["one"])
+                self.assertEqual(result.total_count, 1)
+
+    def test_vetted_performer_search_uses_approved_aliases_and_effective_credits(self):
+        with self.conn:
+            self.conn.execute(
+                "INSERT INTO performer_catalog (id, source, source_id, name) "
+                "VALUES ('alice', 'stashdb', 'alice', 'Alícia Smith')"
+            )
+            self.conn.execute(
+                "INSERT INTO performer_catalog_aliases (performer_id, alias, normalized, origin, approved) "
+                "VALUES ('alice', 'Jean-Luc', 'jean luc', 'manual', true), "
+                "('alice', 'Private Stage Label', 'private stage label', 'manual', false)"
+            )
+            self.conn.execute(
+                "INSERT INTO videos (id, provider, title, performers, duration, playable) VALUES "
+                "('original', 'telegram', 'First film', '[\"Alícia Smith\"]', 900, 1), "
+                "('added', 'telegram', 'Second film', '[]', 900, 1), "
+                "('replaced', 'telegram', 'Third film', '[\"Alícia Smith\"]', 900, 1)"
+            )
+            self.conn.execute(
+                "INSERT INTO video_metadata_overrides (video_id, fields, revision) VALUES "
+                "('added', '{\"performers\":[\"Jean-Luc\"]}', 1), "
+                "('replaced', '{\"performers\":[]}', 1)"
+            )
+        for term in ("Alicia Smyth", "Jean Luc"):
+            with self.subTest(term=term):
+                result = query_catalog_videos(self.conn, q=term)
+                self.assertEqual({item.id for item in result.items}, {"original", "added"})
+        self.assertEqual(query_catalog_videos(self.conn, q="Private Stage Label").total_count, 0)
+
     def test_video_pagination_uses_rows_when_cached_total_is_stale(self):
         with self.conn:
             self.conn.execute(
