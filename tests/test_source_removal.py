@@ -270,6 +270,28 @@ class TestSourceRemoval(unittest.TestCase):
     def _record_progress(self, conn, job_id, stage, completed=0, total=0):
         self.progress_calls.append((job_id, stage, completed, total))
 
+    @patch.object(source_removal, "_acquire_channel_removal_lock", return_value=None)
+    @patch.object(source_removal, "_verify_channel_not_configured")
+    def test_quarantine_restore_failure_preserves_records(self, _verify, _lock):
+        conn = FakeConnection()
+        select = conn._select
+
+        def select_with_quarantine(sql, sql_compact, params):
+            if sql_compact.startswith("SELECT files FROM telegram_unavailable_quarantine"):
+                return FakeCursor([([{"source": "a", "quarantine": "b"}],)])
+            return select(sql, sql_compact, params)
+
+        with patch.object(source_removal.db, "table_names", return_value={"telegram_unavailable_quarantine"}), \
+             patch.object(conn, "_select", side_effect=select_with_quarantine), \
+             patch("sync.telegram_unavailable._restore_files", side_effect=OSError("disk unavailable")):
+            with self.assertRaisesRegex(OSError, "disk unavailable"):
+                remove_telegram_channel(
+                    conn, self.media_dir, "-100123", "job", FakeServices(), self._record_progress
+                )
+        self.assertFalse(any(
+            sql.startswith("DELETE FROM telegram_unavailable_quarantine") for sql, _ in conn.sql_log
+        ))
+
     def test_channel_ids_aliases(self):
         self.assertEqual(_channel_ids("-10012345"), {"-10012345", "12345"})
         self.assertEqual(_channel_ids("12345"), {"-10012345", "12345"})

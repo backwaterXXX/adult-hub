@@ -344,10 +344,7 @@ def remove_telegram_channel(conn, media_dir: Path, channel_id: str, job_id: str,
             for (files_data,) in rows:
                 if files_data:
                     from sync.telegram_unavailable import _restore_files
-                    try:
-                        _restore_files(files_data)
-                    except Exception as exc:
-                        logger.warning("Failed restoring quarantined files on channel removal: %s", exc)
+                    _restore_files(files_data)
             with conn:
                 conn.execute(
                     "DELETE FROM telegram_unavailable_quarantine WHERE channel_id = ANY(%s)",

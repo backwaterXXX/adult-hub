@@ -2,6 +2,7 @@ import json
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 import logging
 import time
 
@@ -117,6 +118,32 @@ class TelegramAvailabilityIntegrationTests(PgTestCase):
         self.assertEqual(self.check(available, now=self.now+3*86400)["restored"], 1)
         self.assertTrue((self.media / "1.strm").exists())
         self.assertIsNone(self.conn.execute("SELECT status FROM telegram_unavailable_quarantine WHERE video_id=%s", (video,)).fetchone())
+
+    def test_failed_second_quarantine_preserves_first_video(self):
+        first = self.seed(1, 40 * 86400)
+        second = self.seed(2, 39 * 86400)
+
+        def missing(*args, **kwargs):
+            return {"status": "missing"}
+
+        self.assertEqual(self.check(missing)["suspect"], 2)
+        execute = self.conn.execute
+
+        def fail_second_write(sql, params=None):
+            if "INSERT INTO telegram_unavailable_quarantine" in sql and params[0] == second:
+                return execute("SELECT 1 / 0")
+            return execute(sql, params)
+
+        with patch.object(self.conn, "execute", side_effect=fail_second_write):
+            counts = self.check(missing, now=self.now + 86400)
+
+        self.assertEqual((counts["quarantined"], counts["errors"]), (1, 1))
+        statuses = dict(self.conn.execute(
+            "SELECT video_id, status FROM telegram_unavailable_quarantine"
+        ).fetchall())
+        self.assertEqual(statuses, {first: "quarantined", second: "suspect"})
+        self.assertFalse((self.media / "1.strm").exists())
+        self.assertTrue((self.media / "2.strm").exists())
 
 
 if __name__ == "__main__":

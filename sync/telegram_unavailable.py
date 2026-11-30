@@ -226,6 +226,7 @@ def reconcile_telegram_channel(  # noqa: C901
                     "UPDATE video_sources SET is_active=0 WHERE video_id=%s AND source_id=%s",
                     (video_id, video_id),
                 )
+                conn.commit()
                 counts["suspect"] += 1
                 continue
             if next_status == "quarantined" and old_status != "quarantined":
@@ -239,6 +240,7 @@ def reconcile_telegram_channel(  # noqa: C901
                     files=EXCLUDED.files,last_error=''
             """, (video_id, channel_id, message_id, unique_id, next_status,
                   misses, now, json.dumps(files)))
+            conn.commit()
             counts[next_status] += 1
         except Exception as exc:
             try:
@@ -285,7 +287,9 @@ def _retain_inconclusive(conn, video_id, channel_id, message_id, unique_id,
                 last_error=EXCLUDED.last_error
         """, (video_id, channel_id, message_id, unique_id, retained_status,
               int(old_misses or 0), now, json.dumps(old_files or []), str(exc)[:500]))
+        conn.commit()
     except Exception:
+        conn.rollback()
         logger.warning("Could not record inconclusive Telegram availability check for %s; "
                        "the quarantine row was not updated", video_id, exc_info=True)
 
@@ -502,10 +506,12 @@ def _restore_available(conn, video_id, old_status, old_files, now, counts, logge
         except Exception:
             pass
         conn.execute("DELETE FROM telegram_unavailable_quarantine WHERE video_id=%s", (video_id,))
+        conn.commit()
         counts["available"] += 1
         if old_status == "quarantined":
             counts["restored"] += 1
     except Exception as exc:
+        conn.rollback()
         counts["errors"] += 1
         logger.warning("Could not restore Telegram quarantine for %s: %s", video_id, exc)
 
