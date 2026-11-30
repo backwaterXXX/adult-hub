@@ -34,6 +34,7 @@ from common.migrations.m0013_duplicate_job_dedupe_key import migration as duplic
 from common.migrations.m0015_visual_archive_skip import migration as visual_archive_skip
 from common.migrations.m0016_visual_archive_safe import migration as visual_archive_safe
 from common.migrations.m0017_telegram_channel_access_state import migration as telegram_channel_access_state
+from common.migrations.m0018_catalog_name_search import migration as catalog_name_search
 
 logger = logging.getLogger(__name__)
 
@@ -57,6 +58,7 @@ MIGRATIONS: tuple[Migration, ...] = (
     visual_archive_skip,
     visual_archive_safe,
     telegram_channel_access_state,
+    catalog_name_search,
 )
 
 

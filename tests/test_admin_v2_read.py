@@ -453,6 +453,14 @@ class TestCatalogMetadataOverrides(PgTestCase):
         self.assertEqual(detail["tags"], [])
         self.assertEqual(detail["date_released"], "2026-02-03")
 
+    def test_catalog_search_tolerates_a_typo_in_the_effective_title(self):
+        query = {
+            "q": "Manula title", "channel_id": "", "studio": "", "performer": "", "tag": "",
+            "availability": "all", "missing": [], "sort": "title", "offset": 0, "limit": 50,
+        }
+        page = admin_library_v2._run_catalog_query(self.db_url, query)
+        self.assertEqual([item["title"] for item in page["items"]], ["Manual title"])
+
     def test_catalog_pages_do_not_repeat_equal_titles_across_database_offsets(self):
         with self.conn:
             self.conn.executemany(
