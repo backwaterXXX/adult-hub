@@ -147,19 +147,27 @@ def prune_history(conn: db.Connection | None = None) -> dict[str, int]:
             """,
         }
         counts: dict[str, int] = {}
-        for name, sql in statements.items():
-            if name == "video_duplicate_jobs":
-                total = 0
-                while True:
-                    cursor = connection.execute(sql, (BATCH_SIZE,))
-                    deleted = int(cursor.fetchone()[0])
-                    connection.commit()
-                    total += deleted
-                    if deleted < BATCH_SIZE:
-                        break
-                counts[name] = total
-            else:
-                counts[name] = _delete_batches(connection, sql)
+        connection.execute("SET adult_hub.suppress_visual_archive = 'on'")
+        try:
+            for name, sql in statements.items():
+                if name == "video_duplicate_jobs":
+                    total = 0
+                    while True:
+                        cursor = connection.execute(sql, (BATCH_SIZE,))
+                        deleted = int(cursor.fetchone()[0])
+                        connection.commit()
+                        total += deleted
+                        if deleted < BATCH_SIZE:
+                            break
+                    counts[name] = total
+                else:
+                    counts[name] = _delete_batches(connection, sql)
+        finally:
+            try:
+                connection.execute("RESET adult_hub.suppress_visual_archive")
+                connection.commit()
+            except Exception:
+                connection.rollback()
         LOGGER.info("Monthly history retention completed counts=%s", counts)
         return counts
     except Exception:

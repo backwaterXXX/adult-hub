@@ -113,6 +113,10 @@ class HistoryRetentionTest(PgTestCase):
             "WHERE archived_at < now() - interval '1 month'"
         ).fetchall()
         self.assertEqual(old_rows, [])
+        self.assertEqual(self.conn.execute(
+            "SELECT count(*) FROM video_visual_history"
+        ).fetchone()[0], 1,
+            "clearing a contact sheet must not duplicate it into visual history")
         old_sheet, recent_sheet = self.conn.execute(
             "SELECT contact_sheet FROM video_visual_signatures ORDER BY video_id"
         ).fetchall()
