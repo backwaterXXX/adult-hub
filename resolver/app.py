@@ -32,6 +32,7 @@ from resolver.admin_v2_errors import configure_activity_database, v2_error_respo
 from resolver.pairing_routes import admin_pairing_router
 from common.app_version import __version__ as APP_VERSION
 from resolver.metrics import resolver_metrics
+from resolver.playback_diagnostics import record_playback_attempt
 from resolver.catalog_api import (
     router as catalog_api_router,
 )
@@ -810,36 +811,49 @@ async def play_stream(
     Supports variant selection for alternative video qualities.
     """
     chosen_variant = (variant or variant_id or "").strip() or None
-    candidates = await asyncio.to_thread(_get_stream_candidate_ids, video_id)
-    stream_url = None
-    active_cache_key = None
+    try:
+        candidates = await asyncio.to_thread(_get_stream_candidate_ids, video_id)
+    except HTTPException as exc:
+        record_playback_attempt(request.method, video_id, exc.status_code)
+        raise
     last_error = None
 
     for cand_id in candidates:
         cache_key, cand_stream, error = await _resolve_play_candidate(cand_id, chosen_variant)
         if error is not None:
             last_error = error
-        if cand_stream:
-            stream_url = cand_stream
-            active_cache_key = cache_key
-            if cand_id != video_id:
-                logger.info("Multi-source failover active for %s: playing fallback %s", video_id, cand_id)
-            break
+        if not cand_stream:
+            continue
+        try:
+            response = await _open_play_candidate(request, cand_stream, cache_key, mode)
+        except HTTPException as exc:
+            record_playback_attempt(
+                request.method, video_id, exc.status_code, source_id=cand_id, error=exc.__cause__,
+            )
+            raise
+        if cand_id != video_id:
+            logger.info("Multi-source failover active for %s: playing fallback %s", video_id, cand_id)
+        record_playback_attempt(request.method, video_id, response.status_code, source_id=cand_id)
+        return response
 
-    if not stream_url:
-        if isinstance(last_error, HTTPException):
-            raise last_error
-        logger.error("Failed to resolve stream for %s: %s", video_id, last_error)
-        raise HTTPException(status_code=502, detail="Failed to resolve stream")
+    if isinstance(last_error, HTTPException):
+        record_playback_attempt(
+            request.method, video_id, last_error.status_code, error=last_error.__cause__,
+        )
+        raise last_error
+    logger.error("Failed to resolve stream for %s: %s", video_id, last_error)
+    record_playback_attempt(request.method, video_id, 502, error=last_error)
+    raise HTTPException(status_code=502, detail="Failed to resolve stream")
 
-    if (stream_url or "").startswith("tg://"):
-        return await proxy_fetch_response(request, stream_url, active_cache_key)
 
+async def _open_play_candidate(request: Request, stream_url: str, cache_key: str, mode: str):
+    if stream_url.startswith("tg://"):
+        return await proxy_fetch_response(request, stream_url, cache_key)
     if mode == "redirect":
         return RedirectResponse(url=stream_url, status_code=302)
 
     await _validate_proxy_url_async(stream_url)
-    return await proxy_fetch_response(request, stream_url, active_cache_key)
+    return await proxy_fetch_response(request, stream_url, cache_key)
 
 
 def _peer_is_global(resp) -> Optional[bool]:

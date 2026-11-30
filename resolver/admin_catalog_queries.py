@@ -24,6 +24,8 @@ from resolver.admin_catalog_pagination import (
     sort_clause as _sort_clause_impl,
     sort_value_expression as _sort_value_expression_impl,
 )
+from resolver.desktop_streaming import _collect_stream_candidate_ids
+from resolver.playback_diagnostics import last_playback_attempt
 
 logger = logging.getLogger(__name__)
 
@@ -579,6 +581,11 @@ def _get_video(db_url: str | None, video_id: str, media_root: str | os.PathLike[
                 "priority": int(source["priority"] or 0),
                 "active": bool(source["is_active"]),
             } for source in source_rows]
+        candidates = _collect_stream_candidate_ids(conn, video_id, video_id, tables) if video.get("sources") else []
+        video["playback_diagnostics"] = {
+            "last_attempt": last_playback_attempt(video_id),
+            "fallback_candidates": [source_id for source_id in candidates if source_id != video_id],
+        }
         return video
     except CatalogUnavailable:
         raise

@@ -4,6 +4,7 @@ import unittest
 
 from fastapi import HTTPException
 from fastapi.responses import Response
+from resolver.playback_diagnostics import last_playback_attempt
 
 try:
     from tests.test_resolver_http import (
@@ -139,6 +140,7 @@ class TestPlayStream(ResolverHarness):
         self.assertEqual(self.proxied, [("tg://-1001:42", "telegram:-1001:42")])
         self.assertEqual(provider.authorisation_checks, ["-1001"])
         self.assertEqual(module._stream_semaphore.high_water, 1)
+        self.assertEqual(last_playback_attempt("telegram:-1001:42")["source_id"], "telegram:-1001:42")
 
     def test_an_unauthorized_channel_is_forbidden(self):
         module = self.load()

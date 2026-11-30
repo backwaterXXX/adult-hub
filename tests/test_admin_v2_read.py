@@ -398,10 +398,12 @@ class TestCatalogReadContract(unittest.TestCase):
         conn = Connection()
         with patch.object(admin_library_v2.db, "connect", return_value=conn), \
              patch.object(admin_library_v2.db, "table_names", return_value={"videos", "video_sources", "synced_files"}), \
-             patch.object(admin_library_v2.db, "table_columns", return_value=set(admin_library_v2._VIDEO_OPTIONAL_COLUMNS) | {"id"}):
+             patch.object(admin_library_v2.db, "table_columns", return_value=set(admin_library_v2._VIDEO_OPTIONAL_COLUMNS) | {"id"}), \
+             patch("resolver.admin_catalog_queries._collect_stream_candidate_ids", return_value=["telegram:-1007:42"]):
             video = admin_library_v2._get_video("unused", "telegram:-1007:42")
         self.assertEqual(video["sources"], [{"provider": "telegram", "provider_ref": "42",
                                              "channel_id": "-1007", "priority": 1, "active": True}])
+        self.assertEqual(video["playback_diagnostics"]["fallback_candidates"], [])
         self.assertEqual(video["telegram_url"], "https://t.me/c/7/42")
         self.assertEqual(video["scene_match_source"], "stashdb")
         self.assertEqual(video["scene_match_external_id"], "abc-uuid")
