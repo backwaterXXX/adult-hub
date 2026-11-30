@@ -7,7 +7,7 @@ from pathlib import Path
 import logging
 
 from common.artwork_parking import ARTWORK_FRAME_FAILURE_CODE, ARTWORK_FRAME_FAILURE_LIMIT
-from common.image_utils import compute_dhash, is_black_image, is_bumper_hash
+from common.image_utils import compute_content_dhash, is_black_image, is_bumper_hash
 
 logger = logging.getLogger(__name__)
 
@@ -59,7 +59,7 @@ def artwork_needs_generation(path: Path, *, bumper_hashes=None) -> bool:
     if not bumper_hashes:
         return False
     try:
-        return is_bumper_hash(compute_dhash(path), bumper_hashes, max_distance=4)
+        return is_bumper_hash(compute_content_dhash(path), bumper_hashes, max_distance=4)
     except Exception:
         logger.debug("Ignored exception in artwork_needs_generation", exc_info=True)
         return False

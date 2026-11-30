@@ -30,6 +30,14 @@ DEFAULT_ARTWORK_EXTRACTION_TIMEOUT = 90.0
 
 BUMPER_CACHE_FILENAME = "bumper_dhashes.json"
 REPO_ROOT = Path(__file__).resolve().parent.parent
+# Bumper hashes are compared against library posters, so the two sides must hash
+# the same way. The marker lets a cache written by an older contract be ignored
+# instead of silently deciding which posters are start screens.
+BUMPER_HASH_CONTRACT = "content-v1"
+# A frame narrower or shorter than this after the bars are gone is a sliver, not
+# a picture: fall back to the whole frame so the hash still means something.
+FRAME_CONTENT_MIN_SIDE = 16
+FRAME_CONTENT_MIN_BRIGHTNESS = 40
 
 
 def bumper_cache_candidates() -> Tuple[Path, ...]:
@@ -178,6 +186,52 @@ def hamming_distance(h1: str, h2: str) -> int:
         return (int(h1, 16) ^ int(h2, 16)).bit_count()
     except (ValueError, TypeError):
         return 64
+
+
+def content_box(grey: Image.Image, min_brightness: int = FRAME_CONTENT_MIN_BRIGHTNESS):
+    """Return the box of the picture inside uniform black bars, or None when empty."""
+    mask = grey.point(lambda value: 255 if value > min_brightness else 0)
+    box = mask.getbbox()
+    if box is None:
+        return None
+    left, upper, right, lower = box
+    if right - left < FRAME_CONTENT_MIN_SIDE or lower - upper < FRAME_CONTENT_MIN_SIDE:
+        return None
+    return box
+
+
+def compute_content_dhash(
+    img_or_path: Union[bytes, str, Path, Image.Image],
+    hash_size: int = 8,
+) -> str:
+    """Hash the picture, ignoring the black bars around it.
+
+    A pillarboxed or letterboxed frame spends most of the dHash grid on black, so
+    every such frame lands on nearly the same value and matches unrelated bumpers.
+    Cropping the bars first keeps the hash about the picture, which is what tells a
+    channel start screen apart from a frame of the film.
+    """
+    img = None
+    try:
+        if isinstance(img_or_path, Image.Image):
+            source = img_or_path
+        elif isinstance(img_or_path, bytes):
+            source = Image.open(io.BytesIO(img_or_path))
+            img = source
+        else:
+            source = Image.open(str(img_or_path))
+            img = source
+        grey = source.convert("L")
+        box = content_box(grey)
+        if box is None:
+            return compute_dhash(grey, hash_size=hash_size)
+        return compute_dhash(grey.crop(box), hash_size=hash_size)
+    finally:
+        if img is not None:
+            try:
+                img.close()
+            except Exception:
+                logger.debug("Ignored exception in compute_content_dhash", exc_info=True)
 
 
 def find_bumper_clusters(
@@ -333,12 +387,25 @@ def is_bumper_hash(
 
 
 def load_bumper_hashes(cache_path: Union[str, Path]) -> Set[int]:
-    """Load bumper dHashes from a JSON cache file as a set of 64-bit integers."""
+    """Load bumper dHashes from a JSON cache file as a set of 64-bit integers.
+
+    A cache written under another hashing contract is ignored: comparing hashes of
+    different shapes would mark real film frames as start screens. The next refresh
+    rewrites the file with the current contract.
+    """
     path = Path(cache_path)
     if not path.is_file():
         return set()
     try:
         data = json.loads(path.read_text(encoding="utf-8"))
+        if isinstance(data, dict):
+            contract = data.get("hash_contract")
+            if contract != BUMPER_HASH_CONTRACT:
+                logger.info(
+                    "Ignoring bumper cache %s written with contract %s; the next artwork "
+                    "refresh rebuilds it as %s", path, contract, BUMPER_HASH_CONTRACT,
+                )
+                return set()
         raw_list = data.get("dhashes", []) if isinstance(data, dict) else data
         result: Set[int] = set()
         for item in raw_list:
@@ -373,6 +440,7 @@ def save_bumper_hashes(
     payload = {
         "updated_at": time.time(),
         "count": len(hex_list),
+        "hash_contract": BUMPER_HASH_CONTRACT,
         "dhashes": hex_list,
     }
     if metadata:

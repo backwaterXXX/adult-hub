@@ -8,7 +8,7 @@ import time
 from pathlib import Path
 
 from common.image_utils import (
-    compute_dhash,
+    compute_content_dhash,
     find_bumper_clusters,
     is_black_image,
     save_bumper_hashes,
@@ -92,7 +92,7 @@ def _hash_valid_files(valid_files: list[Path]) -> dict[Path, str]:
         if idx % 1000 == 0 or idx == len(valid_files):
             print(f"  Hashing {idx}/{len(valid_files)} images...", end="\r", flush=True)
         try:
-            h = compute_dhash(path)
+            h = compute_content_dhash(path)
             file_hashes[path] = h
         except Exception as err:
             print(f"  Could not hash {path.name}: {type(err).__name__}: {err}", file=sys.stderr)
