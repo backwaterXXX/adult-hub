@@ -2162,6 +2162,63 @@ class TestDesktopApiPostgresLive(PgTestCase):
         # User 2 progress is still untouched (isolation)
         self.assertEqual(self.client.get("/api/v1/user/watch/telegram:prog_keeper", headers=auth_u2).status_code, 200)
 
+    def test_hidden_videos_and_random_draw_are_scoped_to_the_owner(self):
+        access, _, owner = self._bootstrap_and_login("hide_owner", "HideVideos12345!")
+        auth = {"Authorization": f"Bearer {access}"}
+        other = {"Authorization": "Bearer ah_tok_hide_other"}
+        hidden_id = "telegram:-100111:1:hidden"
+        watched_id = "telegram:-100111:2:watched"
+        remaining_id = "telegram:-100111:3:remaining"
+        with self.conn:
+            self.conn.execute(
+                "INSERT INTO videos (id, provider, title, duration, playable) VALUES "
+                "(%s, 'telegram', 'Hidden', 900, 1), (%s, 'telegram', 'Watched', 900, 1), "
+                "(%s, 'telegram', 'Remaining', 900, 1), ('telegram:-100222:1:other', 'telegram', 'Other channel', 900, 1)",
+                (hidden_id, watched_id, remaining_id),
+            )
+            self.conn.execute(
+                "INSERT INTO client_user_watch_progress (user_id, video_id, is_played) VALUES (%s, %s, true)",
+                (owner["id"], watched_id),
+            )
+            self.conn.execute(
+                "INSERT INTO client_users (id, username, password_hash) VALUES ('hide_other', 'hide_other', 'hash')"
+            )
+            self.conn.execute(
+                "INSERT INTO client_sessions (id, user_id, device_id, access_token_hash, refresh_token_hash, "
+                "access_expires_at, refresh_expires_at) VALUES "
+                "('hide_other_sess', 'hide_other', 'tv', %s, 'hide_other_refresh', now() + interval '1 day', now() + interval '1 day')",
+                (_safe_hash_token("ah_tok_hide_other"),),
+            )
+
+        mutation = f"/api/v1/user/hidden/{hidden_id}"
+        catalog = "/api/v1/catalog/videos"
+        self.assertEqual(self.client.put(mutation).status_code, 401)
+        self.assertEqual(self.client.put(mutation, headers=auth).status_code, 200)
+        self.assertEqual(self.client.put(mutation, headers=auth).status_code, 200)
+
+        hidden_page = self.client.get(catalog, headers=auth, params={"hidden_only": True}).json()
+        self.assertEqual([item["id"] for item in hidden_page["items"]], [hidden_id])
+        detail = self.client.get(f"{catalog}/{hidden_id}", headers=auth).json()
+        self.assertTrue(detail["user_state"]["is_hidden"])
+        visible = self.client.get(catalog, headers=other).json()
+        self.assertIn(hidden_id, {item["id"] for item in visible["items"]})
+
+        draw_params = {
+            "sort": "random", "limit": 1, "channel_id": "-100111",
+            "min_duration": 600, "max_duration": 1200, "unwatched_only": True,
+        }
+        draw = self.client.get(catalog, headers=auth, params=draw_params)
+        self.assertEqual(draw.status_code, 200)
+        self.assertEqual([item["id"] for item in draw.json()["items"]], [remaining_id])
+        next_draw = self.client.get(catalog, headers=auth, params={**draw_params, "exclude_video_id": remaining_id})
+        self.assertEqual(next_draw.json()["items"], [])
+        self.assertEqual(self.client.delete(mutation, headers=auth).status_code, 200)
+        restored = self.client.get(catalog, headers=auth).json()
+        self.assertIn(hidden_id, {item["id"] for item in restored["items"]})
+        sample = self.client.get(catalog, headers=auth, params=draw_params).json()
+        self.assertEqual(sample["total_count"], 2)
+        self.assertFalse(sample["has_more"])
+
     def test_user_favorites_postgres_flow_and_canonical_alias_resolution(self):
         """Authenticated favorites end-to-end: bearer auth, owner isolation, canonical aliases, single-card list, catalog integration."""
         with db.connect(self.db_url) as conn:

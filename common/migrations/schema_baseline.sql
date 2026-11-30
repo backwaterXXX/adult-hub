@@ -312,6 +312,12 @@ CREATE TABLE IF NOT EXISTS public.client_user_favorites (
     CONSTRAINT client_user_favorites_user_id_fkey FOREIGN KEY (user_id) REFERENCES public.client_users(id) ON DELETE CASCADE
 );
 
+CREATE TABLE IF NOT EXISTS public.client_user_hidden_videos (
+    user_id text NOT NULL REFERENCES public.client_users(id) ON DELETE CASCADE,
+    video_id text NOT NULL,
+    PRIMARY KEY (user_id, video_id)
+);
+
 CREATE TABLE IF NOT EXISTS public.client_sessions (
     id text NOT NULL,
     user_id text NOT NULL,

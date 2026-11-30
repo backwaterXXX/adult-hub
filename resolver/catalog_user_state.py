@@ -5,6 +5,54 @@ from __future__ import annotations
 from typing import Any, Sequence
 
 
+def user_video_targets(table: str, user_id: str, tables: set[str]) -> tuple[str, list[str]]:
+    """Map the user's video rows to direct and active canonical IDs."""
+    branches = [f"SELECT s.video_id AS target_id, s.video_id FROM {table} s WHERE s.user_id = %s"]
+    if "video_sources" in tables:
+        branches.append(
+            f"SELECT vs.video_id, s.video_id FROM {table} s "
+            "JOIN video_sources vs ON vs.source_id = s.video_id AND vs.is_active = 1 "
+            "WHERE s.user_id = %s"
+        )
+    if "video_duplicate_decisions" in tables:
+        branches.append(
+            f"SELECT d.keeper_id, s.video_id FROM {table} s "
+            "JOIN video_duplicate_decisions d ON d.loser_id = s.video_id AND d.state = 'active' "
+            "WHERE s.user_id = %s"
+        )
+    return " UNION ALL ".join(branches), [user_id] * len(branches)
+
+
+def hidden_video_condition(tables: set[str], user_id: str | None, hidden_only: bool = False):
+    if not user_id or "client_user_hidden_videos" not in tables:
+        return ("FALSE" if hidden_only else "TRUE"), []
+    targets, params = user_video_targets("client_user_hidden_videos", user_id, tables)
+    membership = "IN" if hidden_only else "NOT IN"
+    return f"v.id {membership} (SELECT target_id FROM ({targets}) hidden)", params
+
+
+def lookup_hidden_ids(conn: Any, tables: set[str], user_id: str | None, ids: list[str]) -> set[str]:
+    if not ids or not user_id or "client_user_hidden_videos" not in tables:
+        return set()
+    targets, params = user_video_targets("client_user_hidden_videos", user_id, tables)
+    return {row[0] for row in conn.execute(
+        f"SELECT target_id FROM ({targets}) hidden WHERE target_id = ANY(%s)", [*params, ids],
+    ).fetchall()}
+
+
+def unwatched_video_condition(tables: set[str], user_id: str):
+    table = "client_user_watch_progress"
+    targets, params = user_video_targets(table, user_id, tables)
+    return f"""v.id NOT IN (
+        SELECT target_id FROM (
+            SELECT DISTINCT ON (target_id) target_id, wp.is_played
+            FROM ({targets}) watched
+            JOIN {table} wp ON wp.user_id = %s AND wp.video_id = watched.video_id
+            ORDER BY target_id, wp.last_watched_at DESC, wp.played_percentage DESC
+        ) latest WHERE is_played
+    )""", [*params, user_id]
+
+
 def _lookup_favorited_canonical_ids(
     conn: Any,
     clean_u_id: str,

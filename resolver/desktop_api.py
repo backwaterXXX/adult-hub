@@ -56,6 +56,7 @@ from common.client_auth.service import (
 )
 from resolver import artwork_derivatives
 from resolver.playback_attempts import record_playback_attempt
+from resolver.catalog_user_state import lookup_hidden_ids
 from resolver.desktop_streaming import (
     _build_playback_descriptor,
     _fetch_telegram_variants,
@@ -788,6 +789,9 @@ async def get_catalog_videos(
         description="Quality tier filter: low, medium or high, comma separated for several.",
     ),
     is_favorite: bool | None = Query(None),
+    hidden_only: bool = False,
+    unwatched_only: bool = False,
+    exclude_video_id: str | None = None,
 ) -> JSONResponse:
     """Browse and search canonical catalog videos with deterministic sorting and filtering."""
     try:
@@ -805,8 +809,10 @@ async def get_catalog_videos(
             session = _verify_client_session(conn, token)
             user_id = session.get("user_id") if isinstance(session, dict) else None
 
-            if sort not in {"latest", "title", "duration"}:
-                raise BoundedValidationError("Invalid sort parameter. Must be 'latest', 'title', or 'duration'.")
+            if sort not in {"latest", "title", "duration", "random"}:
+                raise BoundedValidationError("Invalid sort parameter. Must be 'latest', 'title', 'duration', or 'random'.")
+            if sort == "random" and offset:
+                raise BoundedValidationError("Random sampling requires offset 0.")
 
             clean_direction = direction.lower().strip() if direction is not None else None
             if clean_direction is not None and clean_direction not in {"asc", "desc"}:
@@ -848,6 +854,12 @@ async def get_catalog_videos(
                 limit=limit,
                 user_id=user_id,
                 is_favorite=is_favorite,
+                hidden_only=hidden_only,
+                unwatched_only=unwatched_only,
+                exclude_video_id=(
+                    _resolve_canonical_video_id(conn, _validate_progress_video_id(exclude_video_id))
+                    if exclude_video_id is not None else None
+                ),
             )
             return result.to_dict()
         finally:
@@ -887,7 +899,10 @@ def _fetch_video_detail(request: Request, token: str, clean_vid: str) -> dict[st
         item = query_catalog_video_detail(conn, clean_vid, user_id=user_id)
         if item is None:
             return None
-        return item.to_dict()
+        payload = item.to_dict()
+        if lookup_hidden_ids(conn, db.table_names(conn), user_id, [item.id]):
+            payload["user_state"] = {**(payload.get("user_state") or {}), "is_hidden": True}
+        return payload
     finally:
         conn.close()
 
@@ -2128,6 +2143,50 @@ def _validate_progress_video_id(video_id: Any) -> str:
             detail="Invalid video_id parameter.",
         )
     return clean_id
+
+
+@router.put("/api/v1/user/hidden/{video_id:path}")
+@router.delete("/api/v1/user/hidden/{video_id:path}")
+async def set_hidden_video(request: Request, video_id: str) -> JSONResponse:
+    """Hide or restore a canonical video for the signed-in account."""
+    try:
+        token = _extract_bearer_token(request)
+        clean_id = _validate_progress_video_id(video_id)
+    except (AuthenticationFailed, BoundedValidationError, HTTPException) as exc:
+        return _auth_validation_error_response(exc)
+
+    hide = request.method == "PUT"
+
+    def execute():
+        conn = _db_connection(request)
+        try:
+            user_id = _verify_client_session(conn, token)["user_id"]
+            canonical_id, aliases = _get_video_alias_ids(conn, clean_id)
+            if hide:
+                row = conn.execute("SELECT id FROM videos WHERE id = %s", (canonical_id,)).fetchone()
+                if row is None:
+                    return _api_response({"error": "Video not found"}, 404, "private, no-store")
+                conn.execute(
+                    "INSERT INTO client_user_hidden_videos (user_id, video_id) VALUES (%s, %s) "
+                    "ON CONFLICT DO NOTHING", (user_id, canonical_id),
+                )
+            else:
+                conn.execute(
+                    "DELETE FROM client_user_hidden_videos WHERE user_id = %s AND video_id = ANY(%s)",
+                    (user_id, aliases),
+                )
+            conn.commit()
+        finally:
+            conn.close()
+        return _api_response({"ok": True}, 200, "private, no-store")
+
+    try:
+        return await _run_in_thread(execute)
+    except AuthenticationFailed as exc:
+        return _auth_validation_error_response(exc)
+    except Exception:
+        logger.exception("Could not change hidden catalog videos")
+        return _api_response({"error": "Could not change hidden videos"}, 500, "private, no-store")
 
 
 @router.get("/api/v1/user/watch/{video_id:path}")
