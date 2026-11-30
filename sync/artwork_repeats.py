@@ -23,7 +23,7 @@ from pathlib import Path
 from typing import Optional
 
 from common.image_utils import (
-    compute_dhash,
+    compute_content_dhash,
     find_bumper_clusters,
     load_bumper_hashes,
     resolve_bumper_cache_path,
@@ -40,7 +40,7 @@ REPEATED_ARTWORK_MAX_DISTANCE = 4
 # day at most. A library that changed in between is rescanned whatever the clock.
 REPEAT_REFRESH_INTERVAL_SECONDS = 24 * 3600
 HASH_CACHE_FILENAME = "artwork-dhashes.json"
-HASH_CACHE_VERSION = 1
+HASH_CACHE_VERSION = 2
 
 
 def hash_cache_path(bumper_cache: Optional[Path] = None) -> Path:
@@ -82,7 +82,7 @@ def scan_artwork_hashes(media_dir: Path, cache_path: Path, *,
             hashes[name] = cached_hash
             continue
         try:
-            hashes[name] = compute_dhash(media_dir / name)
+            hashes[name] = compute_content_dhash(media_dir / name)
             computed += 1
         except Exception:
             logger.debug("Could not hash artwork %s", name, exc_info=True)
@@ -196,6 +196,14 @@ def _load_hash_cache(cache_path: Path) -> dict:
     except (OSError, ValueError):
         return fallback
     if not isinstance(payload, dict):
+        return fallback
+    try:
+        version = int(payload.get("version") or 0)
+    except (TypeError, ValueError):
+        version = 0
+    if version != HASH_CACHE_VERSION:
+        # Hashes computed under another contract cannot be compared with these ones
+        # and cannot be told apart from them afterwards, so the library is rehashed.
         return fallback
     files = payload.get("files")
     fallback.update({key: value for key, value in payload.items() if key != "files"})

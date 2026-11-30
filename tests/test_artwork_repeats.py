@@ -16,7 +16,7 @@ from unittest import mock
 
 from PIL import Image
 
-from common.image_utils import compute_dhash, load_bumper_hashes, save_bumper_hashes
+from common.image_utils import compute_content_dhash, load_bumper_hashes, save_bumper_hashes
 from sync import artwork_repeats
 
 
@@ -47,7 +47,7 @@ class RepeatedArtworkTests(unittest.TestCase):
     def _write_repeated(self, count: int, *, stripe: int = 0, prefix: str = "shared") -> str:
         for index in range(count):
             _write_poster(self.media / f"{prefix}-{index}.jpg", stripe=stripe)
-        return compute_dhash(self.media / f"{prefix}-0.jpg")
+        return compute_content_dhash(self.media / f"{prefix}-0.jpg")
 
     def test_a_poster_that_repeats_across_the_library_becomes_a_bumper(self):
         repeated = self._write_repeated(artwork_repeats.REPEATED_ARTWORK_MIN_COUNT)
@@ -59,7 +59,7 @@ class RepeatedArtworkTests(unittest.TestCase):
         self.assertEqual(result["scanned"], artwork_repeats.REPEATED_ARTWORK_MIN_COUNT + 1)
         known = load_bumper_hashes(self.bumper_cache)
         self.assertIn(int(repeated, 16), known)
-        self.assertNotIn(int(compute_dhash(self.media / "unique.jpg"), 16), known)
+        self.assertNotIn(int(compute_content_dhash(self.media / "unique.jpg"), 16), known)
 
     def test_a_single_poster_is_not_a_bumper(self):
         _write_poster(self.media / "one.jpg")
@@ -74,7 +74,7 @@ class RepeatedArtworkTests(unittest.TestCase):
         self._write_repeated(artwork_repeats.REPEATED_ARTWORK_MIN_COUNT)
         first = artwork_repeats.refresh_repeated_artwork(self.media)
 
-        with mock.patch.object(artwork_repeats, "compute_dhash") as hashing:
+        with mock.patch.object(artwork_repeats, "compute_content_dhash") as hashing:
             second = artwork_repeats.refresh_repeated_artwork(self.media)
 
         self.assertFalse(first["skipped"])
@@ -119,6 +119,22 @@ class RepeatedArtworkTests(unittest.TestCase):
         payload = json.loads(self.bumper_cache.read_text(encoding="utf-8"))
         self.assertEqual(payload["source"], "artwork_repeats")
 
+    def test_a_cache_written_under_another_version_is_rehashed(self):
+        self._write_repeated(artwork_repeats.REPEATED_ARTWORK_MIN_COUNT, stripe=4, prefix="old")
+        artwork_repeats.refresh_repeated_artwork(self.media)
+        cache_file = artwork_repeats.hash_cache_path(self.bumper_cache)
+        payload = json.loads(cache_file.read_text(encoding="utf-8"))
+        payload["version"] = artwork_repeats.HASH_CACHE_VERSION - 1
+        for entry in payload["files"].values():
+            entry[2] = "0000000000000000"
+        cache_file.write_text(json.dumps(payload), encoding="utf-8")
+
+        result = artwork_repeats.refresh_repeated_artwork(self.media)
+
+        self.assertEqual(result["hashed"], artwork_repeats.REPEATED_ARTWORK_MIN_COUNT)
+        self.assertEqual(result["reused"], 0)
+        self.assertGreaterEqual(result["clusters"], 1)
+
     def test_a_missing_media_directory_leaves_the_cache_alone(self):
         result = artwork_repeats.refresh_repeated_artwork(self.root / "absent")
 
@@ -132,8 +148,8 @@ class RepeatedArtworkTests(unittest.TestCase):
     def test_identical_posters_share_one_repeated_hash(self):
         first = _write_poster(self.media / "a.jpg")
         second = _write_poster(self.media / "b.jpg")
-        shared = compute_dhash(first)
-        hashes = {"a.jpg": shared, "b.jpg": compute_dhash(second)}
+        shared = compute_content_dhash(first)
+        hashes = {"a.jpg": shared, "b.jpg": compute_content_dhash(second)}
 
         repeated = artwork_repeats.repeated_artwork_hashes(hashes, min_count=2)
 

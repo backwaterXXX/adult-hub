@@ -115,14 +115,14 @@ def _is_too_small_image(data: bytes, minimum_size: Tuple[int, int]) -> bool:
 def _is_blank_or_bumper_image(data: bytes, bumper_hashes: Optional[Set[int]]) -> bool:
     """True for black frames and known studio bumpers/logos."""
     try:
-        from common.image_utils import compute_dhash, is_black_image, is_bumper_hash
+        from common.image_utils import compute_content_dhash, is_black_image, is_bumper_hash
         if is_black_image(data):
             return True
 
         known_bumpers = bumper_hashes if bumper_hashes is not None else _get_cached_bumper_hashes()
         if known_bumpers:
             try:
-                dh = compute_dhash(data)
+                dh = compute_content_dhash(data)
                 if is_bumper_hash(dh, known_bumpers, max_distance=4):
                     return True
             except Exception:

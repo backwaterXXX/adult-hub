@@ -7,8 +7,10 @@ from unittest.mock import patch
 from PIL import Image
 
 from common.image_utils import (
+    BUMPER_HASH_CONTRACT,
     DEFAULT_ARTWORK_EXTRACTION_TIMEOUT,
     DEFAULT_FRAME_EXTRACTION_TIMEOUT,
+    compute_content_dhash,
     compute_dhash,
     extract_video_frame,
     find_bumper_clusters,
@@ -139,6 +141,41 @@ class TestImageUtils(unittest.TestCase):
 
             # Test loading non-existent file
             self.assertEqual(load_bumper_hashes(Path(tmp_dir) / "does_not_exist.json"), set())
+
+    def test_content_dhash_ignores_pillarbox_bars(self):
+        picture = Image.new("RGB", (240, 360), color=(40, 40, 40))
+        for column in range(240):
+            for row in range(0, 360, 40):
+                picture.putpixel((column, row), (240, 240, 240))
+        framed = Image.new("RGB", (640, 360), color=(0, 0, 0))
+        framed.paste(picture, (200, 0))
+
+        self.assertEqual(compute_content_dhash(framed), compute_dhash(picture))
+        self.assertNotEqual(compute_content_dhash(framed), compute_dhash(framed))
+
+    def test_content_dhash_keeps_the_whole_frame_when_there_are_no_bars(self):
+        picture = Image.new("RGB", (320, 180), color=(30, 60, 90))
+        for column in range(0, 320, 20):
+            picture.putpixel((column, 0), (250, 250, 250))
+
+        self.assertEqual(compute_content_dhash(picture), compute_dhash(picture))
+
+    def test_content_dhash_survives_a_fully_dark_frame(self):
+        black = Image.new("RGB", (320, 180), color=(0, 0, 0))
+
+        self.assertEqual(compute_content_dhash(black), compute_dhash(black))
+
+    def test_a_cache_from_another_contract_is_ignored(self):
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            cache_file = Path(tmp_dir) / "bumper_hashes.json"
+            save_bumper_hashes(cache_file, {"0030307070301000"})
+            payload = cache_file.read_text(encoding="utf-8")
+            self.assertIn(BUMPER_HASH_CONTRACT, payload)
+            self.assertEqual(len(load_bumper_hashes(cache_file)), 1)
+
+            cache_file.write_text(payload.replace(BUMPER_HASH_CONTRACT, "full-frame-v0"), encoding="utf-8")
+
+            self.assertEqual(load_bumper_hashes(cache_file), set())
 
     def _write_dummy_jpeg(self, path, color=(128, 64, 200)):
         img = Image.new("RGB", (64, 64), color=color)

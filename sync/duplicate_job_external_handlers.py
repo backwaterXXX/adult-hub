@@ -470,8 +470,11 @@ def _action_artwork_generate(conn, job_id, payload, media_dir, services):
 
 # A start screen the channel puts in front of a film is still on the frame the
 # schedule asks for when the intro runs long; go deeper before calling it artwork.
+# One deeper retry can land on the same branded card, so the retry walks a ladder
+# of offsets through the film and keeps the first frame that is not the card.
 ARTWORK_DEEPER_OFFSET_STEP_SECONDS = 60
 ARTWORK_FRAME_EDGE_MARGIN_SECONDS = 30
+ARTWORK_FRAME_LADDER_SHARES = (0.45, 0.6, 0.75)
 
 
 def _artwork_repeats_start_screen(dest) -> bool:
@@ -483,7 +486,7 @@ def _artwork_repeats_start_screen(dest) -> bool:
     """
     from pathlib import Path
 
-    from common.image_utils import compute_dhash, is_bumper_hash
+    from common.image_utils import compute_content_dhash, is_bumper_hash
     from sync.thumbnails import known_bumper_hashes
 
     path = Path(dest)
@@ -493,7 +496,7 @@ def _artwork_repeats_start_screen(dest) -> bool:
         known = known_bumper_hashes()
         if not known:
             return False
-        return is_bumper_hash(compute_dhash(path), known, max_distance=4)
+        return is_bumper_hash(compute_content_dhash(path), known, max_distance=4)
     except Exception:
         logger.debug("Could not classify extracted artwork %s", path, exc_info=True)
         return False
@@ -514,25 +517,50 @@ def _video_duration(conn, video_id: str) -> int:
 
 def _deeper_artwork_offset(conn, video_id: str, offset: int) -> int | None:
     """Return a deeper offset that stays inside the film, or None when there is no room."""
-    duration = _video_duration(conn, video_id)
+    return _step_deeper(offset, _video_duration(conn, video_id))
+
+
+def _step_deeper(offset: int, duration: int) -> int | None:
+    """Return the next offset past one that only produced a start screen."""
     candidate = max(offset * 2, offset + ARTWORK_DEEPER_OFFSET_STEP_SECONDS)
     if duration > 0:
         candidate = min(candidate, duration - ARTWORK_FRAME_EDGE_MARGIN_SECONDS)
     return candidate if candidate > offset else None
 
 
+def _artwork_offset_ladder(conn, video_id: str, offset: int) -> list[int]:
+    """Return the deeper frames to try, shallowest first, after a start-screen hit.
+
+    A long intro can cover the doubled offset too, so the ladder also samples later
+    parts of the film. Offsets stay a margin away from the end, where the outro or
+    the next channel card usually sits.
+    """
+    duration = _video_duration(conn, video_id)
+    deeper = _step_deeper(offset, duration)
+    candidates = [deeper] if deeper is not None else []
+    if duration > 0:
+        limit = duration - ARTWORK_FRAME_EDGE_MARGIN_SECONDS
+        candidates.extend(min(int(duration * share), limit) for share in ARTWORK_FRAME_LADDER_SHARES)
+    return sorted({candidate for candidate in candidates if candidate > offset})
+
+
 def _retry_beyond_the_intro(conn, video_id, dest, stream_url, extract, *, offset, timeout) -> None:
-    """Extract a deeper frame when the first one is still the channel's start screen."""
-    deeper = _deeper_artwork_offset(conn, video_id, offset)
-    if deeper is not None:
+    """Extract deeper frames until one of them leaves the channel's start screen."""
+    ladder = _artwork_offset_ladder(conn, video_id, offset)
+    if not ladder:
+        raise RuntimeError(f"Failed to generate artwork: no room past {offset}s")
+    tried: list[int] = []
+    for candidate in ladder:
         success, error = _extract_artwork_frame(extract, stream_url, dest,
-                                                offset=deeper, timeout=timeout)
-        if success and not _artwork_repeats_start_screen(dest):
+                                                offset=candidate, timeout=timeout)
+        if not success:
+            raise RuntimeError(f"Failed to generate artwork: {error or 'the frame could not be extracted'}")
+        if not _artwork_repeats_start_screen(dest):
+            logger.info("Artwork for %s came from the frame at %ss", video_id, candidate)
             return
-        detail = error or f"the frame at {deeper}s is still a start screen"
-    else:
-        detail = f"no room past {offset}s"
-    raise RuntimeError(f"Failed to generate artwork: {detail}")
+        tried.append(candidate)
+    frames = ", ".join(f"{candidate}s" for candidate in tried)
+    raise RuntimeError(f"Failed to generate artwork: the frames at {frames} are still a start screen")
 
 
 def _action_artwork_download(conn, job_id, payload, media_dir, services):
