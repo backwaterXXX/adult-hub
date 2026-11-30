@@ -47,7 +47,10 @@ from resolver.catalog_cache import (
     catalog_total as _catalog_total,
     clear_query_caches,
 )
-from resolver.catalog_user_state import _lookup_progress_map, _lookup_user_states
+from resolver.catalog_user_state import (
+    _lookup_progress_map, _lookup_user_states, hidden_video_condition, lookup_hidden_ids,
+    unwatched_video_condition,
+)
 from resolver.catalog_search import append_name_search
 
 # The catalog schema is fixed for the life of a deployment, but every read
@@ -1542,6 +1545,9 @@ def query_catalog_videos(
     limit: int = 50,
     user_id: str | None = None,
     is_favorite: bool | None = None,
+    hidden_only: bool = False,
+    unwatched_only: bool = False,
+    exclude_video_id: str | None = None,
     disabled_channel_ids: set[str] | None = None,
     config_sources: Sequence[dict[str, Any]] | None = None,
 ) -> PaginatedVideos:
@@ -1593,6 +1599,20 @@ def query_catalog_videos(
     _append_quality_filter(conditions, params, quality, columns)
 
     _append_favorite_filter(conditions, params, tables, has_sources, user_id, is_favorite)
+    has_hidden = bool(user_id and "client_user_hidden_videos" in tables and conn.execute(
+        "SELECT 1 FROM client_user_hidden_videos WHERE user_id = %s LIMIT 1", (user_id,),
+    ).fetchone())
+    if hidden_only or has_hidden:
+        condition, values = hidden_video_condition(tables, user_id, hidden_only)
+        conditions.append(condition)
+        params.extend(values)
+    if unwatched_only and user_id and "client_user_watch_progress" in tables:
+        condition, values = unwatched_video_condition(tables, user_id)
+        conditions.append(condition)
+        params.extend(values)
+    if exclude_video_id:
+        conditions.append("v.id <> %s")
+        params.append(exclude_video_id)
 
     # WHERE and JOIN clauses
     where_sql = (" WHERE " + " AND ".join(conditions)) if conditions else ""
@@ -1600,14 +1620,13 @@ def query_catalog_videos(
 
     # Count Query for exact total
     count_sql = f"SELECT count(*) FROM videos v{join_overrides}{where_sql}"
-    # The total depends on the signed-in user only when the favorite filter is
-    # applied; the other filters are catalog-wide, so an authenticated browse
-    # still reuses the shared count.
-    total_count = _catalog_total(conn, count_sql, params, cache=is_favorite is None)
+    # A catalog-wide count stays shareable when no account filter is active.
+    personal = is_favorite is not None or has_hidden or hidden_only
+    total_count = _catalog_total(conn, count_sql, params, cache=not (personal or unwatched_only))
 
-    # Sorting (omit random; default to latest)
+    # Random sampling is only exposed for the first page by the API.
     effective_title_expr = _effective_value("title", columns, has_overrides)
-    sort_sql = client_sort_clause(
+    sort_sql = "random()" if sort == "random" else client_sort_clause(
         sort,
         direction,
         effective_title=effective_title_expr,
@@ -1627,8 +1646,10 @@ def query_catalog_videos(
         ORDER BY {sort_sql}
         LIMIT %s OFFSET %s
     """
-    rows = conn.execute(query_sql, [*params, safe_limit + 1, safe_offset]).fetchall()
-    has_more = len(rows) > safe_limit
+    random_sample = sort == "random"
+    fetch_limit = safe_limit if random_sample else safe_limit + 1
+    rows = conn.execute(query_sql, [*params, fetch_limit, safe_offset]).fetchall()
+    has_more = not random_sample and len(rows) > safe_limit
     rows = rows[:safe_limit]
 
     # Performer names and raw IDs batch lookup
@@ -1882,9 +1903,10 @@ def query_similar_videos(conn: Any, video_id: str, *, user_id: str, limit: int =
     features = {vid: _recommendation_features(item) for vid, item in items.items()}
     favorite_features = _recommendation_profile(favorites, features)
     watch_features = _recommendation_profile(watched, features)
+    hidden = lookup_hidden_ids(conn, tables, user_id, list(items))
     ranked = []
     for vid, item in items.items():
-        if vid == target_id:
+        if vid == target_id or vid in hidden:
             continue
         score = _recommendation_score(features[target_id], features[vid])
         if not score:
