@@ -1,4 +1,9 @@
-"""Operator alerts for background jobs and catalog metadata backlog."""
+"""Operator alerts for failed background jobs.
+
+Catalog metadata findings stay queryable through the audit tables and the quality
+endpoints; they are not raised as operator alerts, because the backlog is a
+standing property of the catalogue rather than an incident.
+"""
 
 from __future__ import annotations
 
@@ -8,9 +13,8 @@ import time
 from common import db
 
 FAILED_JOB_ALERT_THRESHOLD = 25
-METADATA_BACKLOG_ALERT_THRESHOLD = 5000
 SNOOZE_META_PREFIX = "admin_alert_snooze:"
-SNOOZEABLE_ALERTS = frozenset({"failed_jobs", "metadata_backlog"})
+SNOOZEABLE_ALERTS = frozenset({"failed_jobs"})
 
 
 def _threshold(name: str, default: int) -> int:
@@ -55,10 +59,9 @@ def snooze_alert(db_url: str | None, kind: str, hours: int = 24, *, now: int | N
 
 
 def build_alerts(conn, *, now: int | None = None) -> dict:
-    """Return threshold-based alerts from the durable job and audit tables."""
+    """Return threshold-based alerts from the durable job table."""
     timestamp = int(time.time()) if now is None else int(now)
     failed_threshold = _threshold("ADMIN_FAILED_JOB_ALERT_THRESHOLD", FAILED_JOB_ALERT_THRESHOLD)
-    backlog_threshold = _threshold("ADMIN_METADATA_BACKLOG_ALERT_THRESHOLD", METADATA_BACKLOG_ALERT_THRESHOLD)
     try:
         failed_rows = conn.execute(
             """SELECT action, count(*) FROM video_duplicate_jobs
@@ -70,12 +73,6 @@ def build_alerts(conn, *, now: int | None = None) -> dict:
         failed_rows = []
     by_action = {str(row[0]): int(row[1]) for row in failed_rows}
     failed_total = sum(by_action.values())
-    try:
-        metadata_open = int(conn.execute(
-            "SELECT count(*) FROM admin_audit_items WHERE kind='missing_metadata' AND status='open'"
-        ).fetchone()[0] or 0)
-    except Exception:
-        metadata_open = 0
 
     items = []
     if failed_total > failed_threshold:
@@ -85,14 +82,6 @@ def build_alerts(conn, *, now: int | None = None) -> dict:
             "count": failed_total,
             "threshold": failed_threshold,
             "message": f"{failed_total} background tasks failed in the last 24 hours (threshold {failed_threshold}).",
-        })
-    if metadata_open > backlog_threshold:
-        items.append({
-            "kind": "metadata_backlog",
-            "severity": "warning",
-            "count": metadata_open,
-            "threshold": backlog_threshold,
-            "message": f"{metadata_open} open missing-metadata findings exceed the threshold of {backlog_threshold}.",
         })
     active_items = []
     snoozed = {}
@@ -110,11 +99,6 @@ def build_alerts(conn, *, now: int | None = None) -> dict:
             "exceeded": failed_total > failed_threshold,
             "by_action": by_action,
         },
-        "metadata_backlog": {
-            "count": metadata_open,
-            "threshold": backlog_threshold,
-            "exceeded": metadata_open > backlog_threshold,
-        },
         "items": active_items,
         "snoozed": snoozed,
     }
@@ -123,14 +107,14 @@ def build_alerts(conn, *, now: int | None = None) -> dict:
 def read_alerts(db_url: str | None, *, now: int | None = None) -> dict:
     """Open a short-lived connection and return alerts; unavailable is non-fatal."""
     if not db_url:
-        return {"available": False, "failed_jobs_24h": {}, "metadata_backlog": {}, "items": []}
+        return {"available": False, "failed_jobs_24h": {}, "items": []}
     try:
         conn = db.connect(db_url)
     except Exception:
-        return {"available": False, "failed_jobs_24h": {}, "metadata_backlog": {}, "items": []}
+        return {"available": False, "failed_jobs_24h": {}, "items": []}
     try:
         return build_alerts(conn, now=now)
     except Exception:
-        return {"available": False, "failed_jobs_24h": {}, "metadata_backlog": {}, "items": []}
+        return {"available": False, "failed_jobs_24h": {}, "items": []}
     finally:
         conn.close()
