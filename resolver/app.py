@@ -222,8 +222,34 @@ async def _on_shutdown():
 async def _lifespan(_app: FastAPI):
     """Application lifespan: clean up resources on shutdown (H-7: replaces deprecated on_event)."""
     _enable_stall_dump()
+    watchdog = _start_connection_watchdog()
     yield
+    await _stop_connection_watchdog(watchdog)
     await _on_shutdown()
+
+
+def _start_connection_watchdog():
+    """Start the Telegram connection watchdog, or None when it is unavailable."""
+    try:
+        from resolver.telegram_watchdog import start_telegram_watchdog
+
+        return start_telegram_watchdog()
+    except Exception:
+        logger.debug("Telegram connection watchdog could not start", exc_info=True)
+        return None
+
+
+async def _stop_connection_watchdog(watchdog) -> None:
+    """Cancel the watchdog task so shutdown does not wait on its sleep."""
+    if watchdog is None:
+        return
+    watchdog.cancel()
+    try:
+        await watchdog
+    except asyncio.CancelledError:
+        pass
+    except Exception:
+        logger.debug("Ignored exception stopping the Telegram connection watchdog")
 
 
 def _enable_stall_dump() -> None:
