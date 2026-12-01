@@ -8,13 +8,13 @@ from __future__ import annotations
 import json
 import inspect
 import logging
-import os  # noqa: F401  # Compatibility re-export used by the scene source modules.
+import os  # Compatibility re-export used by the scene source modules.
 import re
-import time  # noqa: F401  # Backfill helpers resolve time through this compatibility module.
+import time  # Backfill helpers resolve time through this compatibility module.
 from pathlib import Path
 from typing import Any, List, Optional, Tuple
 from urllib.parse import urlparse  # noqa: F401
-from common.http_rate_limit import request_with_host_limit  # noqa: F401  # Compatibility re-export.
+from common.http_rate_limit import request_with_host_limit  # Compatibility re-export.
 
 try:
     from sync.scene_scraper_models import ScrapedScene, TelegramOshashResult
