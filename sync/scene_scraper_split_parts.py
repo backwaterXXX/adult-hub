@@ -175,18 +175,15 @@ def _fansdb_candidates(title: str, http_client: Any) -> list[dict[str, Any]] | N
     """
     endpoint = _core.os.environ.get("FANSDB_API_URL", "https://fansdb.cc/graphql")
     try:
-        response = _core.request_with_host_limit(
+        payload = _core.post_fansdb_scene_search(
             http_client,
-            "post",
-            endpoint,
+            query,
+            {"term": title, "limit": 10},
             headers={"ApiKey": token, "Accept": "application/json", "Content-Type": "application/json",
                      "User-Agent": "AdultHubSync/1.0 (scene-split-title)"},
-            json={"query": query, "variables": {"term": title, "limit": 10}},
+            url=endpoint,
             timeout=_core.DEFAULT_TIMEOUT,
         )
-        if callable(getattr(response, "raise_for_status", None)):
-            response.raise_for_status()
-        payload = response.json() if callable(getattr(response, "json", None)) else _core._decode_scene_payload(response)
         if not isinstance(payload, dict):
             raise RuntimeError("FansDB returned malformed split-title payload: not a JSON object")
         if payload.get("errors"):
@@ -200,8 +197,8 @@ def _fansdb_candidates(title: str, http_client: Any) -> list[dict[str, Any]] | N
         scenes = result.get("scenes")
         if not isinstance(scenes, list):
             raise RuntimeError("FansDB split-title response missing scenes list")
-    except Exception:
-        _core.record_fansdb_scene_attempt("error")
+    except Exception as exc:
+        _core.record_fansdb_scene_attempt("error", error=exc)
         raise
     return [scene for scene in scenes if isinstance(scene, dict)]
 

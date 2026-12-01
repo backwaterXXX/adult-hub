@@ -425,7 +425,7 @@ class TestFansDBSceneDistinguishErrors(unittest.TestCase):
         mock_resp_err.json.return_value = {"errors": [{"message": "Syntax error"}]}
         mock_resp_err.status_code = 200
 
-        with patch.dict(os.environ, {"FANSDB_API_KEY": "test-key"}), \
+        with patch.dict(os.environ, {"FANSDB_API_KEY": "test-key", "FANSDB_SCENE_SEARCH_ATTEMPTS": "1"}), \
              patch.object(text_sources._core, "request_with_host_limit", return_value=mock_resp_err):
             with self.assertRaises(RuntimeError) as ctx:
                 text_sources.search_fansdb_scene_by_exact_title("Test Title", duration=500, http_client=MagicMock())
@@ -439,7 +439,7 @@ class TestFansDBSceneDistinguishErrors(unittest.TestCase):
         mock_resp_mal.json.return_value = {"unexpected": {}}
         mock_resp_mal.status_code = 200
 
-        with patch.dict(os.environ, {"FANSDB_API_KEY": "test-key"}), \
+        with patch.dict(os.environ, {"FANSDB_API_KEY": "test-key", "FANSDB_SCENE_SEARCH_ATTEMPTS": "1"}), \
              patch.object(text_sources._core, "request_with_host_limit", return_value=mock_resp_mal):
             with self.assertRaises(RuntimeError) as ctx:
                 text_sources.search_fansdb_scene_by_exact_title("Test Title", duration=500, http_client=MagicMock())
@@ -468,7 +468,7 @@ class TestFansDBSceneDistinguishErrors(unittest.TestCase):
         mock_resp_err.json.return_value = {"errors": [{"message": "Rate limit"}]}
         mock_resp_err.status_code = 200
 
-        with patch.dict(os.environ, {"FANSDB_API_KEY": "test-key"}), \
+        with patch.dict(os.environ, {"FANSDB_API_KEY": "test-key", "FANSDB_SCENE_SEARCH_ATTEMPTS": "1"}), \
              patch.object(split_parts._core, "request_with_host_limit", return_value=mock_resp_err):
             with self.assertRaises(RuntimeError) as ctx:
                 split_parts._fansdb_candidates("Split Title", http_client=MagicMock())
@@ -479,7 +479,7 @@ class TestFansDBSceneDistinguishErrors(unittest.TestCase):
         mock_resp_mal.json.return_value = {"data": None}
         mock_resp_mal.status_code = 200
 
-        with patch.dict(os.environ, {"FANSDB_API_KEY": "test-key"}), \
+        with patch.dict(os.environ, {"FANSDB_API_KEY": "test-key", "FANSDB_SCENE_SEARCH_ATTEMPTS": "1"}), \
              patch.object(split_parts._core, "request_with_host_limit", return_value=mock_resp_mal):
             with self.assertRaises(RuntimeError) as ctx:
                 split_parts._fansdb_candidates("Split Title", http_client=MagicMock())
@@ -851,6 +851,62 @@ class TestFansDBSceneDistinguishErrors(unittest.TestCase):
         self.assertEqual(active_run_metrics["fansdb_scene_attempts"]["error"], 0)
         # Per-process counter updated
         self.assertEqual(scene_scrapers.get_fansdb_scene_metrics()["error"], 1)
+
+
+    def test_title_search_retries_transient_graphql_error(self):
+        # FansDB answers a share of searches with a server-side database error; one
+        # such answer must not end the lookup.
+        mock_resp_err = MagicMock()
+        mock_resp_err.json.return_value = {
+            "errors": [{"message": "ERROR: window_agg placeholder should not be executed (SQLSTATE XX000)"}],
+        }
+        mock_resp_empty = MagicMock()
+        mock_resp_empty.json.return_value = {"data": {"searchScenes": {"count": 0, "scenes": []}}}
+
+        run_metrics: dict = {"fansdb_scene_attempts": {"matched": 0, "no_match": 0, "error": 0}}
+        scene_scrapers.bind_active_metrics(run_metrics)
+        try:
+            with patch.dict(os.environ, {"FANSDB_API_KEY": "test-key", "FANSDB_SCENE_SEARCH_ATTEMPTS": "2"}), \
+                 patch.object(text_sources._core, "request_with_host_limit",
+                              side_effect=[mock_resp_err, mock_resp_empty]) as request, \
+                 patch.object(text_sources._core, "FANSDB_SCENE_SEARCH_BACKOFF_SECONDS", 0):
+                result = text_sources.search_fansdb_scene_by_exact_title(
+                    "Test Title", duration=500, http_client=MagicMock(),
+                )
+        finally:
+            scene_scrapers.bind_active_metrics(None)
+
+        self.assertIsNone(result)
+        self.assertEqual(request.call_count, 2)
+        self.assertEqual(run_metrics["fansdb_scene_retries"], 1)
+        self.assertEqual(run_metrics["fansdb_scene_attempts"]["no_match"], 1)
+
+    def test_linked_id_treats_null_scene_with_errors_as_no_match(self):
+        # A stale or non-UUID saved id makes FansDB return a field error plus null
+        # data; that is "no scene", not a failed lookup.
+        mock_resp = MagicMock()
+        mock_resp.json.return_value = {
+            "errors": [{"message": "uuid: incorrect UUID length 1 in string \"1\"", "path": ["findScene", "id"]}],
+            "data": {"findScene": None},
+        }
+        before = scene_scrapers.get_fansdb_scene_metrics()
+
+        with patch.dict(os.environ, {"FANSDB_API_KEY": "test-key"}), \
+             patch.object(text_sources._core, "request_with_host_limit", return_value=mock_resp):
+            self.assertIsNone(text_sources.fetch_fansdb_scene_by_id("1", http_client=MagicMock()))
+
+        after = scene_scrapers.get_fansdb_scene_metrics()
+        self.assertEqual(after["no_match"], before["no_match"] + 1)
+        self.assertEqual(after["error"], before["error"])
+
+    def test_scene_lookup_failure_is_logged_with_its_reason(self):
+        with self.assertLogs("sync.sync_metrics", level="WARNING") as captured:
+            scene_scrapers.record_fansdb_scene_attempt(
+                "error", error=RuntimeError("window_agg placeholder should not be executed"),
+            )
+        output = "\n".join(captured.output)
+        self.assertIn("FansDB scene lookup failed", output)
+        self.assertIn("window_agg placeholder", output)
 
 
 if __name__ == "__main__":
