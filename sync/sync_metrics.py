@@ -1,9 +1,12 @@
 """Low-cardinality metrics collected during one sync run."""
 from __future__ import annotations
 
+import logging
 import threading
 from typing import Any, Optional
 from urllib.parse import urlparse
+
+logger = logging.getLogger(__name__)
 
 _LOCK = threading.Lock()
 _FANSDB_SCENE_ATTEMPTS: dict[str, int] = {
@@ -30,15 +33,20 @@ def get_active_metrics() -> Optional[dict[str, Any]]:
 def record_fansdb_scene_attempt(
     outcome: str,
     metrics: Optional[dict[str, Any]] = None,
+    *,
+    error: Optional[BaseException] = None,
 ) -> None:
     """Record an aggregate FansDB scene lookup attempt outcome.
 
     Outcome must be one of 'matched', 'no_match', 'error'.
     Maintains bounded, low-cardinality aggregate counters without any
-    personalized labels or identifiers.
+    personalized labels or identifiers. A failed lookup is logged with its
+    reason so an 'error' count in the run history is always explainable.
     """
     if outcome not in ("matched", "no_match", "error"):
         raise ValueError(f"Invalid FansDB scene outcome: {outcome!r}")
+    if outcome == "error" and error is not None:
+        logger.warning("FansDB scene lookup failed: %s", error)
     with _LOCK:
         _FANSDB_SCENE_ATTEMPTS[outcome] += 1
         target = metrics if metrics is not None else _ACTIVE_METRICS
@@ -63,6 +71,14 @@ def get_fansdb_scene_metrics(*, reset: bool = False) -> dict[str, int]:
 def reset_fansdb_scene_metrics() -> None:
     """Clear aggregate FansDB scene attempt counters."""
     get_fansdb_scene_metrics(reset=True)
+
+
+def record_fansdb_scene_retry(metrics: Optional[dict[str, Any]] = None) -> None:
+    """Count a scene search retried after a transient FansDB GraphQL error."""
+    with _LOCK:
+        target = metrics if metrics is not None else _ACTIVE_METRICS
+        if target is not None:
+            target["fansdb_scene_retries"] = int(target.get("fansdb_scene_retries", 0)) + 1
 
 
 observe_fansdb_scene_attempt = record_fansdb_scene_attempt

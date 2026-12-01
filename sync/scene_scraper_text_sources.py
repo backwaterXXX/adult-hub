@@ -337,18 +337,15 @@ def search_fansdb_scene_by_exact_title(  # noqa: C901
     }
     """
     try:
-        response = _core.request_with_host_limit(
+        payload = _core.post_fansdb_scene_search(
             client,
-            "post",
-            _core.os.environ.get("FANSDB_API_URL", "https://fansdb.cc/graphql"),
+            query,
+            {"term": query_title, "limit": 10},
             headers={"ApiKey": token, "Accept": "application/json", "Content-Type": "application/json",
                      "User-Agent": "AdultHubSync/1.0 (scene-title-exact)"},
-            json={"query": query, "variables": {"term": query_title, "limit": 10}},
+            url=_core.os.environ.get("FANSDB_API_URL", "https://fansdb.cc/graphql"),
             timeout=_core.DEFAULT_TIMEOUT,
         )
-        if callable(getattr(response, "raise_for_status", None)):
-            response.raise_for_status()
-        payload = response.json() if callable(getattr(response, "json", None)) else _core._decode_scene_payload(response)
         if not isinstance(payload, dict):
             raise RuntimeError("FansDB returned malformed title search payload: not a JSON object")
         if payload.get("errors"):
@@ -362,8 +359,8 @@ def search_fansdb_scene_by_exact_title(  # noqa: C901
         scenes = result.get("scenes")
         if not isinstance(scenes, list):
             raise RuntimeError("FansDB title search response missing scenes list")
-    except Exception:
-        _core.record_fansdb_scene_attempt("error")
+    except Exception as exc:
+        _core.record_fansdb_scene_attempt("error", error=exc)
         raise
 
     candidates = []
@@ -449,10 +446,10 @@ def fetch_fansdb_scene_by_id(
         payload = response.json() if callable(getattr(response, "json", None)) else _core._decode_scene_payload(response)
         if not isinstance(payload, dict):
             raise RuntimeError("FansDB returned malformed scene-by-id payload: not a JSON object")
-        if payload.get("errors"):
-            raise RuntimeError(f"FansDB scene-by-id lookup returned GraphQL errors: {payload['errors']}")
         data = payload.get("data")
         if not isinstance(data, dict):
+            if payload.get("errors"):
+                raise RuntimeError(f"FansDB scene-by-id lookup returned GraphQL errors: {payload['errors']}")
             raise RuntimeError("FansDB scene-by-id response missing data object")
         if "findScene" not in data:
             raise RuntimeError("FansDB scene-by-id response missing findScene object")
@@ -462,8 +459,8 @@ def fetch_fansdb_scene_by_id(
             return None
         if not isinstance(item, dict):
             raise RuntimeError("FansDB scene-by-id response findScene is not an object or null")
-    except Exception:
-        _core.record_fansdb_scene_attempt("error")
+    except Exception as exc:
+        _core.record_fansdb_scene_attempt("error", error=exc)
         raise
     studio = item.get("studio") if isinstance(item.get("studio"), dict) else {}
     images = item.get("images") if isinstance(item.get("images"), list) else []

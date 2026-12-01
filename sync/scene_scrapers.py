@@ -33,6 +33,7 @@ from sync.sync_metrics import (  # noqa: F401
     get_active_metrics,
     get_fansdb_scene_metrics,
     record_fansdb_scene_attempt,
+    record_fansdb_scene_retry,
     reset_fansdb_scene_metrics,
 )
 
@@ -43,6 +44,8 @@ USER_AGENT = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTM
 TELEGRAM_RANGE_BUDGET = 8 * 1024 * 1024
 TELEGRAM_PHASH_BYTE_BUDGET = 256 * 1024 * 1024
 TELEGRAM_HASH_BLOCK = 64 * 1024
+FANSDB_SCENE_SEARCH_ATTEMPTS = 3
+FANSDB_SCENE_SEARCH_BACKOFF_SECONDS = 0.25
 
 
 
@@ -53,6 +56,50 @@ def _decode_scene_payload(response: Any) -> Optional[dict]:
     except Exception:
         logger.debug("Ignored exception in _decode_scene_payload", exc_info=True)
         return None
+
+
+def fansdb_scene_search_attempts() -> int:
+    """Attempts per FansDB scene search; overridable for tuning and tests."""
+    try:
+        configured = int(os.environ.get("FANSDB_SCENE_SEARCH_ATTEMPTS", FANSDB_SCENE_SEARCH_ATTEMPTS))
+    except (TypeError, ValueError):
+        return FANSDB_SCENE_SEARCH_ATTEMPTS
+    return max(1, min(5, configured))
+
+
+def post_fansdb_scene_search(
+    client: Any,
+    query: str,
+    variables: dict,
+    *,
+    headers: dict,
+    url: str,
+    timeout: float,
+) -> Optional[dict]:
+    """POST a FansDB scene search, retrying the transient GraphQL errors it returns.
+
+    FansDB answers a share of searches with a server-side database error (the
+    paradedb ``window_agg`` failure among them) that clears on a later attempt, so
+    one such answer must not end the lookup. The last attempt is returned as-is for
+    the caller to validate and record.
+    """
+    attempts = fansdb_scene_search_attempts()
+    payload: Optional[dict] = None
+    for attempt in range(attempts):
+        response = request_with_host_limit(
+            client, "post", url, headers=headers,
+            json={"query": query, "variables": variables}, timeout=timeout,
+        )
+        if callable(getattr(response, "raise_for_status", None)):
+            response.raise_for_status()
+        payload = response.json() if callable(getattr(response, "json", None)) else _decode_scene_payload(response)
+        if not isinstance(payload, dict) or not payload.get("errors"):
+            return payload
+        if attempt + 1 >= attempts:
+            break
+        record_fansdb_scene_retry()
+        time.sleep(min(2.0, FANSDB_SCENE_SEARCH_BACKOFF_SECONDS * (2 ** attempt)))
+    return payload
 
 
 def _probe_telegram_hash_ranges(head: bytes, tail: bytes, file_size: int, tail_start: int) -> dict:

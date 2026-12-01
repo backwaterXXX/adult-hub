@@ -179,7 +179,7 @@ def search_performer(  # noqa: C901
         if performers is None or not isinstance(performers, list):
             raise RuntimeError("FansDB response missing performers list")
     except Exception as e:
-        logger.debug("FansDB search_performer(%r) request failed: %s", name, e)
+        logger.warning("FansDB search_performer(%r) request failed: %s", name, e)
         if raise_on_error:
             raise
         return None

@@ -775,6 +775,9 @@ def _write_pass_history(sp: _SyncPass, started_at: int, source_rows: list, faile
     fansdb_attempts = _core._ACTIVE_SYNC_METRICS.get("fansdb_scene_attempts")
     if fansdb_attempts is not None:
         history_payload["fansdb_scene_attempts"] = dict(fansdb_attempts)
+    fansdb_retries = _core._ACTIVE_SYNC_METRICS.get("fansdb_scene_retries")
+    if fansdb_retries:
+        history_payload["fansdb_scene_retries"] = int(fansdb_retries)
     _core._write_sync_history(history_payload)
 
 
@@ -836,6 +839,7 @@ def _run_sync_locked(source_filter: Optional[str] = None, sync_mode: str = "sche
         "http": {"failed_attempts": 0, "retries": 0, "rate_limited": 0},
         "http_hosts": {},
         "fansdb_scene_attempts": {"matched": 0, "no_match": 0, "error": 0},
+        "fansdb_scene_retries": 0,
     }
     bind_active_metrics(_core._ACTIVE_SYNC_METRICS)
     started_at = int(_core.time.time())

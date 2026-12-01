@@ -292,8 +292,8 @@ def search_fansdb_scene_by_fingerprint(
         return None
     try:
         groups = _fansdb_fingerprint_groups(fingerprint, algorithm, client, token)
-    except Exception:
-        _core.record_fansdb_scene_attempt("error")
+    except Exception as exc:
+        _core.record_fansdb_scene_attempt("error", error=exc)
         raise
     if not isinstance(groups, list) or not groups or not isinstance(groups[0], list):
         _core.record_fansdb_scene_attempt("no_match")
