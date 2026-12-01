@@ -6,7 +6,7 @@ services:
   resolver:
     image: ${RESOLVER_IMAGE:-adult-hub-resolver:${APP_VERSION:-dev}}
     build:
-      context: .
+      context: ${BACKEND_SOURCE_DIR:-.}
       dockerfile: resolver/Dockerfile
       args:
         APP_VERSION: ${APP_VERSION:-dev}
@@ -29,6 +29,7 @@ services:
       - ADMIN_PUBLIC=${ADMIN_PUBLIC:-${STANDALONE_ADMIN_PUBLIC:-false}}
       - ADULT_HUB_ENABLE_DESKTOP_API=${ADULT_HUB_ENABLE_DESKTOP_API:-false}
       - ADMIN_WRITE_TOKEN=${ADMIN_WRITE_TOKEN:-${ADMIN_DUPLICATE_TOKEN:-}}
+      - ADMIN_ACCESS_TOKEN=${ADMIN_ACCESS_TOKEN:-}
       - ADMIN_DUPLICATE_TOKEN=${ADMIN_DUPLICATE_TOKEN:-}
       - PUBLIC_DOMAIN=${PUBLIC_DOMAIN:-media.example.org}
       - INTERNAL_API_TOKEN=${INTERNAL_API_TOKEN:-${ADMIN_WRITE_TOKEN:-${ADMIN_DUPLICATE_TOKEN:-}}}
@@ -80,7 +81,7 @@ services:
   sync:
     image: ${SYNC_IMAGE:-adult-hub-sync:${APP_VERSION:-dev}}
     build:
-      context: .
+      context: ${BACKEND_SOURCE_DIR:-.}
       dockerfile: sync/Dockerfile
       args:
         APP_VERSION: ${APP_VERSION:-dev}

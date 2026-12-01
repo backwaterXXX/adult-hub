@@ -380,6 +380,8 @@ class FakeDb:
 class FakeAdmin:
     """The handful of admin helpers the resolver's own endpoints call."""
 
+    ADMIN_ACCESS_TOKEN = ""
+
     def __init__(self, *, blocked=False, sync_status=None, history=(), history_error=None,
                  db_url="postgresql://hub.invalid/adulthub"):
         self.blocked = blocked

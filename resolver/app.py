@@ -87,6 +87,23 @@ async def prevent_admin_v2_api_caching(request: Request, call_next):
 
 
 @app.middleware("http")
+async def require_optional_admin_token(request: Request, call_next):
+    path = request.url.path.rstrip("/")
+    token = admin_module.ADMIN_ACCESS_TOKEN
+    if token and (path in {"/admin", "/admin/v2"} or path.startswith("/admin/api/v2/")):
+        if admin_module._admin_blocked(request):
+            return JSONResponse({"error": "Admin access denied."}, status_code=403,
+                                headers={"Cache-Control": "no-store"})
+        if request.method in {"GET", "HEAD"} and request.url.path in {"/admin", "/admin/v2", "/admin/v2/"}:
+            return RedirectResponse("/admin/", headers={"Cache-Control": "no-store"})
+        if not admin_module.admin_security.valid_access_token(request.headers.get("authorization", ""), token):
+            return JSONResponse({"error": "Admin token required."}, status_code=401,
+                                headers={"WWW-Authenticate": 'Basic realm="Adult Hub Admin", charset="UTF-8"',
+                                         "Cache-Control": "no-store"})
+    return await call_next(request)
+
+
+@app.middleware("http")
 async def observe_http_requests(request: Request, call_next):
     started = time.perf_counter()
     try:
@@ -619,8 +636,8 @@ def _get_stream_candidate_ids(requested_id: str) -> list[str]:
         finally:
             conn.close()
     except Exception as exc:
-        logger.debug("Source candidate lookup error for %s: %s", requested_id, exc)
-        return [requested_id]
+        logger.warning("Source candidate lookup error for %s: %s", requested_id, exc)
+        raise HTTPException(status_code=503, detail="Playback catalog unavailable") from exc
 
 
 async def _telegram_variants(cand_id: str, raw_id: str):
@@ -827,10 +844,13 @@ async def play_stream(
         try:
             response = await _open_play_candidate(request, cand_stream, cache_key, mode)
         except HTTPException as exc:
-            record_playback_attempt(
-                request.method, video_id, exc.status_code, source_id=cand_id, error=exc.__cause__,
-            )
-            raise
+            if not cand_stream.startswith("tg://") or exc.status_code != 404:
+                record_playback_attempt(
+                    request.method, video_id, exc.status_code, source_id=cand_id, error=exc.__cause__,
+                )
+                raise
+            last_error = exc
+            continue
         if cand_id != video_id:
             logger.info("Multi-source failover active for %s: playing fallback %s", video_id, cand_id)
         record_playback_attempt(request.method, video_id, response.status_code, source_id=cand_id)

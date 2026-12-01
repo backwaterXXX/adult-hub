@@ -608,13 +608,17 @@ def _sync_job_heartbeat_loop(job, heartbeat_stop: threading.Event) -> None:
 
 
 def _finish_sync_job(job, success: bool, result: dict) -> None:
-    try:
-        finalized = finish_job(DB_URL, job["id"], "done" if success else "failed", result,
-                               lease_token=job["lease_token"])
-        if not finalized:
-            LOGGER.warning("[sync-daemon] Sync job %s was no longer pending when its result arrived.", job["id"])
-    except Exception as e:
-        LOGGER.warning("[sync-daemon] Could not record sync job result: %s", e)
+    for delay in (1, 2, None):
+        try:
+            finalized = finish_job(DB_URL, job["id"], "done" if success else "failed", result,
+                                   lease_token=job["lease_token"])
+            if not finalized:
+                LOGGER.warning("[sync-daemon] Sync job %s was no longer pending when its result arrived.", job["id"])
+            return
+        except Exception as exc:
+            LOGGER.warning("[sync-daemon] Could not record sync job result: %s", exc)
+            if delay is None or stop_event.wait(delay):
+                return
 
 
 def _execute_sync_job(job, source, sync_mode) -> None:

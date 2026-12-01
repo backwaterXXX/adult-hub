@@ -213,16 +213,19 @@ class TestDurableSyncJobs(RunnerHarness):
         self.assertTrue(self.logs.has(
             "Sync job job-one was no longer pending when its result arrived.", "warning"))
 
-    def test_a_result_that_cannot_be_recorded_is_only_a_warning(self):
+    def test_a_result_is_retried_with_the_original_lease(self):
         module = self.load()
         self.record("claim_job", result=self.job())
         self.record("run_full_sync", result=(True, 0))
-        self.record("finish_job", raises=[OSError("queue is read only")])
+        finished = self.record("finish_job", result=True, raises=[OSError("queue is read only"), None])
         self.record("_clear_sync_trigger")
 
         self.assertTrue(module.run_pending_sync_jobs())
 
         self.assertTrue(self.logs.has("Could not record sync job result: queue is read only", "warning"))
+        self.assertEqual(finished.call_count, 2)
+        self.assertEqual(finished.args(0), finished.args(1))
+        self.assertEqual(finished.every_kwargs(), [{"lease_token": "lease-1"}] * 2)
 
     def test_the_running_job_keeps_its_heartbeat_alive(self):
         module = self.load()

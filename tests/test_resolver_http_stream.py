@@ -1,8 +1,9 @@
 """Request-level coverage for the resolver stream playback and candidate resolution."""
 
 import unittest
+from unittest.mock import patch
 
-from fastapi import HTTPException
+from fastapi import HTTPException, Request
 from fastapi.responses import Response
 from resolver.playback_attempts import last_playback_attempt
 
@@ -86,12 +87,13 @@ class TestStreamCandidates(ResolverHarness):
                          "WHERE source_id=%s AND video_id!=%s AND is_active=1")
         self.assertNotIn("video_duplicate_decisions", "\n".join(statements))
 
-    def test_a_broken_catalog_leaves_the_requested_id(self):
+    def test_a_broken_catalog_does_not_skip_source_filters(self):
         module = self.load()
         self.use_database(module, error=RuntimeError("catalog is down"))
 
-        self.assertEqual(module._get_stream_candidate_ids("telegram:-100:1"), ["telegram:-100:1"])
-        self.assertIn("Source candidate lookup error", self.logs.blob("DEBUG"))
+        with self.assertRaises(HTTPException) as error:
+            module._get_stream_candidate_ids("telegram:-100:1")
+        self.assertEqual(error.exception.status_code, 503)
 
 
 class TestPlayIdParsing(ResolverHarness):
@@ -141,6 +143,28 @@ class TestPlayStream(ResolverHarness):
         self.assertEqual(provider.authorisation_checks, ["-1001"])
         self.assertEqual(module._stream_semaphore.high_water, 1)
         self.assertEqual(last_playback_attempt("telegram:-1001:42")["source_id"], "telegram:-1001:42")
+
+    def test_missing_telegram_message_is_retried_on_the_next_source(self):
+        module = self.load()
+        self.use_providers(module, telegram=Provider(stream="tg://video"))
+        module._get_stream_candidate_ids = lambda _: ["telegram:primary", "telegram:backup"]
+
+        async def open_stream(request, url, cache_key):
+            self.proxied.append(cache_key)
+            if cache_key == "telegram:primary":
+                raise HTTPException(404, "Message not found")
+            return Response(content=b"fallback")
+
+        module.proxy_fetch_response = open_stream
+        async def run_inline(function, *args):
+            return function(*args)
+
+        with patch.object(module.asyncio, "to_thread", side_effect=run_inline):
+            request = Request({"type": "http", "method": "GET"})
+            response = self.complete(module.play_stream(request, "telegram:primary", "redirect", None, None))
+        self.assertEqual(response.body, b"fallback")
+        self.assertEqual(self.proxied, ["telegram:primary", "telegram:backup"])
+        self.assertEqual(last_playback_attempt("telegram:primary")["source_id"], "telegram:backup")
 
     def test_an_unauthorized_channel_is_forbidden(self):
         module = self.load()

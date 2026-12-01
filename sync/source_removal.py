@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import fcntl
+import hashlib
 import json
 import logging
 import os
@@ -251,32 +252,77 @@ def _validate_catalog_paths(services, media_dir: Path, video_id_list, video_file
                 ) from exc
 
 
-def _remove_managed_files(paths, media_dir: Path, services, deleted_videos: int, deleted_files: int) -> int:
-    """Delete the managed sidecar files for one video; returns the updated file count."""
-    file_families = []
+def _managed_files(paths, media_dir: Path, services):
     for stored_path in paths:
         stream_path = services.resolve_media_path(stored_path, media_dir)
-        file_families.append(stream_path)
-
-    for stream_path in file_families:
         for suffix in (".strm", ".jpg", ".thumb_fail"):
-            candidate = stream_path.with_suffix(suffix)
-            try:
-                if candidate.exists() or candidate.is_symlink():
-                    candidate.unlink()
-                    deleted_files += 1
-            except OSError as exc:
-                raise RuntimeError(
-                    f"A managed video file could not be removed; catalog cleanup stopped after deleting {deleted_videos} videos and {deleted_files} files."
-                ) from exc
-    return deleted_files
+            yield stream_path.with_suffix(suffix)
 
 
-def _delete_video_rows(conn, tables, video_id: str) -> int:
-    """Delete one video's dependent rows and the video; returns the removed synced_files count."""
+def _finish_file_removal(folder, paths, media_dir, services, *, restore):
+    count = 0
+    for index, original in enumerate(_managed_files(paths, media_dir, services)):
+        staged = folder / str(index)
+        if not (staged.exists() or staged.is_symlink()):
+            continue
+        if restore:
+            if original.exists() or original.is_symlink():
+                raise RuntimeError("Cannot restore a staged file over an existing file.")
+            os.replace(staged, original)
+        else:
+            staged.unlink()
+        count += 1
+    (folder / "manifest.json").unlink(missing_ok=True)
+    (folder / "manifest.tmp").unlink(missing_ok=True)
+    folder.rmdir()
+    return count
+
+
+def _recover_file_removals(conn, root, media_dir, services):
+    for folder in root.iterdir():
+        if folder.is_symlink() or not folder.is_dir():
+            raise RuntimeError("Invalid channel-removal staging directory.")
+        manifest = folder / "manifest.json"
+        if not manifest.exists():
+            # A crash before publishing the manifest cannot have moved files.
+            (folder / "manifest.tmp").unlink(missing_ok=True)
+            folder.rmdir()
+            continue
+        if manifest.is_symlink():
+            raise RuntimeError("Invalid channel-removal manifest.")
+        video_id, paths = json.loads(manifest.read_text(encoding="utf-8"))
+        exists = conn.execute("SELECT id FROM videos WHERE id = ANY(%s)", ([video_id],)).fetchone()
+        _finish_file_removal(folder, paths, media_dir, services, restore=bool(exists))
+
+
+def _stage_file_removal(folder, video_id, paths, media_dir, services):
+    folder.mkdir(mode=0o700)
+    tmp = folder / "manifest.tmp"
+    tmp.write_text(json.dumps([video_id, paths]), encoding="utf-8")
+    # Publish the mapping before moving files so a retry can recover either commit outcome.
+    os.replace(tmp, folder / "manifest.json")
+    try:
+        for index, original in enumerate(_managed_files(paths, media_dir, services)):
+            if original.exists() or original.is_symlink():
+                os.replace(original, folder / str(index))
+    except OSError:
+        _finish_file_removal(folder, paths, media_dir, services, restore=True)
+        raise
+
+
+def _remove_channel_video(conn, tables, video_id, paths, staging, media_dir, services):
     from sync.catalog_deletion import delete_video_rows
 
-    return delete_video_rows(conn, tables, video_id)
+    folder = staging / hashlib.sha256(video_id.encode()).hexdigest()
+    if paths:
+        _stage_file_removal(folder, video_id, paths, media_dir, services)
+    with conn:
+        deleted_synced_files = delete_video_rows(conn, tables, video_id)
+    try:
+        deleted_files = _finish_file_removal(folder, paths, media_dir, services, restore=False) if paths else 0
+    except OSError as exc:
+        raise RuntimeError("The catalog deletion committed but staged files could not be purged.") from exc
+    return deleted_synced_files, deleted_files
 
 
 def _delete_channel_sources(conn, tables, aliases, prefixes) -> None:
@@ -309,6 +355,14 @@ def remove_telegram_channel(conn, media_dir: Path, channel_id: str, job_id: str,
         aliases = sorted(_channel_ids(channel_id))
         prefixes = [f"telegram:{value}:" for value in aliases]
         tables = set(db.table_names(conn))
+        from common.managed_sources import canonical_channel_id
+
+        staging = media_dir / (".source-removal-" + hashlib.sha256(
+            canonical_channel_id(channel_id).encode()).hexdigest())
+        if staging.is_symlink():
+            raise RuntimeError("Invalid channel-removal staging directory.")
+        staging.mkdir(mode=0o700, exist_ok=True)
+        _recover_file_removals(conn, staging, media_dir, services)
 
         direct_ids = _direct_video_ids(conn, prefixes)
         target_edges = _target_edges(conn, tables, aliases, prefixes)
@@ -327,11 +381,16 @@ def remove_telegram_channel(conn, media_dir: Path, channel_id: str, job_id: str,
         deleted_files = 0
         deleted_synced_files = 0
         for index, video_id in enumerate(deletable_ids, start=1):
-            deleted_files = _remove_managed_files(
-                video_files_map.get(video_id, []), media_dir, services, deleted_videos, deleted_files)
-            with conn:
-                deleted_synced_files += _delete_video_rows(conn, tables, video_id)
-                deleted_videos += 1
+            try:
+                synced_count, file_count = _remove_channel_video(
+                    conn, tables, video_id, video_files_map.get(video_id, []), staging, media_dir, services)
+            except OSError as exc:
+                raise RuntimeError(
+                    f"A managed video file could not be removed; catalog cleanup stopped after deleting {deleted_videos} videos and {deleted_files} files."
+                ) from exc
+            deleted_videos += 1
+            deleted_synced_files += synced_count
+            deleted_files += file_count
             record_progress(conn, job_id, "removing_source_data", completed=index,
                             total=len(deletable_ids))
 
@@ -355,6 +414,7 @@ def remove_telegram_channel(conn, media_dir: Path, channel_id: str, job_id: str,
                 conn.execute("DELETE FROM telegram_channel_state WHERE channel_id = ANY(%s)", (aliases,))
 
         removed_runs, removed_source_rows = _remove_sync_history(channel_id)
+        staging.rmdir()
         return {
             "local_state": "source_removed",
             "channel_id": channel_id,

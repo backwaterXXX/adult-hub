@@ -153,7 +153,7 @@ When exposing Adult Hub to companion players (Android TV, Desktop, Phone) over t
 
 1. Route `/play/*`, `/admin/play/*`, `/api/thumb*`, and `/admin/api/thumb*` to Resolver port `8090`.
 2. Restrict root `/admin/` access to trusted networks (e.g. LAN / VPN).
-3. If public Admin access is explicitly desired, enable `ADMIN_PUBLIC=true`, set a strong `ADMIN_WRITE_TOKEN`, and configure `PUBLIC_DOMAIN`. By default (`ADMIN_PUBLIC=false`), requests arriving via `PUBLIC_DOMAIN` are denied access to management routes with 403 Forbidden.
+3. If public Admin access is explicitly desired, enable `ADMIN_PUBLIC=true` and configure `PUBLIC_DOMAIN`. Keep access controls on the reverse proxy and use HTTPS. To enable the optional application-level check, set `ADMIN_ACCESS_TOKEN` to a strong secret. In the browser, enter `admin` as the username and the token as the password. API callers can send it as a Bearer token. Management writes still require a matching Origin. Leaving `ADMIN_ACCESS_TOKEN` empty keeps the existing access rules. By default (`ADMIN_PUBLIC=false`), requests arriving via `PUBLIC_DOMAIN` are denied access to management routes.
 4. Example Caddy configuration:
    ```caddy
    media.example.org {
