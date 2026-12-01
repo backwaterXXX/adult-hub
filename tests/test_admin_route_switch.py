@@ -1,6 +1,7 @@
 """Only Admin v2 remains mounted as an administrator UI/API."""
 
 import asyncio
+import base64
 import unittest
 from unittest.mock import patch
 
@@ -12,13 +13,30 @@ import resolver.app as resolver_app
 
 
 class AdminRouteTests(unittest.TestCase):
-    def request(self, path, method="GET"):
+    def request(self, path, method="GET", headers=None):
         async def send():
             transport = httpx.ASGITransport(app=resolver_app.app)
             async with httpx.AsyncClient(transport=transport, base_url="http://localhost",
                                          follow_redirects=False) as client:
-                return await client.request(method, path)
+                return await client.request(method, path, headers=headers)
         return asyncio.run(send())
+
+    def test_optional_token_guards_panel_and_management_api(self):
+        basic = base64.b64encode(b"admin:test-token").decode()
+        with patch.object(admin_module, "ADMIN_ACCESS_TOKEN", "test-token"), \
+             patch.object(admin_module, "ENABLE_ADMIN", True), \
+             patch.object(admin_module, "ADMIN_PUBLIC", False):
+            self.assertEqual(self.request("/admin/v2/").headers["location"], "/admin/")
+            challenge = self.request("/admin/")
+            self.assertEqual(challenge.status_code, 401)
+            self.assertIn("Basic", challenge.headers["www-authenticate"])
+            self.assertEqual(self.request("/admin/", headers={"Authorization": f"Basic {basic}"}).status_code, 200)
+            path = "/admin/api/v2/capabilities"
+            self.assertEqual(self.request(path).status_code, 401)
+            response = self.request(path, headers={"Authorization": "Bearer test-token"})
+            self.assertEqual(response.status_code, 200)
+            self.assertTrue(response.json()["token_required"])
+            self.assertEqual(self.request("/admin/health/live").status_code, 200)
 
     def test_root_and_direct_admin_route_serve_v2(self):
         with patch.object(admin_module, "ADMIN_PUBLIC", False), \

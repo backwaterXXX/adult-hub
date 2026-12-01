@@ -15,6 +15,10 @@ RUFF ?= $(shell command -v ruff 2>/dev/null || (test -x .venv/bin/ruff && echo .
 APP_VERSION := $(shell tr -d '[:space:]' < VERSION)
 export APP_VERSION
 
+# Production state lives in /app, while the build context lives in this checkout.
+PROD_ROOT ?= /app/adult-hub
+PROD_COMPOSE := $(PROD_ROOT)/docker-compose.yml
+
 # Shared environment for the database-backed Python suite: the isolated test
 # profile plus a fixture config, so no production credentials are consulted.
 # The Telegram transfer-budget ledger also needs a writable path; /data only
@@ -119,8 +123,8 @@ package-release:
 # Application services only: the Telegram auth helper stays out of a deploy.
 deploy:
 	@printf 'Deploying Adult Hub %s\n' '$(APP_VERSION)'
-	docker compose build resolver sync
-	docker compose up -d --no-build resolver sync
+	docker compose --project-directory '$(PROD_ROOT)' -f '$(PROD_COMPOSE)' build resolver sync
+	docker compose --project-directory '$(PROD_ROOT)' -f '$(PROD_COMPOSE)' up -d --no-build resolver sync
 
 dev:
 	docker compose -f docker-compose.dev.yml -p adult-hub-dev up --build -d

@@ -109,7 +109,7 @@ adult-hub/
 
    Edit `.env` to configure:
    - `POSTGRES_PASSWORD`: A strong random password for the internal database.
-   - `ADMIN_WRITE_TOKEN`: A secret token for the web admin panel.
+   - `ADMIN_ACCESS_TOKEN`: Optional secret for the web admin panel and management API.
    - `TELEGRAM_API_ID` and `TELEGRAM_API_HASH`: Your Telegram API credentials from [my.telegram.org](https://my.telegram.org).
 
 2. **Pull Images & Authenticate Telegram**:
@@ -496,12 +496,12 @@ docker compose exec sync python3 backup_db.py
 # Via Admin System Schedules API / UI (queues a durable worker job):
 curl -X POST http://127.0.0.1:8090/admin/api/v2/system-schedules/database-backup/run \
   -H "Origin: http://127.0.0.1:8090" \
-  -H "Authorization: Bearer $ADMIN_WRITE_TOKEN"
+  -H "Authorization: Bearer $ADMIN_ACCESS_TOKEN"
 
 # Via Backups API (independent snapshot):
 curl -X POST http://127.0.0.1:8090/admin/api/v2/backups/create \
   -H "Origin: http://127.0.0.1:8090" \
-  -H "Authorization: Bearer $ADMIN_WRITE_TOKEN"
+  -H "Authorization: Bearer $ADMIN_ACCESS_TOKEN"
 
 # Direct host execution (requires pg_dump/pg_restore client binaries on host PATH and DATABASE_URL)
 python3 backup_db.py --db-url "$DATABASE_URL" --dest-dir ./standalone/data/backups --keep 7

@@ -270,6 +270,22 @@ class TestSourceRemoval(unittest.TestCase):
     def _record_progress(self, conn, job_id, stage, completed=0, total=0):
         self.progress_calls.append((job_id, stage, completed, total))
 
+    def test_staged_files_are_recovered_using_the_committed_catalog(self):
+        stage = self.media_dir / ".staged"
+        stage.mkdir()
+        services = FakeServices()
+        for committed in (False, True):
+            with self.subTest(committed=committed):
+                stream = self.media_dir / "video.strm"
+                stream.write_text("stream", encoding="utf-8")
+                source_removal._stage_file_removal(stage / "video", "video", [stream.name],
+                                                   self.media_dir, services)
+                self.assertFalse(stream.exists())
+                conn = FakeConnection({"videos": set() if committed else {"video"}})
+                source_removal._recover_file_removals(conn, stage, self.media_dir, services)
+                self.assertEqual(stream.exists(), not committed)
+                self.assertEqual(list(stage.iterdir()), [])
+
     @patch.object(source_removal, "_acquire_channel_removal_lock", return_value=None)
     @patch.object(source_removal, "_verify_channel_not_configured")
     def test_quarantine_restore_failure_preserves_records(self, _verify, _lock):
@@ -629,29 +645,20 @@ class TestSourceRemoval(unittest.TestCase):
         }
         conn = FakeConnection(data)
 
-        # Service where p2 fails during unlinking with OSError
-        class FailingServices(FakeServices):
-            def resolve_media_path(self, stored_path: str, media_dir: Path) -> Path:
-                path = super().resolve_media_path(stored_path, media_dir)
-                if stored_path == p2:
-                    # Mock candidate to raise OSError on unlink
-                    class FailingPath:
-                        def with_suffix(self, sfx):
-                            return self
-                        def exists(self):
-                            return True
-                        def is_symlink(self):
-                            return False
-                        def unlink(self):
-                            raise OSError("Disk I/O failure")
-                    return FailingPath()
-                return path
+        full_p2 = self.media_dir / p2
+        full_p2.write_text("v2", encoding="utf-8")
+        thumb = full_p2.with_suffix(".jpg")
+        thumb.write_bytes(b"thumbnail")
+        replace = source_removal.os.replace
 
-        services = FailingServices()
+        def fail_thumbnail(source, destination):
+            if source == thumb:
+                raise OSError("Disk I/O failure")
+            return replace(source, destination)
 
-        with self.assertRaises(RuntimeError) as ctx:
+        with patch.object(source_removal.os, "replace", side_effect=fail_thumbnail), self.assertRaises(RuntimeError) as ctx:
             remove_telegram_channel(
-                conn, self.media_dir, "-100123", "job-partial", services, self._record_progress
+                conn, self.media_dir, "-100123", "job-partial", FakeServices(), self._record_progress
             )
 
         err_msg = str(ctx.exception)
@@ -659,6 +666,8 @@ class TestSourceRemoval(unittest.TestCase):
         # v1 was deleted, v2 was not
         self.assertNotIn(v1, conn.data["videos"])
         self.assertIn(v2, conn.data["videos"])
+        self.assertEqual(full_p2.read_text(encoding="utf-8"), "v2")
+        self.assertEqual(thumb.read_bytes(), b"thumbnail")
 
     @patch.object(source_removal, "_acquire_channel_removal_lock", return_value=None)
     @patch.object(source_removal, "_verify_channel_not_configured", return_value=None)

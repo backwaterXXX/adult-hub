@@ -1,5 +1,22 @@
 """Shared access policy for management routes, separate from playback routes."""
+import base64
+import binascii
+import hmac
 from urllib.parse import urlsplit
+
+
+def valid_access_token(authorization: str, token: str) -> bool:
+    scheme, _, credential = authorization.partition(" ")
+    if scheme.lower() == "basic":
+        try:
+            username, separator, credential = base64.b64decode(credential, validate=True).decode("utf-8").partition(":")
+        except (ValueError, binascii.Error):
+            return False
+        if not separator or username != "admin":
+            return False
+    elif scheme.lower() != "bearer":
+        return False
+    return hmac.compare_digest(credential.encode(), token.encode())
 
 
 def hostname(value: str) -> str:
@@ -25,7 +42,7 @@ def via_public_domain(request, public_domain: str) -> bool:
 def capabilities(*, enabled: bool, public: bool, token: str = "") -> dict:
     reason = None if enabled else "admin_disabled"
     return {"actions_enabled": reason is None, "read_only": reason is not None,
-            "read_only_reason": reason, "token_required": False}
+            "read_only_reason": reason, "token_required": bool(token)}
 
 
 def write_authorized(request, *, blocked: bool, public: bool, token: str | None = None) -> bool:

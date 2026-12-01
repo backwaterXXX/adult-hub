@@ -38,6 +38,7 @@ logger = logging.getLogger("admin")
 
 ENABLE_ADMIN = parse_bool(os.getenv("ENABLE_ADMIN"), DEFAULT_ENABLE_ADMIN, name="ENABLE_ADMIN")
 ADMIN_PUBLIC = get_admin_public()
+ADMIN_ACCESS_TOKEN = os.getenv("ADMIN_ACCESS_TOKEN", "").strip()
 ADMIN_WRITE_TOKEN = get_admin_write_token()
 ADMIN_DUPLICATE_TOKEN = os.getenv("ADMIN_DUPLICATE_TOKEN", "")
 PUBLIC_DOMAIN = (os.getenv("PUBLIC_DOMAIN") or DEFAULT_PUBLIC_DOMAIN).strip().lower()
@@ -136,6 +137,7 @@ def _capabilities() -> dict:
     result = admin_security.capabilities(
         enabled=ENABLE_ADMIN,
         public=ADMIN_PUBLIC,
+        token=ADMIN_ACCESS_TOKEN,
     )
     try:
         from common.worker_capabilities import read_worker_capabilities

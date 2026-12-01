@@ -102,7 +102,7 @@ The installer verifies prerequisites, prompts for binding modes, generates crede
 
 ### First Steps
 
-1. Open the **Admin URL** ([http://127.0.0.1:8090/admin/](http://127.0.0.1:8090/admin/) or your configured LAN address). Enter the `ADMIN_WRITE_TOKEN` from `.env` in the panel to enable management actions.
+1. Open the **Admin URL** ([http://127.0.0.1:8090/admin/](http://127.0.0.1:8090/admin/) or your configured LAN address). If you configured `ADMIN_ACCESS_TOKEN`, sign in as `admin` with that token as the password.
 2. In **Sources**, add your first Telegram channel, for example `@channel_name`.
 3. Open **Library** once the first sync finishes to confirm the catalog, or pair one of the companion players with the client API.
 
@@ -129,7 +129,7 @@ The Admin interface is available at `/admin/` (and `/admin/v2/`). The `/admin/cl
 - **System:** inspect service status, manage database backups, and request maintenance.
 - **Schedules:** review, enable, disable, and edit automation.
 
-Management actions use the configured admin write token (`ADMIN_WRITE_TOKEN`) and browser Origin checks. Keep the panel on a trusted network or configure access through a reverse proxy as described in [INSTALL.md](INSTALL.md). For detailed configuration hierarchy and advanced overrides, see [CONFIGURATION.md](CONFIGURATION.md).
+Management actions require a matching Origin. Set `ADMIN_ACCESS_TOKEN` to also require a token on the panel and management API. Keep the panel on a trusted network or configure access through a reverse proxy as described in [INSTALL.md](INSTALL.md). For detailed configuration hierarchy and advanced overrides, see [CONFIGURATION.md](CONFIGURATION.md).
 
 ## Architecture
 
