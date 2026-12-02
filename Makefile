@@ -48,7 +48,8 @@ help:
 	  'dev-logs       Follow the isolated development resolver logs' \
 	  'metadata-report Show metadata coverage overall and by channel' \
 	  'db-usage       Show database size and the largest tables' \
-	  'perf-report    Show slow SQL statements and table scan pressure'
+	  'perf-report    Show slow SQL statements and table scan pressure' \
+	  'audit          Report split performer identities, studio-prefixed names, and lost credits'
 
 install-dev:
 	uv pip install -r requirements-dev.lock
@@ -110,6 +111,9 @@ db-usage:
 
 perf-report:
 	PYTHONPATH=. $(PYTHON) scripts/performance.py --limit 20
+
+audit:
+	PYTHONPATH=. $(PYTHON) scripts/catalog_audit.py --limit 10
 
 setup:
 	@scripts/setup.sh
