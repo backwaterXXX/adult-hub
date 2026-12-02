@@ -2616,6 +2616,12 @@ class TestDesktopApiPostgresLive(PgTestCase):
         res_std_q = self.client.get("/api/v1/catalog/studios?q=Alpha", headers=auth).json()
         self.assertEqual(res_std_q["total_count"], 1)
         self.assertEqual(res_std_q["items"][0]["name"], "Alpha Studio")
+        res_std_name = self.client.get("/api/v1/catalog/studios?sort=name", headers=auth).json()
+        self.assertEqual([item["name"] for item in res_std_name["items"]], ["Alpha Studio", "Dragon Media"])
+        res_std_count = self.client.get("/api/v1/catalog/studios?sort=video_count", headers=auth).json()
+        self.assertEqual([item["name"] for item in res_std_count["items"]], ["Dragon Media", "Alpha Studio"])
+        reverse = self.client.get("/api/v1/catalog/studios?sort=name&direction=desc", headers=auth).json()
+        self.assertEqual([item["name"] for item in reverse["items"]], ["Dragon Media", "Alpha Studio"])
 
         # 3. Tags endpoint
         res_tag = self.client.get("/api/v1/catalog/tags", headers=auth)

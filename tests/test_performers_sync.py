@@ -265,6 +265,23 @@ class TestPerformerSyncPassthrough(PgTestCase):
             ["Victor Vivone", "Felipe Hervera", "Emiliano Terra", "Julian Oxilia"],
         )
 
+    def test_studio_prefix_not_part_of_performer_name(self):
+        from common.performer_titles import parse_title_performers_with_known_map
+        from common.performers import strip_studio_prefix
+
+        # "Bromo" is a studio, so it must not become part of the credit.
+        self.assertEqual(strip_studio_prefix("Bromo Dato Foland"), "Dato Foland")
+        self.assertEqual(strip_studio_prefix("Dato Foland"), "Dato Foland")
+        # Multi-word labels are matched whole, not token by token.
+        self.assertEqual(strip_studio_prefix("Falcon Studios Devin Franco"), "Devin Franco")
+        # A real surname that starts with a studio name keeps its first word.
+        self.assertEqual(strip_studio_prefix("Lucas Dias"), "Lucas Dias")
+        self.assertFalse(is_valid_performer_name("Bromo"))
+        self.assertEqual(
+            parse_title_performers_with_known_map("Bromo Dato Foland & Yen Maple The Gate Fucker"),
+            ["Dato Foland", "Yen Maple The Gate"],
+        )
+
 
 
 if __name__ == "__main__":

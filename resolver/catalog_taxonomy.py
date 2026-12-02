@@ -150,6 +150,8 @@ def query_catalog_studios(
     conn: Any,
     *,
     q: str | None = None,
+    sort: str = "video_count",
+    direction: str | None = None,
     offset: int = 0,
     limit: int = 100,
 ) -> PaginatedTaxonomy:
@@ -158,12 +160,12 @@ def query_catalog_studios(
     offset = max(0, offset)
     disabled_set = _catalog()._extract_disabled_channel_ids()
     key = _catalog_result_cache_key(
-        conn, "studios", q or "", offset, limit, tuple(sorted(disabled_set))
+        conn, "studios", q or "", sort, direction, offset, limit, tuple(sorted(disabled_set))
     )
     cached = _catalog_result_cache_get(key)
     if cached is not None:
         return cached
-    result = _query_catalog_studios_uncached(conn, q=q, offset=offset, limit=limit)
+    result = _query_catalog_studios_uncached(conn, q=q, sort=sort, direction=direction, offset=offset, limit=limit)
     _catalog_result_cache_put(key, result)
     return result
 
@@ -172,6 +174,8 @@ def _query_catalog_studios_uncached(
     conn: Any,
     *,
     q: str | None = None,
+    sort: str = "video_count",
+    direction: str | None = None,
     offset: int = 0,
     limit: int = 100,
 ) -> PaginatedTaxonomy:
@@ -203,6 +207,10 @@ def _query_catalog_studios_uncached(
         FROM videos v{join_overrides}
         {where_sql}
     """
+    if sort == "name":
+        order = "name DESC" if direction == "desc" else "name ASC"
+    else:
+        order = "item_count ASC, name ASC" if direction == "asc" else "item_count DESC, name ASC"
     items_sql = f"""
         SELECT name, item_count, count(*) OVER () AS total_count
         FROM (
@@ -213,7 +221,7 @@ def _query_catalog_studios_uncached(
             {where_sql}
             GROUP BY trim({studio_expr}::text)
         ) grouped
-        ORDER BY item_count DESC, name ASC
+        ORDER BY {order}
         LIMIT %s OFFSET %s
     """
     query_params = params + [limit, offset]

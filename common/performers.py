@@ -186,6 +186,36 @@ def strip_scene_suffix(name: str) -> str:
     return curr
 
 
+@lru_cache(maxsize=1)
+def _studio_names_by_length() -> tuple[str, ...]:
+    """Studio labels ordered longest first, so "Falcon Studios" wins over "Falcon"."""
+    return tuple(sorted(STUDIO_NAMES, key=len, reverse=True))
+
+
+def strip_studio_prefix(name: str) -> str:
+    """Drop a leading production-studio label from a candidate name.
+
+    A title like "Bromo Dato Foland & ..." hands the parser one leading chunk in
+    which the studio is glued to the credit, so "Bromo" ends up as part of the
+    performer. Multi-word labels ("Falcon Studios Devin Franco") are matched
+    first, and a label is only removed while what remains is still a valid
+    performer name, so "Lucas Dias" (a real name whose first word is a studio
+    shorthand) keeps its first word.
+    """
+    curr = (name or "").strip()
+    while True:
+        low = curr.lower()
+        for studio in _studio_names_by_length():
+            if not low.startswith(studio + " "):
+                continue
+            rest = curr[len(studio):].strip()
+            if is_valid_performer_name(rest):
+                curr = rest
+                break
+        else:
+            return curr
+
+
 def _strip_name_descriptors(name: str) -> str:
     """Remove known title descriptors accidentally attached to a name."""
     return re.sub(r"^threesome(?:[\s_-]+)+", "", name, flags=re.IGNORECASE).strip()

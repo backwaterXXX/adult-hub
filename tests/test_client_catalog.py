@@ -61,6 +61,49 @@ from tests.pg_helper import PgTestCase
 class TestClientCatalogUnit(unittest.TestCase):
     """Offline unit tests verifying contracts, DTO allowlists, and helpers."""
 
+    def test_channel_search_filters_before_pagination(self):
+        channels = [
+            {"id": "-1001", "studio": "Alpha", "enabled": True},
+            {"id": "-1002", "studio": "Beta", "enabled": True},
+        ]
+        with patch("resolver.client_catalog._tables_and_columns", return_value=(set(), set())), \
+             patch("resolver.client_catalog._get_configured_channel_metadata", return_value=channels), \
+             patch("resolver.client_catalog._extract_disabled_channel_ids", return_value=set()), \
+             patch("resolver.client_catalog._fetch_source_aware_channel_counts", return_value={}):
+            result = query_catalog_channels(object(), q="BETA", limit=1)
+        self.assertEqual(result.total_count, 1)
+        self.assertEqual(result.items[0].title, "Beta")
+        with patch("resolver.client_catalog._tables_and_columns", return_value=(set(), set())), \
+             patch("resolver.client_catalog._get_configured_channel_metadata", return_value=channels), \
+             patch("resolver.client_catalog._extract_disabled_channel_ids", return_value=set()), \
+             patch("resolver.client_catalog._fetch_source_aware_channel_counts", return_value={}):
+            result = query_catalog_channels(object(), sort="title", direction="desc", limit=1)
+        self.assertEqual(result.items[0].title, "Beta")
+
+    def test_studio_sort_is_applied_before_pagination(self):
+        from unittest.mock import MagicMock
+        from resolver.catalog_taxonomy import _query_catalog_studios_uncached
+        conn = MagicMock()
+        conn.execute.return_value.fetchall.return_value = []
+        with patch("resolver.client_catalog._get_existing_tables", return_value=set()), \
+             patch("resolver.client_catalog._get_table_columns", return_value=set()), \
+             patch("resolver.client_catalog._extract_disabled_channel_ids", return_value=set()), \
+             patch("resolver.client_catalog._build_visibility_conditions", return_value=([], [])), \
+             patch("resolver.client_catalog._effective_value", return_value="v.studio"), \
+             patch("resolver.catalog_taxonomy._taxonomy_total_from_rows", return_value=0):
+            _query_catalog_studios_uncached(conn, sort="name", limit=1, offset=1)
+        sql, params = conn.execute.call_args.args
+        self.assertIn("ORDER BY name ASC", sql)
+        self.assertEqual(params[-2:], [1, 1])
+        with patch("resolver.client_catalog._get_existing_tables", return_value=set()), \
+             patch("resolver.client_catalog._get_table_columns", return_value=set()), \
+             patch("resolver.client_catalog._extract_disabled_channel_ids", return_value=set()), \
+             patch("resolver.client_catalog._build_visibility_conditions", return_value=([], [])), \
+             patch("resolver.client_catalog._effective_value", return_value="v.studio"), \
+             patch("resolver.catalog_taxonomy._taxonomy_total_from_rows", return_value=0):
+            _query_catalog_studios_uncached(conn, sort="video_count", direction="asc", limit=1)
+        self.assertIn("ORDER BY item_count ASC, name ASC", conn.execute.call_args.args[0])
+
     def test_recommendation_score_uses_case_insensitive_shared_features_and_caps(self):
         left = VideoItem(id="one", title="One", duration_seconds=0,
                          performers=[PerformerRef(id="p", name="Alice")],
@@ -871,6 +914,8 @@ class TestClientCatalogPostgresIntegration(PgTestCase):
         # Disabled channel does not leak count of its invisible videos
         self.assertEqual(res.items[1].video_count, 0)
         self.assertFalse(res.items[1].is_enabled)
+        searched = query_catalog_channels(self.conn, config_sources=config_sources, q="beta", limit=1)
+        self.assertEqual([item.title for item in searched.items], ["Channel Beta"])
 
         # Single channel detail query
         alpha_detail = query_catalog_channel_detail(self.conn, "-100123", config_sources=config_sources)

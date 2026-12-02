@@ -6,6 +6,11 @@ on:
   push:
     tags:
       - 'v[0-9]+.[0-9]+.[0-9]+*'
+  # A pull request builds the same two images with the publishing steps skipped,
+  # so a Dependabot bump of docker/build-push-action or docker/metadata-action is
+  # exercised before it reaches a tag; without this the pull request only ran the
+  # test suite, which never touches those actions.
+  pull_request:
   workflow_dispatch:
     inputs:
       tag:
@@ -48,6 +53,7 @@ jobs:
           echo "sync_image=ghcr.io/${OWNER}/adult-hub-sync" >> "$GITHUB_OUTPUT"
 
       - name: Log in to GitHub Container Registry
+        if: github.event_name != 'pull_request'
         uses: docker/login-action@v3
         with:
           registry: ghcr.io
@@ -56,7 +62,7 @@ jobs:
 
       - name: Extract metadata for Resolver image
         id: meta-resolver
-        uses: docker/metadata-action@v5
+        uses: docker/metadata-action@v6
         with:
           images: ${{ steps.prep.outputs.resolver_image }}
           tags: |
@@ -66,11 +72,11 @@ jobs:
             type=raw,value=latest,enable=${{ github.event_name == 'release' || startsWith(github.ref, 'refs/tags/v') }}
 
       - name: Build and push Resolver image
-        uses: docker/build-push-action@v6
+        uses: docker/build-push-action@v7
         with:
           context: .
           file: resolver/Dockerfile
-          push: true
+          push: ${{ github.event_name != 'pull_request' }}
           tags: ${{ steps.meta-resolver.outputs.tags }}
           labels: ${{ steps.meta-resolver.outputs.labels }}
           build-args: |
@@ -78,7 +84,7 @@ jobs:
 
       - name: Extract metadata for Sync image
         id: meta-sync
-        uses: docker/metadata-action@v5
+        uses: docker/metadata-action@v6
         with:
           images: ${{ steps.prep.outputs.sync_image }}
           tags: |
@@ -88,21 +94,23 @@ jobs:
             type=raw,value=latest,enable=${{ github.event_name == 'release' || startsWith(github.ref, 'refs/tags/v') }}
 
       - name: Build and push Sync image
-        uses: docker/build-push-action@v6
+        uses: docker/build-push-action@v7
         with:
           context: .
           file: sync/Dockerfile
-          push: true
+          push: ${{ github.event_name != 'pull_request' }}
           tags: ${{ steps.meta-sync.outputs.tags }}
           labels: ${{ steps.meta-sync.outputs.labels }}
           build-args: |
             APP_VERSION=${{ steps.prep.outputs.tag }}
 
       - name: Package standalone release bundle
+        if: github.event_name != 'pull_request'
         run: |
           ./scripts/package_release.sh "${{ steps.prep.outputs.tag }}"
 
       - name: Upload release bundle artifact
+        if: github.event_name != 'pull_request'
         uses: actions/upload-artifact@v7
         with:
           name: adult-hub-standalone-v${{ steps.prep.outputs.tag }}
