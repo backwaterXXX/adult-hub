@@ -12,9 +12,13 @@ scrapes resolve it, and rebuilds the materialised ``performer_stats`` table.
 
 Dry run by default; ``--apply`` writes and takes a database backup first.
 
+``--strip-studio-prefixes`` finds the credits that still carry a studio label and
+merges them into the bare actor name, but only when that actor already exists in
+the catalogue: turning an unknown "Dragon Rojo" into "Rojo" would invent a name.
+
 Usage:
   python3 scripts/merge_performer_names.py --rename "Dato=Dato Foland"
-  python3 scripts/merge_performer_names.py --rename "Dato=Dato Foland" --apply
+  python3 scripts/merge_performer_names.py --strip-studio-prefixes --apply
 """
 
 from __future__ import annotations
@@ -27,6 +31,7 @@ from pathlib import Path
 from common import db
 from common.json_helpers import json_list_or_empty
 from common.performer_cleanup_support import create_db_backup
+from common.performers import strip_studio_prefix
 
 BASE_DIR = Path(__file__).resolve().parent.parent
 BACKUP_DIR = BASE_DIR / "data" / "backups"
@@ -227,13 +232,35 @@ def _refresh_stats(conn) -> None:
     print(f"performer_stats rebuilt: {rows} rows")
 
 
+def _studio_prefix_mappings(conn) -> dict[str, str]:
+    """Map a studio-prefixed credit onto a bare actor that already exists."""
+    rows = conn.execute(
+        "SELECT performers FROM videos WHERE performers <> '[]'::jsonb"
+    ).fetchall()
+    credits: set[str] = set()
+    for (raw,) in rows:
+        credits.update(str(name).strip() for name in json_list_or_empty(raw))
+    existing = {name.lower() for name in credits}
+    mappings: dict[str, str] = {}
+    for name in credits:
+        bare = strip_studio_prefix(name)
+        if bare and bare != name and bare.lower() in existing:
+            mappings[name] = bare
+    return mappings
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--rename", action="append", default=[], metavar="OLD=NEW")
+    parser.add_argument(
+        "--strip-studio-prefixes",
+        action="store_true",
+        help="also merge credits that still carry a studio label into an existing actor",
+    )
     parser.add_argument("--apply", action="store_true", help="write changes (default: dry run)")
     args = parser.parse_args()
 
-    mappings = _parse_renames(args.rename)
+    mappings = _parse_renames(args.rename) if args.rename else {}
     db_url = _database_url()
     if args.apply:
         BACKUP_DIR.mkdir(parents=True, exist_ok=True)
@@ -241,6 +268,17 @@ def main() -> int:
 
     conn = db.connect(db_url)
     try:
+        if args.strip_studio_prefixes:
+            discovered = _studio_prefix_mappings(conn)
+            print(f"Studio-prefixed credits found: {len(discovered)}")
+            for old, new in sorted(discovered.items())[:10]:
+                print(f"  {old} -> {new}")
+            if len(discovered) > 10:
+                print(f"  ... and {len(discovered) - 10} more")
+            for old, new in discovered.items():
+                mappings.setdefault(old, new)
+        if not mappings:
+            raise SystemExit("Nothing to merge; pass --rename or --strip-studio-prefixes")
         _merge_videos(conn, mappings, args.apply)
         for table in NAMED_TABLES:
             _merge_named_table(conn, table, mappings, args.apply)
