@@ -272,6 +272,8 @@ class TestPerformerSyncPassthrough(PgTestCase):
         # "Bromo" is a studio, so it must not become part of the credit.
         self.assertEqual(strip_studio_prefix("Bromo Dato Foland"), "Dato Foland")
         self.assertEqual(strip_studio_prefix("Dato Foland"), "Dato Foland")
+        # Multi-word labels are matched whole, not token by token.
+        self.assertEqual(strip_studio_prefix("Falcon Studios Devin Franco"), "Devin Franco")
         # A real surname that starts with a studio name keeps its first word.
         self.assertEqual(strip_studio_prefix("Lucas Dias"), "Lucas Dias")
         self.assertFalse(is_valid_performer_name("Bromo"))
