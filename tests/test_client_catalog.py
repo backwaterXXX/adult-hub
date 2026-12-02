@@ -480,6 +480,43 @@ class TestClientCatalogUnit(unittest.TestCase):
 class TestClientCatalogPostgresIntegration(PgTestCase):
     """PostgreSQL integration tests against disposable database using repo wrapper and fixture conventions."""
 
+    def test_watch_history_is_owner_scoped_sorted_and_deduplicated(self):
+        with self.conn:
+            self.conn.execute(
+                "INSERT INTO client_users (id, username, password_hash) VALUES "
+                "('owner', 'owner', 'fixture'), ('other', 'other', 'fixture')"
+            )
+            self.conn.execute(
+                "INSERT INTO videos (id, provider, title, duration, playable) "
+                "SELECT id, 'telegram', id, 900, 1 "
+                "FROM unnest(ARRAY['first', 'second', 'hidden', 'unwatched', 'manual']) AS id"
+            )
+            self.conn.execute(
+                "INSERT INTO video_sources (video_id, source_id, provider, channel_id, priority, is_active, created_at) "
+                "VALUES ('first', 'alias', 'telegram', '123', 0, 1, now())"
+            )
+            self.conn.execute(
+                "INSERT INTO client_user_watch_progress (user_id, video_id, position_seconds, last_watched_at) VALUES "
+                "('owner', 'first', 10, '2026-01-01'), ('owner', 'second', 20, '2026-01-02'), "
+                "('owner', 'alias', 30, '2026-01-03'), ('owner', 'hidden', 40, '2026-01-04'), "
+                "('other', 'unwatched', 50, '2026-01-05')"
+            )
+            self.conn.execute(
+                "INSERT INTO client_user_watch_progress (user_id, video_id, is_played) VALUES ('owner', 'manual', true)"
+            )
+            self.conn.execute(
+                "INSERT INTO client_user_hidden_videos (user_id, video_id) VALUES ('owner', 'hidden')"
+            )
+        first = query_catalog_videos(self.conn, user_id="owner", sort="last_watched", limit=1)
+        second = query_catalog_videos(self.conn, user_id="owner", sort="last_watched", limit=1, offset=1)
+        other = query_catalog_videos(self.conn, user_id="other", sort="last_watched")
+        self.assertEqual(first.total_count, 2)
+        self.assertTrue(first.has_more)
+        self.assertEqual(first.items[0].id, "first")
+        self.assertEqual(first.items[0].user_state["position_seconds"], 30)
+        self.assertEqual([item.id for item in second.items], ["second"])
+        self.assertEqual([item.id for item in other.items], ["unwatched"])
+
     def test_title_search_tolerates_diacritics_and_transposition(self):
         with self.conn:
             self.conn.execute(

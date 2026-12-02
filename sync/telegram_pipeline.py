@@ -213,7 +213,8 @@ class _ChannelSync:
         old_bl = set(json.loads(old_bl_raw or "[]"))
         changed = (self.min_dur, self.whitelist, self.blacklist) != (old_min, old_wl, old_bl)
         self.filter_changed = changed
-        relaxed = self.min_dur < old_min or bool(old_wl - self.whitelist) or bool(old_bl - self.blacklist)
+        relaxed = (self.min_dur < old_min or bool(old_bl - self.blacklist)
+                   or bool(old_wl and (not self.whitelist or self.whitelist - old_wl)))
         if changed:
             self._reevaluate_stored_videos(relaxed)
 

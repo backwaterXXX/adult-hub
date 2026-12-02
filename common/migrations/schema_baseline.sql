@@ -343,6 +343,19 @@ CREATE TABLE IF NOT EXISTS public.client_session_spent_tokens (
     CONSTRAINT client_session_spent_tokens_session_fkey FOREIGN KEY (session_id) REFERENCES public.client_sessions(id) ON DELETE CASCADE
 );
 
+CREATE TABLE IF NOT EXISTS public.client_playback_receivers (
+    session_id text PRIMARY KEY REFERENCES public.client_sessions(id) ON DELETE CASCADE,
+    name text NOT NULL,
+    available_until timestamptz NOT NULL,
+    busy boolean NOT NULL DEFAULT false,
+    request_id uuid UNIQUE,
+    sender_id text REFERENCES public.client_sessions(id) ON DELETE SET NULL,
+    video_id text,
+    position_seconds integer,
+    request_expires_at timestamptz,
+    status text CHECK (status IN ('pending', 'claimed', 'started', 'failed'))
+);
+
 CREATE TABLE IF NOT EXISTS public.client_pairing_sessions (
     id text NOT NULL,
     pairing_code text NOT NULL,

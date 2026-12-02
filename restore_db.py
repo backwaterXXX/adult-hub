@@ -24,6 +24,7 @@ from pathlib import Path
 BASE_DIR = Path(__file__).resolve().parent
 
 from common import db
+from common.backup import backup_directory
 from common.cli_env import load_dotenv_database_url
 from common.cli_env import normalize_host_url as _normalize_host_url
 
@@ -35,7 +36,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
                     help="Target PostgreSQL connection URL (default: DATABASE_URL env)")
     ap.add_argument("-f", "--file", default="",
                     help="Path to .dump.gz or .dump file (default: latest snapshot in backup-dir)")
-    ap.add_argument("--backup-dir", default=str(BASE_DIR / "data" / "backups"),
+    ap.add_argument("--backup-dir", default=str(backup_directory(os.getenv("BACKUP_DIR") or BASE_DIR / "data" / "backups")),
                     help="Directory containing backup dumps (default: data/backups)")
     ap.add_argument("--latest", action="store_true",
                     help="Pick the most recent backup dump in backup-dir")
@@ -108,16 +109,15 @@ def _verify_dump_listing(target_file: Path, pg_restore_bin: str) -> int:
     import tempfile
 
     tmp_path = None
-    if target_file.name.endswith(".gz"):
-        with tempfile.NamedTemporaryFile(suffix=".dump", delete=False) as tmp:
-            tmp_path = tmp.name
-        with gzip.open(target_file, "rb") as src, open(tmp_path, "wb") as dst:
-            shutil.copyfileobj(src, dst)
-        verify_file = tmp_path
-    else:
-        verify_file = str(target_file)
-
     try:
+        if target_file.name.endswith(".gz"):
+            with tempfile.NamedTemporaryFile(suffix=".dump", delete=False) as tmp:
+                tmp_path = tmp.name
+            with gzip.open(target_file, "rb") as src, open(tmp_path, "wb") as dst:
+                shutil.copyfileobj(src, dst)
+            verify_file = tmp_path
+        else:
+            verify_file = str(target_file)
         res = subprocess.run(
             [pg_restore_bin, "--list", verify_file],
             stdout=subprocess.PIPE, stderr=subprocess.PIPE, check=False,

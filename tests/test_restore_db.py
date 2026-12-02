@@ -17,6 +17,34 @@ import restore_db
 
 
 class TestRestoreDb(unittest.TestCase):
+    def test_corrupt_gzip_removes_temporary_dump(self):
+        from common.backup import pg_restore
+        with tempfile.TemporaryDirectory() as tmp:
+            broken = Path(tmp) / "broken.dump.gz"
+            broken.write_bytes(gzip.compress(b"data")[:-4])
+            original = tempfile.NamedTemporaryFile
+            def temporary_dump(*args, **kwargs):
+                return original(*args, dir=tmp, **kwargs)
+            with mock.patch("tempfile.NamedTemporaryFile", side_effect=temporary_dump), \
+                 mock.patch("shutil.which", return_value="pg_restore"):
+                for action in (lambda: restore_db._verify_dump_listing(broken, "pg_restore"),
+                               lambda: pg_restore(broken, "postgresql://u:p@localhost/db")):
+                    with self.assertRaises(EOFError):
+                        action()
+                    self.assertEqual(list(Path(tmp).glob("*.dump")), [])
+
+    def test_restore_runs_in_one_transaction(self):
+        from common.backup import pg_restore
+        with tempfile.TemporaryDirectory() as tmp:
+            dump = Path(tmp) / "backup.dump"
+            dump.write_bytes(b"data")
+            success = subprocess.CompletedProcess([], 0, stdout=b"", stderr=b"")
+            with mock.patch("shutil.which", return_value="pg_restore"), \
+                 mock.patch("subprocess.run", return_value=success) as run:
+                pg_restore(dump, "postgresql://u:p%40x@localhost/db", run_migrations=False)
+            self.assertIn("--single-transaction", run.call_args.args[0])
+            self.assertEqual(run.call_args.kwargs["env"]["PGPASSWORD"], "p@x")
+
     def test_missing_source_returns_1(self):
         with tempfile.TemporaryDirectory(prefix="adult_hub_restore_") as tmp:
             dump_file = Path(tmp) / "test.dump"

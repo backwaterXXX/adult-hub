@@ -36,6 +36,7 @@ from common.migrations.m0016_visual_archive_safe import migration as visual_arch
 from common.migrations.m0017_telegram_channel_access_state import migration as telegram_channel_access_state
 from common.migrations.m0018_catalog_name_search import migration as catalog_name_search
 from common.migrations.m0019_client_hidden_videos import migration as client_hidden_videos
+from common.migrations.m0020_playback_handoffs import migration as playback_handoffs
 
 logger = logging.getLogger(__name__)
 
@@ -61,6 +62,7 @@ MIGRATIONS: tuple[Migration, ...] = (
     telegram_channel_access_state,
     catalog_name_search,
     client_hidden_videos,
+    playback_handoffs,
 )
 
 
@@ -83,6 +85,7 @@ USER_STATE_TABLES: tuple[str, ...] = (
 )
 
 AUTH_TABLES: tuple[str, ...] = (
+    "client_playback_receivers",
     "client_session_spent_tokens",
     "client_sessions",
     "client_pairing_sessions",

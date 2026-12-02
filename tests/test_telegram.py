@@ -9,6 +9,22 @@ from pathlib import Path
 from unittest.mock import AsyncMock, Mock, patch
 
 
+class TestTelegramFilterExpansion(unittest.TestCase):
+    def test_whitelist_expansion_schedules_history(self):
+        from sync.telegram_pipeline import _ChannelSync
+        for old, new, relaxed in [
+            (["a"], {"a", "b"}, True), (["a"], set(), True),
+            (["a", "b"], {"a"}, False), ([], {"a"}, False),
+        ]:
+            with self.subTest(old=old, new=new):
+                channel = _ChannelSync.__new__(_ChannelSync)
+                channel.min_dur, channel.whitelist, channel.blacklist = 420, new, set()
+                channel._reevaluate_stored_videos = Mock()
+                import json
+                channel._reconcile_channel_state((420, json.dumps(old), "[]", 0, None, None, None, None))
+                channel._reevaluate_stored_videos.assert_called_once_with(relaxed)
+
+
 from pg_helper import TEST_URL
 
 # PostgreSQL-only: the resolver provider caches (load_known_performers /

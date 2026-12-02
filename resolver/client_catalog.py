@@ -17,7 +17,7 @@ Strictly enforces response allowlisting:
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field, replace
+from dataclasses import dataclass, field
 import hashlib
 import json
 import logging
@@ -48,7 +48,7 @@ from resolver.catalog_cache import (
     clear_query_caches,
 )
 from resolver.catalog_user_state import (
-    _lookup_progress_map, _lookup_user_states, hidden_video_condition, lookup_hidden_ids,
+    _lookup_progress_map, _lookup_user_states, hidden_video_condition, lookup_hidden_ids, user_video_targets,
     unwatched_video_condition,
 )
 from resolver.catalog_search import append_name_search
@@ -1051,11 +1051,13 @@ def client_sort_clause(
 def _append_channel_filter(
     conditions: list[str],
     params: list[Any],
-    channel_id: str,
+    channel_id: str | None,
     disabled_set: set[str],
     has_sources: bool,
 ) -> None:
     """Append the explicit Telegram channel filter, honouring disabled channels and aliases."""
+    if not channel_id:
+        return
     canon_ch = canonical_channel_id(channel_id)
     disabled_canons = {canonical_channel_id(d) for d in disabled_set}
     if canon_ch in disabled_canons or channel_id in disabled_set:
@@ -1526,6 +1528,15 @@ def clear_catalog_count_cache() -> None:
         _MIRROR_CACHE.clear()
 
 
+def _append_duration_filters(conditions, params, min_duration, max_duration):
+    if min_duration is not None and int(min_duration) > 0:
+        conditions.append("v.duration >= %s")
+        params.append(int(min_duration))
+    if max_duration is not None and int(max_duration) > 0:
+        conditions.append("v.duration <= %s")
+        params.append(int(max_duration))
+
+
 def query_catalog_videos(
     conn: Any,
     *,
@@ -1568,13 +1579,12 @@ def query_catalog_videos(
     conditions, params = _build_visibility_conditions(
         tables,
         columns,
-        disabled_channel_ids=disabled_set if disabled_set else None,
+        disabled_channel_ids=disabled_set or None,
         table_alias="v",
     )
 
     # 2. Source-Aware Channel Filter (explicit Telegram provider only)
-    if channel_id:
-        _append_channel_filter(conditions, params, channel_id, disabled_set, has_sources)
+    _append_channel_filter(conditions, params, channel_id, disabled_set, has_sources)
     _append_channel_name_filter(conditions, params, channel, columns, conn, has_sources)
 
     # 3. Search Query (q) with literal LIKE wildcard escaping
@@ -1586,15 +1596,7 @@ def query_catalog_videos(
     )
     _append_performer_filter(conditions, params, conn, tables, columns, has_overrides, performer_id)
 
-    if min_duration is not None and int(min_duration) > 0:
-        conditions.append("v.duration >= %s")
-        params.append(int(min_duration))
-
-    # An upper bound turns the duration filter into a real range, so the client
-    # can offer "under 15 minutes" without filtering a single page locally.
-    if max_duration is not None and int(max_duration) > 0:
-        conditions.append("v.duration <= %s")
-        params.append(int(max_duration))
+    _append_duration_filters(conditions, params, min_duration, max_duration)
 
     _append_quality_filter(conditions, params, quality, columns)
 
@@ -1614,24 +1616,46 @@ def query_catalog_videos(
         conditions.append("v.id <> %s")
         params.append(exclude_video_id)
 
+    watch_join = ""
+    watch_history = sort == "last_watched"
+    if watch_history:
+        progress_table = "client_user_watch_progress"
+        if not user_id or progress_table not in tables:
+            return PaginatedVideos(items=[], total_count=0, offset=offset, limit=limit, has_more=False)
+        targets, owner_params = user_video_targets(progress_table, user_id, tables)
+        watch_join = f""" JOIN (
+            SELECT target_id, max(wp.last_watched_at) AS last_watched_at
+            FROM ({targets}) watched
+            JOIN {progress_table} wp ON wp.user_id = %s AND wp.video_id = watched.video_id
+            WHERE wp.duration_seconds > 0 OR wp.position_seconds > 0
+            GROUP BY target_id
+        ) history ON history.target_id = v.id"""
+        params = [*owner_params, user_id, *params]
+
     # WHERE and JOIN clauses
     where_sql = (" WHERE " + " AND ".join(conditions)) if conditions else ""
     join_overrides = " LEFT JOIN video_metadata_overrides mo ON mo.video_id = v.id" if has_overrides else ""
 
     # Count Query for exact total
-    count_sql = f"SELECT count(*) FROM videos v{join_overrides}{where_sql}"
+    count_sql = f"SELECT count(*) FROM videos v{join_overrides}{watch_join}{where_sql}"
     # A catalog-wide count stays shareable when no account filter is active.
     personal = is_favorite is not None or has_hidden or hidden_only
-    total_count = _catalog_total(conn, count_sql, params, cache=not (personal or unwatched_only))
+    total_count = _catalog_total(conn, count_sql, params, cache=not (personal or unwatched_only or watch_history))
 
     # Random sampling is only exposed for the first page by the API.
     effective_title_expr = _effective_value("title", columns, has_overrides)
-    sort_sql = "random()" if sort == "random" else client_sort_clause(
-        sort,
-        direction,
-        effective_title=effective_title_expr,
-        title_sort="v.title_sort" if "title_sort" in columns else None,
-    )
+    if watch_history:
+        watch_direction = "ASC" if direction == "asc" else "DESC"
+        sort_sql = f"history.last_watched_at {watch_direction}, v.id ASC"
+    elif sort == "random":
+        sort_sql = "random()"
+    else:
+        sort_sql = client_sort_clause(
+            sort,
+            direction,
+            effective_title=effective_title_expr,
+            title_sort="v.title_sort" if "title_sort" in columns else None,
+        )
 
     # Exact API Paging
     safe_offset = max(0, int(offset))
@@ -1642,7 +1666,7 @@ def query_catalog_videos(
 
     query_sql = f"""
         SELECT {projection_sql}
-        FROM videos v{join_overrides}{where_sql}
+        FROM videos v{join_overrides}{watch_join}{where_sql}
         ORDER BY {sort_sql}
         LIMIT %s OFFSET %s
     """
@@ -1832,7 +1856,7 @@ def _recent_recommendation_ids(conn: Any, tables: set[str], user_id: str, table:
     return [aliases.get(vid, vid) for vid in result_ids]
 
 
-def _similar_candidate_items(conn: Any, tables: set[str], columns: set[str], target: VideoItem, target_id: str, favorites: list[str], watched: list[str]) -> dict[str, VideoItem] | None:
+def _similar_candidate_items(conn: Any, tables: set[str], columns: set[str], target: VideoItem, target_id: str, favorites: list[str], watched: list[str]) -> dict | None:
     disabled = _extract_disabled_channel_ids()
     conditions, params = _build_visibility_conditions(tables, columns, disabled_channel_ids=disabled, table_alias="v")
     overrides = "video_metadata_overrides" in tables
@@ -1854,10 +1878,16 @@ def _similar_candidate_items(conn: Any, tables: set[str], columns: set[str], tar
     params.extend(match_params)
     join = " LEFT JOIN video_metadata_overrides mo ON mo.video_id = v.id" if overrides else ""
     where = " WHERE " + " AND ".join(conditions)
-    rows = conn.execute(f"SELECT {_video_projection_sql(columns, overrides)} FROM videos v{join}{where}", params).fetchall()
+    fields = ["v.id", "v.first_seen"]
+    fields.extend(f"{_effective_value(field, columns, overrides)} AS {field}"
+                  for field in ("studio", "categories", "tags", "performers"))
+    rows = conn.execute(f"SELECT {', '.join(fields)} FROM videos v{join}{where}", params).fetchall()
     names, ids = _performer_lookup_keys(rows)
     performers = _lookup_performers_catalog(conn, tables, names=list(names), raw_ids=list(ids))
-    items = {item.id: item for item in (serialize_client_video(row, performers_catalog_map=performers) for row in rows)}
+    items = {}
+    for row in rows:
+        item = serialize_client_video(row, performers_catalog_map=performers)
+        items[item.id] = (_recommendation_features(item), item.date_added or "")
     return items
 
 
@@ -1875,6 +1905,19 @@ def _recommendation_profile(video_ids: list[str], features: dict) -> tuple[set[s
 
 def _matches_recommendation_profile(item_features: tuple, user_features: tuple) -> bool:
     return any(item_features[i] & user_features[i] for i in range(3)) or bool(item_features[3] and item_features[3] in user_features[3])
+
+
+def _load_similar_results(conn, tables, columns, user_id, selected_ids):
+    if not selected_ids:
+        return []
+    overrides = "video_metadata_overrides" in tables
+    join = " LEFT JOIN video_metadata_overrides mo ON mo.video_id = v.id" if overrides else ""
+    rows = conn.execute(f"SELECT {_video_projection_sql(columns, overrides)} FROM videos v{join} WHERE v.id = ANY(%s)", (selected_ids,)).fetchall()
+    names, ids = _performer_lookup_keys(rows)
+    performers = _lookup_performers_catalog(conn, tables, names=list(names), raw_ids=list(ids))
+    states = _lookup_user_states(conn, tables, user_id, selected_ids)
+    selected = {item.id: item for item in (serialize_client_video(row, performers_catalog_map=performers, user_state=states.get(str(_row_val(row, "id") or ""))) for row in rows)}
+    return [selected[vid] for vid in selected_ids if vid in selected]
 
 
 def query_similar_videos(conn: Any, video_id: str, *, user_id: str, limit: int = 12) -> list[VideoItem] | None:
@@ -1900,12 +1943,12 @@ def query_similar_videos(conn: Any, video_id: str, *, user_id: str, limit: int =
     viewed = set()
     if "client_user_watch_progress" in tables:
         viewed = set(_lookup_progress_map(conn, user_id, list(items), "video_sources" in tables, "video_duplicate_decisions" in tables))
-    features = {vid: _recommendation_features(item) for vid, item in items.items()}
+    features = {vid: item[0] for vid, item in items.items()}
     favorite_features = _recommendation_profile(favorites, features)
     watch_features = _recommendation_profile(watched, features)
     hidden = lookup_hidden_ids(conn, tables, user_id, list(items))
     ranked = []
-    for vid, item in items.items():
+    for vid, (_, date_added) in items.items():
         if vid == target_id or vid in hidden:
             continue
         score = _recommendation_score(features[target_id], features[vid])
@@ -1913,13 +1956,12 @@ def query_similar_videos(conn: Any, video_id: str, *, user_id: str, limit: int =
             continue
         score += 2 * _matches_recommendation_profile(features[vid], favorite_features)
         score += _matches_recommendation_profile(features[vid], watch_features)
-        ranked.append((vid in viewed, -score, item.date_added or "", vid, item))
+        ranked.append((vid in viewed, -score, date_added, vid))
     ranked.sort(key=lambda row: row[3])
     ranked.sort(key=lambda row: row[2], reverse=True)
     ranked.sort(key=lambda row: (row[0], row[1]))
-    selected = [row[4] for row in ranked[:max(1, min(limit, 24))]]
-    states = _lookup_user_states(conn, tables, user_id, [item.id for item in selected])
-    return [replace(item, user_state=states.get(item.id)) for item in selected]
+    selected_ids = [row[3] for row in ranked[:max(1, min(limit, 24))]]
+    return _load_similar_results(conn, tables, columns, user_id, selected_ids)
 
 
 # ---------------------------------------------------------------------------
