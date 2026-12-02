@@ -1,0 +1,32 @@
+version: 2
+
+# Python pins are compiled into resolver/requirements.lock and sync/requirements.lock
+# by `make lock` (uv), and both images install from those locks. Dependabot cannot
+# regenerate them, so a pip entry here would only produce pull requests that change
+# the `requirements.txt` inputs while the images keep the locked versions. Refresh
+# Python pins with `make lock` instead; the entries below cover the image digests
+# that both Dockerfiles share and the Action versions.
+updates:
+  - package-ecosystem: "docker"
+    directory: "/resolver"
+    schedule:
+      interval: "weekly"
+    open-pull-requests-limit: 5
+    commit-message:
+      prefix: "build(deps)"
+
+  - package-ecosystem: "docker"
+    directory: "/sync"
+    schedule:
+      interval: "weekly"
+    open-pull-requests-limit: 5
+    commit-message:
+      prefix: "build(deps)"
+
+  - package-ecosystem: "github-actions"
+    directory: "/"
+    schedule:
+      interval: "weekly"
+    open-pull-requests-limit: 5
+    commit-message:
+      prefix: "ci"
