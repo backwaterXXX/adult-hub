@@ -2099,7 +2099,9 @@ def query_catalog_channels(
     *,
     config_sources: Sequence[dict[str, Any]] | None = None,
     disabled_channel_ids: set[str] | None = None,
+    q: str | None = None,
     sort: str = "title",
+    direction: str | None = None,
     offset: int = 0,
     limit: int = 50,
     base_artwork_url: str = "/api/v1/artwork",
@@ -2174,13 +2176,15 @@ def query_catalog_channels(
                 )
             )
 
+    needle = (q or "").strip().casefold()
+    channel_items = [channel for channel in channel_items if needle in channel.title.casefold()]
+
     # Sort channels
+    channel_items.sort(key=lambda c: (c.title.lower(), c.id))
     if sort == "video_count":
-        channel_items.sort(key=lambda c: (-c.video_count, c.title.lower(), c.id))
-    elif sort == "latest":
-        channel_items.sort(key=lambda c: (c.title.lower(), c.id))
-    else:  # default "title"
-        channel_items.sort(key=lambda c: (c.title.lower(), c.id))
+        channel_items.sort(key=lambda c: c.video_count, reverse=direction != "asc")
+    elif direction == "desc":
+        channel_items.sort(key=lambda c: c.title.lower(), reverse=True)
 
     total_count = len(channel_items)
     safe_offset = max(0, int(offset))
