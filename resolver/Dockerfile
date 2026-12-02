@@ -15,7 +15,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates
     && echo "deb [signed-by=/usr/share/keyrings/postgresql.gpg] https://apt.postgresql.org/pub/repos/apt bookworm-pgdg main" \
        > /etc/apt/sources.list.d/pgdg.list \
     && apt-get update \
-    && apt-get install -y --no-install-recommends postgresql-client-17 ffmpeg \
+    && apt-get install -y --no-install-recommends postgresql-client-19 ffmpeg \
     && rm -rf /var/lib/apt/lists/*
 
 # Install the fully pinned resolver dependency set, including the shared
