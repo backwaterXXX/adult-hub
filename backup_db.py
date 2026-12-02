@@ -25,7 +25,7 @@ import sys
 import time
 import uuid
 from pathlib import Path
-from urllib.parse import urlparse
+from common.backup import _conninfo_without_password, _password_from_conninfo, backup_directory
 
 BASE_DIR = Path(__file__).parent
 
@@ -45,29 +45,10 @@ def _env_keep_days(default: int = 7) -> int:
 def parse_args() -> argparse.Namespace:
     ap = argparse.ArgumentParser(description="Adult-Hub PostgreSQL backup")
     ap.add_argument("--db-url", default=os.getenv("DATABASE_URL", ""))
-    ap.add_argument("--dest-dir", default=str(BASE_DIR / "data" / "backups"))
+    ap.add_argument("--dest-dir", default=str(backup_directory(os.getenv("BACKUP_DIR") or BASE_DIR / "data" / "backups")))
     ap.add_argument("--keep", type=int, default=_env_keep_days(),
                     help="Age-based retention in days; 0 disables age pruning (default: BACKUP_KEEP_DAYS or 7)")
     return ap.parse_args()
-
-
-def _password(conninfo: str) -> str:
-    match = urlparse(conninfo)
-    return match.password or ""
-
-
-def _conninfo_without_password(conninfo: str) -> str:
-    from urllib.parse import quote, urlunparse
-    match = urlparse(conninfo)
-    if match.password is None:
-        return conninfo
-    host = match.hostname or ""
-    if ":" in host and not host.startswith("["):
-        host = f"[{host}]"
-    netloc = (f"{quote(match.username or '', safe='')}@" if match.username else "") + host
-    if match.port:
-        netloc += f":{match.port}"
-    return urlunparse((match.scheme, netloc, match.path, match.params, match.query, match.fragment))
 
 
 def _prune_old_snapshots(dest_dir: Path, dest: Path, keep: int) -> int:
@@ -107,12 +88,12 @@ def main() -> int:
     dest_dir.mkdir(parents=True, exist_ok=True)
 
     stamp = time.strftime("%Y%m%d-%H%M")
-    dest = dest_dir / f"adulthub-{stamp}.dump.gz"
+    dest = dest_dir / f"adulthub-{stamp}-{uuid.uuid4().hex}.dump.gz"
     raw_tmp = dest_dir / f".{dest.name}.{uuid.uuid4().hex}.dump"
     gzip_tmp = dest_dir / f".{dest.name}.{uuid.uuid4().hex}.tmp"
     sidecar_tmp = dest.with_name(dest.name + f".{uuid.uuid4().hex}.sha256.tmp")
     try:
-        env = dict(os.environ, PGPASSWORD=_password(conninfo))
+        env = dict(os.environ, PGPASSWORD=_password_from_conninfo(conninfo))
         proc = subprocess.run(
             [pg_dump, "--dbname", _conninfo_without_password(conninfo), "--format", "custom",
              "--no-owner", "--no-privileges", "--file", str(raw_tmp)],

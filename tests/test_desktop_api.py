@@ -244,7 +244,7 @@ class TestDesktopApiOffline(unittest.TestCase):
             (admin_pairing_router, "Admin Pairing Router"),
         ]:
             seen = set()
-            for r in router_obj.routes:
+            for r in get_all_routes(router_obj):
                 for method in getattr(r, "methods", ["GET"]):
                     key = (method, getattr(r, "path", ""))
                     self.assertNotIn(key, seen, f"Duplicate route {key} in {name}")
@@ -1641,6 +1641,76 @@ class TestDesktopApiPostgresLive(PgTestCase):
         self.assertEqual(res.headers.get("cache-control"), "private, no-store")
         data = res.json()
         return data["access_token"], data["refresh_token"], data["user"]
+
+    def test_playback_handoff_is_account_scoped_claimed_once_and_acknowledged(self):
+        access, _, owner = self._bootstrap_and_login()
+        sender = {"Authorization": f"Bearer {access}"}
+        target_id = "sess_" + "1" * 32
+        other_id = "sess_" + "2" * 32
+        video_id = "telegram:-100111:1:handoff"
+        target = {"Authorization": "Bearer ah_tok_receiver"}
+        other = {"Authorization": "Bearer ah_tok_other_receiver"}
+        with self.conn:
+            self.conn.execute(
+                "INSERT INTO client_users (id, username, password_hash) VALUES ('other', 'other', 'fixture')"
+            )
+            for sid, user, token in (
+                (target_id, owner["id"], "ah_tok_receiver"),
+                (other_id, "other", "ah_tok_other_receiver"),
+            ):
+                self.conn.execute(
+                    "INSERT INTO client_sessions (id, user_id, device_id, access_token_hash, refresh_token_hash, "
+                    "access_expires_at, refresh_expires_at) VALUES (%s, %s, %s, %s, %s, now() + interval '1 day', "
+                    "now() + interval '1 day')", (sid, user, sid, _safe_hash_token(token), sid)
+                )
+            self.conn.execute(
+                "INSERT INTO videos (id, provider, title, duration, playable) VALUES (%s, 'telegram', 'Fixture', 900, 1)",
+                (video_id,),
+            )
+        prefix = "/api/v1/handoff"
+        presence = {"name": "Fixture device", "busy": False}
+        self.assertEqual(self.client.get(f"{prefix}/receivers").status_code, 401)
+        for headers in (target, other):
+            registered = self.client.put(f"{prefix}/receive", headers=headers, json=presence)
+            self.assertEqual(registered.json(), {"command": None})
+        discovered = self.client.get(f"{prefix}/receivers", headers=sender)
+        self.assertEqual(discovered.json(), {"items": [{"id": target_id, "name": presence["name"]}]})
+        body = {"receiver_id": target_id, "video_id": video_id, "position_seconds": 54}
+        self.assertEqual(self.client.post(f"{prefix}/send", headers=other, json=body).status_code, 409)
+        sent = self.client.post(f"{prefix}/send", headers=sender, json=body)
+        self.assertEqual(sent.status_code, 200, sent.text)
+        self.assertEqual(self.client.post(f"{prefix}/send", headers=sender, json=body).status_code, 409)
+        request_id = sent.json()["id"]
+        status_path = f"{prefix}/status/{request_id}"
+        ack_path = f"{prefix}/receive/{request_id}"
+        self.assertEqual(self.client.get(status_path, headers=other).json(), {"status": "expired"})
+        self.assertEqual(self.client.get(status_path, headers=sender).json(), {"status": "pending"})
+        claimed = self.client.put(f"{prefix}/receive", headers=target, json=presence)
+        self.assertEqual(claimed.json(), {"command": {"id": request_id, "video_id": video_id, "position_seconds": 54}})
+        self.assertEqual(self.client.put(f"{prefix}/receive", headers=target, json=presence).json(), {"command": None})
+        self.assertEqual(self.client.put(ack_path, headers=other, json={"status": "started"}).status_code, 409)
+        self.assertEqual(self.client.put(ack_path, headers=target, json={"status": "started"}).status_code, 200)
+        self.assertEqual(self.client.put(ack_path, headers=target, json={"status": "started"}).status_code, 200)
+        self.assertEqual(self.client.put(ack_path, headers=target, json={"status": "failed"}).status_code, 409)
+        self.assertEqual(self.client.get(status_path, headers=sender).json(), {"status": "started"})
+        self.assertEqual(self.client.get(f"{prefix}/receivers", headers=sender).json(), {"items": []})
+        self.client.put(f"{prefix}/receive", headers=target, json=presence)
+        sent = self.client.post(f"{prefix}/send", headers=sender, json=body).json()
+        with self.conn:
+            self.conn.execute(
+                "UPDATE client_playback_receivers SET request_expires_at = now() WHERE session_id = %s",
+                (target_id,),
+            )
+        self.assertEqual(self.client.put(f"{prefix}/receive", headers=target, json=presence).json(), {"command": None})
+        self.assertEqual(self.client.get(f"{prefix}/status/{sent['id']}", headers=sender).json(), {"status": "expired"})
+        sent = self.client.post(f"{prefix}/send", headers=sender, json=body).json()
+        with self.conn:
+            self.conn.execute(
+                "UPDATE client_playback_receivers SET available_until = now() WHERE session_id = %s",
+                (target_id,),
+            )
+        self.assertEqual(self.client.put(f"{prefix}/receive", headers=target, json=presence).json(), {"command": None})
+        self.assertEqual(self.client.get(f"{prefix}/status/{sent['id']}", headers=sender).json(), {"status": "failed"})
 
     def test_desktop_login_response_omits_is_admin_and_sets_private_cache(self):
         """Owner login issues valid tokens, sets private cache, and strictly omits is_admin."""

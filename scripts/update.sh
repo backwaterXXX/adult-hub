@@ -202,7 +202,7 @@ fi
 # 6. Execute database schema migrations using the migration service
 # -----------------------------------------------------------------------------
 echo "==> Running database schema migrations..."
-if ! "${DOCKER_BIN}" compose --env-file .env -p "${COMPOSE_PROJECT_NAME}" -f "${COMPOSE_FILE}" up migration; then
+if ! "${DOCKER_BIN}" compose --env-file .env -p "${COMPOSE_PROJECT_NAME}" -f "${COMPOSE_FILE}" run --rm --no-deps migration; then
     echo "" >&2
     echo "================================================================================" >&2
     echo "[ERROR] Database schema migration failed during update!" >&2
@@ -271,7 +271,8 @@ done
 if [ "${resolver_ready}" -eq 1 ]; then
     echo "[SUCCESS] Resolver readiness verified."
 else
-    echo "[WARN] Resolver did not reach healthy state within the expected interval. Check 'docker compose logs resolver'."
+    echo "[ERROR] Resolver did not reach healthy state within the expected interval. Check 'docker compose logs resolver'." >&2
+    exit 1
 fi
 
 RESOLVER_BIND_IP="$(grep -E '^[[:space:]]*RESOLVER_BIND_IP=' .env | cut -d= -f2- | tr -d '[:space:]"' || echo "127.0.0.1")"

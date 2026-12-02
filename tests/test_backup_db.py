@@ -16,6 +16,30 @@ from common.db import pg_backup, pg_restore_test, restore_test_target_available
 
 
 class TestBackupDb(unittest.TestCase):
+    def test_password_and_username_are_decoded_once(self):
+        from common.backup import _conninfo_without_password, _password_from_conninfo
+        uri = "postgresql://a%40b:p%2540s@localhost/db"
+        self.assertEqual(_password_from_conninfo(uri), "p%40s")
+        self.assertEqual(_conninfo_without_password(uri), "postgresql://a%40b@localhost/db")
+
+    def test_backup_directory_environment_is_used_by_both_clis(self):
+        import restore_db
+        with mock.patch.dict(os.environ, {"BACKUP_DIR": "/tmp/persistent-backups"}), \
+             mock.patch.object(sys, "argv", ["backup_db.py"]):
+            self.assertEqual(backup_db.parse_args().dest_dir, "/tmp/persistent-backups")
+            self.assertEqual(restore_db.parse_args([]).backup_dir, "/tmp/persistent-backups")
+
+    def test_failed_retry_keeps_existing_backup(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            old = Path(tmp) / "adulthub-20261202-1200.dump.gz"
+            old.write_bytes(b"existing backup")
+            argv = ["backup_db.py", "--db-url", "postgresql://u:p@localhost/db", "--dest-dir", tmp]
+            with mock.patch.object(sys, "argv", argv), \
+                 mock.patch("shutil.which", return_value="pg_dump"), \
+                 mock.patch("subprocess.run", side_effect=OSError("failed")):
+                self.assertEqual(backup_db.main(), 1)
+            self.assertEqual(old.read_bytes(), b"existing backup")
+
     def test_restore_target_availability_rejects_missing_malformed_and_primary_urls(self):
         primary = "postgresql://admin:secret@localhost:5432/catalog"
         self.assertTrue(restore_test_target_available(

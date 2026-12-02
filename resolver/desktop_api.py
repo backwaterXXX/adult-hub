@@ -809,8 +809,8 @@ async def get_catalog_videos(
             session = _verify_client_session(conn, token)
             user_id = session.get("user_id") if isinstance(session, dict) else None
 
-            if sort not in {"latest", "title", "duration", "random"}:
-                raise BoundedValidationError("Invalid sort parameter. Must be 'latest', 'title', 'duration', or 'random'.")
+            if sort not in {"latest", "title", "duration", "random", "last_watched"}:
+                raise BoundedValidationError("Invalid sort parameter. Must be 'latest', 'title', 'duration', 'random', or 'last_watched'.")
             if sort == "random" and offset:
                 raise BoundedValidationError("Random sampling requires offset 0.")
 
@@ -2719,6 +2719,11 @@ async def delete_user_favorite(request: Request, video_id: str) -> JSONResponse:
 # ---------------------------------------------------------------------------
 # Testable Integration Seam & Opt-in Staging
 # ---------------------------------------------------------------------------
+
+
+from resolver.playback_handoff import router as playback_handoff_router  # noqa: E402
+
+router.include_router(playback_handoff_router)
 
 
 def create_desktop_integration_app(db_url: str | None = None) -> FastAPI:

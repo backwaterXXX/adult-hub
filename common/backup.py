@@ -13,9 +13,9 @@ from common.db import _postgres_database_identity, database_url
 
 
 def _password_from_conninfo(conninfo: str) -> str:
-    from urllib.parse import urlsplit
+    from urllib.parse import unquote, urlsplit
     try:
-        return urlsplit(conninfo).password or ""
+        return unquote(urlsplit(conninfo).password or "")
     except Exception:
         return ""
 
@@ -26,12 +26,12 @@ def _conninfo_without_password(conninfo: str) -> str:
     ``pg_dump --dbname <uri>`` exposes every argv element through /proc, so the
     secret must travel in ``PGPASSWORD`` instead (or a .pgpass file).
     """
-    from urllib.parse import quote, urlsplit, urlunsplit
+    from urllib.parse import quote, unquote, urlsplit, urlunsplit
     try:
         parts = urlsplit(conninfo)
         if parts.password is None:
             return conninfo
-        user = quote(parts.username or "", safe="")
+        user = quote(unquote(parts.username or ""), safe="")
         host = parts.hostname or ""
         if ":" in host and not host.startswith("["):
             host = f"[{host}]"
@@ -278,7 +278,6 @@ def pg_restore(dump_path: "object", db_url: str | None = None, *,
     import subprocess
     import tempfile
     from pathlib import Path as _Path
-    from urllib.parse import urlsplit
 
     pg_restore_bin = shutil.which("pg_restore")
     if not pg_restore_bin:
@@ -289,23 +288,18 @@ def pg_restore(dump_path: "object", db_url: str | None = None, *,
         raise FileNotFoundError(f"Dump file not found: {dump_file}")
 
     conninfo = (db_url or "").strip() or database_url()
-    try:
-        password = urlsplit(conninfo).password or ""
-    except Exception:
-        password = ""
-    env = dict(os.environ, PGPASSWORD=password)
+    env = dict(os.environ, PGPASSWORD=_password_from_conninfo(conninfo))
 
     tmp_path = None
-    if dump_file.name.endswith(".gz"):
-        with tempfile.NamedTemporaryFile(suffix=".dump", delete=False) as tmp:
-            tmp_path = tmp.name
-        with gzip.open(dump_file, "rb") as src, open(tmp_path, "wb") as dst:
-            shutil.copyfileobj(src, dst)
-        target_path = tmp_path
-    else:
-        target_path = str(dump_file)
-
     try:
+        if dump_file.name.endswith(".gz"):
+            with tempfile.NamedTemporaryFile(suffix=".dump", delete=False) as tmp:
+                tmp_path = tmp.name
+            with gzip.open(dump_file, "rb") as src, open(tmp_path, "wb") as dst:
+                shutil.copyfileobj(src, dst)
+            target_path = tmp_path
+        else:
+            target_path = str(dump_file)
         verify = subprocess.run(
             [pg_restore_bin, "--list", target_path],
             stdout=subprocess.PIPE, stderr=subprocess.PIPE, check=False,
@@ -318,6 +312,7 @@ def pg_restore(dump_path: "object", db_url: str | None = None, *,
             "--dbname", _conninfo_without_password(conninfo),
             "--no-owner",
             "--no-privileges",
+            "--single-transaction",
         ]
         if clean:
             cmd.extend(["--clean", "--if-exists"])

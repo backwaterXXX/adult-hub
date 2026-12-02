@@ -663,7 +663,7 @@ else
     fi
 
     echo "==> Running database schema migrations..."
-    if ! "${DOCKER_BIN}" compose --env-file .env -p "${COMPOSE_PROJECT_NAME}" -f "${COMPOSE_FILE}" up migration; then
+    if ! "${DOCKER_BIN}" compose --env-file .env -p "${COMPOSE_PROJECT_NAME}" -f "${COMPOSE_FILE}" run --rm --no-deps migration; then
         echo "[ERROR] Database schema migration failed." >&2
         exit 1
     fi

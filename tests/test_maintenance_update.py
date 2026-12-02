@@ -120,6 +120,9 @@ case "$cmd" in
             exit 0
         fi
         if [[ "$all_args" =~ (^|[[:space:]])run([[:space:]]|$) ]]; then
+            if [[ "$all_args" =~ "migration" ]]; then
+                {migration_resp}
+            fi
             if [[ "$all_args" =~ "telegram_auth check" ]]; then
                 {auth_resp}
             fi
@@ -288,7 +291,7 @@ class TestMaintenanceUpdateWorkflow(unittest.TestCase):
         self.assertIn("Resolver readiness verified", res.stdout)
 
         calls = (self.isolated_root / "docker_calls.log").read_text()
-        self.assertIn("up migration", calls)
+        self.assertIn("run --rm --no-deps migration", calls)
         self.assertIn("up -d --no-build resolver sync", calls)
 
     def test_update_migration_failure_aborts_without_replacing_services(self):
@@ -304,10 +307,24 @@ class TestMaintenanceUpdateWorkflow(unittest.TestCase):
         self.assertIn("Application services have NOT been replaced", res.stderr)
 
         calls = (self.isolated_root / "docker_calls.log").read_text()
-        self.assertIn("up migration", calls)
+        self.assertIn("run --rm --no-deps migration", calls)
         # Resolver, sync must NOT have been started after migration failed
         self.assertNotIn("up -d --no-build resolver sync", calls)
         self.assertNotIn("up -d --no-build sync", calls)
+
+    def test_update_reports_failure_when_resolver_stays_unhealthy(self):
+        mock_docker = make_mock_docker(self.isolated_root, resolver_healthy=False)
+        self.init_standalone_env(mock_docker)
+        sleep = self.isolated_root / "sleep"
+        sleep.write_text("#!/bin/sh\nexit 0\n")
+        sleep.chmod(0o755)
+        res = self.run_update(
+            ["--docker-bin", mock_docker, "--root-dir", str(self.isolated_root)],
+            env={"PATH": f"{self.isolated_root}:{os.environ['PATH']}"},
+        )
+        self.assertNotEqual(res.returncode, 0)
+        self.assertIn("Resolver did not reach healthy state", res.stderr)
+        self.assertNotIn("Update Succeeded", res.stdout)
 
     def test_update_build_failure_restores_sync_if_was_running(self):
         """When build fails before migrations, restore sync only if it was running before update."""
