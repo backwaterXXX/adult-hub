@@ -125,64 +125,81 @@ def _table_columns(conn, table: str) -> list[str]:
     return [str(row[0]) for row in rows]
 
 
-def _merge_named_table(conn, table: str, mappings: dict[str, str], apply: bool) -> int:
-    tables = db.table_names(conn)
-    if table not in tables:
-        return 0
-    columns = _table_columns(conn, table)
+def _row_values(conn, table: str, columns: list[str], name: str) -> dict:
+    values = conn.execute(
+        f"SELECT {', '.join(columns)} FROM {table} WHERE name = %s", (name,)
+    ).fetchone()
+    return dict(zip(columns, values))
+
+
+def _carried_fields(source_row: dict, target_row: dict, columns: list[str]) -> dict:
+    """Fields the canonical row still lacks, plus the union of both alias lists."""
+    updates: dict[str, object] = {}
+    for column in columns:
+        if column == "name":
+            continue
+        if column == "aliases":
+            current = json_list_or_empty(target_row[column])
+            merged = list(dict.fromkeys([*current, *json_list_or_empty(source_row[column])]))
+            if merged != current:
+                updates[column] = json.dumps(merged, ensure_ascii=False)
+            continue
+        if not target_row[column] and source_row[column]:
+            updates[column] = source_row[column]
+    return updates
+
+
+def _plan_named_table(
+    conn, table: str, columns: list[str], mappings: dict[str, str]
+) -> tuple[list[tuple[str, str]], list[tuple[str, str, dict]]]:
     lowered = {old.lower(): new for old, new in mappings.items()}
-    names = [row[0] for row in conn.execute(f"SELECT name FROM {table}").fetchall()]
-    existing = {str(name).lower() for name in names}
+    names = [str(row[0]) for row in conn.execute(f"SELECT name FROM {table}").fetchall()]
+    existing = {name.lower() for name in names}
     moves: list[tuple[str, str]] = []
     merges: list[tuple[str, str, dict]] = []
-
-    def _row(name: str) -> dict:
-        values = conn.execute(
-            f"SELECT {', '.join(columns)} FROM {table} WHERE name = %s", (name,)
-        ).fetchone()
-        return dict(zip(columns, values))
-
     for name in names:
-        target = lowered.get(str(name).strip().lower())
+        target = lowered.get(name.strip().lower())
         if not target:
             continue
-        if target.lower() in existing and target.lower() != str(name).strip().lower():
+        if target.lower() in existing and target.lower() != name.strip().lower():
             # The canonical row exists: carry over whatever it is still missing
             # instead of overwriting it or dropping the data on the floor.
-            source_row, target_row = _row(name), _row(target)
-            updates: dict[str, object] = {}
-            for column in columns:
-                if column == "name":
-                    continue
-                if column == "aliases":
-                    merged = list(dict.fromkeys(
-                        [*json_list_or_empty(target_row[column]), *json_list_or_empty(source_row[column])]
-                    ))
-                    if merged != json_list_or_empty(target_row[column]):
-                        updates[column] = json.dumps(merged, ensure_ascii=False)
-                    continue
-                if not target_row[column] and source_row[column]:
-                    updates[column] = source_row[column]
-            merges.append((name, target, updates))
+            source_row = _row_values(conn, table, columns, name)
+            target_row = _row_values(conn, table, columns, target)
+            merges.append((name, target, _carried_fields(source_row, target_row, columns)))
         else:
             moves.append((name, target))
+    return moves, merges
+
+
+def _write_named_table(
+    conn, table: str, moves: list[tuple[str, str]], merges: list[tuple[str, str, dict]]
+) -> None:
+    with conn:
+        for name, target in moves:
+            conn.execute(f"UPDATE {table} SET name = %s WHERE name = %s", (target, name))
+        for name, target, updates in merges:
+            if updates:
+                assignments = ", ".join(f"{column} = %s" for column in updates)
+                conn.execute(
+                    f"UPDATE {table} SET {assignments} WHERE name = %s",
+                    (*updates.values(), target),
+                )
+            conn.execute(f"DELETE FROM {table} WHERE name = %s", (name,))
+
+
+def _merge_named_table(conn, table: str, mappings: dict[str, str], apply: bool) -> int:
+    if table not in db.table_names(conn):
+        return 0
+    columns = _table_columns(conn, table)
+    moves, merges = _plan_named_table(conn, table, columns, mappings)
 
     print(f"{table}: {len(moves)} renamed, {len(merges)} merged into an existing row")
     for name, target, updates in merges[:3]:
         detail = ", ".join(sorted(updates)) or "nothing to carry over"
         print(f"  {name} -> {target} ({detail})")
     if apply:
-        with conn:
-            for name, target in moves:
-                conn.execute(f"UPDATE {table} SET name = %s WHERE name = %s", (target, name))
-            for name, target, updates in merges:
-                if updates:
-                    assignments = ", ".join(f"{column} = %s" for column in updates)
-                    conn.execute(
-                        f"UPDATE {table} SET {assignments} WHERE name = %s",
-                        (*updates.values(), target),
-                    )
-                conn.execute(f"DELETE FROM {table} WHERE name = %s", (name,))
+        _write_named_table(conn, table, moves, merges)
     return len(moves) + len(merges)
 
 
