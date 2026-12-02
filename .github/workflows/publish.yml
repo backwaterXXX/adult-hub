@@ -62,7 +62,7 @@ jobs:
 
       - name: Extract metadata for Resolver image
         id: meta-resolver
-        uses: docker/metadata-action@v5
+        uses: docker/metadata-action@v6
         with:
           images: ${{ steps.prep.outputs.resolver_image }}
           tags: |
@@ -84,7 +84,7 @@ jobs:
 
       - name: Extract metadata for Sync image
         id: meta-sync
-        uses: docker/metadata-action@v5
+        uses: docker/metadata-action@v6
         with:
           images: ${{ steps.prep.outputs.sync_image }}
           tags: |
