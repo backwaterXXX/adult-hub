@@ -249,6 +249,74 @@ def _refresh_stats(conn) -> None:
     print(f"performer_stats rebuilt: {rows} rows")
 
 
+def _split_identities(conn) -> list[tuple[str, list[str]]]:
+    """Return full names that the catalogue lists under more than one identity.
+
+    A mononym ("Angel", "Jesus") is skipped: two rows with that display name are
+    two different people far more often than one actor split in two.
+    """
+    rows = conn.execute(
+        """
+        SELECT max(canonical_name) AS display, array_agg(canonical_id ORDER BY canonical_id)
+        FROM performer_stats
+        GROUP BY lower(canonical_name)
+        HAVING count(*) > 1
+        ORDER BY sum(video_count) DESC
+        """
+    ).fetchall()
+    return [
+        (str(display), [str(cid) for cid in ids])
+        for display, ids in rows
+        if len(str(display).split()) >= 2
+    ]
+
+
+def _repoint_aliases(conn, source_id: str, target_id: str) -> None:
+    """Move every alias from one identity to another without breaking the key."""
+    conn.execute(
+        """
+        UPDATE performer_catalog_aliases a SET performer_id = %s
+        WHERE a.performer_id = %s
+          AND NOT EXISTS (
+              SELECT 1 FROM performer_catalog_aliases b
+              WHERE b.performer_id = %s AND b.normalized = a.normalized AND b.origin = a.origin
+          )
+        """,
+        (target_id, source_id, target_id),
+    )
+    conn.execute(
+        """
+        DELETE FROM performer_catalog_aliases a
+        WHERE a.performer_id = %s
+          AND EXISTS (
+              SELECT 1 FROM performer_catalog_aliases b
+              WHERE b.performer_id = %s AND b.normalized = a.normalized AND b.origin = a.origin
+          )
+        """,
+        (source_id, target_id),
+    )
+
+
+def _unify_identities(conn, apply: bool) -> int:
+    """Point every alias of a split actor at the identity name matching picks."""
+    pairs = _split_identities(conn)
+    print(f"Actors listed under more than one identity: {len(pairs)}")
+    unified = 0
+    for display, ids in pairs:
+        preferred, others = ids[0], ids[1:]
+        if preferred.startswith("name:"):
+            print(f"  {display}: skipped, {preferred} has no catalogue row")
+            continue
+        print(f"  {display}: {', '.join(ids)} -> {preferred}")
+        unified += 1
+        if not apply:
+            continue
+        with conn:
+            for other in others:
+                _repoint_aliases(conn, other, preferred)
+    return unified
+
+
 def _studio_prefix_mappings(conn) -> dict[str, str]:
     """Map a studio-prefixed credit onto a bare actor that already exists."""
     rows = conn.execute(
@@ -266,6 +334,29 @@ def _studio_prefix_mappings(conn) -> dict[str, str]:
     return mappings
 
 
+def _collect_mappings(conn, args) -> dict[str, str]:
+    """Explicit renames plus, when asked, the credits that still carry a studio."""
+    mappings = _parse_renames(args.rename) if args.rename else {}
+    if not args.strip_studio_prefixes:
+        return mappings
+    discovered = _studio_prefix_mappings(conn)
+    print(f"Studio-prefixed credits found: {len(discovered)}")
+    for old, new in sorted(discovered.items())[:10]:
+        print(f"  {old} -> {new}")
+    if len(discovered) > 10:
+        print(f"  ... and {len(discovered) - 10} more")
+    for old, new in discovered.items():
+        mappings.setdefault(old, new)
+    return mappings
+
+
+def _apply_mappings(conn, mappings: dict[str, str], apply: bool) -> None:
+    _merge_videos(conn, mappings, apply)
+    for table in NAMED_TABLES:
+        _merge_named_table(conn, table, mappings, apply)
+    _record_aliases(conn, mappings, apply)
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--rename", action="append", default=[], metavar="OLD=NEW")
@@ -274,10 +365,14 @@ def main() -> int:
         action="store_true",
         help="also merge credits that still carry a studio label into an existing actor",
     )
+    parser.add_argument(
+        "--unify-split-identities",
+        action="store_true",
+        help="point the aliases of an actor split across sources at the identity name matching picks",
+    )
     parser.add_argument("--apply", action="store_true", help="write changes (default: dry run)")
     args = parser.parse_args()
 
-    mappings = _parse_renames(args.rename) if args.rename else {}
     db_url = _database_url()
     if args.apply:
         BACKUP_DIR.mkdir(parents=True, exist_ok=True)
@@ -285,21 +380,15 @@ def main() -> int:
 
     conn = db.connect(db_url)
     try:
-        if args.strip_studio_prefixes:
-            discovered = _studio_prefix_mappings(conn)
-            print(f"Studio-prefixed credits found: {len(discovered)}")
-            for old, new in sorted(discovered.items())[:10]:
-                print(f"  {old} -> {new}")
-            if len(discovered) > 10:
-                print(f"  ... and {len(discovered) - 10} more")
-            for old, new in discovered.items():
-                mappings.setdefault(old, new)
-        if not mappings:
-            raise SystemExit("Nothing to merge; pass --rename or --strip-studio-prefixes")
-        _merge_videos(conn, mappings, args.apply)
-        for table in NAMED_TABLES:
-            _merge_named_table(conn, table, mappings, args.apply)
-        _record_aliases(conn, mappings, args.apply)
+        mappings = _collect_mappings(conn, args)
+        if not mappings and not args.unify_split_identities:
+            raise SystemExit(
+                "Nothing to do; pass --rename, --strip-studio-prefixes or --unify-split-identities"
+            )
+        if mappings:
+            _apply_mappings(conn, mappings, args.apply)
+        if args.unify_split_identities:
+            _unify_identities(conn, args.apply)
         if args.apply:
             _refresh_stats(conn)
     finally:
