@@ -17,6 +17,7 @@ _RUN_LOCKS = {
     "artwork-generation": 0x41485503,
     "scene-fingerprints": 0x41485504,
     "phash-generation": 0x41485505,
+    "catalog-audit": 0x41485506,
 }
 _ACTIVE_RUNS = {}
 
@@ -26,6 +27,7 @@ _NAMES = {
     "artwork-generation": "Daily artwork generation",
     "scene-fingerprints": "Scene fingerprints",
     "phash-generation": "pHash generation",
+    "catalog-audit": "Catalog integrity audit",
 }
 
 _JOB_SYSTEM_SCHEDULES = {
@@ -89,8 +91,9 @@ def ensure_system_schedules(db_url, *, sync_daily_at=None, sync_interval_minutes
                             backup_daily_at="04:30", artwork_daily_at="06:00",
                             fingerprints_daily_at=None, fingerprints_interval_minutes=60,
                             phash_daily_at=None, phash_interval_minutes=240,
+                            audit_daily_at="05:00",
                             include_sync=True, include_artwork=True, include_fingerprints=True,
-                            include_phash=True) -> None:
+                            include_phash=True, include_audit=True) -> None:
     """Seed effective defaults once; later config changes never overwrite Admin edits."""
     sync_cron, legacy_interval, legacy_daily = _defaults(sync_daily_at, sync_interval_minutes)
     if backup_daily_at:
@@ -100,6 +103,7 @@ def ensure_system_schedules(db_url, *, sync_daily_at=None, sync_interval_minutes
     artwork_cron, artwork_interval, artwork_legacy_daily = _defaults(artwork_daily_at, None)
     fingerprints_cron, fingerprints_interval, fingerprints_legacy_daily = _defaults(fingerprints_daily_at, fingerprints_interval_minutes)
     phash_cron, phash_interval, phash_legacy_daily = _defaults(phash_daily_at, phash_interval_minutes)
+    audit_cron, audit_interval, audit_legacy_daily = _defaults(audit_daily_at, None)
     values = []
     if include_sync:
         values.append(("library-sync", _NAMES["library-sync"], sync_cron, legacy_interval, legacy_daily))
@@ -113,6 +117,9 @@ def ensure_system_schedules(db_url, *, sync_daily_at=None, sync_interval_minutes
     if include_phash:
         values.append(("phash-generation", _NAMES["phash-generation"], phash_cron,
                        phash_interval, phash_legacy_daily))
+    if include_audit:
+        values.append(("catalog-audit", _NAMES["catalog-audit"], audit_cron,
+                       audit_interval, audit_legacy_daily))
     conn = db.connect(db_url)
     try:
         with conn:

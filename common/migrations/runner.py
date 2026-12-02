@@ -37,6 +37,7 @@ from common.migrations.m0017_telegram_channel_access_state import migration as t
 from common.migrations.m0018_catalog_name_search import migration as catalog_name_search
 from common.migrations.m0019_client_hidden_videos import migration as client_hidden_videos
 from common.migrations.m0020_playback_handoffs import migration as playback_handoffs
+from common.migrations.m0021_system_schedule_catalog_audit import migration as system_schedule_catalog_audit
 
 logger = logging.getLogger(__name__)
 
@@ -63,6 +64,7 @@ MIGRATIONS: tuple[Migration, ...] = (
     catalog_name_search,
     client_hidden_videos,
     playback_handoffs,
+    system_schedule_catalog_audit,
 )
 
 
