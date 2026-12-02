@@ -978,6 +978,8 @@ async def get_catalog_channels(
     offset: int = Query(0, ge=0),
     limit: int = Query(50, ge=1, le=100),
     sort: str = Query("title"),
+    q: str | None = None,
+    direction: str | None = None,
 ) -> JSONResponse:
     """Browse registered Telegram channels catalog with active video counts."""
     if sort not in {"title", "video_count", "latest"}:
@@ -986,6 +988,8 @@ async def get_catalog_channels(
             status_code=status.HTTP_400_BAD_REQUEST,
             cache_control="private, no-store",
         )
+    if direction is not None and direction not in {"asc", "desc"}:
+        return _api_response({"error": "Invalid direction parameter."}, status_code=400, cache_control="private, no-store")
 
     try:
         token = _extract_bearer_token(request)
@@ -1010,6 +1014,8 @@ async def get_catalog_channels(
             result = query_catalog_channels(
                 conn,
                 sort=sort,
+                q=_clean_str_filter(q, "q"),
+                direction=direction,
                 offset=offset,
                 limit=limit,
             )
@@ -1149,6 +1155,8 @@ async def get_catalog_studios(
     offset: int = Query(0, ge=0),
     limit: int = Query(100, ge=1, le=200),
     q: str | None = None,
+    sort: str = Query("video_count"),
+    direction: str | None = None,
 ) -> JSONResponse:
     """List studios with bounded pagination and distinct movie counts."""
     try:
@@ -1165,7 +1173,11 @@ async def get_catalog_studios(
         try:
             _verify_client_session(conn, token)
             clean_q = _clean_str_filter(q, "q")
-            result = query_catalog_studios(conn, q=clean_q, offset=offset, limit=limit)
+            if sort not in {"name", "video_count"}:
+                raise BoundedValidationError("Invalid sort parameter. Must be 'name' or 'video_count'.")
+            if direction is not None and direction not in {"asc", "desc"}:
+                raise BoundedValidationError("Invalid direction parameter.")
+            result = query_catalog_studios(conn, q=clean_q, sort=sort, direction=direction, offset=offset, limit=limit)
             return result.to_dict()
         finally:
             conn.close()
