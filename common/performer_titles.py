@@ -18,6 +18,7 @@ from common.performers import (
     normalize_performers,
     strip_nationality_prefix,
     strip_scene_suffix,
+    strip_studio_prefix,
 )
 
 
@@ -157,7 +158,7 @@ def _clean_name_candidate(
     n: str,
     known_index: Mapping[str, List[tuple[str, str]]] | None = None,
 ) -> str:
-    n = _strip_name_decorations(n)
+    n = strip_studio_prefix(_strip_name_decorations(n))
     bare = strip_nationality_prefix(n)
     if bare != n and bare:
         if known_index:
