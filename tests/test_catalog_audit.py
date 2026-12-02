@@ -2,7 +2,7 @@
 
 from pg_helper import PgTestCase
 
-from scripts.catalog_audit import build_report
+from common.catalog_audit import build_report
 
 
 def _checks(report):

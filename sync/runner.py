@@ -57,6 +57,12 @@ except ImportError:  # pragma: no cover - module is present in the sync image
     init_db = None
 
 try:
+    from common.catalog_audit import summary_line
+    from sync.catalog_audit_schedule import run_catalog_audit
+except ImportError:  # pragma: no cover - older deployments ship neither module
+    summary_line = run_catalog_audit = None
+
+try:
     from common.app_version import __version__ as APP_VERSION
 except ImportError:
     APP_VERSION = os.getenv("APP_VERSION", "0+unknown")
@@ -243,6 +249,7 @@ def run_jobs_worker() -> int:
             _dispatch_system_schedules_due(timers)
             _dispatch_admin_schedules_due(timers)
             _dispatch_artwork_schedule_due(timers)
+            _dispatch_audit_schedule_due(timers)
             time.sleep(0.2)
         code = proc.returncode if proc.returncode is not None else 0
         if code != 0:
@@ -369,6 +376,35 @@ def _dispatch_artwork_schedule_due(timers: _WaitTimers) -> bool:
     return worker_wake
 
 
+def _run_catalog_audit() -> bool:
+    """Write the catalog audit report. True when the run completed."""
+    if run_catalog_audit is None:
+        return False
+    try:
+        report = run_catalog_audit(DB_URL)
+    except Exception as e:
+        LOGGER.warning("[sync-daemon] Catalog audit failed: %s", e)
+        return False
+    LOGGER.info("[sync-daemon] %s", summary_line(report) if summary_line else "catalog audit written")
+    return True
+
+
+def _dispatch_audit_schedule_due(timers: _WaitTimers) -> None:
+    """Run the catalog audit when its cron slot or an admin request claims it."""
+    if not (claim_due_system_schedule and finish_system_schedule):
+        return
+    if time.monotonic() < timers.next_audit_check:
+        return
+    try:
+        if claim_due_system_schedule(DB_URL, "catalog-audit"):
+            finish_system_schedule(DB_URL, "catalog-audit", success=_run_catalog_audit())
+    except Exception as e:
+        if time.monotonic() >= timers.next_audit_error_log:
+            LOGGER.warning("[sync-daemon] Could not run the catalog audit schedule: %s", e)
+            timers.next_audit_error_log = time.monotonic() + 60.0
+    timers.next_audit_check = time.monotonic() + 30.0
+
+
 def _read_pending_actions(timers: _WaitTimers):
     actions = set()
     if pending_actions:
@@ -426,6 +462,7 @@ def wait_with_trigger(duration: float, *, allow_schedule: bool = True):
         admin_wake = _dispatch_admin_schedules_due(timers)
         system_wake = _dispatch_system_schedules_due(timers)
         artwork_wake = _dispatch_artwork_schedule_due(timers)
+        _dispatch_audit_schedule_due(timers)
         worker_wake = admin_wake or system_wake or artwork_wake
         actions = set()
         if time.monotonic() >= timers.next_queue_check:
@@ -489,6 +526,7 @@ def _wait_for_sync_child(process) -> bool:
         _dispatch_system_schedules_due(timers)
         _dispatch_admin_schedules_due(timers)
         _dispatch_artwork_schedule_due(timers)
+        _dispatch_audit_schedule_due(timers)
         time.sleep(0.5)
     return False
 

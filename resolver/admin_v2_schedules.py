@@ -60,6 +60,11 @@ _PHASH_DESCRIPTION = (
     "Generates perceptual hashes (pHash) for Telegram videos in bounded batches "
     "(10–100 videos) for scene matching and duplicate detection."
 )
+_AUDIT_DESCRIPTION = (
+    "Checks the catalog for a performer split across two source identities, names "
+    "that still carry a studio label, credits no profile claims, and a stale "
+    "performer stats snapshot; the report is kept as JSON under /data/cache."
+)
 
 
 async def _library_sync_fields(admin, base_problem: bool):
@@ -81,37 +86,32 @@ async def _library_sync_fields(admin, base_problem: bool):
         return "unknown", "Sync status unavailable.", base_problem, False
 
 
+_SYSTEM_TASK_DESCRIPTIONS = {
+    "artwork-generation": _ARTWORK_DESCRIPTION,
+    "scene-fingerprints": _FINGERPRINTS_DESCRIPTION,
+    "phash-generation": _PHASH_DESCRIPTION,
+    "catalog-audit": _AUDIT_DESCRIPTION,
+}
+
+
+def _result_fields(item) -> tuple[str, str, bool]:
+    """Return (status, details, failed) for a schedule that records its last result."""
+    last_result = item.get("last_result")
+    if not last_result:
+        return "unknown", "Independent system task.", False
+    return last_result, f"Last result: {last_result}.", last_result == "failed"
+
+
 async def _system_row(admin, item):
     """Return (row, running) for one configured system schedule. running is set for library sync only."""
-    status = "unknown"
-    details = "Independent system task."
-    task_description = None
+    task_description = _SYSTEM_TASK_DESCRIPTIONS.get(item["id"])
     problem = bool(item["needs_conversion"])
     running = False
     if item["id"] == "library-sync":
         status, details, problem, running = await _library_sync_fields(admin, problem)
-    elif item["id"] == "artwork-generation":
-        task_description = _ARTWORK_DESCRIPTION
-        status = item.get("last_result") or "unknown"
-        details = f"Last result: {item['last_result']}." if item.get("last_result") else ""
-        if item.get("last_result"):
-            problem = problem or item["last_result"] == "failed"
-    elif item["id"] == "scene-fingerprints":
-        task_description = _FINGERPRINTS_DESCRIPTION
-        status = item.get("last_result") or "unknown"
-        details = f"Last result: {item['last_result']}." if item.get("last_result") else ""
-        if item.get("last_result"):
-            problem = problem or item["last_result"] == "failed"
-    elif item["id"] == "phash-generation":
-        task_description = _PHASH_DESCRIPTION
-        status = item.get("last_result") or "unknown"
-        details = f"Last result: {item['last_result']}." if item.get("last_result") else ""
-        if item.get("last_result"):
-            problem = problem or item["last_result"] == "failed"
-    elif item.get("last_result"):
-        status = item["last_result"]
-        details = f"Last result: {item['last_result']}"
-        problem = problem or item["last_result"] == "failed"
+    else:
+        status, details, failed = _result_fields(item)
+        problem = problem or failed
     if item["needs_conversion"]:
         details = "Legacy interval cannot be represented exactly; enter a cron expression to convert it."
     row = {**item, "group": "system", "source": "System worker",
