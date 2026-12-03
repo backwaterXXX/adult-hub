@@ -772,6 +772,37 @@ class TestDesktopApiOffline(unittest.TestCase):
             fetch.assert_awaited_once_with(["telegram:private:1"])
             self.assertEqual(client.get("/api/v1/playback/telegram:canonical?source_id=13", headers=auth).status_code, 404)
 
+    def test_the_descriptor_carries_the_codec_that_was_probed(self):
+        """The container mime cannot tell a browser what it is able to decode."""
+        client = TestClient(desktop_test_app)
+        auth = {"Authorization": "Bearer ah_tok_test_dummy"}
+        context = ("telegram:divx", ["telegram:divx"], {"codec": "mpeg4"})
+        variants = {"video_id": "telegram:divx", "variants": [
+            {"id": "original", "is_original": True, "height": 400, "mime_type": "video/mp4"},
+        ]}
+        with patch("resolver.desktop_api._load_descriptor_context", return_value=context), \
+             patch("resolver.desktop_api._first_telegram_variants", new_callable=AsyncMock,
+                   return_value=(variants, None)):
+            response = client.get("/api/v1/playback/telegram:divx", headers=auth)
+
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.json()["renditions"][0]["codec"], "mpeg4")
+
+    def test_an_unprobed_film_reports_no_codec_instead_of_a_guess(self):
+        client = TestClient(desktop_test_app)
+        auth = {"Authorization": "Bearer ah_tok_test_dummy"}
+        context = ("telegram:unknown", ["telegram:unknown"], {})
+        variants = {"video_id": "telegram:unknown", "variants": [
+            {"id": "original", "is_original": True, "height": 720, "mime_type": "video/mp4"},
+        ]}
+        with patch("resolver.desktop_api._load_descriptor_context", return_value=context), \
+             patch("resolver.desktop_api._first_telegram_variants", new_callable=AsyncMock,
+                   return_value=(variants, None)):
+            response = client.get("/api/v1/playback/telegram:unknown", headers=auth)
+
+        self.assertEqual(response.status_code, 200)
+        self.assertIsNone(response.json()["renditions"][0]["codec"])
+
     def test_playback_stream_dummy_bytes_range_and_head(self):
         """Direct Play streaming forwards original encoded bytes with proper 200, 206, 416 headers and cleanup."""
         client = TestClient(desktop_test_app)
@@ -2771,6 +2802,8 @@ class _SourceOnlyConnection:
             return []
         if "SELECT 1 FROM video_duplicate_decisions" in sql:
             return []
+        if "SELECT duration, file_size_bytes, video_codec FROM videos" in sql:
+            return [(1560.0, 266522809, "h264")]
         if "SELECT duration, file_size_bytes FROM videos" in sql:
             return [(1560.0, 266522809)]
         return []

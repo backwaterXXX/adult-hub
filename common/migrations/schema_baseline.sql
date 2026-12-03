@@ -934,6 +934,7 @@ CREATE TABLE public.videos (
     scene_match_confidence double precision,
     performer_resolution jsonb,
     file_size_bytes bigint,
+    video_codec text,
     bitrate_kbps integer GENERATED ALWAYS AS (
         CASE
             WHEN ((duration > 0) AND (file_size_bytes > 0)) THEN (round((((file_size_bytes)::numeric * 8.0) / (duration)::numeric) / 1000.0))::integer

@@ -178,6 +178,9 @@ def _build_playback_descriptor(
         w = var.get("width")
         mime = var.get("mime_type") or "video/mp4"
         size = var.get("file_size")
+        # Telegram reports the codec of an alternative it created; the original
+        # carries whatever the channel uploaded, which the sync had to probe.
+        codec = str(var.get("codec") or "").strip() or (meta.get("codec") if is_orig else None)
 
         if is_orig:
             label = f"Original Direct Play ({h}p)" if h else "Original Direct Play"
@@ -196,6 +199,7 @@ def _build_playback_descriptor(
                 height=h,
                 is_default=is_orig,
                 stream_path=stream_path,
+                codec=codec,
             )
         )
 
@@ -210,6 +214,7 @@ def _build_playback_descriptor(
                 height=meta.get("height"),
                 is_default=True,
                 stream_path=f"/api/v1/playback/stream/{canonical_id}",
+                codec=meta.get("codec"),
             )
         )
 

@@ -38,6 +38,7 @@ from common.migrations.m0018_catalog_name_search import migration as catalog_nam
 from common.migrations.m0019_client_hidden_videos import migration as client_hidden_videos
 from common.migrations.m0020_playback_handoffs import migration as playback_handoffs
 from common.migrations.m0021_system_schedule_catalog_audit import migration as system_schedule_catalog_audit
+from common.migrations.m0022_video_codec import migration as video_codec
 
 logger = logging.getLogger(__name__)
 
@@ -65,6 +66,7 @@ MIGRATIONS: tuple[Migration, ...] = (
     client_hidden_videos,
     playback_handoffs,
     system_schedule_catalog_audit,
+    video_codec,
 )
 
 
