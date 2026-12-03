@@ -215,12 +215,18 @@ def _ready_media_root(media_root: str | os.PathLike[str]) -> str | None:
     return root
 
 def _media_stem(raw_name: Any) -> str | None:
-    """Return the stem of a registered poster path."""
+    """Return the stem of a registered poster path.
+
+    A catalog deployed before the poster path was stored directly still holds
+    stream anchors (``.strm``) for exactly the same item: the poster is the
+    sibling file, so both suffixes name one stem. Rejecting the anchor blanked
+    every poster in the library until the data migration ran inside a sync pass.
+    """
     if (not isinstance(raw_name, str) or not raw_name or raw_name in {".", ".."}
             or "/" in raw_name or "\\" in raw_name or any(ord(char) < 32 for char in raw_name)):
         return None
     name = os.path.basename(raw_name)
-    if name != raw_name or Path(name).suffix.lower() != ".jpg":
+    if name != raw_name or Path(name).suffix.lower() not in {".jpg", ".strm"}:
         return None
     return Path(name).stem
 
