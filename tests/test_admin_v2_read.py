@@ -408,7 +408,7 @@ class TestCatalogReadContract(unittest.TestCase):
         self.assertEqual(video["scene_match_url"], "https://stashdb.org/scenes/abc-uuid")
         source_query = next(sql for sql in conn.sql if "FROM video_sources" in sql)
         self.assertNotIn("source_url", source_query)
-        self.assertEqual(video["local_files"], {"stream": "unknown", "artwork": "unknown"})
+        self.assertEqual(video["local_files"], {"artwork": "unknown"})
         self.assertNotIn("file_path", video)
 
 

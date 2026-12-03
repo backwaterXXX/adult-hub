@@ -89,15 +89,6 @@ class TestEnrichmentStages(SyncPassHarness):
         self.assertTrue(self.core.logger.has("Dead-stream filtering failed (keeping all): denylist unreadable",
                                              "warning"))
 
-    def test_a_failing_orphan_cleanup_is_only_a_warning(self):
-        self.explode("cleanup_orphaned_records", OSError("permission denied"))
-
-        self.assertTrue(self.sync())
-
-        self.assertTrue(self.core.logger.has("Orphaned-record cleanup failed: permission denied", "warning"))
-        self.assertEqual(self.sink("cleanup_retention").call_count, 1)
-
-
 class TestHistorySourceRows(SyncPassHarness):
     def test_added_and_removed_counts_come_from_the_snapshots(self):
         self.sink("_video_id_snapshot").results = [
@@ -236,7 +227,6 @@ class TestShutdownBetweenChannels(SyncPassHarness):
 
         self.sync()
 
-        self.assertFalse(self.sink("cleanup_orphaned_records").called)
         self.assertFalse(self.sink("cleanup_retention").called)
 
     def test_no_enrichment_stage_starts_once_the_stop_is_requested(self):
@@ -259,7 +249,6 @@ class TestShutdownBetweenChannels(SyncPassHarness):
 
         self.sync()
 
-        self.assertFalse(self.sink("cleanup_orphaned_records").called)
         self.assertFalse(self.sink("cleanup_retention").called)
         self.assertIs(self.history()["interrupted"], True)
 

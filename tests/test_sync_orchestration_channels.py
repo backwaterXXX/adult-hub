@@ -37,11 +37,8 @@ class TestConfiguredTelegramChannels(SyncPassHarness):
     def test_the_scanned_channels_share_one_success_gate_with_destructive_upkeep(self):
         self.sync()
 
-        gate = self.sink("cleanup_orphaned_records").args()[2]
+        gate = self.sink("cleanup_retention").args()[3]
         self.assertEqual(gate, {"telegram:chan-one", "telegram:chan-two"})
-        self.assertIs(self.sink("cleanup_orphaned_records").args()[2], gate)
-        self.assertEqual(self.sink("cleanup_orphaned_records").args()[:2], (MEDIA_DIR, CONN))
-        self.assertIs(self.sink("cleanup_retention").args()[3], gate)
         self.assertEqual(self.sink("cleanup_retention").args()[:3], (CONN, MEDIA_DIR, 30))
 
     def test_a_failing_channel_keeps_its_historical_records_out_of_the_gate(self):
@@ -208,7 +205,7 @@ class TestEnvironmentTelegramChannels(SyncPassHarness):
         self.assertTrue(self.sync())
 
         self.assertEqual([row["source"] for row in self.history()["sources"]], ["telegram:chan-two"])
-        self.assertEqual(self.sink("cleanup_orphaned_records").args()[2], {"telegram:chan-two"})
+        self.assertEqual(self.sink("cleanup_retention").args()[3], {"telegram:chan-two"})
         self.assertTrue(self.core.logger.has(
             "Telegram sync failed for chan-one: safe detail for no session", "error"))
 

@@ -141,17 +141,6 @@ def _record_missing_artwork_if_needed(ctx: _AuditContext, video_id, thumbnail_ur
     if artwork_path.is_symlink() or not artwork_path.resolve().is_relative_to(ctx.media_dir.resolve()):
         return "unknown_mapping", "The registered file path could not be safely mapped inside the library.", {}
     if thumbnail_url and not artwork_path.is_file():
-        with ctx.conn:
-            ctx.conn.execute(
-                "INSERT INTO admin_audit_items (job_id,video_id,kind,status,evidence,details,checked_at) "
-                "VALUES (%s,%s,'missing_artwork','open',%s,%s,to_timestamp(%s)) "
-                "ON CONFLICT (kind, video_id) WHERE status = 'open' AND video_id IS NOT NULL "
-                "DO UPDATE SET job_id=EXCLUDED.job_id,evidence=EXCLUDED.evidence,"
-                "details=EXCLUDED.details,checked_at=EXCLUDED.checked_at",
-                (ctx.job_id, video_id, "The catalog has a thumbnail source, but its local artwork file is missing.",
-                 Jsonb({"fields": ["thumbnail"]}), int(time.time())),
-            )
-        ctx.findings += 1
         return "missing_artwork", "The catalog has a thumbnail source, but its local artwork file is missing.", {}
     return None, "", {}
 
@@ -165,13 +154,14 @@ def _audit_video_file(ctx: _AuditContext, stored_path, video_id, source: dict, o
         _record_missing_metadata(ctx.conn, ctx.job_id, video_id, missing_fields)
         ctx.findings += 1
         ctx.missing_metadata_seen.add(str(video_id))
-    try:
-        media_path = ctx.services.resolve_media_path(stored_path, ctx.media_dir)
-        kind, evidence, details = _record_missing_artwork_if_needed(ctx, video_id, thumbnail_url, media_path)
-    except ValueError:
-        kind, evidence = "unknown_mapping", "The registered file path could not be safely mapped inside the library."
-    except OSError:
-        kind, evidence = "unknown_mapping", "The artwork path is not available at its expected safe library location."
+    if source.get("playable") != 0:
+        try:
+            media_path = ctx.services.resolve_media_path(stored_path, ctx.media_dir)
+            kind, evidence, details = _record_missing_artwork_if_needed(ctx, video_id, thumbnail_url, media_path)
+        except ValueError:
+            kind, evidence = "unknown_mapping", "The registered file path could not be safely mapped inside the library."
+        except OSError:
+            kind, evidence = "unknown_mapping", "The artwork path is not available at its expected safe library location."
     return kind, evidence, details
 
 
@@ -225,7 +215,7 @@ def _resolve_stale_quality_findings(ctx: _AuditContext) -> None:
             "AND old.kind=ANY(%s) AND NOT EXISTS ("
             "SELECT 1 FROM admin_audit_items current WHERE current.job_id=%s "
             "AND current.video_id=old.video_id AND current.kind=old.kind AND current.status='open')",
-            (ctx.job_id, ["unknown_mapping", "missing_artwork",
+            (ctx.job_id, ["unknown_mapping", "missing_artwork", "missing_stream",
                           "catalog_reference_without_video"]
              + (["missing_metadata"] if ctx.mode == "full" else []), ctx.job_id),
         )

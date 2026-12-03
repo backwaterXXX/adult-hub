@@ -48,7 +48,6 @@ CORE_CALLS = (
     "expire_dead_streams",
     "flush_collected",
     "backfill_performers_from_titles",
-    "cleanup_orphaned_records",
     "cleanup_retention",
 )
 
@@ -540,8 +539,7 @@ class TestMaintenanceAheadOfTheScans(SyncPassHarness):
         self.assertEqual(
             self.core.logger.text("warning").count(
                 "Could not process queued duplicate decisions: ledger busy"), 7)
-        for name in ("backfill_performers_from_titles",
-                     "cleanup_orphaned_records", "cleanup_retention"):
+        for name in ("backfill_performers_from_titles", "cleanup_retention"):
             self.assertTrue(self.sink(name).called, name)
 
     def test_only_the_checkpoint_before_the_scans_has_no_in_memory_records(self):
@@ -572,8 +570,7 @@ class TestMaintenanceAheadOfTheScans(SyncPassHarness):
 
         self.assertTrue(self.core.logger.has(
             "Final catalog flush failed: safe detail for library volume full", "error"))
-        for name in ("cleanup_orphaned_records", "cleanup_retention"):
-            self.assertTrue(self.sink(name).called, f"{name} still runs")
+        self.assertTrue(self.sink("cleanup_retention").called, "retention still runs")
 
     def test_a_failed_publication_retry_keeps_the_pass_going(self):
         self.explode("republish_pending_videos", OSError("library volume busy"))

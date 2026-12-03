@@ -51,7 +51,7 @@ def _is_artwork_missing(root: Path, raw_path: Any) -> bool:
             or not raw_path.lower().endswith(".jpg")):
         return False
     try:
-        artwork_info = (root / f"{raw_path[:-5]}.jpg").lstat()
+        artwork_info = (root / f"{Path(raw_path).stem}.jpg").lstat()
     except FileNotFoundError:
         return True
     except OSError:

@@ -576,6 +576,8 @@ If a rollback is required:
 3. Bring up previous services: `docker compose up -d resolver sync backup`
 4. This sequencing ensures old and new backup schedulers never execute simultaneously.
 
+The `.strm` to artwork migration is one-way. Rolling back application code alone is not sufficient after it runs; restore the database and media directory from backups taken before the migration.
+
 ---
 
 ## 8. Catalog Clients and Companion Players

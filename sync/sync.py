@@ -329,6 +329,9 @@ def _data_migration_services() -> DataMigrationServices:
         stable_media_basename=stable_media_basename,
         map_categories=map_categories,
         prune_redundant_performers=prune_redundant_performers,
+        resolver_public_urls=tuple(filter(None, (
+            RESOLVER_PUBLIC_URL, os.getenv("STREAM_PUBLIC_URL_TELEGRAM"),
+        ))),
     )
 
 

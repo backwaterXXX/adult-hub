@@ -51,14 +51,14 @@ def _resolve_poster_paths(conn: Optional[Any], video_id: str, media_dir: Path,
                 raise
     if not targets.poster_paths:
         # Compatibility for poster files that predate the synced_files index.
-        parts = video_id.split(":")
-        comp_tail = parts[-2] if len(parts) > 2 else parts[-1]
-        matches = [path for path in media_dir.glob(f"*{comp_tail}*.jpg") if not path.is_symlink()]
-        if len(matches) != 1:
+        from sync.media_files import stable_media_basename
+
+        poster_path = media_dir / f"{stable_media_basename(video_id)}.jpg"
+        if poster_path.is_symlink() or not poster_path.is_file():
             if strict and targets.registered_files:
                 raise FileNotFoundError(f"Artwork file not found for {video_id}")
             return []
-        targets.poster_paths.append(matches[0])
+        targets.poster_paths.append(poster_path)
     return targets.poster_paths
 
 

@@ -185,9 +185,7 @@ def _run_fansdb_catalog_stage(recorder: _StageRecorder, conn) -> None:
 
 def _run_startup_maintenance(conn) -> None:
     # 0. Migrate registered artwork paths and catalog metadata.
-    # NOTE (ETAP B): cleanup_orphaned_records() no longer runs here — it needs
-    # the per-provider success signal collected below, so it runs at step 9
-    # alongside cleanup_retention() with providers_succeeded.
+    # Missing artwork stays registered so the repair job can recreate it.
     _core.migrate_synced_files(conn, _core.MEDIA_DIR)
     _core.migrate_categories(conn, _core.MEDIA_DIR)
     _core.migrate_redundant_performers(conn, _core.MEDIA_DIR)
@@ -645,10 +643,6 @@ def _library_maintenance_pass(sp: _SyncPass) -> None:
         _core.logger.info(
             "Sync interrupted before library maintenance; retention is deferred to the next complete pass.")
         return
-    try:
-        _core.cleanup_orphaned_records(_core.MEDIA_DIR, sp.conn, sp.providers_succeeded)
-    except Exception as e:
-        _core.logger.warning("Orphaned-record cleanup failed: %s", e)
     try:
         _core.cleanup_retention(sp.conn, _core.MEDIA_DIR, _core.RETENTION_DAYS, sp.providers_succeeded)
     except Exception as e:
