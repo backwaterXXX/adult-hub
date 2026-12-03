@@ -26,6 +26,9 @@ from sync.scene_scraper_caption_matches import (  # noqa: E402
     _load_official_stashdb_performers,
 )
 from sync.scene_scraper_split_parts import _backfill_split_part_matches  # noqa: E402
+from sync.video_codec_backfill import (  # noqa: E402
+    backfill_missing_video_codecs as _backfill_video_codecs,
+)
 
 
 
@@ -36,6 +39,7 @@ __all__ = [
     "_backfill_linked_scene_artwork",
     "_backfill_split_part_matches",
     "_backfill_stashdb_caption_matches",
+    "_backfill_video_codecs",
     "_cached_video_fingerprint",
     "_fingerprint_backfill_module",
     "_fingerprint_feature_enabled",
@@ -218,6 +222,12 @@ def _run_backfill_stages(conn, media_dir, limit, sleep_sec, http_client, _stop) 
     )
     checked += split_c
     updated += split_u
+    if _stop():
+        return checked, updated
+
+    # The codec probe is media inspection, not metadata enrichment: it keeps the
+    # pass's own bounded batch and stays out of the enriched-scene counters.
+    _backfill_video_codecs(conn, sleep_sec=min(sleep_sec, 0.1), stop_requested=_stop)
     if _stop():
         return checked, updated
 

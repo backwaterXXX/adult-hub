@@ -176,6 +176,10 @@ class PlaybackRenditionDTO:
     height: int | None
     is_default: bool
     stream_path: str
+    # The container mime says nothing about the codec inside it: a browser
+    # accepts video/mp4 and then fails to decode an MPEG-4 Part 2 film. Null
+    # means "not probed yet", never "playable anywhere".
+    codec: str | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -187,6 +191,7 @@ class PlaybackRenditionDTO:
             "height": self.height,
             "is_default": self.is_default,
             "stream_path": self.stream_path,
+            "codec": self.codec,
         }
 
 
@@ -2005,19 +2010,28 @@ async def play_stream_direct(
 
 
 def _descriptor_meta(conn: db.Connection, canonical_id: str) -> dict[str, Any]:
-    """Read duration and file size for a video from the videos table, or return an empty dict when absent."""
+    """Read duration, file size and codec for a video, or return an empty dict when absent."""
     meta = {}
     if "videos" in db.table_names(conn):
-        row = conn.execute(
-            "SELECT duration, file_size_bytes FROM videos WHERE id = %s",
-            (canonical_id,),
-        ).fetchone()
+        try:
+            row = conn.execute(
+                "SELECT duration, file_size_bytes, video_codec FROM videos WHERE id = %s",
+                (canonical_id,),
+            ).fetchone()
+        except Exception:
+            # The column arrives with migration 0022, and a failed statement
+            # leaves this transaction unusable: describe nothing rather than
+            # retry a query that cannot commit.
+            logger.debug("Codec column unavailable in the catalog", exc_info=True)
+            return {}
         if row:
+            codec = str(row[2]).strip() if row[2] is not None else ""
             meta = {
                 "duration": float(row[0]) if row[0] is not None else None,
                 "file_size": int(row[1]) if row[1] is not None else None,
                 "width": None,
                 "height": None,
+                "codec": codec or None,
             }
     return meta
 
