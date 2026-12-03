@@ -165,7 +165,7 @@ class SyncIntegrityTests(PgTestCase):
         sync_module.sync_unique_video(video, set(), set(), self.media, self.conn)
         for name in ("Old title [123].strm", "New title [123].strm"):
             (self.media / name).write_text(
-                f"http://resolver/admin/play/exampleweb:123/stream\n", encoding="utf-8")
+                "http://resolver/admin/play/exampleweb:123/stream\n", encoding="utf-8")
             self.conn.execute("INSERT INTO synced_files (file_path, video_id) VALUES (%s, %s)",
                               (name, "exampleweb:123"))
         self.conn.commit()

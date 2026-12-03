@@ -1937,6 +1937,34 @@ def _proxy_failure_response(request: Request) -> Response:
     )
 
 
+async def _load_stream_candidates_response(
+    request: Request, token: str, clean_id: str, source_id: str | None,
+) -> tuple[str, list[str], bool] | Response | None:
+    try:
+        return await _run_in_thread(_load_stream_candidates, request, token, clean_id, source_id)
+    except (AuthenticationFailed, BoundedValidationError, HTTPException) as exc:
+        return _auth_validation_error_response(exc)
+    except Exception as exc:
+        logger.exception("Error verifying auth for stream: %s", exc)
+        return _api_response(
+            {"error": "Database lookup failed"},
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            cache_control="private, no-store",
+        )
+
+
+async def _proxy_stream_response(
+    request: Request, clean_id: str, stream_url: str, cache_key: str | None,
+) -> tuple[Response, Any]:
+    try:
+        return await _proxy_telegram_stream(request, stream_url, cache_key), None
+    except HTTPException as exc:
+        return _proxy_http_error_response(request, exc), exc.__cause__
+    except Exception as exc:
+        logger.warning("Unexpected error proxying stream for %s: %s", clean_id, type(exc).__name__)
+        return _proxy_failure_response(request), exc
+
+
 @router.api_route("/api/v1/playback/stream/{video_id:path}", methods=["GET", "HEAD"])
 async def play_stream_direct(
     request: Request,
@@ -1965,17 +1993,9 @@ async def play_stream_direct(
     if selected_source_id is not None and not _valid_source_id(selected_source_id):
         return _api_response({"error": "Invalid source_id"}, status_code=400, cache_control="private, no-store")
 
-    try:
-        db_res = await _run_in_thread(_load_stream_candidates, request, token, clean_id, selected_source_id)
-    except (AuthenticationFailed, BoundedValidationError, HTTPException) as exc:
-        return _auth_validation_error_response(exc)
-    except Exception as exc:
-        logger.exception("Error verifying auth for stream: %s", exc)
-        return _api_response(
-            {"error": "Database lookup failed"},
-            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            cache_control="private, no-store",
-        )
+    db_res = await _load_stream_candidates_response(request, token, clean_id, selected_source_id)
+    if isinstance(db_res, Response):
+        return db_res
 
     if db_res is None:
         record_playback_attempt(request.method, clean_id, 404)
@@ -1998,16 +2018,7 @@ async def play_stream_direct(
         record_playback_attempt(request.method, canonical_id, response.status_code, error=last_error)
         return response
 
-    error = None
-    try:
-        response = await _proxy_telegram_stream(request, stream_url, active_cache_key)
-    except HTTPException as exc:
-        error = exc.__cause__
-        response = _proxy_http_error_response(request, exc)
-    except Exception as exc:
-        logger.warning("Unexpected error proxying stream for %s: %s", clean_id, type(exc).__name__)
-        error = exc
-        response = _proxy_failure_response(request)
+    response, error = await _proxy_stream_response(request, clean_id, stream_url, active_cache_key)
     record_playback_attempt(
         request.method, canonical_id, response.status_code, source_id=resolved_source_id, error=error,
     )
@@ -2083,6 +2094,24 @@ async def _first_telegram_variants(candidates: list[str]) -> tuple[Any, Any]:
     return variants_data, last_error
 
 
+async def _load_descriptor_context_response(
+    request: Request, token: str, clean_id: str, include_sources: bool, source_id: str | None,
+) -> tuple[str, list[str], dict[str, Any]] | Response | None:
+    try:
+        return await _run_in_thread(
+            _load_descriptor_context, request, token, clean_id, include_sources, source_id,
+        )
+    except (AuthenticationFailed, BoundedValidationError, HTTPException) as exc:
+        return _auth_validation_error_response(exc)
+    except Exception as exc:
+        logger.exception("Error verifying auth for playback descriptor: %s", exc)
+        return _api_response(
+            {"error": "Database lookup failed"},
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            cache_control="private, no-store",
+        )
+
+
 async def _playback_source_descriptors(
     canonical_id: str,
     sources: list[dict[str, str]],
@@ -2148,6 +2177,35 @@ def _descriptor_error_response(last_error: Any, clean_id: str) -> JSONResponse:
     )
 
 
+async def _playback_descriptor_response(
+    canonical_id: str,
+    candidates: list[str],
+    meta: dict[str, Any],
+    clean_id: str,
+    source_id: str | None,
+) -> JSONResponse:
+    source_rows = meta.get("sources", [])
+    if source_id is not None:
+        selected = next((source["candidate"] for source in source_rows if source["id"] == source_id), None)
+        if selected is None:
+            return _api_response({"error": "Source not found or unavailable"}, status_code=404, cache_control="private, no-store")
+        candidates = [selected]
+
+    variants_data, last_error = await _first_telegram_variants(candidates)
+    if variants_data is None and last_error is not None:
+        return _descriptor_error_response(last_error, clean_id)
+
+    result = _build_playback_descriptor(canonical_id, variants_data, meta).to_dict()
+    if source_id is not None:
+        source_rows = [source for source in source_rows if source["id"] == source_id]
+        result["stream_path"] += f"{'&' if '?' in result['stream_path'] else '?'}source_id={source_id}"
+        for rendition in result["renditions"]:
+            path = rendition["stream_path"]
+            rendition["stream_path"] = f"{path}{'&' if '?' in path else '?'}source_id={source_id}"
+    result["sources"] = await _playback_source_descriptors(canonical_id, source_rows, meta, variants_data)
+    return _api_response(result, status_code=status.HTTP_200_OK, cache_control="private, no-store")
+
+
 @router.get("/api/v1/playback/{video_id:path}")
 @router.get("/api/v1/playback/renditions/{video_id:path}")
 async def get_playback_descriptor_endpoint(
@@ -2181,19 +2239,9 @@ async def get_playback_descriptor_endpoint(
     if source_id is not None and not _valid_source_id(source_id):
         return _api_response({"error": "Invalid source_id"}, status_code=400, cache_control="private, no-store")
 
-    try:
-        db_res = await _run_in_thread(
-            _load_descriptor_context, request, token, clean_id, include_sources, source_id,
-        )
-    except (AuthenticationFailed, BoundedValidationError, HTTPException) as exc:
-        return _auth_validation_error_response(exc)
-    except Exception as exc:
-        logger.exception("Error verifying auth for playback descriptor: %s", exc)
-        return _api_response(
-            {"error": "Database lookup failed"},
-            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            cache_control="private, no-store",
-        )
+    db_res = await _load_descriptor_context_response(request, token, clean_id, include_sources, source_id)
+    if isinstance(db_res, Response):
+        return db_res
 
     if db_res is None:
         return _api_response(
@@ -2203,29 +2251,7 @@ async def get_playback_descriptor_endpoint(
         )
 
     canonical_id, candidates, meta = db_res
-
-    if source_id is not None:
-        selected = next((source["candidate"] for source in meta.get("sources", []) if source["id"] == source_id), None)
-        if selected is None:
-            return _api_response({"error": "Source not found or unavailable"}, status_code=404, cache_control="private, no-store")
-        candidates = [selected]
-
-    variants_data, last_error = await _first_telegram_variants(candidates)
-    if variants_data is None and last_error is not None:
-        return _descriptor_error_response(last_error, clean_id)
-
-    descriptor = _build_playback_descriptor(canonical_id, variants_data, meta)
-    result = descriptor.to_dict()
-    source_rows = meta.get("sources", [])
-    if source_id is not None:
-        source_rows = [source for source in source_rows if source["id"] == source_id]
-        separator = "&" if "?" in result["stream_path"] else "?"
-        result["stream_path"] += f"{separator}source_id={source_id}"
-        for rendition in result["renditions"]:
-            separator = "&" if "?" in rendition["stream_path"] else "?"
-            rendition["stream_path"] += f"{separator}source_id={source_id}"
-    result["sources"] = await _playback_source_descriptors(canonical_id, source_rows, meta, variants_data)
-    return _api_response(result, status_code=status.HTTP_200_OK, cache_control="private, no-store")
+    return await _playback_descriptor_response(canonical_id, candidates, meta, clean_id, source_id)
 
 
 # ---------------------------------------------------------------------------

@@ -182,57 +182,38 @@ def _safe_legacy_stream_path(stored_path: str, media_dir: Path) -> Path | None:
     return path
 
 
-def migrate_synced_files(conn: db.Connection, media_dir: Path, *,
-                         services: Optional[DataMigrationServices] = None) -> None:
-    """Replace legacy stream-file anchors with stable poster paths and remove owned pointers."""
-    svc = _resolve_default_services(services)
-    if media_dir.is_symlink() or not media_dir.is_dir():
-        svc.logger.warning("Skipping media migration: media directory is unavailable or unsafe: %s", media_dir)
-        return
+def _migrate_synced_file_row(conn: db.Connection, media_dir: Path, svc: DataMigrationServices,
+                            row: tuple[Any, Any, Any, Any]) -> None:
+    old_name, video_id, category, created_at = row
     try:
-        artwork_migration = conn.execute(
-            "SELECT value FROM meta WHERE key='synced_files_artwork_version'"
-        ).fetchone()
-    except Exception:
-        artwork_migration = None
-    rows = [] if artwork_migration and artwork_migration[0] == "2" else conn.execute(
-        "SELECT sf.file_path, sf.video_id, sf.category, sf.created_at "
-        "FROM synced_files sf JOIN videos v ON v.id=sf.video_id"
-    ).fetchall()
-    for old_name, video_id, category, created_at in rows:
-        try:
-            old_suffix = Path(str(old_name)).suffix.lower()
-            if old_suffix not in {".jpg", ".strm"}:
-                continue
-            artwork_name = str(old_name) if old_suffix == ".jpg" else str(Path(str(old_name)).with_suffix(".jpg"))
-            old_path = svc.resolve_media_path(artwork_name, media_dir)
-        except ValueError as e:
-            svc.logger.warning("Skipping unsafe media record: %s", e)
-            continue
-        new_path = media_dir / f"{svc.stable_media_basename(video_id)}.jpg"
-        if new_path.is_symlink() or (new_path.exists() and not new_path.is_file()):
-            svc.logger.warning("Skipping unsafe artwork target for %s", video_id)
-            continue
-        _copy_sidecar_files(old_path, new_path)
-        if str(old_name) != new_path.name:
-            _replace_synced_file_row(conn, old_name, new_path, video_id, category, created_at)
-        legacy_stream = old_path.with_suffix(".strm")
-        remove_owned_legacy_stream_file(legacy_stream, str(video_id), svc.resolver_public_urls)
-        old_artwork = old_path
-        if old_artwork != new_path and old_artwork.is_file() and not old_artwork.is_symlink():
-            old_artwork.unlink(missing_ok=True)
-    if not artwork_migration or artwork_migration[0] != "2":
-        with conn:
-            conn.execute(
-                "INSERT INTO meta (key,value) VALUES ('synced_files_artwork_version','2') "
-                "ON CONFLICT (key) DO UPDATE SET value=EXCLUDED.value"
-            )
-    orphan_stream_rows = conn.execute(
+        old_suffix = Path(str(old_name)).suffix.lower()
+        if old_suffix not in {".jpg", ".strm"}:
+            return
+        artwork_name = str(old_name) if old_suffix == ".jpg" else str(Path(str(old_name)).with_suffix(".jpg"))
+        old_path = svc.resolve_media_path(artwork_name, media_dir)
+    except ValueError as e:
+        svc.logger.warning("Skipping unsafe media record: %s", e)
+        return
+    new_path = media_dir / f"{svc.stable_media_basename(video_id)}.jpg"
+    if new_path.is_symlink() or (new_path.exists() and not new_path.is_file()):
+        svc.logger.warning("Skipping unsafe artwork target for %s", video_id)
+        return
+    _copy_sidecar_files(old_path, new_path)
+    if str(old_name) != new_path.name:
+        _replace_synced_file_row(conn, old_name, new_path, video_id, category, created_at)
+    remove_owned_legacy_stream_file(old_path.with_suffix(".strm"), str(video_id), svc.resolver_public_urls)
+    if old_path != new_path and old_path.is_file() and not old_path.is_symlink():
+        old_path.unlink(missing_ok=True)
+
+
+def _remove_orphan_synced_stream_rows(conn: db.Connection, media_dir: Path,
+                                      svc: DataMigrationServices) -> None:
+    rows = conn.execute(
         "SELECT sf.file_path, sf.video_id FROM synced_files sf "
         "LEFT JOIN videos v ON v.id=sf.video_id "
         "WHERE v.id IS NULL AND lower(sf.file_path) LIKE '%.strm'"
     ).fetchall()
-    for stored_path, video_id in orphan_stream_rows:
+    for stored_path, video_id in rows:
         legacy_path = _safe_legacy_stream_path(str(stored_path), media_dir)
         if legacy_path is None:
             continue
@@ -243,6 +224,10 @@ def migrate_synced_files(conn: db.Connection, media_dir: Path, *,
                 "AND NOT EXISTS (SELECT 1 FROM videos v WHERE v.id=sf.video_id)",
                 (stored_path, video_id),
             )
+
+
+def _cleanup_unregistered_legacy_streams(conn: db.Connection, media_dir: Path,
+                                         svc: DataMigrationServices) -> None:
     try:
         cleaned = conn.execute(
             "SELECT value FROM meta WHERE key='legacy_stream_cleanup_version'"
@@ -271,6 +256,35 @@ def migrate_synced_files(conn: db.Connection, media_dir: Path, *,
             )
     except Exception as exc:
         svc.logger.warning("Could not finish legacy stream cleanup: %s", exc)
+
+
+def migrate_synced_files(conn: db.Connection, media_dir: Path, *,
+                         services: Optional[DataMigrationServices] = None) -> None:
+    """Replace legacy stream-file anchors with stable poster paths and remove owned pointers."""
+    svc = _resolve_default_services(services)
+    if media_dir.is_symlink() or not media_dir.is_dir():
+        svc.logger.warning("Skipping media migration: media directory is unavailable or unsafe: %s", media_dir)
+        return
+    try:
+        artwork_migration = conn.execute(
+            "SELECT value FROM meta WHERE key='synced_files_artwork_version'"
+        ).fetchone()
+    except Exception:
+        artwork_migration = None
+    rows = [] if artwork_migration and artwork_migration[0] == "2" else conn.execute(
+        "SELECT sf.file_path, sf.video_id, sf.category, sf.created_at "
+        "FROM synced_files sf JOIN videos v ON v.id=sf.video_id"
+    ).fetchall()
+    for row in rows:
+        _migrate_synced_file_row(conn, media_dir, svc, row)
+    if not artwork_migration or artwork_migration[0] != "2":
+        with conn:
+            conn.execute(
+                "INSERT INTO meta (key,value) VALUES ('synced_files_artwork_version','2') "
+                "ON CONFLICT (key) DO UPDATE SET value=EXCLUDED.value"
+            )
+    _remove_orphan_synced_stream_rows(conn, media_dir, svc)
+    _cleanup_unregistered_legacy_streams(conn, media_dir, svc)
 
 
 def _category_mapping_already_applied(conn: db.Connection, category_mapping_version: int,
