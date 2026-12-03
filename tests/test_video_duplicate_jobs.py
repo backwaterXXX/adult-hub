@@ -180,9 +180,8 @@ class TestVideoDuplicateJobs(BaseVideoDuplicateJobsTestCase):
 
         family = self.media / "manual-import" / "unregistered"
         family.parent.mkdir()
-        paths = [family.with_suffix(suffix) for suffix in (".jpg", ".thumb_fail")]
+        paths = [family.with_suffix(".jpg")]
         paths[0].write_bytes(b"orphan artwork")
-        paths[1].write_bytes(b"artwork")
         family_files = []
         for path in paths:
             stat = path.stat()
@@ -298,6 +297,7 @@ class TestVideoDuplicateJobs(BaseVideoDuplicateJobsTestCase):
     def test_failed_restore_compensates_file_moves_and_retry_restores_item(self):
         from common.admin_operations import execute_operation, preview_restore
 
+        (self.media / f"{sync.stable_media_basename(self.loser)}.thumb_fail").write_bytes(b"retry marker")
         quarantine_id = enqueue_job(self.db_path, "quarantine", {"video_id": self.loser})
         self.assertEqual(sync.process_video_duplicate_jobs(self.conn, self.media), 1)
         plan = preview_restore(self.db_path, quarantine_id)
@@ -592,6 +592,7 @@ class TestVideoDuplicateJobs(BaseVideoDuplicateJobsTestCase):
 
     def test_restart_resumes_from_persisted_file_journal(self):
         self._confirm_duplicate(self.keeper, self.loser)
+        (self.media / f"{sync.stable_media_basename(self.loser)}.thumb_fail").write_bytes(b"retry marker")
         job_id = enqueue_job(self.db_path, "hide", {
             "keeper_id": self.keeper, "loser_ids": [self.loser],
         })
@@ -619,6 +620,7 @@ class TestVideoDuplicateJobs(BaseVideoDuplicateJobsTestCase):
 
 
     def test_quarantine_restart_resumes_from_journal(self):
+        (self.media / f"{sync.stable_media_basename(self.loser)}.thumb_fail").write_bytes(b"retry marker")
         job_id = enqueue_job(self.db_path, "quarantine", {"video_id": self.loser})
         self.conn.execute("UPDATE video_duplicate_jobs SET state='processing' WHERE id=%s", (job_id,))
         self.conn.commit()

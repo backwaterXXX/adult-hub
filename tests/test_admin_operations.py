@@ -34,6 +34,11 @@ class TestAdminOperations(PgTestCase):
     def add_audit_finding(self, video_id, kind="missing_artwork"):
         audit_id = uuid.uuid4().hex
         with self.conn:
+            if kind == "missing_artwork":
+                self.conn.execute(
+                    "UPDATE videos SET thumbnail=%s WHERE id=%s",
+                    ("https://images.example.test/poster.jpg", video_id),
+                )
             self.conn.execute(
                 "INSERT INTO video_duplicate_jobs (id,action,state,payload,result,created_at,updated_at) "
                 "VALUES (%s,'consistency_audit','done','{}','{}',%s,%s)",

@@ -98,7 +98,7 @@ class ArtworkPathTests(PgTestCase):
                 with self.assertRaises(ValueError) as ctx:
                     scene_artwork_download.download_artwork_for_video(
                         self.conn, tmp, "telegram:123")
-                self.assertIn("not found in library", str(ctx.exception))
+                self.assertIn("Symlink media path is not safe", str(ctx.exception))
             finally:
                 outside.unlink(missing_ok=True)
 
