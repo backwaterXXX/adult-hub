@@ -205,7 +205,7 @@ def resolve_stale_artwork_findings(conn, media_dir: Path, *, bumper_hashes=None)
         if not video_id or not isinstance(stored_path, str) or not stored_path:
             continue
         try:
-        artwork_path = resolve_media_path(stored_path, media_dir)
+            artwork_path = resolve_media_path(stored_path, media_dir)
         except (OSError, ValueError, TypeError):
             continue
         if artwork_path.is_symlink() or not artwork_path.is_file():
