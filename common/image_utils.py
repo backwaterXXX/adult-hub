@@ -106,6 +106,36 @@ def _has_dark_mean(img: Image.Image, mean_threshold: float) -> bool:
     return False
 
 
+# The smallest artwork any client draws a card from (a Telegram "m" preview is
+# 320x180 and a portrait poster 180x320). Anything below it — the 90x50 preview
+# some uploads carry — is not a poster, it is a thumbnail of one.
+ARTWORK_MIN_LONG_EDGE = 320
+
+
+def artwork_too_small(data_or_path: Union[bytes, str, Path, Image.Image]) -> bool:
+    """True when the image's longer edge is below what a catalog card needs.
+
+    The long edge is what matters: a portrait poster is legitimately narrow but
+    still 320 px tall. Unreadable input is not judged here, so a missing Pillow
+    never re-queues the whole library.
+    """
+    img = None
+    try:
+        img = _open_image_for_black_check(data_or_path)
+        if img is None:
+            return False
+        return max(img.size) < ARTWORK_MIN_LONG_EDGE
+    except Exception as exc:
+        logger.debug("Could not measure artwork: %s", exc)
+        return False
+    finally:
+        if img is not None and not isinstance(data_or_path, Image.Image):
+            try:
+                img.close()
+            except Exception:
+                pass
+
+
 def is_black_image(
     data_or_path: Union[bytes, str, Path, Image.Image],
     max_brightness_threshold: int = 25,

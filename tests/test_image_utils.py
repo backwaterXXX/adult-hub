@@ -7,6 +7,7 @@ from unittest.mock import patch
 from PIL import Image
 
 from common.image_utils import (
+    ARTWORK_MIN_LONG_EDGE,
     BUMPER_HASH_CONTRACT,
     DEFAULT_ARTWORK_EXTRACTION_TIMEOUT,
     DEFAULT_FRAME_EXTRACTION_TIMEOUT,
@@ -15,11 +16,32 @@ from common.image_utils import (
     extract_video_frame,
     find_bumper_clusters,
     hamming_distance,
+    artwork_too_small,
     is_black_image,
     is_bumper_hash,
     load_bumper_hashes,
     save_bumper_hashes,
 )
+
+
+class TestArtworkSize(unittest.TestCase):
+    def test_a_telegram_micro_preview_is_not_artwork(self):
+        buffer = io.BytesIO()
+        Image.new("RGB", (90, 50), (120, 80, 35)).save(buffer, "JPEG")
+        self.assertTrue(artwork_too_small(buffer.getvalue()))
+
+    def test_a_card_sized_poster_is_artwork(self):
+        for size in ((320, 180), (180, 320), (1280, 720)):
+            buffer = io.BytesIO()
+            Image.new("RGB", size, (120, 80, 35)).save(buffer, "JPEG")
+            self.assertFalse(artwork_too_small(buffer.getvalue()), size)
+
+    def test_the_threshold_is_the_smallest_preview_clients_draw(self):
+        self.assertEqual(ARTWORK_MIN_LONG_EDGE, 320)
+
+    def test_a_missing_file_is_not_judged_here(self):
+        with tempfile.TemporaryDirectory() as directory:
+            self.assertFalse(artwork_too_small(Path(directory) / "gone.jpg"))
 
 
 class TestImageUtils(unittest.TestCase):
