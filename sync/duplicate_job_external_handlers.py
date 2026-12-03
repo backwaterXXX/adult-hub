@@ -6,6 +6,7 @@ from sync import duplicate_jobs as _core
 import copy
 import math
 import logging
+from pathlib import Path
 from common import schedule_stages
 
 logger = logging.getLogger(__name__)
@@ -377,6 +378,16 @@ def _artwork_thumbnail_fallback(conn, video_id: str, dest) -> str:
             fail_ttl_seconds=0,
         )
         if download_image_if_missing(fetch_url, dest, services=services):
+            # A message whose only thumb is 90x50 answers with a preview no card
+            # can use, and storing it would mark the item finished and re-queue
+            # it again on the next pass. Treat it as the missing preview it is,
+            # so the generated poster takes over.
+            if _preview_too_small(dest):
+                try:
+                    Path(dest).unlink()
+                except OSError:
+                    pass
+                return "missing"
             return "stored"
         return "error"
     except Exception as exc:
@@ -390,6 +401,13 @@ def _is_missing_preview_error(exc: Exception) -> bool:
     """True when the provider answered that this item has no preview at all."""
     status = getattr(getattr(exc, "response", None), "status_code", None)
     return status in (404, 410)
+
+
+def _preview_too_small(dest) -> bool:
+    """True when the stored preview is below the catalog card size."""
+    from common.image_utils import artwork_too_small
+
+    return artwork_too_small(dest)
 
 
 def _prewarm_artwork_derivatives(dest) -> None:

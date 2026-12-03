@@ -7,7 +7,12 @@ from pathlib import Path
 import logging
 
 from common.artwork_parking import ARTWORK_FRAME_FAILURE_CODE, ARTWORK_FRAME_FAILURE_LIMIT
-from common.image_utils import compute_content_dhash, is_black_image, is_bumper_hash
+from common.image_utils import (
+    artwork_too_small,
+    compute_content_dhash,
+    is_black_image,
+    is_bumper_hash,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -40,7 +45,7 @@ def artwork_generation_offset(duration) -> int:
 
 
 def artwork_needs_generation(path: Path, *, bumper_hashes=None) -> bool:
-    """Return whether artwork is absent, black, or matches a known studio bumper."""
+    """Return whether artwork is absent, black, unusable, or a known studio bumper."""
     path = Path(path)
     try:
         info = path.lstat()
@@ -50,7 +55,7 @@ def artwork_needs_generation(path: Path, *, bumper_hashes=None) -> bool:
         return False
     if stat.S_ISLNK(info.st_mode) or not stat.S_ISREG(info.st_mode):
         return False
-    if info.st_size <= 0 or is_black_image(path):
+    if info.st_size <= 0 or is_black_image(path) or artwork_too_small(path):
         return True
 
     if bumper_hashes is None:

@@ -109,6 +109,28 @@ class ThumbnailFallbackTests(unittest.TestCase):
         self.assertTrue(dest.is_file())
         self.assertGreater(dest.stat().st_size, 1000)
 
+    def test_a_preview_below_the_card_size_is_reported_as_missing(self):
+        """Storing a 90x50 thumb would mark the item finished and re-queue it forever."""
+        import io
+        import tempfile
+
+        from PIL import Image
+
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        dest = Path(directory.name) / "item.jpg"
+        buffer = io.BytesIO()
+        Image.new("RGB", (90, 50), (120, 80, 35)).save(buffer, "JPEG")
+
+        conn = _RowConnection("/admin/api/thumb?provider=telegram&ref=-100%3A1%3A2")
+        with mock.patch.object(handlers, "_core", SimpleNamespace(
+                os=mock.Mock(getenv=lambda key, default=None: default),
+                time=mock.Mock())), \
+                mock.patch("httpx.Client", lambda **_kwargs: _FakeClient(buffer.getvalue())):
+            self.assertEqual(handlers._artwork_thumbnail_fallback(conn, "telegram:1:2", dest), "missing")
+
+        self.assertFalse(dest.exists(), "an unusable preview must not stay on disk")
+
     def test_unusable_preview_reports_failure(self):
         conn = _RowConnection("https://cdn.example.test/poster.jpg")
         with mock.patch.object(handlers, "_core", SimpleNamespace(

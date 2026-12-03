@@ -52,14 +52,14 @@ class ArtworkScheduleTests(unittest.TestCase):
                                    ("telegram:3", "studio"), ("telegram:4", "valid")):
                 rows.append((video_id, 600, f"{name}.jpg"))
 
-            Image.new("RGB", (80, 80), (0, 0, 0)).save(media / "black.jpg")
+            Image.new("RGB", (320, 180), (0, 0, 0)).save(media / "black.jpg")
             studio_path = media / "studio.jpg"
-            Image.new("RGB", (80, 80), (40, 100, 180)).save(studio_path)
+            Image.new("RGB", (320, 180), (40, 100, 180)).save(studio_path)
             studio_hash = int(compute_dhash(studio_path), 16)
-            valid = Image.new("RGB", (80, 80))
-            for x in range(80):
-                for y in range(80):
-                    value = 255 - x * 3
+            valid = Image.new("RGB", (320, 180))
+            for x in range(320):
+                for y in range(180):
+                    value = 255 - x // 4
                     valid.putpixel((x, y), (value, value, value))
             valid.save(media / "valid.jpg")
 
@@ -106,10 +106,38 @@ class ArtworkScheduleTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as temp_dir:
             media = Path(temp_dir)
             target = media / "valid.jpg"
-            Image.new("RGB", (80, 80), (120, 80, 35)).save(target)
+            Image.new("RGB", (320, 180), (120, 80, 35)).save(target)
             link = media / "linked.jpg"
             link.symlink_to(target)
             self.assertFalse(artwork_needs_generation(link, bumper_hashes=set()))
+
+    def test_a_telegram_preview_too_small_for_a_card_is_regenerated(self):
+        """A 90x50 message preview is the only thumb some uploads carry."""
+        with tempfile.TemporaryDirectory() as temp_dir:
+            media = Path(temp_dir)
+            preview = media / "preview.jpg"
+            Image.new("RGB", (90, 50), (120, 80, 35)).save(preview)
+
+            self.assertTrue(artwork_needs_generation(preview, bumper_hashes=set()))
+
+    def test_a_portrait_poster_keeps_its_short_edge(self):
+        """Portrait artwork is drawn from its long edge, so 180x320 stays usable."""
+        with tempfile.TemporaryDirectory() as temp_dir:
+            media = Path(temp_dir)
+            portrait = media / "portrait.jpg"
+            Image.new("RGB", (180, 320), (120, 80, 35)).save(portrait)
+
+            self.assertFalse(artwork_needs_generation(portrait, bumper_hashes=set()))
+
+    def test_the_batch_replaces_a_preview_below_the_card_size(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            media = Path(temp_dir)
+            Image.new("RGB", (90, 50), (120, 80, 35)).save(media / "preview.jpg")
+            conn = FakeConnection([("telegram:preview", 600, "preview.jpg")])
+
+            jobs = build_artwork_generation_jobs(conn, media, bumper_hashes=set())
+
+        self.assertEqual([payload["video_id"] for _action, payload in jobs], ["telegram:preview"])
 
 
     def test_dead_and_unplayable_videos_are_skipped(self):
@@ -307,7 +335,7 @@ class BacklogShareTest(unittest.TestCase):
     def test_recent_pass_fills_the_batch_when_the_backlog_is_clean(self):
         with tempfile.TemporaryDirectory() as temp_dir:
             media = Path(temp_dir)
-            Image.new("RGB", (80, 80), (120, 80, 35)).save(media / "old-done.jpg")
+            Image.new("RGB", (320, 180), (120, 80, 35)).save(media / "old-done.jpg")
             newest = []
             for index in range(3):
                 newest.append((f"telegram:new-{index}", 600, f"new-{index}.jpg"))
@@ -352,7 +380,7 @@ class ResolveStaleArtworkFindingsTest(unittest.TestCase):
 
     def _seed(self, media: Path, name: str, *, artwork: bool) -> None:
         if artwork:
-            Image.new("RGB", (80, 80), (120, 80, 35)).save(media / f"{name}.jpg")
+            Image.new("RGB", (320, 180), (120, 80, 35)).save(media / f"{name}.jpg")
 
     def test_findings_with_artwork_are_resolved(self):
         with tempfile.TemporaryDirectory() as temp_dir:
