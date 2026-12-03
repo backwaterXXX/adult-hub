@@ -11,6 +11,8 @@ from sync.data_migrations import (
     CATEGORY_MAPPING_VERSION,
     REDUNDANT_PERFORMERS_VERSION,
     DataMigrationServices,
+    _cleanup_unregistered_legacy_streams,
+    _legacy_stream_video_id_from_url,
     _resolve_default_services,
     migrate_categories,
     migrate_redundant_performers,
@@ -172,6 +174,56 @@ class TestDataMigrations(PgTestCase):
         self.assertNotIn("apolo adrii", rows)
         # Chain flattened: apolo a points directly to Apolo Adrii
         self.assertEqual(rows.get("apolo a"), "Apolo Adrii")
+
+
+class LegacyStreamRetirementTests(PgTestCase):
+    """Retiring .strm pointers must survive a single malformed file."""
+
+    RESOLVER_URLS = ("https://adult.example.test",)
+
+    def test_an_out_of_range_port_never_matches_the_resolver(self):
+        self.assertIsNone(_legacy_stream_video_id_from_url(
+            "http://host:99999/admin/play/telegram:a:1:1/stream", self.RESOLVER_URLS))
+        self.assertIsNone(_legacy_stream_video_id_from_url(
+            "https://adult.example.test:99999/admin/play/telegram:a:1:1/stream", self.RESOLVER_URLS))
+
+    def test_a_matching_pointer_is_still_recognized(self):
+        self.assertEqual(
+            _legacy_stream_video_id_from_url(
+                "https://adult.example.test/admin/play/telegram%3Aa%3A1%3A1/stream?mode=proxy",
+                self.RESOLVER_URLS,
+            ),
+            "telegram:a:1:1",
+        )
+
+    def test_one_broken_pointer_does_not_abort_the_sweep(self):
+        import logging
+
+        media = Path(self.temp_media())
+        (media / "good.strm").write_text(
+            "https://adult.example.test/admin/play/telegram%3Aa%3A1%3A1/stream?mode=proxy\n")
+        (media / "broken.strm").write_text("http://host:99999/admin/play/x/stream\n")
+        (media / "foreign.strm").write_text("https://other.example.test/admin/play/y/stream\n")
+
+        svc = DataMigrationServices(
+            resolve_media_path=resolve_media_path,
+            stable_media_basename=stable_media_basename,
+            map_categories=map_categories,
+            prune_redundant_performers=prune_redundant_performers,
+            resolver_public_urls=self.RESOLVER_URLS,
+            logger=logging.getLogger("test"),
+        )
+        _cleanup_unregistered_legacy_streams(self.conn, media, svc)
+
+        self.assertFalse((media / "good.strm").exists(), "owned pointer must be removed")
+        self.assertTrue((media / "broken.strm").exists(), "unparseable pointer stays untouched")
+        self.assertTrue((media / "foreign.strm").exists(), "foreign pointer stays untouched")
+
+    def temp_media(self) -> str:
+        directory = tempfile.mkdtemp()
+        self.addCleanup(lambda: __import__("shutil").rmtree(directory, ignore_errors=True))
+        return directory
+
 
 
 if __name__ == "__main__":
