@@ -239,7 +239,6 @@ Older environment variables are automatically mapped to their canonical equivale
 | `THEPORNDB_API_KEY` | `THEPORNDB_API_TOKEN` | Compatibility alias, accepted as fallback |
 | `STANDALONE_DATABASE_URL`| `DATABASE_URL` | Legacy standalone name, accepted as fallback |
 | `STANDALONE_ADMIN_PUBLIC`| `ADMIN_PUBLIC` | Legacy standalone name, accepted as fallback |
-| `STANDALONE_STREAM_PUBLIC_URL_TELEGRAM` | `STREAM_PUBLIC_URL_TELEGRAM` | Legacy standalone name, accepted as fallback |
 | `STANDALONE_STREAM_RESOLVER_URL` | `RESOLVER_PUBLIC_URL` | Legacy standalone name, accepted as fallback. `RESOLVER_PUBLIC_URL` takes precedence when both are set |
 | `RESOLVER_TRUSTED_PROXY_IPS`| `FORWARDED_ALLOW_IPS`| Compatibility alias, accepted as fallback |
 | `MEDIA_PATH` | `MEDIA_DIR` | Directory path alias, accepted as fallback |
@@ -274,7 +273,7 @@ Nothing removes these rows on a timer.
 | Location | Holds | Removed when |
 |---|---|---|
 | `telegram_unavailable_quarantine` (table) | one row per Telegram post that missed twice: `suspect` after the first miss, `quarantined` after the second, plus the moved file list | the post answers again (the row is deleted and the files move back), or an operator removes the channel |
-| `DATA_DIR/telegram-unavailable-quarantine/` | the poster and STRM files of quarantined posts, one folder per video id | the post answers again (files move back to the media tree) |
+| `DATA_DIR/telegram-unavailable-quarantine/` | poster artwork for posts with no working Telegram source | a source becomes available again (artwork moves back to the media tree) |
 | `DATA_DIR/duplicate-quarantine/<job id>/` | the files of items hidden or merged by a duplicate decision, kept for undo | undo restores them; there is no automatic expiry |
 
 Quarantined rows keep `playable = 0`, so the client catalog never lists them, but

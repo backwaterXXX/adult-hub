@@ -175,7 +175,7 @@ async def api_thumb(provider: str = Query(...), ref: str = Query(...)):
     """Message preview thumbnail (opcja C: tylko podglad, nigdy pelny plik).
 
     Obecnie obslugiwany provider: telegram (ref = {channel}:{msg}:{unique}).
-    Sync pobiera to jak zwykly thumbnail do .jpg obok .strm.
+    Sync pobiera to jako lokalny thumbnail obok rekordu katalogu.
     """
     try:
         prov = get_provider(provider)
@@ -200,7 +200,7 @@ def _require_authorized_thumb_channel(prov, ref: str) -> None:
 
 
 async def _local_artwork_response(ref: str):
-    """Serve artwork already synced next to the STRM file, or None."""
+    """Serve artwork already synced for this catalog item, or None."""
     try:
         from resolver import admin as admin_mod
         from resolver.admin_catalog_queries import _get_video_artwork_path

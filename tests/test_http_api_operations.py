@@ -117,7 +117,6 @@ class TestResolverHttpApiOperations(BaseHttpApiTestCase):
             self.assertEqual(hidden["state"], "done")
             self.assertEqual(hidden["result"]["local_state"], "hidden")
             quarantine = root / "data" / "duplicate-quarantine" / job_id
-            self.assertTrue(list(quarantine.rglob("*.strm")))
             self.assertTrue(list(quarantine.rglob("*.jpg")))
 
             with patch.object(admin_module, "HUB_DB_URL", TEST_URL), \
@@ -138,7 +137,6 @@ class TestResolverHttpApiOperations(BaseHttpApiTestCase):
             with db_session(TEST_URL) as conn:
                 self.assertIsNotNone(conn.execute("SELECT 1 FROM videos WHERE id=%s", (loser,)).fetchone())
             loser_base = sync.stable_media_basename(loser)
-            self.assertTrue((media / f"{loser_base}.strm").exists())
             self.assertTrue((media / f"{loser_base}.jpg").exists())
             restored = get_job(TEST_URL, restore_id)
             self.assertEqual(restored["state"], "done")
@@ -242,7 +240,6 @@ class TestResolverHttpApiOperations(BaseHttpApiTestCase):
             self.assertEqual(completed["state"], "done")
             self.assertEqual(completed["result"]["local_state"], "hidden")
             quarantine = root / "data" / "duplicate-quarantine" / job_id
-            self.assertTrue(list(quarantine.rglob("*.strm")))
             self.assertTrue(list(quarantine.rglob("*.jpg")))
 
 
@@ -258,7 +255,7 @@ class TestResolverHttpApiOperations(BaseHttpApiTestCase):
                 )
                 conn.execute(
                     "INSERT INTO synced_files (video_id,file_path,created_at) VALUES "
-                    "(%s,'Keeper.strm',now()),(%s,'Loser.strm',now())", (keeper, loser)
+                    "(%s,'Keeper.jpg',now()),(%s,'Loser.jpg',now())", (keeper, loser)
                 )
                 # An automatic hide needs direct evidence of sameness; equal OSHASH values qualify the pair.
                 conn.executemany(
@@ -363,7 +360,7 @@ class TestResolverHttpApiOperations(BaseHttpApiTestCase):
 
     def test_v2_quarantine_report_pages_more_than_one_thousand_active_items(self):
         snapshot_template = {"video": {"provider": "telegram"},
-                            "files": [{"category": "video", "path": "/private/quarantine/media.strm"}]}
+                            "files": [{"category": "video", "path": "/private/quarantine/media.jpg"}]}
         rows = [
             (f"quarantine-video-{index:04d}", f"quarantine-video-{index:04d}",
              f"quarantine-operation-{index:04d}", "active", index,

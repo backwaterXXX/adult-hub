@@ -2,7 +2,7 @@
 
 **Adult Hub** turns Telegram channels into a searchable video library for gay adult content. Browse titles, performers, and artwork in the web admin panel or use the companion Android and desktop players.
 
-Videos stay on Telegram and stream on demand. Adult Hub stores the catalog, stream links, metadata, and artwork locally. The web admin panel lets you add sources, monitor indexing, organize performers, review duplicates, and manage background tasks.
+Videos stay on Telegram and stream on demand. Adult Hub stores the catalog, Telegram source references, metadata, and artwork locally. The web admin panel lets you add sources, monitor indexing, organize performers, review duplicates, and manage background tasks.
 
 > **Responsible use.** Adult Hub is intended for adults and for content you are legally allowed to access and organize. It indexes links from sources you configure. You are responsible for complying with their terms of service and applicable laws.
 
@@ -13,7 +13,7 @@ Videos stay on Telegram and stream on demand. Adult Hub stores the catalog, stre
 
 ## How It Works
 
-1. Adult Hub indexes your configured Telegram channels and generates stream links, metadata, and artwork.
+1. Adult Hub indexes your configured Telegram channels and stores catalog metadata and source references in PostgreSQL.
 2. The catalog API and the companion players list the library with titles and performer information.
 3. Choose a video to stream it from Telegram through the resolver to your TV, phone, or browser.
 
@@ -23,8 +23,8 @@ PHASE 1: Library Indexing (Background)
   ┌───────────────────┐    1. Periodic crawl     ┌──────────────┐
   │ Telegram Channels │ ───────────────────────► │ Sync Service │
   └───────────────────┘                          └──────┬───────┘
-                                                        │ 2. Writes: .strm (links)
-                                                        │    + thumbnails
+                                                        │ 2. Stores catalog,
+                                                        │    source links + thumbnails
                                                         ▼
                                                  ┌────────────────────────┐
                                                  │ PostgreSQL catalog      │
@@ -86,7 +86,7 @@ docker compose up -d
 
 `telegram-auth` prompts for your phone number, code, and optional 2FA password, and writes an authorized session token to `./data/telegram.session`. Startup automatically applies database migrations and brings up PostgreSQL, Resolver, and Sync services (with automated backups managed directly through the sync worker).
 
-To access the stack from other devices on your local network (LAN), set `RESOLVER_BIND_IP` to your host's LAN IP, and set `STREAM_PUBLIC_URL_TELEGRAM=http://<YOUR_LAN_IP>:8090` in `.env`.
+To access the stack from other devices on your local network (LAN), set `RESOLVER_BIND_IP` to your host's LAN IP and set `RESOLVER_PUBLIC_URL=http://<YOUR_LAN_IP>:8090` in `.env`.
 
 ### Alternative: Automated Source Installer
 
@@ -134,7 +134,7 @@ Management actions require a matching Origin. Set `ADMIN_ACCESS_TOKEN` to also r
 ## Architecture
 
 - **Resolver (`resolver/`):** serves the Admin UI, management API, artwork, and on-demand Telegram streams.
-- **Sync (`sync/`):** indexes channels, maintains PostgreSQL records, generates STRM files and artwork, schedules verified PostgreSQL snapshots, and processes background work.
+- **Sync (`sync/`):** indexes channels, maintains PostgreSQL records and artwork, schedules verified PostgreSQL snapshots, and processes background work.
 - **Shared code (`common/`):** configuration validation, database access, the squashed schema baseline, durable task queue, and client authentication.
 - **PostgreSQL:** stores the catalog and task queue.
 

@@ -34,12 +34,11 @@ class TestConfiguredTelegramChannels(SyncPassHarness):
         self.assertIs(self.sink("sync_telegram_channel_pipeline").args()[4],
                       self.sink("flush_collected").args()[0])
 
-    def test_the_scanned_channels_share_one_success_gate_with_the_destructive_passes(self):
+    def test_the_scanned_channels_share_one_success_gate_with_destructive_upkeep(self):
         self.sync()
 
-        gate = self.sink("rewrite_all_stream_files").args()[2]
+        gate = self.sink("cleanup_orphaned_records").args()[2]
         self.assertEqual(gate, {"telegram:chan-one", "telegram:chan-two"})
-        self.assertEqual(self.sink("rewrite_all_stream_files").args()[:2], (CONN, MEDIA_DIR))
         self.assertIs(self.sink("cleanup_orphaned_records").args()[2], gate)
         self.assertEqual(self.sink("cleanup_orphaned_records").args()[:2], (MEDIA_DIR, CONN))
         self.assertIs(self.sink("cleanup_retention").args()[3], gate)

@@ -37,7 +37,6 @@ class TestVideoPersistence(PgTestCase):
             "normalize_performers": lambda perfs: list(perfs),
             "thumbnail_urls": lambda url: (url or "", url or ""),
             "download_image": MagicMock(),
-            "write_stream_file": MagicMock(return_value=True),
             "sync_unique_video": None,  # assigned below if not overridden
             "persist_prepared_video": None,
             "logger": logging.getLogger("test"),
@@ -84,7 +83,6 @@ class TestVideoPersistence(PgTestCase):
             "tags": [],
             "title": "Legacy performer video",
             "studio": "",
-            "strm_file": Path("legacy-performer.strm"),
         }
         persist_prepared_video(self.conn, prepared)
         self.conn.commit()
@@ -117,7 +115,6 @@ class TestVideoPersistence(PgTestCase):
             "tags": [],
             "title": "Promoted performer video",
             "studio": "",
-            "strm_file": Path("promoted-performer.strm"),
         }
         persist_prepared_video(self.conn, prepared)
         self.conn.commit()
@@ -212,17 +209,14 @@ class TestVideoPersistence(PgTestCase):
         # Preparing only computes metadata; sidecars stay unwritten until the
         # catalog row is durable, so a rolled-back batch leaves no stray files.
         services.download_image.assert_not_called()
-        services.write_stream_file.assert_not_called()
         self.assertEqual(self.conn.execute("SELECT count(*) FROM videos").fetchone()[0], 0)
 
         write_media_files(services, prepared, self.conn)
         services.download_image.assert_called_once()
-        services.write_stream_file.assert_called_once()
-        # Registration is the last step: a file that is on disk is the file the
-        # library cleanup is allowed to reason about.
+        # Registration points to the poster used by artwork and catalog views.
         self.assertEqual(
             self.conn.execute("SELECT file_path FROM synced_files").fetchall(),
-            [("testprov_v100.strm",)],
+            [("testprov_v100.jpg",)],
         )
 
     def test_sync_unique_video_commit(self):
@@ -423,21 +417,20 @@ class TestVideoPersistence(PgTestCase):
         return {
             video_id: {
                 "video": {"provider": "testprov", "provider_video_id": video_id.split(":")[-1],
-                          "title": "Unpublished Video", "duration": 600, "performers": ["Alice"]},
+                          "title": "Unpublished Video", "duration": 600, "performers": ["Alice"],
+                          "thumbnail": "https://img.example/poster.jpg"},
                 "genres": {"Action"},
                 "tags": {"tagA"},
             },
         }
 
-    def _publish_for_real(self, path, video_id):
-        path.write_text(f"http://resolver.invalid/admin/play/{video_id}/stream?mode=proxy\n",
-                        encoding="utf-8")
-        return True
+    def _publish_for_real(self, _url, path):
+        path.write_bytes(b"poster")
 
     def test_file_write_failure_after_the_commit_keeps_the_entry_unpublished(self):
         """A catalog row that could not be published stays pending, not lost."""
         services = self._make_services(
-            write_stream_file=MagicMock(side_effect=OSError("Read-only file system")),
+            download_image=MagicMock(side_effect=OSError("Read-only file system")),
         )
         collected = self._collect_one()
 
@@ -448,15 +441,13 @@ class TestVideoPersistence(PgTestCase):
         self.assertEqual(self.conn.execute("SELECT count(*) FROM videos").fetchone()[0], 1,
                          "the durable catalog row must survive the failed publication")
         self.assertEqual(self.conn.execute("SELECT count(*) FROM synced_files").fetchone()[0], 0,
-                         "an unpublished stream must not be registered")
+                         "artwork must not be registered when publication fails")
         self.assertEqual(list(self.media_dir.glob("*.strm")), [])
         self.assertEqual(publication_pending_ids(self.conn, 10), ["testprov:v9"])
 
     def test_republish_pending_videos_recovers_an_entry_from_an_earlier_run(self):
         """Publication retries from the database, so a restart can still recover."""
-        broken = self._make_services(
-            write_stream_file=MagicMock(side_effect=OSError("Read-only file system")),
-        )
+        broken = self._make_services(download_image=MagicMock(side_effect=OSError("Read-only file system")))
         with self.assertRaises(RuntimeError):
             flush_collected(collected=self._collect_one(), conn=self.conn,
                             media_dir=self.media_dir, raise_on_error=True, services=broken)
@@ -464,23 +455,23 @@ class TestVideoPersistence(PgTestCase):
         self.conn = db.connect(self.db_url)
         self.addCleanup(self.conn.close)
 
-        recovered = self._make_services(write_stream_file=self._publish_for_real)
+        recovered = self._make_services(download_image=self._publish_for_real)
         result = republish_pending_videos(self.conn, self.media_dir, services=recovered)
 
         self.assertEqual(result, {"pending": 1, "published": 1, "failed": 0})
         self.assertEqual(
             self.conn.execute("SELECT file_path FROM synced_files").fetchall(),
-            [("testprov_v9.strm",)],
+            [("testprov_v9.jpg",)],
         )
         self.assertEqual(publication_pending_ids(self.conn, 10), [])
         self.assertEqual(
             sorted(path.name for path in self.media_dir.glob("*")),
-            ["testprov_v9.strm"],
+            ["testprov_v9.jpg"],
         )
 
     def test_republish_pending_videos_leaves_a_hidden_duplicate_alone(self):
         """Merging a video away is a decision; a retry pass must not undo it."""
-        services = self._make_services(write_stream_file=self._publish_for_real)
+        services = self._make_services(download_image=self._publish_for_real)
         flush_collected(collected=self._collect_one(), conn=self.conn,
                         media_dir=self.media_dir, services=services)
         self.conn.execute(
@@ -585,13 +576,14 @@ class TestVideoPersistence(PgTestCase):
 
     def test_telegram_primary_source_survives_sidecar_file_write_failure(self):
         services = self._make_services(
-            write_stream_file=MagicMock(side_effect=OSError("Disk full")),
+            download_image=MagicMock(side_effect=OSError("Disk full")),
         )
         vid_id = "telegram:-100123:55:1"
         collected = {
             vid_id: {
                 "video": {"provider": "telegram", "provider_video_id": "-100123:55:1",
-                          "title": "Unpublished Telegram Video", "duration": 600, "performers": ["Alice"]},
+                          "title": "Unpublished Telegram Video", "duration": 600, "performers": ["Alice"],
+                          "thumbnail": "https://img.example/poster.jpg"},
                 "genres": {"Action"},
                 "tags": {"tagA"},
             },
@@ -706,7 +698,6 @@ class TestVideoPersistenceChannelHints(unittest.TestCase):
             "normalize_performers": lambda perfs: list(perfs),
             "thumbnail_urls": lambda url: (url or "", url or ""),
             "download_image": MagicMock(),
-            "write_stream_file": MagicMock(return_value=True),
             "sync_unique_video": None,
             "persist_prepared_video": None,
             "logger": logging.getLogger("test"),

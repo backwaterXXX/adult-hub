@@ -1,11 +1,4 @@
-"""Scale guard for the destructive library upkeep.
-
-Cleanup reads "the stream file is gone" as "the catalog row may go with it". On
-a missing, replaced or half-mounted media volume that is true for every entry at
-once, so the guard refuses a pass that would remove more than a quarter of a
-source's entries (never fewer than ten), keeps everything in that case and
-leaves ordinary single losses deletable.
-"""
+"""Missing poster files must not remove playable catalog entries."""
 
 import shutil
 import tempfile
@@ -68,7 +61,7 @@ class CleanupScaleGuardTest(PgTestCase):
                 vid = f"{provider}:item{index:03d}"
                 ids.append(vid)
                 last_seen = OLD if index < expired else NOW
-                name = f"{sync_module.stable_media_basename(vid)}.strm"
+                name = f"{sync_module.stable_media_basename(vid)}.jpg"
                 self.conn.execute(
                     "INSERT INTO videos (id, provider, title, last_seen, first_seen)"
                     " VALUES (%s, %s, %s, %s, %s)", (vid, provider, vid, last_seen, last_seen))
@@ -76,8 +69,7 @@ class CleanupScaleGuardTest(PgTestCase):
                     "INSERT INTO synced_files (file_path, video_id, category, created_at)"
                     " VALUES (%s, %s, 'g', %s)", (name, vid, last_seen))
                 if index < present:
-                    (self.media / name).write_text(
-                        f"http://scale-test:8090/admin/play/{vid}/stream\n")
+                    (self.media / name).write_bytes(b"poster")
         return ids
 
     def _stored_ids(self):
@@ -94,31 +86,27 @@ class CleanupScaleGuardTest(PgTestCase):
         ids = self._seed("exampleweb", 20, 20)
         shutil.rmtree(self.media)
 
-        with self._warnings() as captured:
-            sync_module.cleanup_orphaned_records(self.media, self.conn, succeeded)
+        sync_module.cleanup_orphaned_records(self.media, self.conn, succeeded)
 
         self.assertEqual(self._stored_ids(), set(ids))
-        self.assertTrue(any("media directory is unavailable" in line
-                            for line in captured.output), captured.output)
+        self.assertEqual(self.conn.execute("SELECT count(*) FROM synced_files").fetchone()[0], 20)
 
-    def test_an_emptied_media_volume_stops_the_orphan_sweep(self):
+    def test_an_emptied_media_volume_keeps_poster_registrations(self):
         succeeded = self._enable("exampleweb")
         ids = self._seed("exampleweb", 20, 20)
-        for path in self.media.glob("*.strm"):
+        for path in self.media.glob("*.jpg"):
             path.unlink()
 
-        with self._warnings() as captured:
-            sync_module.cleanup_orphaned_records(self.media, self.conn, succeeded)
+        sync_module.cleanup_orphaned_records(self.media, self.conn, succeeded)
 
         self.assertEqual(self._stored_ids(), set(ids))
-        self.assertTrue(any("holds no stream files" in line and "registers 20" in line
-                            for line in captured.output), captured.output)
+        self.assertEqual(self.conn.execute("SELECT count(*) FROM synced_files").fetchone()[0], 20)
 
     def test_a_stray_file_does_not_make_an_emptied_volume_look_like_the_library(self):
-        """A stray non-stream file must not vouch for the whole volume."""
+        """A stray non-artwork file cannot make poster registrations disposable."""
         succeeded = self._enable("exampleweb")
         ids = self._seed("exampleweb", 20, 20)
-        for path in self.media.glob("*.strm"):
+        for path in self.media.glob("*.jpg"):
             path.unlink()
         (self.media / "leftover.txt").write_text("not a stream\n")
 
@@ -128,44 +116,42 @@ class CleanupScaleGuardTest(PgTestCase):
 
     # -- partial availability ------------------------------------------------
 
-    def test_mass_file_loss_is_refused_and_reported_with_its_scale(self):
+    def test_mass_poster_loss_keeps_catalog_and_registration_rows(self):
         succeeded = self._enable("exampleweb")
         ids = self._seed("exampleweb", 40, 12)
 
-        with self._warnings() as captured:
-            sync_module.cleanup_orphaned_records(self.media, self.conn, succeeded)
+        sync_module.cleanup_orphaned_records(self.media, self.conn, succeeded)
 
         self.assertEqual(self._stored_ids(), set(ids))
-        self.assertTrue(any("would remove 28 of 40" in line
-                            for line in captured.output), captured.output)
+        self.assertEqual(self.conn.execute("SELECT count(*) FROM synced_files").fetchone()[0], 40)
 
-    def test_a_loss_below_the_guard_limit_is_still_pruned(self):
+    def test_a_loss_below_the_guard_limit_keeps_catalog_rows(self):
         succeeded = self._enable("exampleweb")
         ids = self._seed("exampleweb", 40, 30)
 
         sync_module.cleanup_orphaned_records(self.media, self.conn, succeeded)
 
-        self.assertEqual(self._stored_ids(), set(ids[:30]))
+        self.assertEqual(self._stored_ids(), set(ids))
+        self.assertEqual(self.conn.execute("SELECT count(*) FROM synced_files").fetchone()[0], 40)
 
-    def test_a_single_lost_stream_is_still_pruned(self):
+    def test_a_single_lost_poster_keeps_its_catalog_row(self):
         succeeded = self._enable("exampleweb")
         ids = self._seed("exampleweb", 20, 19)
 
         sync_module.cleanup_orphaned_records(self.media, self.conn, succeeded)
 
-        self.assertEqual(self._stored_ids(), set(ids[:19]))
+        self.assertEqual(self._stored_ids(), set(ids))
+        self.assertEqual(self.conn.execute("SELECT count(*) FROM synced_files").fetchone()[0], 20)
 
-    def test_a_refused_source_does_not_block_a_healthy_one(self):
+    def test_missing_posters_do_not_depend_on_source_sync_success(self):
         succeeded = self._enable("exampleweb", "exampleweb2")
         wiped = self._seed("exampleweb", 40, 0)
         healthy = self._seed("exampleweb2", 5, 3)
 
-        with self._warnings() as captured:
-            sync_module.cleanup_orphaned_records(self.media, self.conn, succeeded)
+        sync_module.cleanup_orphaned_records(self.media, self.conn, succeeded)
 
-        self.assertEqual(self._stored_ids(), set(wiped) | set(healthy[:3]))
-        self.assertTrue(any("source 'exampleweb'" in line for line in captured.output),
-                        captured.output)
+        self.assertEqual(self._stored_ids(), set(wiped) | set(healthy))
+        self.assertEqual(self.conn.execute("SELECT count(*) FROM synced_files").fetchone()[0], 45)
 
     # -- retention -----------------------------------------------------------
 

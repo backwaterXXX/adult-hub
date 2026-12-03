@@ -89,13 +89,6 @@ class TestEnrichmentStages(SyncPassHarness):
         self.assertTrue(self.core.logger.has("Dead-stream filtering failed (keeping all): denylist unreadable",
                                              "warning"))
 
-    def test_a_failing_stream_rewrite_is_only_a_warning(self):
-        self.explode("rewrite_all_stream_files", OSError("disk full"))
-
-        self.assertTrue(self.sync())
-
-        self.assertTrue(self.core.logger.has("Stream rewrite pass failed: disk full", "warning"))
-
     def test_a_failing_orphan_cleanup_is_only_a_warning(self):
         self.explode("cleanup_orphaned_records", OSError("permission denied"))
 
@@ -237,14 +230,12 @@ class TestShutdownBetweenChannels(SyncPassHarness):
 
         self.assertTrue(self.sink("flush_collected").called)
         self.assertTrue(self.sink("republish_pending_videos").called)
-        self.assertEqual(self.sink("rewrite_all_stream_files").args()[2], {"telegram:chan-one"})
 
     def test_a_channel_never_scanned_stays_out_of_the_destructive_gate(self):
         self.stop_after_scans(1)
 
         self.sync()
 
-        self.assertEqual(self.sink("rewrite_all_stream_files").args()[2], {"telegram:chan-one"})
         self.assertFalse(self.sink("cleanup_orphaned_records").called)
         self.assertFalse(self.sink("cleanup_retention").called)
 

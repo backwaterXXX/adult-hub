@@ -42,17 +42,17 @@ def _audit_repair_state(conn, audit_id: str, finding_ids: list[int]) -> dict | N
     video_ids = sorted(grouped)
     snapshots = _video_snapshots(conn, video_ids)
     metadata_states = load_metadata_states(conn, video_ids)
-    stream_paths_by_video: dict[str, list[str]] = {}
+    media_paths_by_video: dict[str, list[str]] = {}
     for video_id, file_path in conn.execute(
         "SELECT video_id,file_path FROM synced_files "
-        "WHERE video_id=ANY(%s) AND lower(file_path) LIKE '%%.strm' "
+        "WHERE video_id=ANY(%s) AND lower(file_path) LIKE '%%.jpg' "
         "ORDER BY video_id,file_path",
         (video_ids,),
     ).fetchall():
-        stream_paths_by_video.setdefault(str(video_id), []).append(str(file_path))
+        media_paths_by_video.setdefault(str(video_id), []).append(str(file_path))
     revisions = {}
     items = []
-    total_streams = 0
+    total_paths = 0
     for video_id in video_ids:
         findings = grouped[video_id]
         snapshot_revision, snapshot = snapshots.get(video_id, (None, None))
@@ -61,23 +61,23 @@ def _audit_repair_state(conn, audit_id: str, finding_ids: list[int]) -> dict | N
             return None
         if any(row["kind"] == "missing_artwork" for row in findings) and not str(state["source"].get("thumbnail") or "").strip():
             return None
-        stream_paths = sorted(set(stream_paths_by_video.get(video_id, [])))
-        if not stream_paths or len(stream_paths) > 1000:
+        media_paths = sorted(set(media_paths_by_video.get(video_id, [])))
+        if not media_paths or len(media_paths) > 1000:
             return None
-        total_streams += len(stream_paths)
-        if total_streams > 100:
+        total_paths += len(media_paths)
+        if total_paths > 100:
             return None
         video_revision = hashlib.sha256(_canonical({
             "catalog": snapshot_revision,
             "metadata_revision": state["revision"],
             "source": state["source"],
             "effective": state["metadata"],
-            "stream_paths": stream_paths,
+            "media_paths": media_paths,
             "findings": findings,
         }).encode("utf-8")).hexdigest()
         revisions[video_id] = video_revision
         items.append({"video_id": video_id, "title": str(state["metadata"].get("title") or "Untitled"),
-                      "finding_count": len(findings), "file_count": len(stream_paths),
+                      "finding_count": len(findings), "file_count": len(media_paths),
                       "artwork_available": bool(str(state["source"].get("thumbnail") or "").strip()),
                       "findings": findings})
     return {"items": items, "revisions": revisions}

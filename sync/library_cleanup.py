@@ -37,15 +37,15 @@ def _media_root_is_safe_for_cleanup(media_dir: Path, conn: db.Connection,
         ).fetchone()[0]
         # A single unrelated file (a lock, a leftover note) must not be enough to
         # convince the guard that this directory really is the indexed library.
-        has_stream_files = any(entry.name.endswith(".strm") for entry in media_dir.iterdir())
+        has_artwork_files = any(entry.suffix.lower() == ".jpg" for entry in media_dir.iterdir())
     except Exception as exc:
         logger.warning("Skipping library cleanup: cannot validate media directory %s: %s",
                        media_dir, exc)
         return False
-    if registered_files and not has_stream_files:
+    if registered_files and not has_artwork_files:
         logger.warning(
-            "Skipping library cleanup: %s holds no stream files while the catalog "
-            "registers %s of them: the volume is missing or was replaced",
+            "Skipping library cleanup: %s holds no artwork while the catalog "
+            "registers %s media rows: the volume is missing or was replaced",
             media_dir, registered_files,
         )
         return False
@@ -90,50 +90,8 @@ class LibraryCleanupServices:
 def cleanup_orphaned_records(media_dir: Path, conn: db.Connection,
                              providers_succeeded: Optional[Set[str]] = None, *,
                              services: LibraryCleanupServices) -> None:
-    """Remove DB entries whose stream file is absent, if their source succeeded."""
-    if not _media_root_is_safe_for_cleanup(media_dir, conn, services.logger):
-        return
-    cur = conn.execute("""SELECT sf.file_path, sf.video_id FROM synced_files sf
-        WHERE NOT EXISTS (
-            SELECT 1 FROM telegram_unavailable_quarantine q
-            WHERE q.video_id=sf.video_id AND q.status='quarantined'
-        )""")
-    missing = []
-    entries_by_source: Dict[str, int] = {}
-    for file_path_str, video_id in cur.fetchall():
-        source = cleanup_source_identity(video_id)
-        entries_by_source[source] = entries_by_source.get(source, 0) + 1
-        try:
-            actual_path = services.resolve_media_path(file_path_str, media_dir)
-        except ValueError as exc:
-            services.logger.warning("Skipping unsafe media record: %s", exc)
-            continue
-        if not actual_path.exists() and services.is_cleanup_allowed(
-                video_id, providers_succeeded=providers_succeeded):
-            missing.append((file_path_str, video_id, source))
-
-    if not missing:
-        return
-
-    planned = dict(Counter(source for _, _, source in missing))
-    blocked = _sources_blocked_by_scale(planned, entries_by_source,
-                                        "orphaned-entry cleanup", services.logger)
-    survivors = [item for item in missing if item[2] not in blocked]
-    if not survivors:
-        return
-
-    services.logger.info(
-        "Removing %d missing file records from database...", len(survivors)
-    )
-    tables = _table_set(conn)
-    with conn:
-        for file_path_str, video_id, _source in survivors:
-            conn.execute("DELETE FROM synced_files WHERE file_path = %s", (file_path_str,))
-            count = conn.execute(
-                "SELECT count(*) FROM synced_files WHERE video_id = %s", (video_id,)
-            ).fetchone()[0]
-            if count == 0:
-                _delete_video_rows(conn, tables, video_id)
+    """Keep poster registrations when files are absent so the repair job can recreate them."""
+    return
 
 
 def cleanup_retention(conn: db.Connection, media_dir: Path, retention_days: int,
@@ -208,7 +166,7 @@ def _delete_retention_files(conn: db.Connection, media_dir: Path, vid_id, servic
         except ValueError as exc:
             services.logger.warning("Skipping unsafe media record: %s", exc)
             continue
-        for ext in (".strm", ".jpg", ".thumb_fail"):
+        for ext in (".jpg", ".thumb_fail"):
             file_to_delete = path.with_suffix(ext)
             if file_to_delete.exists():
                 try:
@@ -245,7 +203,7 @@ def purge_videos(conn: db.Connection, media_dir: Path, comp_ids: List[str], reas
                     path = services.resolve_media_path(file_path, media_dir)
                 except ValueError:
                     continue
-                for ext in (".strm", ".jpg", ".thumb_fail"):
+                for ext in (".jpg", ".thumb_fail"):
                     try:
                         path.with_suffix(ext).unlink(missing_ok=True)
                     except Exception:

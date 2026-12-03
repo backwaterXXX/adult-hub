@@ -245,7 +245,7 @@ def main():
         "--media-dir",
         type=Path,
         default=Path(os.environ.get("MEDIA_DIR", "/media/adult")),
-        help="Path to media directory containing .jpg and .strm files",
+        help="Path to media directory containing poster artwork .jpg files",
     )
     parser.add_argument(
         "--execute",

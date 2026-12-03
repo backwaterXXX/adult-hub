@@ -139,7 +139,7 @@ def _is_black_artwork_cached(path: Path) -> bool:
 
 
 def _local_video_artwork(db_url: str | None, cand: str, media_root: Path) -> bytes | None:
-    """Read artwork stored next to a video's .strm file when it is a regular file inside the media root."""
+    """Read a video's cached artwork when it is a regular file inside the media root."""
     from resolver.admin_catalog_queries import _get_video_artwork_path
 
     art_path = _get_video_artwork_path(db_url, cand, media_root)
@@ -193,7 +193,7 @@ def _resolve_video_artwork(conn: db.Connection, clean_id: str, db_url: str | Non
     candidates = [canonical_id] + [a for a in alias_ids if a != canonical_id]
 
     for cand in candidates:
-        # 1. Local artwork next to .strm
+        # 1. Local cached artwork
         try:
             content = _local_video_artwork(db_url, cand, media_root)
         except Exception:

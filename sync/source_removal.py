@@ -254,9 +254,9 @@ def _validate_catalog_paths(services, media_dir: Path, video_id_list, video_file
 
 def _managed_files(paths, media_dir: Path, services):
     for stored_path in paths:
-        stream_path = services.resolve_media_path(stored_path, media_dir)
-        for suffix in (".strm", ".jpg", ".thumb_fail"):
-            yield stream_path.with_suffix(suffix)
+        artwork_path = services.resolve_media_path(stored_path, media_dir)
+        for suffix in (".jpg", ".thumb_fail"):
+            yield artwork_path.with_suffix(suffix)
 
 
 def _finish_file_removal(folder, paths, media_dir, services, *, restore):

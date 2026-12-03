@@ -107,7 +107,7 @@ class TestBackfillScenes(PgTestCase):
         video_id = 'telegram:-1001:103:999'
         self.conn.execute("INSERT INTO videos (id,provider,title,plot,first_seen,last_seen,scene_match_source,scene_match_external_id) VALUES (%s,'telegram','Old','Old plot',1,1,'stashdb:title_exact','scene-1')", (video_id,))
         for name in ('first', 'second'):
-            self.conn.execute('INSERT INTO synced_files (file_path,video_id) VALUES (%s,%s)', (name + '.strm', video_id))
+            self.conn.execute('INSERT INTO synced_files (file_path,video_id) VALUES (%s,%s)', (name + '.jpg', video_id))
         store_metadata_review_proposal(self.conn, video_id, {'plot': 'New plot'}, source='stashdb:title_exact', external_id='scene-1', source_url='', confidence=0.9)
         self.conn.commit()
         self.assertEqual(apply_pending_fingerprint_proposals(self.conn, self.media_dir), (1, 1))
@@ -230,7 +230,7 @@ class TestBackfillScenes(PgTestCase):
             (vid_id,),
         )
         self.conn.commit()
-        self.conn.execute("INSERT INTO synced_files (file_path,video_id) VALUES (%s,%s)", ("Example 42.strm", vid_id))
+        self.conn.execute("INSERT INTO synced_files (file_path,video_id) VALUES (%s,%s)", ("Example 42.jpg", vid_id))
         self.conn.commit()
         scene = ScrapedScene(
             title="Catalog Scene Title", plot="Scene description", date="2020-01-02",

@@ -104,7 +104,7 @@ def _run_quarantine(conn, job_id, payload, media_dir, services, quarantine_root,
                 snap['sources'] = clean_sources
     _core._store_job_result_field(conn, job_id, 'operation_id', job_id)
     _core._store_job_result_field(conn, job_id, 'snapshots', snapshots)
-    _move_snapshot_files(conn, job_id, snapshots, services, run, 'Missing STRM file for quarantined item.')
+    _move_snapshot_files(conn, job_id, snapshots, services, run)
     _retire_quarantined_items(conn, job_id, snapshots, now)
     _core._store_job_result_field(conn, job_id, 'snapshots', snapshots)
     run.catalog_committed = True

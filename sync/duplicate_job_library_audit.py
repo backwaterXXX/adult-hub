@@ -125,31 +125,22 @@ class _AuditContext:
 
 
 def _index_registered_rows(rows, media_dir: Path, media_root: Path, services) -> set:
-    registered_streams = set()
+    registered_media = set()
     for row in rows:
         stored_path = row[0]
         try:
-            stream_path = services.resolve_media_path(stored_path, media_dir)
-            registered_streams.add(stream_path.relative_to(media_root).as_posix())
+            media_path = services.resolve_media_path(stored_path, media_dir)
+            registered_media.add(media_path.relative_to(media_root).as_posix())
         except (ValueError, OSError):
             pass
-    return registered_streams
+    return registered_media
 
 
-def _classify_stream(ctx: _AuditContext, stream_path: Path):
-    if stream_path.is_symlink() or not stream_path.resolve().is_relative_to(ctx.media_dir.resolve()):
+def _record_missing_artwork_if_needed(ctx: _AuditContext, video_id, thumbnail_url, media_path: Path):
+    artwork_path = media_path if media_path.suffix.lower() == ".jpg" else media_path.with_suffix(".jpg")
+    if artwork_path.is_symlink() or not artwork_path.resolve().is_relative_to(ctx.media_dir.resolve()):
         return "unknown_mapping", "The registered file path could not be safely mapped inside the library.", {}
-    if not stream_path.is_file():
-        return "missing_stream", "The registered stream file is missing.", {}
-    return None, "", {}
-
-
-def _record_missing_artwork_if_needed(ctx: _AuditContext, video_id, thumbnail_url, stream_path: Path) -> None:
-    artwork_path = stream_path.with_suffix(".jpg")
-    if (thumbnail_url and stream_path.is_file() and not stream_path.is_symlink()
-            and stream_path.resolve().is_relative_to(ctx.media_dir.resolve())
-            and not stream_path.is_symlink()
-            and (artwork_path.is_symlink() or not artwork_path.is_file())):
+    if thumbnail_url and not artwork_path.is_file():
         with ctx.conn:
             ctx.conn.execute(
                 "INSERT INTO admin_audit_items (job_id,video_id,kind,status,evidence,details,checked_at) "
@@ -161,6 +152,8 @@ def _record_missing_artwork_if_needed(ctx: _AuditContext, video_id, thumbnail_ur
                  Jsonb({"fields": ["thumbnail"]}), int(time.time())),
             )
         ctx.findings += 1
+        return "missing_artwork", "The catalog has a thumbnail source, but its local artwork file is missing.", {}
+    return None, "", {}
 
 
 def _audit_video_file(ctx: _AuditContext, stored_path, video_id, source: dict, overrides, thumbnail_url) -> tuple:
@@ -172,20 +165,13 @@ def _audit_video_file(ctx: _AuditContext, stored_path, video_id, source: dict, o
         _record_missing_metadata(ctx.conn, ctx.job_id, video_id, missing_fields)
         ctx.findings += 1
         ctx.missing_metadata_seen.add(str(video_id))
-    if source.get("playable") == 0:
-        # A confirmed dead item is expected to lack its library file: the index
-        # keeps the metadata, the stream is gone upstream. Reporting the same
-        # missing pointer on every pass buries the streams that still need
-        # attention, and no repair may recreate a pointer that cannot play.
-        return None, "", {}
     try:
-        stream_path = ctx.services.resolve_media_path(stored_path, ctx.media_dir)
-        kind, evidence, details = _classify_stream(ctx, stream_path)
-        _record_missing_artwork_if_needed(ctx, video_id, thumbnail_url, stream_path)
+        media_path = ctx.services.resolve_media_path(stored_path, ctx.media_dir)
+        kind, evidence, details = _record_missing_artwork_if_needed(ctx, video_id, thumbnail_url, media_path)
     except ValueError:
         kind, evidence = "unknown_mapping", "The registered file path could not be safely mapped inside the library."
     except OSError:
-        kind, evidence = "missing_stream", "The registered stream file is not available at its expected safe library location."
+        kind, evidence = "unknown_mapping", "The artwork path is not available at its expected safe library location."
     return kind, evidence, details
 
 
@@ -223,7 +209,7 @@ def _store_orphan_findings(ctx: _AuditContext, orphan_families) -> None:
             ctx.conn.execute(
                 "INSERT INTO admin_audit_items (job_id,video_id,kind,status,evidence,details,checked_at) "
                 "VALUES (%s,NULL,'orphan_file','open',%s,%s,to_timestamp(%s))",
-                (ctx.job_id, "Unregistered STRM or artwork files share this basename family.",
+                (ctx.job_id, "Unregistered artwork files share this basename family.",
                  Jsonb(family), int(time.time())),
             )
         ctx.findings += 1
@@ -239,7 +225,7 @@ def _resolve_stale_quality_findings(ctx: _AuditContext) -> None:
             "AND old.kind=ANY(%s) AND NOT EXISTS ("
             "SELECT 1 FROM admin_audit_items current WHERE current.job_id=%s "
             "AND current.video_id=old.video_id AND current.kind=old.kind AND current.status='open')",
-            (ctx.job_id, ["missing_stream", "unknown_mapping", "missing_artwork",
+            (ctx.job_id, ["unknown_mapping", "missing_artwork",
                           "catalog_reference_without_video"]
              + (["missing_metadata"] if ctx.mode == "full" else []), ctx.job_id),
         )
@@ -257,7 +243,7 @@ def _resolve_stale_quality_findings(ctx: _AuditContext) -> None:
 
 
 def _consistency_audit(conn, job_id: str, media_dir: Path, services, payload: dict | None = None) -> dict:
-    """Read-only audit of the registered STRM streams and their artwork; never repairs or deletes."""
+    """Read-only audit of registered poster paths and catalog records."""
     payload = payload if isinstance(payload, dict) else {}
     mode = payload.get("mode", "full")
     if mode not in {"full", "file_consistency"}:
@@ -274,7 +260,7 @@ def _consistency_audit(conn, job_id: str, media_dir: Path, services, payload: di
         "LEFT JOIN video_metadata_overrides o ON o.video_id=v.id ORDER BY sf.file_path"
     ).fetchall()
     media_root = media_dir.resolve()
-    registered_streams = _index_registered_rows(rows, media_dir, media_root, services)
+    registered_artwork = _index_registered_rows(rows, media_dir, media_root, services)
     ctx = _AuditContext(conn, job_id, mode, media_dir, services, video_columns, resolve_metadata)
     for index, row in enumerate(rows, start=1):
         _audit_registered_row(ctx, index, row, len(rows))
@@ -283,7 +269,7 @@ def _consistency_audit(conn, job_id: str, media_dir: Path, services, payload: di
     sidecars = performer_artwork_paths(conn)
     (orphan_families, inventory_entries, inventory_complete,
      inventory_directories) = _core._audit_library_inventory(
-        media_dir, registered_streams, sidecars,
+        media_dir, registered_artwork, sidecars,
     )
     _store_orphan_findings(ctx, orphan_families)
     if not inventory_complete:

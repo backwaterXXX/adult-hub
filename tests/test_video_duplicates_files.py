@@ -13,8 +13,8 @@ class TestDuplicateFileMoveAtomic(unittest.TestCase):
     def test_duplicate_match_does_not_follow_symlink_paths(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
-            source = root / "source.strm"
-            target = root / "target.strm"
+            source = root / "source.jpg"
+            target = root / "target.jpg"
             source.write_text("registered stream", encoding="utf-8")
             target.symlink_to(source)
 
@@ -26,8 +26,8 @@ class TestDuplicateFileMoveAtomic(unittest.TestCase):
     def test_duplicate_match_rejects_symlink_swap_at_open(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
-            source = root / "source.strm"
-            target = root / "target.strm"
+            source = root / "source.jpg"
+            target = root / "target.jpg"
             source.write_text("registered stream", encoding="utf-8")
             target.write_text("registered stream", encoding="utf-8")
             real_open = os.open
@@ -47,7 +47,7 @@ class TestDuplicateFileMoveAtomic(unittest.TestCase):
     def test_duplicate_match_accepts_two_empty_regular_files(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
-            left, right = root / "left.strm", root / "right.strm"
+            left, right = root / "left.jpg", root / "right.jpg"
             left.touch()
             right.touch()
 
@@ -56,7 +56,7 @@ class TestDuplicateFileMoveAtomic(unittest.TestCase):
     def test_duplicate_match_detects_last_byte_difference(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
-            left, right = root / "left.strm", root / "right.strm"
+            left, right = root / "left.jpg", root / "right.jpg"
             left.write_bytes(b"x" * (2 * 1024 * 1024))
             right.write_bytes(b"x" * (2 * 1024 * 1024 - 1) + b"y")
 
@@ -65,7 +65,7 @@ class TestDuplicateFileMoveAtomic(unittest.TestCase):
     def test_duplicate_match_rejects_non_regular_paths(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
-            source, child = root / "source.strm", root / "folder"
+            source, child = root / "source.jpg", root / "folder"
             source.write_text("registered stream", encoding="utf-8")
             child.mkdir()
 
@@ -75,7 +75,7 @@ class TestDuplicateFileMoveAtomic(unittest.TestCase):
     def test_duplicate_match_fails_closed_if_file_changes_during_read(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
-            left, right = root / "left.strm", root / "right.strm"
+            left, right = root / "left.jpg", root / "right.jpg"
             content = b"x" * (2 * 1024 * 1024)
             left.write_bytes(content)
             right.write_bytes(content)
@@ -108,7 +108,7 @@ class TestDuplicateFileMoveAtomic(unittest.TestCase):
     def test_duplicate_match_fails_closed_when_no_follow_is_unavailable(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
-            left, right = root / "left.strm", root / "right.strm"
+            left, right = root / "left.jpg", root / "right.jpg"
             left.write_text("same", encoding="utf-8")
             right.write_text("same", encoding="utf-8")
 
@@ -118,8 +118,8 @@ class TestDuplicateFileMoveAtomic(unittest.TestCase):
     def test_move_refuses_to_replace_a_dangling_symlink(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
-            source = root / "source.strm"
-            target = root / "target.strm"
+            source = root / "source.jpg"
+            target = root / "target.jpg"
             missing = root / "missing-target"
             source.write_text("registered stream", encoding="utf-8")
             target.symlink_to(missing)
@@ -136,8 +136,8 @@ class TestDuplicateFileMoveAtomic(unittest.TestCase):
     def test_move_does_not_block_if_source_changes_to_fifo_before_open(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
-            source = root / "source.strm"
-            target = root / "target.strm"
+            source = root / "source.jpg"
+            target = root / "target.jpg"
             source.write_text("registered stream", encoding="utf-8")
             real_open = os.open
 
@@ -159,7 +159,7 @@ class TestDuplicateFileMoveAtomic(unittest.TestCase):
     def test_move_fails_closed_when_no_follow_is_unavailable(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
-            source, target = root / "source.strm", root / "target.strm"
+            source, target = root / "source.jpg", root / "target.jpg"
             source.write_text("registered stream", encoding="utf-8")
 
             with patch.object(duplicate_files.os, "O_NOFOLLOW", None):
@@ -173,8 +173,8 @@ class TestDuplicateFileMoveAtomic(unittest.TestCase):
     def test_move_does_not_overwrite_a_target_created_after_preflight(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
-            source = root / "source.strm"
-            target = root / "target.strm"
+            source = root / "source.jpg"
+            target = root / "target.jpg"
             source.write_text("registered stream", encoding="utf-8")
             real_link = os.link
 
@@ -193,8 +193,8 @@ class TestDuplicateFileMoveAtomic(unittest.TestCase):
     def test_move_does_not_retire_source_if_target_is_replaced_after_publish(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
-            source = root / "source.strm"
-            target = root / "target.strm"
+            source = root / "source.jpg"
+            target = root / "target.jpg"
             source.write_text("registered stream", encoding="utf-8")
             real_link = os.link
 
@@ -214,8 +214,8 @@ class TestDuplicateFileMoveAtomic(unittest.TestCase):
     def test_move_restores_source_if_target_changes_during_retirement(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
-            source = root / "source.strm"
-            target = root / "target.strm"
+            source = root / "source.jpg"
+            target = root / "target.jpg"
             source.write_text("registered stream", encoding="utf-8")
             real_rename = os.rename
 
@@ -238,8 +238,8 @@ class TestDuplicateFileMoveAtomic(unittest.TestCase):
     def test_move_restores_source_if_target_changes_at_retired_file_removal(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
-            source = root / "source.strm"
-            target = root / "target.strm"
+            source = root / "source.jpg"
+            target = root / "target.jpg"
             source.write_text("registered stream", encoding="utf-8")
             real_unlink = Path.unlink
 
@@ -261,8 +261,8 @@ class TestDuplicateFileMoveAtomic(unittest.TestCase):
     def test_move_restores_source_if_source_directory_sync_fails(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
-            source = root / "source.strm"
-            target = root / "target.strm"
+            source = root / "source.jpg"
+            target = root / "target.jpg"
             source.write_text("registered stream", encoding="utf-8")
             real_fsync = os.fsync
             fsync_calls = 0
@@ -286,8 +286,8 @@ class TestDuplicateFileMoveAtomic(unittest.TestCase):
     def test_move_preserves_source_changed_before_removal(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
-            source = root / "source.strm"
-            target = root / "target.strm"
+            source = root / "source.jpg"
+            target = root / "target.jpg"
             source.write_text("registered stream", encoding="utf-8")
             real_link = os.link
 
@@ -306,8 +306,8 @@ class TestDuplicateFileMoveAtomic(unittest.TestCase):
     def test_move_preserves_source_replaced_between_check_and_atomic_retirement(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
-            source = root / "source.strm"
-            target = root / "target.strm"
+            source = root / "source.jpg"
+            target = root / "target.jpg"
             source.write_text("registered stream", encoding="utf-8")
             real_rename = os.rename
 
@@ -329,8 +329,8 @@ class TestDuplicateFileMoveAtomic(unittest.TestCase):
     def test_move_preserves_dangling_symlink_replaced_at_retirement(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
-            source = root / "source.strm"
-            target = root / "target.strm"
+            source = root / "source.jpg"
+            target = root / "target.jpg"
             missing = root / "operator-owned-missing-target"
             source.write_text("registered stream", encoding="utf-8")
             real_rename = os.rename
@@ -356,8 +356,8 @@ class TestDuplicateFileMoveAtomic(unittest.TestCase):
     def test_move_keeps_replaced_source_if_another_file_occupies_restore_path(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
-            source = root / "source.strm"
-            target = root / "target.strm"
+            source = root / "source.jpg"
+            target = root / "target.jpg"
             source.write_text("registered stream", encoding="utf-8")
             real_rename = os.rename
 
@@ -385,8 +385,8 @@ class TestDuplicateFileMoveAtomic(unittest.TestCase):
     def test_move_publishes_complete_target_then_removes_source(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
-            source = root / "source.strm"
-            target = root / "target.strm"
+            source = root / "source.jpg"
+            target = root / "target.jpg"
             source.write_text("registered stream", encoding="utf-8")
 
             duplicate_files._duplicate_move_file(source, target)

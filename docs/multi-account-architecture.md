@@ -102,7 +102,7 @@ CREATE TABLE IF NOT EXISTS public.telegram_account_channels (
 ### Legacy Migration & Backward Compatibility
 - **Migration Numbering**: Migration `m0066_telegram_accounts.py` (legacy v66, current chain v18) creates tables idempotently.
 - **Zero-Downtime Legacy Discovery**: On startup, if `telegram_accounts` is empty but a legacy session file exists at `TELEGRAM_SESSION_PATH`, the system auto-registers the `default` account, preserving existing authorization without requiring re-login.
-- **Deletion Safety**: Deleting an account removes its entry from `telegram_accounts`, cascades deletion in `telegram_account_channels`, and purges its `.session` file from disk. **It never deletes channels, media files, .strm pointers, or catalog rows.**
+- **Deletion Safety**: Deleting an account removes its entry from `telegram_accounts`, cascades deletion in `telegram_account_channels`, and purges its `.session` file from disk. **It never deletes channels, artwork files, or catalog rows.**
 
 ---
 
@@ -143,7 +143,7 @@ When an operation needs a client for `channel_id`:
 2. **No Deletion on Access Loss**:
    - If all accounts lose access to a channel, the sync worker marks the batch as a resumable warning and skips the channel.
    - The channel cursor (`latest_cursor`, `backfill_cursor`) and `latest_watermark` remain untouched.
-   - Existing catalog entries and `.strm` files are never purged due to temporary access loss.
+   - Existing catalog entries and artwork files are never purged due to temporary access loss.
 3. **Resumption**:
    - Once an authorized account with channel access is restored, the next sync run resumes exactly from the preserved cursor.
 
@@ -217,7 +217,7 @@ If rolling back to a single-account release:
 1. Ensure the primary account's `.session` file is present at `TELEGRAM_SESSION_PATH` (defaults to `/data/telegram.session`).
 2. Stop the application services (`docker compose down`).
 3. Deploy the previous container image.
-4. The legacy release reads `TELEGRAM_SESSION_PATH` directly; the tables `telegram_accounts` and `telegram_account_channels` remain benignly in PostgreSQL schema without interfering with single-account operations. Catalog entries, `.strm` files, and sync cursors remain 100% intact.
+4. The legacy release reads `TELEGRAM_SESSION_PATH` directly; the tables `telegram_accounts` and `telegram_account_channels` remain benignly in PostgreSQL schema without interfering with single-account operations. Catalog entries, artwork files, and sync cursors remain 100% intact.
 
 ---
 

@@ -128,7 +128,7 @@ class TestJobProgressProjection(unittest.TestCase):
             "progress": {"stage": "moving_files", "updated_at": 123},
             "result": {
                 "local_state": "hidden",
-                "source_url": "https://secret.invalid/key", "path": "/srv/private/movie.strm",
+                "source_url": "https://secret.invalid/key", "path": "/srv/private/movie.jpg",
             },
         })
         self.assertEqual(safe["stage"], "moving_files")
@@ -146,7 +146,7 @@ class TestJobProgressProjection(unittest.TestCase):
         safe = admin_v2_jobs._safe_job({
             "id": "audit-repair", "action": "audit_repair_files", "state": "done",
             "result": {"local_state": "files_repaired", "restored_streams": 1,
-                       "path": "/private/library/video.strm"},
+                       "path": "/private/library/video.jpg"},
         })
         self.assertEqual(safe["local_state"], "files_repaired")
         self.assertNotIn("restored_streams", safe)

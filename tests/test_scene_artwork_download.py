@@ -42,8 +42,7 @@ def _seed_video(conn, tmp_path: Path, video_id: str = "telegram:123", *,
                 match_source=None, external_id=None) -> Path:
     nested = tmp_path / "adult" / "telegram"
     nested.mkdir(parents=True, exist_ok=True)
-    strm = nested / f"{video_id.replace(':', '_')}.strm"
-    strm.write_text("http://example/stream\n", encoding="utf-8")
+    poster = nested / f"{video_id.replace(':', '_')}.jpg"
     with conn:
         conn.execute(
             "INSERT INTO videos (id, provider, title, duration, scene_match_source, "
@@ -52,20 +51,20 @@ def _seed_video(conn, tmp_path: Path, video_id: str = "telegram:123", *,
         )
         conn.execute(
             "INSERT INTO synced_files (file_path, video_id) VALUES (%s, %s)",
-            (f"adult/telegram/{strm.name}", video_id),
+            (f"adult/telegram/{poster.name}", video_id),
         )
-    return strm
+    return poster
 
 
 class ArtworkPathTests(PgTestCase):
     def _seed(self, tmp_path: Path, video_id: str = "telegram:123"):
         return _seed_video(self.conn, tmp_path, video_id)
 
-    def test_nested_strm_receives_artwork_beside_it(self):
+    def test_nested_registered_poster_receives_artwork(self):
         import tempfile
         with tempfile.TemporaryDirectory() as td:
             tmp = Path(td)
-            strm = self._seed(tmp)
+            poster = self._seed(tmp)
             calls = []
 
             def fake_download(poster_url, artwork_path, video_id):
@@ -83,19 +82,19 @@ class ArtworkPathTests(PgTestCase):
                     self.conn, tmp, "telegram:123")
 
             self.assertEqual(result, {"downloaded": True, "provider": "ThePornDB"})
-            self.assertEqual(calls, [(scene.poster_url, strm.with_suffix(".jpg"),
+            self.assertEqual(calls, [(scene.poster_url, poster,
                                       "telegram:123")])
-            self.assertTrue(strm.with_suffix(".jpg").is_file())
+            self.assertTrue(poster.is_file())
 
     def test_symlinked_artwork_target_is_rejected(self):
         import tempfile
         with tempfile.TemporaryDirectory() as td:
             tmp = Path(td)
-            strm = self._seed(tmp)
+            poster = self._seed(tmp)
             outside = tmp.parent / f"outside-{id(tmp)}.jpg"
             outside.write_bytes(b"")
             try:
-                strm.with_suffix(".jpg").symlink_to(outside)
+                poster.symlink_to(outside)
                 with self.assertRaises(ValueError) as ctx:
                     scene_artwork_download.download_artwork_for_video(
                         self.conn, tmp, "telegram:123")
@@ -111,7 +110,7 @@ class ArtworkPathTests(PgTestCase):
             with self.conn:
                 self.conn.execute(
                     "UPDATE synced_files SET file_path = %s",
-                    ("../secret.strm",))
+                    ("../secret.jpg",))
             with self.assertRaises(ValueError):
                 scene_artwork_download.download_artwork_for_video(
                     self.conn, tmp, "telegram:123")

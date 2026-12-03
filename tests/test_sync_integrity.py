@@ -62,11 +62,12 @@ class SyncIntegrityTests(PgTestCase):
         sync_module.sync_unique_video(self.video("exampleweb", "123", "New title"), set(), set(), self.media, self.conn)
         sync_module.sync_unique_video(self.video("thirdweb", "123", "New title"), set(), set(), self.media, self.conn)
 
-        files = list(self.media.glob("*.strm"))
-        self.assertEqual(len(files), 2)
-        self.assertEqual(self.conn.execute("SELECT count(*) FROM synced_files").fetchone()[0], 2)
-        self.assertEqual({p.read_text().split("/admin/play/")[1].split("/stream")[0] for p in files},
-                         {"exampleweb:123", "thirdweb:123"})
+        paths = {row[0] for row in self.conn.execute("SELECT file_path FROM synced_files").fetchall()}
+        self.assertEqual(paths, {
+            f"{sync_module.stable_media_basename('exampleweb:123')}.jpg",
+            f"{sync_module.stable_media_basename('thirdweb:123')}.jpg",
+        })
+        self.assertEqual(list(self.media.glob("*.strm")), [])
 
     def test_telegram_sync_records_primary_source_in_same_transaction(self):
         sync_module.sync_unique_video(self.video("telegram", "-100123:55", "Tg Title"), set(), set(), self.media, self.conn)
@@ -87,40 +88,6 @@ class SyncIntegrityTests(PgTestCase):
         ).fetchone()
         self.assertEqual(src, (5, 0))
 
-    def test_stream_url_is_refreshed_when_public_address_changes(self):
-        old_url = sync_module.RESOLVER_PUBLIC_URL
-        self.addCleanup(setattr, sync_module, "RESOLVER_PUBLIC_URL", old_url)
-        video = self.video("exampleweb", "123", "Title")
-        sync_module.RESOLVER_PUBLIC_URL = "http://old-host:8090"
-        sync_module.sync_unique_video(video, set(), set(), self.media, self.conn)
-        sync_module.RESOLVER_PUBLIC_URL = "http://new-host:8090"
-        sync_module.sync_unique_video(video, set(), set(), self.media, self.conn)
-        path = next(self.media.glob("*.strm"))
-        self.assertEqual(path.read_text(), "http://new-host:8090/admin/play/exampleweb:123/stream\n")
-
-    def test_telegram_public_url_keeps_proxy_and_other_providers_use_fallback(self):
-        with patch.object(sync_module, "RESOLVER_PUBLIC_URL", "http://lan:8090"), \
-             patch.object(sync_module, "STREAM_PUBLIC_URL_TELEGRAM", "https://media.example.com"):
-            telegram = self.media / "telegram.strm"
-            web = self.media / "web.strm"
-            sync_module.write_stream_file(telegram, "telegram:123")
-            sync_module.write_stream_file(web, "exampleweb:123")
-            self.assertEqual(telegram.read_text(),
-                             "https://media.example.com/admin/play/telegram:123/stream?mode=proxy\n")
-            self.assertEqual(web.read_text(), "http://lan:8090/admin/play/exampleweb:123/stream\n")
-
-    def test_shared_https_origin_is_used_for_remote_playback(self):
-        with patch.object(sync_module, "RESOLVER_PUBLIC_URL", "https://adult.example.test"), \
-             patch.object(sync_module, "STREAM_PUBLIC_URL_TELEGRAM", ""):
-            telegram = self.media / "telegram.strm"
-            web = self.media / "web.strm"
-            sync_module.write_stream_file(telegram, "telegram:123")
-            sync_module.write_stream_file(web, "exampleweb:123")
-            self.assertEqual(telegram.read_text(),
-                             "https://adult.example.test/admin/play/telegram:123/stream?mode=proxy\n")
-            self.assertEqual(web.read_text(),
-                             "https://adult.example.test/admin/play/exampleweb:123/stream\n")
-
     def test_telegram_thumbnail_is_local_sidecar(self):
         thumb_path = "/admin/api/thumb?provider=telegram&ref=example%3A42%3Au1"
         video = self.video("telegram", "example:42:u1", "Example")
@@ -137,7 +104,8 @@ class SyncIntegrityTests(PgTestCase):
         self.assertEqual(stored_url, "https://adult.example.test" + thumb_path)
         jpg = next(self.media.glob("*.jpg"))
         self.assertEqual(jpg.stat().st_size, 644)
-        self.assertEqual(jpg.stem, next(self.media.glob("*.strm")).stem)
+        self.assertEqual(jpg.stem, sync_module.stable_media_basename("telegram:example:42:u1"))
+        self.assertEqual(list(self.media.glob("*.strm")), [])
 
         with patch.object(sync_module, "RESOLVER_PUBLIC_URL", "https://adult.example.test"), \
              patch.object(sync_module, "RESOLVER_API_URL", "http://resolver:8090"):
@@ -148,18 +116,18 @@ class SyncIntegrityTests(PgTestCase):
             self.assertEqual(sync_module.thumbnail_urls("https://cdn.example.test/poster.jpg"),
                              ("https://cdn.example.test/poster.jpg", "https://cdn.example.test/poster.jpg"))
 
-    def test_metadata_is_ready_before_new_stream_is_visible(self):
+    def test_metadata_is_ready_before_new_artwork_is_visible(self):
         video = self.video("telegram", "example:43:u1", "Example")
         video["thumbnail"] = "/admin/api/thumb?provider=telegram&ref=example%3A43%3Au1"
 
         def download(url, dest):
-            self.assertEqual(list(self.media.glob("*.strm")), [])
+            self.assertEqual(list(self.media.glob("*.jpg")), [])
             dest.write_bytes(b"local preview")
 
         with patch.object(sync_module, "download_image", side_effect=download):
             sync_module.sync_unique_video(video, set(), set(), self.media, self.conn)
-        self.assertEqual(len(list(self.media.glob("*.strm"))), 1)
         self.assertEqual(len(list(self.media.glob("*.jpg"))), 1)
+        self.assertEqual(list(self.media.glob("*.strm")), [])
 
     def test_retention_keeps_other_ids_with_matching_digits(self):
         # The guard needs a registered, enabled source plus a success signal.
@@ -177,10 +145,10 @@ class SyncIntegrityTests(PgTestCase):
         self.addCleanup(_restore_provider_info, orig_info)
         now = int(time.time())
         for video_id, name, last_seen in (
-            ("exampleweb:123", "expired [123].strm", now - 40 * 86400),
-            ("exampleweb:456", "current1 [456].strm", now),
+            ("exampleweb:123", "expired [123].jpg", now - 40 * 86400),
+            ("exampleweb:456", "current1 [456].jpg", now),
         ):
-            (self.media / name).write_text("stream\n")
+            (self.media / name).write_bytes(b"poster")
             self.conn.execute("INSERT INTO videos (id, title, last_seen) VALUES (%s, %s, %s)",
                               (video_id, name, last_seen))
             self.conn.execute("INSERT INTO synced_files (file_path, video_id) VALUES (%s, %s)",
@@ -188,21 +156,22 @@ class SyncIntegrityTests(PgTestCase):
         self.conn.commit()
 
         sync_module.cleanup_retention(self.conn, self.media, 30, {"exampleweb"})
-        self.assertFalse((self.media / "expired [123].strm").exists())
-        self.assertTrue((self.media / "current1 [456].strm").exists())
+        self.assertFalse((self.media / "expired [123].jpg").exists())
+        self.assertTrue((self.media / "current1 [456].jpg").exists())
         self.assertEqual(self.conn.execute("SELECT count(*) FROM videos").fetchone()[0], 1)
 
     def test_legacy_paths_migrate_and_remove_title_duplicates(self):
         video = self.video("exampleweb", "123", "Title")
         sync_module.sync_unique_video(video, set(), set(), self.media, self.conn)
         for name in ("Old title [123].strm", "New title [123].strm"):
-            (self.media / name).write_text("old stream\n")
+            (self.media / name).write_text(
+                f"http://resolver/admin/play/exampleweb:123/stream\n", encoding="utf-8")
             self.conn.execute("INSERT INTO synced_files (file_path, video_id) VALUES (%s, %s)",
                               (name, "exampleweb:123"))
         self.conn.commit()
 
         sync_module.migrate_synced_files(self.conn, self.media)
-        self.assertEqual(len(list(self.media.glob("*.strm"))), 1)
+        self.assertEqual(list(self.media.glob("*.strm")), [])
         self.assertEqual(self.conn.execute("SELECT count(*) FROM synced_files").fetchone()[0], 1)
 
     def test_category_membership_merges_with_existing_video(self):
@@ -332,8 +301,7 @@ class SyncIntegrityTests(PgTestCase):
         self.assertEqual(len(batch), 0, "flush_collected must clear dictionary after saving")
         self.assertEqual(self.conn.execute("SELECT count(*) FROM videos").fetchone()[0], 2)
         self.assertEqual(self.conn.execute("SELECT count(*) FROM synced_files").fetchone()[0], 2)
-        strm_files = list(self.media.glob("*.strm"))
-        self.assertEqual(len(strm_files), 2)
+        self.assertEqual(list(self.media.glob("*.strm")), [])
 
     def test_flush_collected_rolls_back_database_batch_on_persist_failure(self):
         batch = {

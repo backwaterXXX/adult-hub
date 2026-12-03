@@ -22,8 +22,8 @@ class TestAdminOperations(PgTestCase):
 
     def add_active_decision(self, operation_id, video_id, title="Restorable"):
         snapshot = {"video": {"id": video_id, "title": title}, "synced_files": [],
-                    "categories": [], "files": [{"source": "/library/hidden.strm",
-                                                    "quarantine": "/quarantine/hidden.strm"}]}
+                    "categories": [], "files": [{"source": "/library/hidden.jpg",
+                                                    "quarantine": "/quarantine/hidden.jpg"}]}
         with self.conn:
             self.conn.execute(
                 "INSERT INTO video_duplicate_decisions (loser_id,keeper_id,operation_id,state,created_at,snapshot) "
@@ -31,7 +31,7 @@ class TestAdminOperations(PgTestCase):
                 (video_id, operation_id, int(time.time()), json.dumps(snapshot)),
             )
 
-    def add_audit_finding(self, video_id, kind="missing_stream"):
+    def add_audit_finding(self, video_id, kind="missing_artwork"):
         audit_id = uuid.uuid4().hex
         with self.conn:
             self.conn.execute(
@@ -41,7 +41,7 @@ class TestAdminOperations(PgTestCase):
             )
             self.conn.execute(
                 "INSERT INTO synced_files (file_path,video_id,category) VALUES (%s,%s,'video')",
-                (f"Library/{video_id.split(':')[-1]}.strm", video_id),
+                (f"Library/{video_id.split(':')[-1]}.jpg", video_id),
             )
             finding = self.conn.execute(
                 "INSERT INTO admin_audit_items (job_id,video_id,kind,status,evidence) "
@@ -209,10 +209,10 @@ class TestAdminOperations(PgTestCase):
     def test_changed_file_scope_rejects_execute(self):
         self.add_video("telegram:10:file-change", "File change")
         with self.conn:
-            self.conn.execute("INSERT INTO synced_files (file_path,video_id,category) VALUES ('Library/one.strm','telegram:10:file-change','video')")
+            self.conn.execute("INSERT INTO synced_files (file_path,video_id,category) VALUES ('Library/one.jpg','telegram:10:file-change','video')")
         plan = preview_quarantine(self.db_url, ["telegram:10:file-change"])
         with self.conn:
-            self.conn.execute("UPDATE synced_files SET file_path='Library/two.strm' WHERE video_id='telegram:10:file-change'")
+            self.conn.execute("UPDATE synced_files SET file_path='Library/two.jpg' WHERE video_id='telegram:10:file-change'")
         result = execute_operation(self.db_url, plan["plan_id"])
         self.assertEqual(result["outcome"], "stale")
         self.assertEqual(self.conn.execute("SELECT count(*) FROM video_duplicate_jobs").fetchone()[0], 0)
@@ -253,7 +253,7 @@ class TestAdminOperations(PgTestCase):
                 "VALUES (%s,'telegram','Keeper','slug-a',600,'[\"Actor 1\",\"Actor 2\"]','Studio','[]','[]'),"
                 "(%s,'telegram','Loser','slug-b',600,'[\"Actor 1\"]','','[]','[]')", (keeper, loser)
             )
-            self.conn.execute("INSERT INTO synced_files (video_id,file_path,created_at) VALUES (%s,'Keeper.strm',12345)",
+            self.conn.execute("INSERT INTO synced_files (video_id,file_path,created_at) VALUES (%s,'Keeper.jpg',12345)",
                               (keeper,))
             self.conn.executemany(
                 "INSERT INTO video_fingerprints (video_id,algorithm,fingerprint) VALUES (%s,'OSHASH','0123456789abcdef')",

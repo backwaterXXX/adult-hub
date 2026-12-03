@@ -35,10 +35,8 @@ class TestDataMigrations(PgTestCase):
                 "warning": lambda *a, **k: None,
                 "error": lambda *a, **k: None,
             })(),
-            video_is_disabled=lambda _vid: False,
             resolve_media_path=resolve_media_path,
             stable_media_basename=stable_media_basename,
-            write_stream_file=lambda path, vid: path.write_text("http://stream", encoding="utf-8"),
             map_categories=map_categories,
             prune_redundant_performers=prune_redundant_performers,
         )
@@ -51,11 +49,9 @@ class TestDataMigrations(PgTestCase):
         self.assertTrue(callable(resolved.map_categories))
         self.assertTrue(callable(resolved.prune_redundant_performers))
 
-    def test_migrate_synced_files_fast_path(self):
-        stable_name = f"{stable_media_basename('test:123')}.strm"
-        (self.media / stable_name).write_text("http://stream", encoding="utf-8")
-        # Should return without reading DB
+    def test_migrate_synced_files_does_not_create_stream_files(self):
         migrate_synced_files(self.conn, self.media, services=self.services)
+        self.assertEqual(list(self.media.glob("*.strm")), [])
 
     def test_migrate_synced_files_renames_legacy_files(self):
         vid_id = "sample:video1"
@@ -73,7 +69,8 @@ class TestDataMigrations(PgTestCase):
                 (f"{legacy_base}.strm", vid_id, "solo", 1700000000),
             )
 
-        (self.media / f"{legacy_base}.strm").write_text("http://stream", encoding="utf-8")
+        (self.media / f"{legacy_base}.strm").write_text(
+            f"http://resolver/admin/play/{vid_id}/stream\n", encoding="utf-8")
         (self.media / f"{legacy_base}.jpg").write_bytes(b"image")
 
         migrate_synced_files(self.conn, self.media, services=self.services)
@@ -81,11 +78,11 @@ class TestDataMigrations(PgTestCase):
         self.assertFalse((self.media / f"{legacy_base}.strm").exists())
         self.assertFalse((self.media / f"{legacy_base}.jpg").exists())
 
-        self.assertTrue((self.media / f"{stable_base}.strm").exists())
         self.assertTrue((self.media / f"{stable_base}.jpg").exists())
+        self.assertFalse((self.media / f"{stable_base}.strm").exists())
 
         row = self.conn.execute("SELECT file_path FROM synced_files WHERE video_id = %s", (vid_id,)).fetchone()
-        self.assertEqual(row[0], f"{stable_base}.strm")
+        self.assertEqual(row[0], f"{stable_base}.jpg")
 
     def test_migrate_categories_and_meta_tracking(self):
         vid_id = "sample:vid_cat"
@@ -97,7 +94,7 @@ class TestDataMigrations(PgTestCase):
             )
             self.conn.execute(
                 "INSERT INTO synced_files (file_path, video_id, category, created_at) VALUES (%s, %s, %s, %s)",
-                (f"{stable_base}.strm", vid_id, "bareback", 1700000000),
+                (f"{stable_base}.jpg", vid_id, "bareback", 1700000000),
             )
 
         migrate_categories(self.conn, self.media, services=self.services, category_mapping_version=CATEGORY_MAPPING_VERSION)

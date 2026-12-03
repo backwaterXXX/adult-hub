@@ -55,8 +55,7 @@ The following table inventories every configuration parameter across the Adult H
 | `BACKUP_RESTORE_DATABASE_URL` | resolver, sync | No | Code: `""` / `None`; Compose: `""` | Yes | Restart | `.env` / Env | Demote to Advanced | Preserved for test restore targets |
 | `TEST_DATABASE_URL` | test suite, tools | Conditional | Code: `""` (skips DB tests unless required) | Yes | Restart | `.env` / Env | Keep (Dev/Test) | Used strictly for tests, never production |
 | `HOST_IP` | compose (host binding) | No | Compose: `${HOST_IP:-127.0.0.1}` | No | Restart | `.env` / Compose | Keep Core | Retain for LAN access |
-| `RESOLVER_PUBLIC_URL` | resolver, sync | No | Code: `http://127.0.0.1:8090`; Compose: `${RESOLVER_PUBLIC_URL:-http://127.0.0.1:8090}` | No | Restart | `.env` / Env | Keep Core | Public URL for stream links in .strm |
-| `STREAM_PUBLIC_URL_TELEGRAM` | sync | No | Code: `""` (falls back to `RESOLVER_PUBLIC_URL`) | No | Restart | `.env` / Env | Demote to Advanced | Optional Telegram-specific stream origin |
+| `RESOLVER_PUBLIC_URL` | resolver, sync | No | Code: `http://127.0.0.1:8090`; Compose: `${RESOLVER_PUBLIC_URL:-http://127.0.0.1:8090}` | No | Restart | `.env` / Env | Keep Core | Client-facing resolver URL |
 | `RESOLVER_API_URL` | sync | No | Code: `http://localhost:8090`; Compose: `http://resolver:8090` | No | Restart | Compose / Env | Centralize Default | Sane default `http://resolver:8090` in containers |
 | `MEDIA_PATH` | compose (host volume) | No | Compose: `./media/adult` | No | Restart | `.env` / Compose | Keep Core | Host path mounted to `/media/adult` |
 | `MEDIA_DIR` | resolver, sync, backup | No | Code: `/media/adult` (or `./media/adult`) | No | Restart | Env / Compose | Centralize Default | Container path `/media/adult` |

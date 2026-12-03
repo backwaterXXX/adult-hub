@@ -9,12 +9,12 @@ from sync import duplicate_jobs as _core
 
 
 def _append_sidecar_moves(services, relative: str, media_dir, op_dir, file_snapshots: list) -> None:
-    stream = services.resolve_media_path(relative, media_dir)
-    if stream.is_symlink() or not stream.resolve().is_relative_to(media_dir.resolve()):
+    artwork = services.resolve_media_path(relative, media_dir)
+    if artwork.is_symlink() or not artwork.resolve().is_relative_to(media_dir.resolve()):
         raise ValueError('Unsafe library path detected.')
-    rel = stream.relative_to(media_dir.resolve())
-    for suffix in ('.strm', '.jpg', '.thumb_fail'):
-        src = stream.with_suffix(suffix)
+    rel = artwork.relative_to(media_dir.resolve())
+    for suffix in ('.jpg', '.thumb_fail'):
+        src = artwork.with_suffix(suffix)
         dst = op_dir / 'files' / rel.parent / (rel.stem + suffix)
         if src.is_symlink():
             raise ValueError('Symlink detected in library files.')
@@ -41,7 +41,7 @@ def _load_recovery_snapshots(conn, job_id):
     return recovery_snapshots
 
 
-def _move_snapshot_files(conn, job_id, snapshots, services, run, missing_strm_message: str) -> None:
+def _move_snapshot_files(conn, job_id, snapshots, services, run) -> None:
     """Move each snapshot's library files into quarantine, recording moves for compensation."""
     file_total = sum((len(snapshot['files']) for snapshot in snapshots))
     moved_count = 0
@@ -60,13 +60,12 @@ def _move_snapshot_files(conn, job_id, snapshots, services, run, missing_strm_me
                 run.moved.append((src, dst))
             elif dst.exists():
                 run.moved.append((src, dst))
-            elif not dst.exists():
-                if src.suffix == '.strm':
-                    raise FileNotFoundError(missing_strm_message)
+            elif src.suffix == '.jpg':
+                raise FileNotFoundError('Missing artwork file in quarantine.')
             moved_count += 1
             _core._record_job_progress(conn, job_id, 'moving_files', completed=moved_count, total=file_total)
 
 
 def _move_hidden_files(conn, job_id, snapshots, services, run) -> None:
     """Move each hidden item's library files into quarantine, recording moves for compensation."""
-    _move_snapshot_files(conn, job_id, snapshots, services, run, 'Missing STRM file for loser item.')
+    _move_snapshot_files(conn, job_id, snapshots, services, run)

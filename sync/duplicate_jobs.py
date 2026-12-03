@@ -53,7 +53,7 @@ _AUDIT_INVENTORY_MAX_ENTRIES = _audit_entry_limit()
 _AUDIT_INVENTORY_MAX_DEPTH = 12
 
 
-def _audit_library_inventory(media_dir: Path, registered_streams: set[str],
+def _audit_library_inventory(media_dir: Path, registered_artwork: set[str],
                              registered_sidecars: set[str] | None = None):
     """Return orphan same-basename file families without following symlinks.
 
@@ -91,7 +91,7 @@ def _audit_library_inventory(media_dir: Path, registered_streams: set[str],
             scanned += 1
             if not _consume_entry(entry, depth, root, families, queue):
                 complete = False
-    return (_orphan_families(families, registered_streams, registered_sidecars),
+    return (_orphan_families(families, registered_artwork, registered_sidecars),
             scanned, complete, directories)
 
 
@@ -146,7 +146,7 @@ def _record_family_file(entry, root: Path, families: dict) -> bool:
     """Add a sidecar-capable file to its same-basename family. False if its metadata could not be read."""
     relative = Path(entry.path).relative_to(root).as_posix()
     suffix = Path(relative).suffix.lower()
-    if suffix not in {".strm", ".jpg"}:
+    if suffix != ".jpg":
         return True
     path = Path(relative)
     # Artwork extraction writes dot-prefixed temporaries next to the target; a
@@ -166,17 +166,16 @@ def _record_family_file(entry, root: Path, families: dict) -> bool:
     return True
 
 
-def _orphan_families(families: dict, registered_streams: set[str],
+def _orphan_families(families: dict, registered_artwork: set[str],
                      registered_sidecars: set[str] | None = None) -> list:
     orphans = []
     registered_families = set()
-    for registered in registered_streams:
+    for registered in registered_artwork:
         path = Path(registered)
-        if path.suffix.lower() == ".strm":
+        if path.suffix.lower() == ".jpg":
             registered_families.add((path.parent.as_posix(), path.stem))
     for (parent, stem), files in sorted(families.items()):
-        # Match the exact managed stream path; an orphan JPG is actionable
-        # only when no registered STRM exists for its same-basename family.
+        # Ignore a poster already registered to a catalog item.
         if (parent, stem) in registered_families:
             continue
         if registered_sidecars and any(item["path"] in registered_sidecars for item in files):
@@ -334,7 +333,6 @@ class DuplicateJobServices:
     write_catalog_backup: Callable
     duplicate_file_matches: Callable
     duplicate_move_file: Callable
-    create_stream_file: Callable
     resolve_media_path: Callable
     probe_stream: Callable
     logger: object

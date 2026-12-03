@@ -33,15 +33,15 @@ def _collect_registered_artwork(conn: Any, video_id: str, media_dir: Path, stric
     if strict and not targets.registered_files:
         raise FileNotFoundError(f"No registered media file for {video_id}")
     for (file_path,) in file_rows:
-        stream_path = resolve_media_path(str(file_path), media_dir)
-        poster_path = stream_path.with_suffix(".jpg")
+        media_path = resolve_media_path(str(file_path), media_dir)
+        poster_path = media_path
         if poster_path not in targets.poster_paths:
             targets.poster_paths.append(poster_path)
 
 
 def _resolve_poster_paths(conn: Optional[Any], video_id: str, media_dir: Path,
                           strict: bool) -> List[Path]:
-    """Return the artwork paths beside the video's stream files; empty when unknown."""
+    """Return registered artwork paths; fall back only when one match is unambiguous."""
     targets = _MediaTargets()
     if conn is not None:
         try:
@@ -50,15 +50,15 @@ def _resolve_poster_paths(conn: Optional[Any], video_id: str, media_dir: Path,
             if strict:
                 raise
     if not targets.poster_paths:
-        # Compatibility for stream files that predate the synced_files index.
+        # Compatibility for poster files that predate the synced_files index.
         parts = video_id.split(":")
         comp_tail = parts[-2] if len(parts) > 2 else parts[-1]
-        matches = [path for path in media_dir.glob(f"*{comp_tail}*.strm") if not path.is_symlink()]
+        matches = [path for path in media_dir.glob(f"*{comp_tail}*.jpg") if not path.is_symlink()]
         if len(matches) != 1:
             if strict and targets.registered_files:
-                raise FileNotFoundError(f"Stream file not found for {video_id}")
+                raise FileNotFoundError(f"Artwork file not found for {video_id}")
             return []
-        targets.poster_paths.append(matches[0].with_suffix(".jpg"))
+        targets.poster_paths.append(matches[0])
     return targets.poster_paths
 
 

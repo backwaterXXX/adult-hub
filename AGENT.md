@@ -1,6 +1,6 @@
 # Agent notes
 
-The core is Telegram-only: Telegram support, an HTTP resolver, and a shared PostgreSQL/STRM library.
+The core is Telegram-only: Telegram support, an HTTP resolver, and a shared PostgreSQL catalog. `synced_files` registers poster artwork only; playback sources live in `video_sources`.
 
 - `common/config_loader.py` is the only configuration loader. Both images install `common` into `site-packages`. Code that needs the raw base YAML (before managed overrides) calls `read_base_config()` from that module and must not open `config.yaml` itself.
 - `resolver/providers/__init__.py` registers Telegram only.

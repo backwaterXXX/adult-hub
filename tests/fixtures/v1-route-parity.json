@@ -94,7 +94,7 @@
       "method": "GET",
       "path": "/admin/play/{video_id:path}/stream",
       "source": "resolver/app.py",
-      "consumer": "Media players and STRM files",
+      "consumer": "Adult Hub media players",
       "purpose": "Resolver playback and source failover endpoint; retain independently of Admin UI migration.",
       "classification_test": "tests/test_admin_v1_v2_route_inventory.py"
     },
@@ -102,7 +102,7 @@
       "method": "HEAD",
       "path": "/admin/play/{video_id:path}/stream",
       "source": "resolver/app.py",
-      "consumer": "Media players and STRM files",
+      "consumer": "Adult Hub media players",
       "purpose": "Resolver playback metadata/probe request; retain independently of Admin UI migration.",
       "classification_test": "tests/test_admin_v1_v2_route_inventory.py"
     }

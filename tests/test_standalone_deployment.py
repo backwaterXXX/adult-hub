@@ -85,8 +85,8 @@ class TestStandaloneDeploymentDeclarations(unittest.TestCase):
             "Sync service must mount media directory with write permissions",
         )
 
-    def test_resolver_url_for_strm_is_reachable_from_the_compose_network(self):
-        """Resolver URL written to .strm in standalone must use Compose DNS."""
+    def test_resolver_url_is_reachable_from_the_compose_network(self):
+        """The sync service can reach the resolver through Compose DNS."""
         sync_env = self.standalone_cfg["services"]["sync"].get("environment", [])
         resolver_url_entry = next((e for e in sync_env if str(e).startswith("RESOLVER_PUBLIC_URL=")), None)
         self.assertIsNotNone(resolver_url_entry, "RESOLVER_PUBLIC_URL must be defined for sync service")
@@ -198,8 +198,8 @@ class TestStandalonePersistenceAndIsolation(unittest.TestCase):
         self.assertEqual(setup_res.returncode, 0)
 
         # 2. Add sample media, backup, and state data
-        media_clip = self.isolated_root / "standalone" / "media" / "sample_video.strm"
-        media_clip.write_text("http://127.0.0.1:8090/stream/42\n")
+        media_clip = self.isolated_root / "standalone" / "media" / "sample_video.mp4"
+        media_clip.write_bytes(b"sample media")
 
         backup_archive = self.isolated_root / "standalone" / "data" / "backups" / "db_dump_v1.sql.gz"
         backup_archive.write_bytes(b"\x1f\x8b\x08test_backup_binary_content")
@@ -221,7 +221,7 @@ class TestStandalonePersistenceAndIsolation(unittest.TestCase):
         self.assertEqual(repeat_res.returncode, 0)
 
         # 4. Assert all files are preserved byte-for-byte
-        self.assertEqual(media_clip.read_text(), "http://127.0.0.1:8090/stream/42\n")
+        self.assertEqual(media_clip.read_bytes(), b"sample media")
         self.assertEqual(backup_archive.read_bytes(), b"\x1f\x8b\x08test_backup_binary_content")
         self.assertEqual(overrides_file.read_text(), '{"sources": {"telegram": {"channels": [{"id": "@channel1"}]}}}')
         self.assertEqual(env_before, (self.isolated_root / ".env").read_text())

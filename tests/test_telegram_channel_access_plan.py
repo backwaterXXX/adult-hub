@@ -1,4 +1,4 @@
-"""Regression tests for Telegram channel access state, multi-account probing, and STRM suspension."""
+"""Regression tests for Telegram channel access state, multi-account probing, and artwork quarantine."""
 
 from __future__ import annotations
 
@@ -41,7 +41,7 @@ from sync.telegram_unavailable import (
     _MANIFEST_NAME,
     _quarantine_folder,
     _recover_orphaned_quarantine,
-    reconcile_channel_strm_exports,
+    reconcile_channel_availability_files,
     reconcile_telegram_channel,
 )
 
@@ -73,7 +73,7 @@ class UserBannedInChannelError(Exception):
 
 
 class _FakeConn:
-    """Minimal in-memory SQL connection stub for STRM export and visibility tests."""
+    """Minimal in-memory SQL connection stub for artwork quarantine and visibility tests."""
 
     def __init__(self):
         self.channel_access: dict[str, tuple[str, str]] = {}
@@ -503,7 +503,7 @@ class TestTelegramChannelAccessPlan(unittest.TestCase):
         self.assertEqual(res["channel_status"], "accessible")
         self.assertIsNone(get_channel_access_state(self.canon).withdrawn_at)
 
-    def test_strm_suspension_multi_source_backup_and_restart_recovery(self):
+    def test_artwork_suspension_multi_source_backup_and_restart_recovery(self):
         with tempfile.TemporaryDirectory() as tmp:
             media_dir = Path(tmp) / "media"
             quarantine_dir = Path(tmp) / "quarantine"
@@ -514,53 +514,53 @@ class TestTelegramChannelAccessPlan(unittest.TestCase):
             vid_multi = "telegram:-100111:20:u2"
             vid_multi_backup = "telegram:-100222:30:u3"
 
-            strm_single = media_dir / "single.strm"
-            strm_multi = media_dir / "multi.strm"
-            strm_single.write_text("http://resolver/admin/play/1\n", encoding="utf-8")
-            strm_multi.write_text("http://resolver/admin/play/2\n", encoding="utf-8")
+            poster_single = media_dir / "single.jpg"
+            poster_multi = media_dir / "multi.jpg"
+            poster_single.write_bytes(b"poster")
+            poster_multi.write_bytes(b"poster")
 
             conn = _FakeConn()
             conn.videos[vid_single] = "telegram"
             conn.videos[vid_multi] = "telegram"
-            conn.synced_files.append(("single.strm", vid_single))
-            conn.synced_files.append(("multi.strm", vid_multi))
+            conn.synced_files.append(("single.jpg", vid_single))
+            conn.synced_files.append(("multi.jpg", vid_multi))
             conn.video_sources.append((vid_multi, vid_multi, "telegram", "-100111", 1))
             conn.video_sources.append((vid_multi, vid_multi_backup, "telegram", "-100222", 1))
             conn.channel_access["111"] = ("withdrawn", "channel_restricted")
             conn.channel_access["222"] = ("accessible", "")
 
-            logger = logging.getLogger("test_strm")
-            out = reconcile_channel_strm_exports(conn, media_dir, quarantine_dir, logger, now=1000)
+            logger = logging.getLogger("test_artwork")
+            out = reconcile_channel_availability_files(conn, media_dir, quarantine_dir, logger, now=1000)
             self.assertEqual(out["quarantined"], 1)
             # Single-source video moved outside export dir; multi-source video kept!
-            self.assertFalse(strm_single.exists())
-            self.assertTrue(strm_multi.exists())
+            self.assertFalse(poster_single.exists())
+            self.assertTrue(poster_multi.exists())
 
-            # When channel 111 recovers, single-source video's .strm is restored
+            # When channel 111 recovers, single-source video's .jpg is restored
             conn.channel_access["111"] = ("accessible", "")
-            out2 = reconcile_channel_strm_exports(conn, media_dir, quarantine_dir, logger, now=1100)
+            out2 = reconcile_channel_availability_files(conn, media_dir, quarantine_dir, logger, now=1100)
             self.assertEqual(out2["restored"], 1)
-            self.assertTrue(strm_single.exists())
+            self.assertTrue(poster_single.exists())
 
             # Restart recovery: simulate crash after moving file & writing manifest before DB write
             folder = _quarantine_folder(quarantine_dir, vid_single)
             folder.mkdir(parents=True, exist_ok=True)
-            moved_dst = folder / "single.strm"
-            strm_single.replace(moved_dst)
+            moved_dst = folder / "single.jpg"
+            poster_single.replace(moved_dst)
             (folder / _MANIFEST_NAME).write_text(
-                json.dumps({"video_id": vid_single, "files": [{"source": str(strm_single), "quarantine": str(moved_dst)}]}),
+                json.dumps({"video_id": vid_single, "files": [{"source": str(poster_single), "quarantine": str(moved_dst)}]}),
                 encoding="utf-8",
             )
-            self.assertFalse(strm_single.exists())
+            self.assertFalse(poster_single.exists())
             restored_count = _recover_orphaned_quarantine(conn, quarantine_dir, logger)
             self.assertEqual(restored_count, 1)
-            self.assertTrue(strm_single.exists())
+            self.assertTrue(poster_single.exists())
 
             # Backup channel works, but specific post disappeared -> missing post deactivates source
             # or quarantines when no other working copy remains
             conn.videos[vid_multi_backup] = "telegram"
-            conn.synced_files.append(("multi_b.strm", vid_multi_backup))
-            (media_dir / "multi_b.strm").write_text("http://resolver/admin/play/3\n", encoding="utf-8")
+            conn.synced_files.append(("multi_b.jpg", vid_multi_backup))
+            (media_dir / "multi_b.jpg").write_bytes(b"poster")
             conn.quarantine[vid_multi_backup] = (vid_multi_backup, "-100222", 30, "u3", "suspect", 1, 900, [], "")
             rec_out = reconcile_telegram_channel(
                 conn, "-100222", media_dir, quarantine_dir,
@@ -568,7 +568,7 @@ class TestTelegramChannelAccessPlan(unittest.TestCase):
                 logger, current_video_ids=set(), limit=10, now=100000,
             )
             self.assertEqual(rec_out["quarantined"], 1)
-            self.assertFalse((media_dir / "multi_b.strm").exists())
+            self.assertFalse((media_dir / "multi_b.jpg").exists())
 
     def test_unresolved_ids_and_banned_error_classification_and_permanent_withdrawal(self):
         st_id, code_id, cw_id, _ = classify_telegram_access_exception(PeerIdInvalidError("PEER_ID_INVALID"))
@@ -631,12 +631,12 @@ class TestTelegramChannelAccessPlan(unittest.TestCase):
 
             vid_primary = "telegram:-100111:10:u1"
             vid_backup = "telegram:-100222:20:u2"
-            strm = media_dir / "scene.strm"
-            strm.write_text("http://resolver/admin/play/scene\n", encoding="utf-8")
+            poster = media_dir / "scene.jpg"
+            poster.write_bytes(b"poster")
 
             conn = _FakeConn()
             conn.videos[vid_primary] = "telegram"
-            conn.synced_files.append(("scene.strm", vid_primary))
+            conn.synced_files.append(("scene.jpg", vid_primary))
             conn.video_sources.append((vid_primary, vid_primary, "telegram", "-100111", 1))
             conn.video_sources.append((vid_primary, vid_backup, "telegram", "-100222", 1))
             conn.channel_access["111"] = ("accessible", "")
@@ -644,14 +644,14 @@ class TestTelegramChannelAccessPlan(unittest.TestCase):
             conn.quarantine[vid_primary] = (vid_primary, "-100111", 10, "u1", "suspect", 1, 900, [], "")
 
             logger = logging.getLogger("test_backup_deact")
-            # Primary post missing, backup is accessible -> deactivates primary source only, keeps .strm
+            # Primary post missing, backup is accessible -> deactivates primary source only, keeps .jpg
             out = reconcile_telegram_channel(
                 conn, "-100111", media_dir, quarantine_dir,
                 "http://resolver", lambda *_a, **_kw: {"status": "missing"},
                 logger, current_video_ids=set(), limit=10, now=100000,
             )
             self.assertEqual(out["quarantined"], 0)
-            self.assertTrue(strm.exists())
+            self.assertTrue(poster.exists())
 
             # Playback filter excludes deactivated primary and selects accessible backup
             cands = filter_playable_telegram_candidates(
@@ -660,11 +660,11 @@ class TestTelegramChannelAccessPlan(unittest.TestCase):
             )
             self.assertEqual(cands, [vid_backup])
 
-            # Backup channel becomes hidden -> now no working source remains, so .strm is suspended
+            # Backup channel becomes hidden -> now no working source remains, so .jpg is suspended
             conn.channel_access["222"] = ("hidden", "channel_private_unknown")
-            out2 = reconcile_channel_strm_exports(conn, media_dir, quarantine_dir, logger, now=100500)
+            out2 = reconcile_channel_availability_files(conn, media_dir, quarantine_dir, logger, now=100500)
             self.assertEqual(out2["quarantined"], 1)
-            self.assertFalse(strm.exists())
+            self.assertFalse(poster.exists())
 
             # Metadata-only availability_check confirms backup when channel 222 recovers, without probe_stream
             conn.channel_access["222"] = ("accessible", "")
@@ -686,7 +686,7 @@ class TestTelegramChannelAccessPlan(unittest.TestCase):
                     conn, "job-1", {"video_ids": [vid_primary], "metadata_only": True}, services
                 )
             self.assertEqual(res["counts"]["available"], 1)
-            self.assertTrue(strm.exists())
+            self.assertTrue(poster.exists())
             services.probe_stream.assert_not_called()
 
     def test_visibility_sql_requires_accessible_backup_and_sync_defers_retry_window(self):
@@ -753,14 +753,13 @@ class TestTelegramChannelAccessPlan(unittest.TestCase):
             quarantine_dir.mkdir()
 
             vid = "telegram:-100111:10:u1"
-            strm = media_dir / "scene.strm"
             jpg = media_dir / "scene.jpg"
-            strm.write_text("http://resolver/admin/play/scene\n", encoding="utf-8")
             jpg.write_bytes(b"jpg")
+            (media_dir / "scene.thumb_fail").write_text("failed", encoding="utf-8")
 
             conn = _FakeConn()
             conn.videos[vid] = "telegram"
-            conn.synced_files.append(("scene.strm", vid))
+            conn.synced_files.append(("scene.jpg", vid))
             conn.channel_access["111"] = ("withdrawn", "channel_restricted")
 
             import shutil as _real_shutil
@@ -775,12 +774,12 @@ class TestTelegramChannelAccessPlan(unittest.TestCase):
 
             logger = logging.getLogger("test_crash")
             with patch("sync.telegram_unavailable.shutil.move", side_effect=flaky_move):
-                out = reconcile_channel_strm_exports(conn, media_dir, quarantine_dir, logger, now=1000)
+                out = reconcile_channel_availability_files(conn, media_dir, quarantine_dir, logger, now=1000)
 
             self.assertEqual(out["errors"], 1)
-            # Atomic manifest + rollback restored the already-moved .strm immediately
-            self.assertTrue(strm.exists())
+            # Atomic manifest + rollback restored the already-moved poster immediately
             self.assertTrue(jpg.exists())
+            self.assertTrue((media_dir / "scene.thumb_fail").exists())
             self.assertNotIn(vid, conn.quarantine)
 
     def test_metadata_only_check_requires_two_misses_and_promotes_confirmed_backup_channel(self):
@@ -835,9 +834,9 @@ except ImportError:
 
 if PgTestCase is not None:
     class TestTelegramChannelAccessPostgresIntegration(PgTestCase):
-        """Real PostgreSQL visibility, favorites, playback, and STRM transitions."""
+        """Real PostgreSQL visibility, favorites, playback, and artwork transitions."""
 
-        def test_postgres_visibility_favorites_playback_and_strm_transitions(self):
+        def test_postgres_visibility_favorites_playback_and_artwork_transitions(self):
             from resolver.client_catalog import _build_visibility_conditions
             from common import db
 
@@ -850,10 +849,10 @@ if PgTestCase is not None:
                 quarantine_dir = Path(tmp) / "quarantine"
                 media_dir.mkdir()
                 quarantine_dir.mkdir()
-                strm_single = media_dir / "single.strm"
-                strm_multi = media_dir / "multi.strm"
-                strm_single.write_text("http://resolver/admin/play/1\n", encoding="utf-8")
-                strm_multi.write_text("http://resolver/admin/play/2\n", encoding="utf-8")
+                poster_single = media_dir / "single.jpg"
+                poster_multi = media_dir / "multi.jpg"
+                poster_single.write_bytes(b"poster")
+                poster_multi.write_bytes(b"poster")
 
                 with self.conn:
                     self.conn.execute(
@@ -864,7 +863,7 @@ if PgTestCase is not None:
                     )
                     self.conn.execute(
                         "INSERT INTO synced_files (file_path, video_id) VALUES (%s, %s), (%s, %s)",
-                        ("single.strm", vid_single, "multi.strm", vid_multi),
+                        ("single.jpg", vid_single, "multi.jpg", vid_multi),
                     )
                     self.conn.execute(
                         "INSERT INTO video_sources (video_id, source_id, provider, provider_ref, source_url, channel_id, priority, is_active, created_at) VALUES "
@@ -894,13 +893,13 @@ if PgTestCase is not None:
                 cands = filter_playable_telegram_candidates(self.conn, vid_multi, [vid_multi, vid_backup], tables)
                 self.assertEqual(cands, [vid_backup])
 
-                logger = logging.getLogger("test_pg_strm")
-                out = reconcile_channel_strm_exports(self.conn, media_dir, quarantine_dir, logger, now=2000)
+                logger = logging.getLogger("test_pg_artwork")
+                out = reconcile_channel_availability_files(self.conn, media_dir, quarantine_dir, logger, now=2000)
                 self.assertEqual(out["quarantined"], 1)
-                self.assertFalse(strm_single.exists())
-                self.assertTrue(strm_multi.exists())
+                self.assertFalse(poster_single.exists())
+                self.assertTrue(poster_multi.exists())
 
-                # Backup channel also becomes hidden -> multi video disappears and STRM suspends
+                # Backup channel also becomes hidden -> multi video disappears and its poster is quarantined
                 with self.conn:
                     self.conn.execute("UPDATE telegram_channel_access SET status='hidden' WHERE channel_id='222'")
                 visible_after = [
@@ -911,9 +910,9 @@ if PgTestCase is not None:
                     ).fetchall()
                 ]
                 self.assertEqual(visible_after, [])
-                out2 = reconcile_channel_strm_exports(self.conn, media_dir, quarantine_dir, logger, now=2100)
+                out2 = reconcile_channel_availability_files(self.conn, media_dir, quarantine_dir, logger, now=2100)
                 self.assertEqual(out2["quarantined"], 1)
-                self.assertFalse(strm_multi.exists())
+                self.assertFalse(poster_multi.exists())
 
         def test_postgres_channel_access_store_roundtrip_and_confirmed_read_reset(self):
             from resolver.providers.telegram_account_store import (

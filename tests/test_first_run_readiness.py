@@ -151,7 +151,7 @@ class TestFirstRunSafety(unittest.TestCase):
         conn_mock.execute.assert_not_called()
 
     def test_missing_mount_with_registered_files_stops_cleanup(self):
-        """_media_root_is_safe_for_cleanup fails closed when files are in DB but mount has no .strm files."""
+        """_media_root_is_safe_for_cleanup fails closed when files are in DB but mount has no .jpg files."""
         with tempfile.TemporaryDirectory() as tmp:
             empty_mount = Path(tmp) / "empty_mount"
             empty_mount.mkdir()
@@ -162,7 +162,7 @@ class TestFirstRunSafety(unittest.TestCase):
 
             self.assertFalse(_media_root_is_safe_for_cleanup(empty_mount, conn_mock, logger_mock))
             logger_mock.warning.assert_called_once()
-            self.assertIn("holds no stream files while the catalog registers", logger_mock.warning.call_args[0][0])
+            self.assertIn("holds no artwork while the catalog", logger_mock.warning.call_args[0][0])
 
     def test_empty_library_cleanup_is_non_destructive(self):
         """An empty library pass executes without deletions or errors."""

@@ -127,10 +127,10 @@ class _SyncPass:
         # Dictionary: composite_id -> {"video": dict, "genres": set(), "tags": set()}
         self.collected: Dict[str, Dict[str, Any]] = {}
         # ETAP B: providers (and telegram channels) that synced cleanly in THIS
-        # run. Destructive upkeep (retention, orphaned purge, .strm rewrite,
+        # run. Destructive upkeep (retention, orphaned purge,
         # dead/unplayable sweeps) only touches sources present in this set that
         # are also registered and enabled. A provider with any failed page/fetch
-        # stays out: its historical rows, files and .strm URLs are preserved.
+        # stays out: its historical rows and artwork files are preserved.
         self.providers_succeeded: Set[str] = set()
         self.source_warnings: Dict[str, list] = {}
         self.source_errors: Dict[str, str] = {}
@@ -184,15 +184,13 @@ def _run_fansdb_catalog_stage(recorder: _StageRecorder, conn) -> None:
 
 
 def _run_startup_maintenance(conn) -> None:
-    # 0. Migrate filenames, migrate categories, clean legacy folders and old transcodes.
+    # 0. Migrate registered artwork paths and catalog metadata.
     # NOTE (ETAP B): cleanup_orphaned_records() no longer runs here — it needs
     # the per-provider success signal collected below, so it runs at step 9
     # alongside cleanup_retention() with providers_succeeded.
     _core.migrate_synced_files(conn, _core.MEDIA_DIR)
     _core.migrate_categories(conn, _core.MEDIA_DIR)
     _core.migrate_redundant_performers(conn, _core.MEDIA_DIR)
-    _core.cleanup_legacy_folders(_core.MEDIA_DIR)
-    _core.cleanup_old_transcodes()
     # File publication is the one step that can fail after the catalog batch
     # commits, so entries can be durable in the database and still missing from
     # the library - including when the process died mid-publication. Retry them
@@ -406,8 +404,8 @@ def _scan_configured_telegram_channels(sp: _SyncPass, tg_src, telegram_channel_f
             sp.source_durations[f"telegram:{ch.id}"] = round(_core.time.monotonic() - source_started, 3)
         _run_duplicate_jobs_checkpoint(sp.conn, sp.collected)
     try:
-        from sync.telegram_unavailable import reconcile_channel_strm_exports
-        reconcile_channel_strm_exports(
+        from sync.telegram_unavailable import reconcile_channel_availability_files
+        reconcile_channel_availability_files(
             sp.conn,
             _core.MEDIA_DIR,
             _core.DATA_DIR / "telegram-unavailable-quarantine",
@@ -416,7 +414,7 @@ def _scan_configured_telegram_channels(sp: _SyncPass, tg_src, telegram_channel_f
             resolver_api_url=getattr(_core, "RESOLVER_API_URL", None),
         )
     except Exception as exc:
-        _core.logger.warning("Channel STRM export reconciliation failed: %s", exc)
+        _core.logger.warning("Channel media availability reconciliation failed: %s", exc)
 
 
 def _sync_configured_channel(sp: _SyncPass, ch, availability_active: bool) -> None:
@@ -538,16 +536,6 @@ def _run_final_flush(sp: _SyncPass) -> None:
     _run_duplicate_jobs_checkpoint(sp.conn, sp.collected)
 
 
-def _run_stream_rewrite(sp: _SyncPass) -> None:
-    # 8b. Rewrite stale .strm files to the currently configured per-provider
-    # mode (e.g. redirect -> proxy flips apply without waiting for re-sync).
-    # Guarded: absent/disabled/failed sources keep their stored URLs.
-    try:
-        _core.rewrite_all_stream_files(sp.conn, _core.MEDIA_DIR, sp.providers_succeeded)
-    except Exception as e:
-        _core.logger.warning("Stream rewrite pass failed: %s", e)
-
-
 def _run_scene_identification(sp: _SyncPass, problems: list) -> None:
     try:
         from sync.scene_scrapers import backfill_scenes  # type: ignore
@@ -652,13 +640,10 @@ def _run_telegram_title_cleanup(sp: _SyncPass) -> None:
 
 
 def _library_maintenance_pass(sp: _SyncPass) -> None:
-    # 9. Clean up expired videos via retention policy + orphaned records.
-    # Both use the success signal: absent, disabled and failed sources keep
-    # every historical row, file and .strm URL.
+    # 9. Missing posters stay registered for artwork repair; retention handles expiry.
     if _core.stop_requested():
         _core.logger.info(
-            "Sync interrupted before library maintenance; retention and orphan "
-            "cleanup keep their state for the next complete pass.")
+            "Sync interrupted before library maintenance; retention is deferred to the next complete pass.")
         return
     try:
         _core.cleanup_orphaned_records(_core.MEDIA_DIR, sp.conn, sp.providers_succeeded)
@@ -861,7 +846,6 @@ def _run_sync_locked(source_filter: Optional[str] = None, sync_mode: str = "sche
             _run_dead_stream_filter(sp)
             _run_final_flush(sp)
             _run_dead_stream_expiry(sp)
-            _run_stream_rewrite(sp)
             sp.recorder.run_group("scene-identification", lambda problems: _run_scene_identification(sp, problems))
             sp.recorder.run_group("metadata-backfill", lambda problems: _run_metadata_backfills(sp, problems))
             _run_telegram_title_cleanup(sp)

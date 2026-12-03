@@ -54,8 +54,26 @@ def _clear_quarantine_manifest(folder: Path) -> None:
         pass
 
 
-def _safe_quarantine_stream(media_dir: Path, relative_name: str) -> Path | None:
-    """Resolve a recorded stream with the same symlink policy as media cleanup."""
+def _remove_quarantined_legacy_streams(files: Any, video_id: str, quarantine_dir: Path) -> None:
+    """Discard only old Adult Hub pointers from the dedicated quarantine area."""
+    from sync.data_migrations import remove_owned_legacy_stream_file
+
+    root = Path(quarantine_dir).resolve()
+    for item in files or []:
+        if not isinstance(item, dict):
+            continue
+        quarantined = Path(str(item.get("quarantine") or ""))
+        if quarantined.suffix.lower() != ".strm" or quarantined.is_symlink():
+            continue
+        try:
+            quarantined.resolve(strict=False).relative_to(root)
+        except (OSError, ValueError):
+            continue
+        remove_owned_legacy_stream_file(quarantined, video_id)
+
+
+def _safe_quarantine_artwork(media_dir: Path, relative_name: str) -> Path | None:
+    """Resolve registered artwork with the same symlink policy as media cleanup."""
     root = media_dir.resolve()
     path = Path(str(relative_name))
     if str(relative_name).startswith("/media/adult/"):
@@ -74,7 +92,7 @@ def _safe_quarantine_stream(media_dir: Path, relative_name: str) -> Path | None:
         resolved = lexical.resolve()
     except OSError:
         return None
-    if not resolved.is_relative_to(root) or resolved.suffix != ".strm":
+    if not resolved.is_relative_to(root) or resolved.suffix.lower() != ".jpg":
         return None
     return resolved
 
@@ -87,11 +105,11 @@ def _quarantine_files(conn, video_id: str, media_dir: Path, quarantine_dir: Path
     moved: list[dict] = []
     try:
         for (relative_name,) in rows:
-            stream = _safe_quarantine_stream(media_dir, relative_name)
-            if stream is None:
+            artwork = _safe_quarantine_artwork(media_dir, relative_name)
+            if artwork is None:
                 continue
-            for suffix in (".strm", ".jpg", ".thumb_fail"):
-                source = stream.with_suffix(suffix)
+            for suffix in (".jpg", ".thumb_fail"):
+                source = artwork.with_suffix(suffix)
                 destination = folder / source.name
                 if source.is_symlink():
                     continue
@@ -107,7 +125,7 @@ def _quarantine_files(conn, video_id: str, media_dir: Path, quarantine_dir: Path
                 shutil.move(str(source), str(destination))
                 moved.append(entry)
     except Exception:
-        _restore_files(moved)
+        _restore_files(moved, video_id, quarantine_dir)
         raise
     if moved:
         _write_quarantine_manifest(folder, video_id, moved)
@@ -139,9 +157,10 @@ def _recover_orphaned_quarantine(conn, quarantine_dir: Path, logger) -> int:
                 (video_id,),
             ).fetchone()
             if recorded or decided:
+                _remove_quarantined_legacy_streams(files, video_id, quarantine_dir)
                 _clear_quarantine_manifest(folder)
                 continue
-            _restore_files(files)
+            _restore_files(files, video_id, quarantine_dir)
             _clear_quarantine_manifest(folder)
             restored += 1
             logger.info("Restored quarantined files left by an interrupted run: %s", video_id)
@@ -150,9 +169,12 @@ def _recover_orphaned_quarantine(conn, quarantine_dir: Path, logger) -> int:
     return restored
 
 
-def _restore_files(files: Any) -> None:
+def _restore_files(files: Any, video_id: str | None = None,
+                   quarantine_dir: Path | None = None) -> None:
     if isinstance(files, str):
         files = json.loads(files)
+    if video_id and quarantine_dir is not None:
+        _remove_quarantined_legacy_streams(files, video_id, quarantine_dir)
     for item in files or []:
         source = Path(item["source"])
         quarantined = Path(item["quarantine"])
@@ -208,7 +230,7 @@ def reconcile_telegram_channel(  # noqa: C901
                 continue
         counts["checked"] += 1
         if status == "available":
-            _restore_available(conn, video_id, old_status, old_files, now, counts, logger)
+            _restore_available(conn, video_id, old_status, old_files, quarantine_dir, now, counts, logger)
             continue
         misses = int(old_misses or 0) + 1
         next_status = "quarantined" if misses >= 2 else "suspect"
@@ -220,8 +242,7 @@ def reconcile_telegram_channel(  # noqa: C901
             has_working_backup = False
         try:
             if next_status == "quarantined" and has_working_backup:
-                # Deactivate the missing source only; keep the video's .strm export because
-                # another active source in an available channel still serves this video.
+                # Deactivate only the missing source; another active copy still serves this video.
                 conn.execute(
                     "UPDATE video_sources SET is_active=0 WHERE video_id=%s AND source_id=%s",
                     (video_id, video_id),
@@ -249,7 +270,7 @@ def reconcile_telegram_channel(  # noqa: C901
                 pass
             if next_status == "quarantined" and old_status != "quarantined":
                 try:
-                    _restore_files(files)
+                    _restore_files(files, video_id, quarantine_dir)
                 except Exception as restore_exc:
                     logger.warning("Could not restore files during failed quarantine of %s: %s", video_id, restore_exc)
             counts["errors"] += 1
@@ -360,7 +381,7 @@ def _video_has_other_working_source(conn, video_id: str) -> bool:
     return False
 
 
-def reconcile_channel_strm_exports(  # noqa: C901
+def reconcile_channel_availability_files(  # noqa: C901
     conn,
     media_dir: Path,
     quarantine_dir: Path,
@@ -369,7 +390,7 @@ def reconcile_channel_strm_exports(  # noqa: C901
     now: int,
     resolver_api_url: str | None = None,
 ) -> dict[str, int]:
-    """Suspend .strm exports for videos with no working Telegram channel and restore recovered ones.
+    """Quarantine posters when no Telegram source works, and restore them on recovery.
 
     Crash/restart-safe: recovers any orphaned .quarantine-manifest.json moves first,
     then commits per-video so a mid-loop error never leaves moved files out of sync with DB.
@@ -410,7 +431,7 @@ def reconcile_channel_strm_exports(  # noqa: C901
             has_backup = _video_has_other_working_source(conn, video_id)
             if (not primary_unavailable and not primary_inactive) or has_backup:
                 try:
-                    _restore_files(files)
+                    _restore_files(files, video_id, quarantine_dir)
                     conn.execute(
                         "DELETE FROM telegram_unavailable_quarantine WHERE video_id=%s",
                         (video_id,),
@@ -420,9 +441,9 @@ def reconcile_channel_strm_exports(  # noqa: C901
                 except Exception as exc:
                     conn.rollback()
                     counts["errors"] += 1
-                    logger.warning("Could not restore channel-suspended STRM for %s: %s", video_id, exc)
+                    logger.warning("Could not restore artwork for unavailable video %s: %s", video_id, exc)
 
-    # 2. Suspend .strm exports for videos with no working source (channel unavailable or primary deactivated).
+    # 2. Quarantine artwork for videos with no working source.
     video_rows = conn.execute(
         "SELECT DISTINCT v.id FROM videos v "
         "JOIN synced_files sf ON sf.video_id = v.id "
@@ -489,17 +510,17 @@ def reconcile_channel_strm_exports(  # noqa: C901
         except Exception as exc:
             conn.rollback()
             counts["errors"] += 1
-            logger.warning("Could not suspend STRM for unavailable channel video %s: %s", video_id, exc)
+            logger.warning("Could not quarantine unavailable video artwork %s: %s", video_id, exc)
 
     if counts["quarantined"] or counts["restored"] or counts["recovered"]:
         _notify_cache_clear(resolver_api_url, logger)
     return counts
 
 
-def _restore_available(conn, video_id, old_status, old_files, now, counts, logger) -> None:
+def _restore_available(conn, video_id, old_status, old_files, quarantine_dir, now, counts, logger) -> None:
     """Move files back from quarantine and clear the quarantine row for a Telegram item that answered."""
     try:
-        _restore_files(old_files)
+        _restore_files(old_files, video_id, quarantine_dir)
         conn.execute("UPDATE videos SET last_seen=GREATEST(COALESCE(last_seen, to_timestamp(%s)), to_timestamp(%s)) WHERE id=%s", (now, now, video_id))
         try:
             conn.execute("UPDATE video_sources SET is_active=1 WHERE video_id=%s AND source_id=%s", (video_id, video_id))

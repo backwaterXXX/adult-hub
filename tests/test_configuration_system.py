@@ -31,7 +31,6 @@ from common.config import (
     get_fansdb_api_url,
     get_resolver_public_url,
     get_stashdb_api_key,
-    get_stream_public_url_telegram,
     get_theporndb_api_token,
     parse_bool,
     parse_daily_at,
@@ -250,19 +249,6 @@ class TestLegacyAliasesAndGetters(unittest.TestCase):
                 get_database_url()
             self.assertIn("is not configured", str(ctx.exception))
             self.assertNotIn("secretpass123", str(ctx.exception))
-
-    def test_stream_public_url_telegram_fallback(self):
-        with patch.dict(os.environ, {
-            "STREAM_PUBLIC_URL_TELEGRAM": "https://tg.example.org",
-            "RESOLVER_PUBLIC_URL": "https://main.example.org",
-        }):
-            self.assertEqual(get_stream_public_url_telegram(), "https://tg.example.org")
-
-        with patch.dict(os.environ, {
-            "STREAM_PUBLIC_URL_TELEGRAM": "",
-            "RESOLVER_PUBLIC_URL": "https://main.example.org",
-        }):
-            self.assertEqual(get_stream_public_url_telegram(), "https://main.example.org")
 
     def test_resolver_public_url(self):
         with patch.dict(os.environ, {"RESOLVER_PUBLIC_URL": "https://pub.example.org"}):

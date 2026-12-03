@@ -39,8 +39,6 @@ CORE_CALLS = (
     "migrate_categories",
     "migrate_display_titles",
     "migrate_redundant_performers",
-    "cleanup_legacy_folders",
-    "cleanup_old_transcodes",
     "republish_pending_videos",
     "safe_process_duplicate_jobs_checkpoint",
     "sync_telegram_channel_pipeline",
@@ -49,7 +47,6 @@ CORE_CALLS = (
     "hide_dead_streams",
     "expire_dead_streams",
     "flush_collected",
-    "rewrite_all_stream_files",
     "backfill_performers_from_titles",
     "cleanup_orphaned_records",
     "cleanup_retention",
@@ -289,7 +286,7 @@ class SyncPassHarness(unittest.TestCase):
             patch.object(sync_orchestration, "_refresh_catalog_caches", lambda conn: None))
         self.stack.enter_context(
             patch.object(sync_orchestration, "_probe_channel_via_resolver", return_value={"status": "accessible"}))
-        self.stack.enter_context(patch("sync.telegram_unavailable.reconcile_channel_strm_exports"))
+        self.stack.enter_context(patch("sync.telegram_unavailable.reconcile_channel_availability_files"))
         self.stack.enter_context(patch("resolver.providers.telegram_account_store.mark_channel_read_confirmed"))
         self.use_core(config=self.config)
 
@@ -466,8 +463,7 @@ class TestMaintenanceAheadOfTheScans(SyncPassHarness):
         scanned = order.index("sync_telegram_channel_pipeline")
         self.assertEqual(order[:scanned], [
             "init_db", "sync_catalog_if_due", "sync_fansdb_catalog_if_due", "_video_id_snapshot", "migrate_synced_files",
-            "migrate_categories", "migrate_redundant_performers",
-            "cleanup_legacy_folders", "cleanup_old_transcodes", "republish_pending_videos",
+            "migrate_categories", "migrate_redundant_performers", "republish_pending_videos",
             "safe_process_duplicate_jobs_checkpoint",
         ])
         self.assertEqual(self.sink("init_db").args(), ())
@@ -475,8 +471,6 @@ class TestMaintenanceAheadOfTheScans(SyncPassHarness):
         for name in ("migrate_synced_files", "migrate_categories",
                      "migrate_redundant_performers", "republish_pending_videos"):
             self.assertEqual(self.sink(name).args(), (CONN, MEDIA_DIR), name)
-        self.assertEqual(self.sink("cleanup_legacy_folders").args(), (MEDIA_DIR,))
-        self.assertEqual(self.sink("cleanup_old_transcodes").args(), ())
 
     def test_the_catalogue_refresh_reports_a_successful_update(self):
         self.sync()
@@ -546,7 +540,7 @@ class TestMaintenanceAheadOfTheScans(SyncPassHarness):
         self.assertEqual(
             self.core.logger.text("warning").count(
                 "Could not process queued duplicate decisions: ledger busy"), 7)
-        for name in ("rewrite_all_stream_files", "backfill_performers_from_titles",
+        for name in ("backfill_performers_from_titles",
                      "cleanup_orphaned_records", "cleanup_retention"):
             self.assertTrue(self.sink(name).called, name)
 

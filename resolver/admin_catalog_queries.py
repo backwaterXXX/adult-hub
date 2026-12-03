@@ -44,11 +44,11 @@ class CatalogUnavailable(Exception):
 
 
 def _is_artwork_missing(root: Path, raw_path: Any) -> bool:
-    """Return True if raw_path is a valid .strm filename whose sibling .jpg is missing."""
+    """Return True if a registered poster file is missing."""
     if (not isinstance(raw_path, str) or not raw_path or raw_path in {".", ".."}
             or "/" in raw_path or "\\" in raw_path
             or any(ord(char) < 32 for char in raw_path)
-            or not raw_path.lower().endswith(".strm")):
+            or not raw_path.lower().endswith(".jpg")):
         return False
     try:
         artwork_info = (root / f"{raw_path[:-5]}.jpg").lstat()
@@ -61,7 +61,7 @@ def _is_artwork_missing(root: Path, raw_path: Any) -> bool:
 
 def _missing_local_artwork_ids(conn, media_root: str | os.PathLike[str],
                                video_ids: list[str] | None = None) -> list[str] | None:
-    """Return videos whose registered stream has no sibling artwork file.
+    """Return videos whose registered artwork file is missing.
 
     ``video_ids`` bounds the filesystem work to the rows that already matched
     the other filters, so a narrow search does not stat the whole library.
@@ -642,8 +642,8 @@ def _get_target_artwork_path(db_url: str | None, video_id: str, media_root: str 
         ).fetchall()
         for row in rows:
             raw_name = row["file_path"] if hasattr(row, "keys") else row[0]
-            if isinstance(raw_name, str) and raw_name.lower().endswith(".strm"):
-                stem = raw_name[:-5]
+            if isinstance(raw_name, str) and raw_name.lower().endswith(".jpg"):
+                stem = raw_name.rsplit(".", 1)[0]
                 root = Path(media_root).resolve()
                 candidate = (root / f"{stem}.jpg").resolve()
                 if candidate.parent == root:

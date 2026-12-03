@@ -336,7 +336,7 @@ class TestQuarantineReport(PgTestCase):
     def _seed(self):
         snapshot = json.dumps({
             "video": {"id": "v1", "title": "V1", "provider": "p"},
-            "files": [{"source": "/secret/path.strm", "quarantine": "/hidden/x.strm"}],
+            "files": [{"source": "/secret/path.jpg", "quarantine": "/hidden/x.jpg"}],
         })
         with db_session(TEST_URL) as conn:
             conn.execute("INSERT INTO video_duplicate_decisions (loser_id, keeper_id, operation_id, state, created_at, snapshot) VALUES ('v1','v1','op1','active',10,%s)", (snapshot,))

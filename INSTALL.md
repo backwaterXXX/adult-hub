@@ -37,7 +37,7 @@ For a fast three-command setup on a new system, see the [Quick Start in README.m
    - [Manual Database Snapshots](#manual-database-snapshots)
    - [Restoring from a Backup](#restoring-from-a-backup)
 8. [Catalog Clients and Companion Players](#8-catalog-clients-and-companion-players)
-   - [Generated Sidecars](#generated-sidecars)
+   - [Artwork Storage](#artwork-storage)
    - [Client API Access](#client-api-access)
 9. [Reverse Proxy and Network Configuration](#9-reverse-proxy-and-network-configuration)
    - [Routing Requirements](#routing-requirements)
@@ -154,11 +154,11 @@ By default, services bind to `127.0.0.1` (loopback) for security. To enable stre
    ```env
    RESOLVER_BIND_IP=192.168.1.100
    ```
-2. Set `STREAM_PUBLIC_URL_TELEGRAM` to your resolver endpoint reachable by client devices. The legacy name `STANDALONE_STREAM_PUBLIC_URL_TELEGRAM` is still accepted as a fallback:
+2. Set `RESOLVER_PUBLIC_URL` to your resolver endpoint reachable by client devices:
    ```env
-   STREAM_PUBLIC_URL_TELEGRAM=http://192.168.1.100:8090
+   RESOLVER_PUBLIC_URL=http://192.168.1.100:8090
    ```
-   Inside the Docker bridge network, services resolve stream links through Compose internal DNS (`http://resolver:8090`), while client-facing players use the configured LAN URL.
+   Inside the Docker bridge network, services use Compose internal DNS (`http://resolver:8090`), while client-facing players use the configured LAN URL.
 
 ### Updating Prebuilt Deployments
 
@@ -190,7 +190,7 @@ adult-hub/
     ├── data/                     # Mounted to /data (Telegram session, SQLite locks, linkcheck logs)
     │   └── backups/              # Automated database snapshots
     ├── cache/                    # Mounted to /cache (worker capabilities, temp caches)
-    └── media/                    # Mounted to /media/adult (.strm, thumbnails)
+    └── media/                    # Mounted to /media/adult (poster artwork)
 ```
 
 In addition, Docker manages one named volume for the database state:
@@ -460,7 +460,7 @@ Understanding where data is stored is critical for backups, disk sizing, and per
 | Data Type | Standalone Path | Production Path | Notes |
 |---|---|---|---|
 | **Database Data** | Volume `adult-hub-standalone_postgres_data` | External PostgreSQL storage | Contains catalog, channel state, performers, tags, migration history. |
-| **Media & STRM** | Host `./standalone/media/` (in container `/media/adult`) | Host `${MEDIA_PATH}` (in container `/media/adult`) | `.strm` stream links and `.jpg` posters. Resolver/Sync have write access. |
+| **Artwork** | Host `./standalone/media/` (in container `/media/adult`) | Host `${MEDIA_PATH}` (in container `/media/adult`) | Cached `.jpg` posters and thumbnails. Resolver/Sync have write access. |
 | **Database Backups** | Host `./standalone/data/backups/` | Host `./data/backups/` | Compressed PostgreSQL snapshots (`.dump.gz` and `.sha256`). |
 | **Telegram Session** | Host `./standalone/data/telegram.session` | Host `./data/telegram.session` | MTProto SQLite session token. Keep strictly confidential; never commit to version control. |
 | **Application Cache** | Host `./standalone/cache/` | Host `./data/cache/` | Worker heartbeat capabilities, temporary sync files. |
@@ -580,13 +580,11 @@ If a rollback is required:
 
 ## 8. Catalog Clients and Companion Players
 
-Adult Hub publishes the catalog through its own APIs and writes sidecars next to the media files.
+Adult Hub publishes the catalog and playback sources through its own APIs. The database is the source of truth for Telegram links.
 
-### Generated Sidecars
+### Artwork Storage
 
-Sync writes two file types into the media directory:
-- **`.strm` files**: Small text files containing the stream URL pointing to the Adult Hub resolver endpoint.
-- **`.jpg` files**: Thumbnails and cover artwork.
+Sync writes `.jpg` thumbnails and cover artwork into the media directory. Playback links and available copies remain in PostgreSQL.
 
 Catalog metadata (titles, plots, tags, performers, premiere dates) lives only in PostgreSQL and is served by the APIs; no Kodi-compatible metadata sidecars are written.
 
@@ -611,7 +609,7 @@ When accessing Adult Hub from remote devices or outside your home network, use a
 - **Stream Playback & Artwork**: Route `/admin/play/*` and `/admin/api/thumb*` to the **Resolver** service (`http://127.0.0.1:8090`). These endpoints are needed by remote companion players.
 - **Client API v1**: Route `/api/v1/*` to the **Resolver** service (`http://127.0.0.1:8090`), preserving the prefix. Requires setting `ADULT_HUB_ENABLE_DESKTOP_API=true`.
 - **Management Interface**: Restrict `/admin/*` access to trusted networks (LAN / VPN) or protect it with reverse proxy authentication. Do not publish `/admin/*` publicly without explicit access controls.
-- Ensure client-facing URLs in STRM files use HTTPS by setting `RESOLVER_PUBLIC_URL` in `.env` (e.g., `RESOLVER_PUBLIC_URL=https://hub.example.com`).
+- Set `RESOLVER_PUBLIC_URL` in `.env` to the resolver address reachable by your clients (for example `https://hub.example.com`).
 
 ### Adult Hub Client API v1
 

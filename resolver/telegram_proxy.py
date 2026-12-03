@@ -293,7 +293,7 @@ async def proxy_telegram_response(
     tg_headers = {"Accept-Ranges": "bytes", "Content-Type": "application/octet-stream"}
     if total is not None:
         # A full response needs the same known byte length as a range response.
-        # Without it, clients such as FFmpeg can treat the .strm input as an
+        # Without it, clients such as FFmpeg can treat the response as an
         # open-ended stream and report an ever-growing playback duration.
         tg_headers["Content-Length"] = str(total)
     return StreamingResponse(body, headers=tg_headers, media_type="application/octet-stream")
