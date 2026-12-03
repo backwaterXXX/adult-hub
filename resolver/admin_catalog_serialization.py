@@ -52,6 +52,17 @@ def _safe_thumbnail(value: Any) -> str | None:
         return None
     return f"/admin/api/thumb?provider=telegram&ref={quote(ref, safe='')}"
 
+
+def _artwork_endpoint(video_id: Any) -> str | None:
+    """Return the admin artwork route for a video.
+
+    It serves the local artwork file and falls back to the recorded remote
+    thumbnail, so it also covers catalog artwork a client cannot fetch directly.
+    """
+    if not isinstance(video_id, str) or not video_id or len(video_id) > 1000:
+        return None
+    return f"/api/v2/library/videos/{quote(video_id, safe='')}/artwork"
+
 def _row_value(row, name, fallback=None):
     try:
         return row[name]

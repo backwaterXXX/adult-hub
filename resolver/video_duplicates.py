@@ -58,8 +58,10 @@ def _public_row(row: dict) -> dict:
     except ValueError:
         source_url = ""
     try:
-        from resolver.admin_library_v2 import _safe_thumbnail
+        from resolver.admin_library_v2 import _artwork_endpoint, _safe_thumbnail
         thumbnail = _safe_thumbnail(row.get("thumbnail"))
+        if thumbnail is None:
+            thumbnail = _artwork_endpoint(str(row.get("id") or ""))
     except Exception:
         thumbnail = None
     return {

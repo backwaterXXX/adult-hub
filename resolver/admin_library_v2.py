@@ -15,13 +15,20 @@ from fastapi import APIRouter, Request
 from fastapi.responses import FileResponse, RedirectResponse
 from common import db
 from resolver.admin_v2_errors import V2ErrorRoute
-from resolver.admin_catalog_serialization import _channel_id, _local_file_status, _safe_thumbnail, _serialize_video
+from resolver.admin_catalog_serialization import (
+    _artwork_endpoint,
+    _channel_id,
+    _local_file_status,
+    _safe_thumbnail,
+    _serialize_video,
+)
 from resolver.admin_catalog_pagination import (
     SORTS as _SORTS,
     decode_catalog_cursor as _decode_catalog_cursor,
 )
 
-__all__ = ["_channel_id", "_local_file_status", "_safe_thumbnail", "_serialize_video", "build_router", "db", "os"]
+__all__ = ["_artwork_endpoint", "_channel_id", "_local_file_status", "_safe_thumbnail",
+           "_serialize_video", "build_router", "db", "os"]
 
 
 from resolver.admin_catalog_queries import (

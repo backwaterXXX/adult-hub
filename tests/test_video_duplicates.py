@@ -630,5 +630,28 @@ class TestVideoDuplicateCandidates(PgTestCase):
 
 
 
+class TestDuplicateArtwork(unittest.TestCase):
+    """The duplicates tab shows artwork the catalog stores outside the Telegram proxy."""
+
+    def test_telegram_proxy_thumbnail_is_kept(self):
+        proxy = "/admin/api/thumb?provider=telegram&ref=abc"
+        row = {"id": "telegram:-1001:2:3", "thumbnail": proxy}
+        self.assertEqual(video_duplicates._public_row(row)["thumbnail"], proxy)
+
+    def test_catalog_artwork_url_falls_back_to_the_artwork_endpoint(self):
+        row = {"id": "telegram:-1001:2:3", "thumbnail": "https://fansdb.cc/images/x"}
+        self.assertEqual(video_duplicates._public_row(row)["thumbnail"],
+                         "/api/v2/library/videos/telegram%3A-1001%3A2%3A3/artwork")
+
+    def test_missing_thumbnail_still_points_at_the_artwork_endpoint(self):
+        row = {"id": "telegram:hotguysonly:4486:5238", "thumbnail": None}
+        self.assertEqual(video_duplicates._public_row(row)["thumbnail"],
+                         "/api/v2/library/videos/telegram%3Ahotguysonly%3A4486%3A5238/artwork")
+
+    def test_row_without_an_id_has_no_artwork(self):
+        row = {"thumbnail": "https://fansdb.cc/images/x"}
+        self.assertIsNone(video_duplicates._public_row(row)["thumbnail"])
+
+
 if __name__ == "__main__":
     unittest.main()
