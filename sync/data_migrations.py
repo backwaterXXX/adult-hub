@@ -4,6 +4,7 @@ import json
 import logging
 import os
 import shutil
+from urllib.parse import unquote, urlparse
 from common import db
 from dataclasses import dataclass
 from pathlib import Path
@@ -25,6 +26,7 @@ class DataMigrationServices:
     stable_media_basename: Callable
     map_categories: Callable
     prune_redundant_performers: Callable
+    resolver_public_urls: tuple[str, ...] = ()
 
 
 def _import_map_categories():
@@ -54,6 +56,7 @@ def _resolve_default_services(services: Optional[DataMigrationServices]) -> Data
         stable_media_basename=_stable_media_basename,
         map_categories=_map_categories,
         prune_redundant_performers=_prune_redundant_performers,
+        resolver_public_urls=_configured_resolver_public_urls(),
     )
 
 
@@ -78,54 +81,121 @@ def _replace_synced_file_row(conn: db.Connection, old_name, new_path: Path, vide
             (new_path.name, video_id, category, created_at))
 
 
-def remove_owned_legacy_stream_file(path: Path, video_id: str) -> bool:
-    """Remove only a registered pointer that still contains its original Adult Hub route."""
-    from urllib.parse import urlparse
+def _configured_resolver_public_urls(values: tuple[str, ...] | None = None) -> tuple[str, ...]:
+    if values:
+        return tuple(value for value in values if value)
+    try:
+        from sync.sync_settings import RESOLVER_PUBLIC_URL
+        return tuple(dict.fromkeys(filter(None, (RESOLVER_PUBLIC_URL, os.getenv("STREAM_PUBLIC_URL_TELEGRAM")))))
+    except Exception:
+        return tuple(filter(None, (os.getenv("RESOLVER_PUBLIC_URL"), os.getenv("STREAM_PUBLIC_URL_TELEGRAM"))))
 
+
+def _resolver_path_prefixes(parsed, resolver_public_urls: tuple[str, ...] | None) -> tuple[str, ...]:
+    if parsed.scheme not in {"http", "https"} or parsed.username or parsed.password:
+        return ()
+    prefixes = []
+    for configured_url in _configured_resolver_public_urls(resolver_public_urls):
+        try:
+            configured = urlparse(configured_url)
+            parsed_port = parsed.port or (443 if parsed.scheme == "https" else 80)
+            configured_port = configured.port or (443 if configured.scheme == "https" else 80)
+        except ValueError:
+            continue
+        if (configured.scheme in {"http", "https"} and not configured.username and not configured.password
+                and bool(parsed.hostname) and bool(configured.hostname)
+                and parsed.scheme.lower() == configured.scheme.lower()
+                and parsed.hostname.lower() == configured.hostname.lower()
+                and parsed_port == configured_port):
+            prefixes.append(configured.path.rstrip("/"))
+    return tuple(prefixes)
+
+
+def _legacy_stream_video_id_from_url(url: str, resolver_public_urls: tuple[str, ...] | None) -> str | None:
+    try:
+        parsed = urlparse(url)
+    except ValueError:
+        return None
+    if parsed.query not in {"", "mode=proxy"} or parsed.fragment:
+        return None
+    for base_path in _resolver_path_prefixes(parsed, resolver_public_urls):
+        path = parsed.path
+        if base_path:
+            if not path.startswith(f"{base_path}/"):
+                continue
+            path = path[len(base_path):]
+        for route_prefix in ("/admin/play/", "/play/"):
+            if path.startswith(route_prefix) and path.endswith("/stream"):
+                video_id = unquote(path[len(route_prefix):-len("/stream")])
+                return video_id if video_id and "/" not in video_id and "\\" not in video_id else None
+    return None
+
+
+def remove_owned_legacy_stream_file(
+    path: Path, video_id: str, resolver_public_urls: tuple[str, ...] | None = None,
+) -> bool:
+    """Remove only a registered pointer that still contains its original Adult Hub route."""
     if path.is_symlink() or not path.is_file():
         return False
     try:
-        parsed = urlparse(path.read_text(encoding="utf-8").strip())
+        url = path.read_text(encoding="utf-8").strip()
     except (OSError, UnicodeError):
         return False
-    if parsed.path == f"/admin/play/{video_id}/stream" and parsed.query in {"", "mode=proxy"}:
-        path.unlink()
-        return True
+    if _legacy_stream_video_id_from_url(url, resolver_public_urls) == video_id:
+        try:
+            path.unlink()
+            return True
+        except OSError:
+            return False
     return False
 
 
-def _legacy_stream_video_id(path: Path) -> str | None:
+def _legacy_stream_video_id(path: Path, resolver_public_urls: tuple[str, ...] | None = None) -> str | None:
     """Identify old Adult Hub pointers so unregistered duplicates can be retired too."""
-    from urllib.parse import urlparse
-
     if path.is_symlink() or not path.is_file():
         return None
     try:
-        parsed = urlparse(path.read_text(encoding="utf-8").strip())
+        url = path.read_text(encoding="utf-8").strip()
     except (OSError, UnicodeError):
         return None
-    if parsed.scheme not in {"http", "https"} or not parsed.hostname or parsed.username or parsed.password:
+    return _legacy_stream_video_id_from_url(url, resolver_public_urls)
+
+
+def _safe_legacy_stream_path(stored_path: str, media_dir: Path) -> Path | None:
+    if stored_path.startswith("/media/adult/"):
+        relative = Path(stored_path[len("/media/adult/"):])
+    else:
+        candidate = Path(stored_path)
+        relative = Path(candidate.name) if candidate.is_absolute() else candidate
+    try:
+        root = media_dir.resolve()
+        path = root / relative
+        if not path.resolve(strict=False).is_relative_to(root):
+            return None
+    except (OSError, RuntimeError):
         return None
-    if parsed.query not in {"", "mode=proxy"} or not parsed.path.endswith("/stream"):
-        return None
-    for prefix in ("/admin/play/", "/play/"):
-        if parsed.path.startswith(prefix):
-            video_id = parsed.path[len(prefix):-len("/stream")]
-            return video_id if video_id and "/" not in video_id else None
-    return None
+    cursor = root
+    for part in path.relative_to(root).parts:
+        cursor /= part
+        if cursor.is_symlink():
+            return None
+    return path
 
 
 def migrate_synced_files(conn: db.Connection, media_dir: Path, *,
                          services: Optional[DataMigrationServices] = None) -> None:
     """Replace legacy stream-file anchors with stable poster paths and remove owned pointers."""
     svc = _resolve_default_services(services)
+    if media_dir.is_symlink() or not media_dir.is_dir():
+        svc.logger.warning("Skipping media migration: media directory is unavailable or unsafe: %s", media_dir)
+        return
     try:
         artwork_migration = conn.execute(
             "SELECT value FROM meta WHERE key='synced_files_artwork_version'"
         ).fetchone()
     except Exception:
         artwork_migration = None
-    rows = [] if artwork_migration and artwork_migration[0] == "1" else conn.execute(
+    rows = [] if artwork_migration and artwork_migration[0] == "2" else conn.execute(
         "SELECT sf.file_path, sf.video_id, sf.category, sf.created_at "
         "FROM synced_files sf JOIN videos v ON v.id=sf.video_id"
     ).fetchall()
@@ -147,34 +217,56 @@ def migrate_synced_files(conn: db.Connection, media_dir: Path, *,
         if str(old_name) != new_path.name:
             _replace_synced_file_row(conn, old_name, new_path, video_id, category, created_at)
         legacy_stream = old_path.with_suffix(".strm")
-        remove_owned_legacy_stream_file(legacy_stream, str(video_id))
+        remove_owned_legacy_stream_file(legacy_stream, str(video_id), svc.resolver_public_urls)
         old_artwork = old_path
         if old_artwork != new_path and old_artwork.is_file() and not old_artwork.is_symlink():
             old_artwork.unlink(missing_ok=True)
-    if not artwork_migration or artwork_migration[0] != "1":
+    if not artwork_migration or artwork_migration[0] != "2":
         with conn:
             conn.execute(
-                "INSERT INTO meta (key,value) VALUES ('synced_files_artwork_version','1') "
+                "INSERT INTO meta (key,value) VALUES ('synced_files_artwork_version','2') "
                 "ON CONFLICT (key) DO UPDATE SET value=EXCLUDED.value"
+            )
+    orphan_stream_rows = conn.execute(
+        "SELECT sf.file_path, sf.video_id FROM synced_files sf "
+        "LEFT JOIN videos v ON v.id=sf.video_id "
+        "WHERE v.id IS NULL AND lower(sf.file_path) LIKE '%.strm'"
+    ).fetchall()
+    for stored_path, video_id in orphan_stream_rows:
+        legacy_path = _safe_legacy_stream_path(str(stored_path), media_dir)
+        if legacy_path is None:
+            continue
+        remove_owned_legacy_stream_file(legacy_path, str(video_id), svc.resolver_public_urls)
+        with conn:
+            conn.execute(
+                "DELETE FROM synced_files sf WHERE sf.file_path=%s AND sf.video_id=%s "
+                "AND NOT EXISTS (SELECT 1 FROM videos v WHERE v.id=sf.video_id)",
+                (stored_path, video_id),
             )
     try:
         cleaned = conn.execute(
             "SELECT value FROM meta WHERE key='legacy_stream_cleanup_version'"
         ).fetchone()
-        if cleaned and cleaned[0] == "1":
+        if cleaned and cleaned[0] == "2":
             return
     except Exception:
         pass
-    if not media_dir.is_dir():
+    if not _configured_resolver_public_urls(svc.resolver_public_urls):
+        svc.logger.warning("Skipping legacy stream cleanup: RESOLVER_PUBLIC_URL is not configured")
         return
     try:
-        for path in media_dir.rglob("*.strm"):
-            video_id = _legacy_stream_video_id(path)
-            if video_id:
-                remove_owned_legacy_stream_file(path, video_id)
+        for root, dirs, filenames in os.walk(media_dir, followlinks=False):
+            dirs[:] = [name for name in dirs if not (Path(root) / name).is_symlink()]
+            for name in filenames:
+                if Path(name).suffix.lower() != ".strm":
+                    continue
+                path = Path(root) / name
+                video_id = _legacy_stream_video_id(path, svc.resolver_public_urls)
+                if video_id:
+                    remove_owned_legacy_stream_file(path, video_id, svc.resolver_public_urls)
         with conn:
             conn.execute(
-                "INSERT INTO meta (key,value) VALUES ('legacy_stream_cleanup_version','1') "
+                "INSERT INTO meta (key,value) VALUES ('legacy_stream_cleanup_version','2') "
                 "ON CONFLICT (key) DO UPDATE SET value=EXCLUDED.value"
             )
     except Exception as exc:

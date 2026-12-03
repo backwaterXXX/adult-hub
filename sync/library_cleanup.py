@@ -90,7 +90,7 @@ class LibraryCleanupServices:
 def cleanup_orphaned_records(media_dir: Path, conn: db.Connection,
                              providers_succeeded: Optional[Set[str]] = None, *,
                              services: LibraryCleanupServices) -> None:
-    """Keep poster registrations when files are absent so the repair job can recreate them."""
+    """Compatibility no-op: missing posters stay registered for artwork repair."""
     return
 
 

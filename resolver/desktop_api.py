@@ -1721,8 +1721,17 @@ def _library_video_id(conn: db.Connection, requested_id: str, candidates: list[s
     return canonical_id if row else fallback
 
 
-def _load_stream_candidates(request: Request, token: str, clean_id: str) -> tuple[str, list[str]] | None:
-    """Verify the session and return the canonical ID with its candidate sources, or None when the video is unavailable."""
+def _valid_source_id(source_id: str) -> bool:
+    return (
+        bool(re.fullmatch(r"[1-9][0-9]{0,18}", source_id))
+        and int(source_id) <= 9_223_372_036_854_775_807
+    )
+
+
+def _load_stream_candidates(
+    request: Request, token: str, clean_id: str, source_id: str | None = None,
+) -> tuple[str, list[str], bool] | None:
+    """Verify once and return the canonical ID, playable candidates, and source-missing flag."""
     conn = _db_connection(request)
     try:
         _verify_client_session(conn, token)
@@ -1730,7 +1739,18 @@ def _load_stream_candidates(request: Request, token: str, clean_id: str) -> tupl
         canonical_id = _library_video_id(conn, clean_id, candidates)
         if not _is_video_visible_and_playable(conn, canonical_id):
             return None
-        return canonical_id, candidates
+        if source_id is not None:
+            if "video_sources" not in db.table_names(conn):
+                return canonical_id, [], True
+            row = conn.execute(
+                "SELECT source_id FROM video_sources "
+                "WHERE id=%s AND video_id=%s AND provider='telegram' AND is_active=1",
+                (int(source_id), canonical_id),
+            ).fetchone()
+            if not row or row[0] not in candidates:
+                return canonical_id, [], True
+            candidates = [str(row[0])]
+        return canonical_id, candidates, False
     finally:
         conn.close()
 
@@ -1751,28 +1771,21 @@ def _playback_sources(conn: db.Connection, canonical_id: str, candidates: list[s
         (canonical_id,),
     ).fetchall()
     result = []
+    label_counts: dict[str, int] = {}
     for row in rows:
         if row[1] not in candidates:
             continue
         channel_id = str(row[2] or "").strip()
+        label = labels.get(channel_id) or channel_id or f"Source {row[0]}"
+        label_counts[label] = label_counts.get(label, 0) + 1
+        if label_counts[label] > 1:
+            label = f"{label} #{label_counts[label]}"
         result.append({
             "id": str(row[0]),
             "candidate": str(row[1]),
-            "label": labels.get(channel_id) or channel_id or f"Source {row[0]}",
+            "label": label,
         })
     return result
-
-
-def _select_playback_source(request: Request, token: str, canonical_id: str, candidates: list[str], source_id: str) -> str | None:
-    conn = _db_connection(request)
-    try:
-        _verify_client_session(conn, token)
-        if not _is_video_visible_and_playable(conn, canonical_id):
-            return None
-        return next((source["candidate"] for source in _playback_sources(conn, canonical_id, candidates)
-                     if source["id"] == source_id), None)
-    finally:
-        conn.close()
 
 
 async def _resolve_telegram_stream(tg_prov: Any, raw_id: str, chosen_variant: str | None) -> Any:
@@ -1948,8 +1961,12 @@ async def play_stream_direct(
             cache_control="private, no-store",
         )
 
+    selected_source_id = source_id
+    if selected_source_id is not None and not _valid_source_id(selected_source_id):
+        return _api_response({"error": "Invalid source_id"}, status_code=400, cache_control="private, no-store")
+
     try:
-        db_res = await _run_in_thread(_load_stream_candidates, request, token, clean_id)
+        db_res = await _run_in_thread(_load_stream_candidates, request, token, clean_id, selected_source_id)
     except (AuthenticationFailed, BoundedValidationError, HTTPException) as exc:
         return _auth_validation_error_response(exc)
     except Exception as exc:
@@ -1968,21 +1985,9 @@ async def play_stream_direct(
             cache_control="private, no-store",
         )
 
-    canonical_id, candidates = db_res
-
-    selected_source_id = source_id
-    if selected_source_id is not None:
-        if not re.fullmatch(r"[1-9][0-9]{0,18}", selected_source_id):
-            return _api_response({"error": "Invalid source_id"}, status_code=400, cache_control="private, no-store")
-        try:
-            selected = await _run_in_thread(
-                _select_playback_source, request, token, canonical_id, candidates, selected_source_id
-            )
-        except (AuthenticationFailed, BoundedValidationError, HTTPException) as exc:
-            return _auth_validation_error_response(exc)
-        if selected is None:
-            return _api_response({"error": "Source not found or unavailable"}, status_code=404, cache_control="private, no-store")
-        candidates = [selected]
+    canonical_id, candidates, source_missing = db_res
+    if source_missing:
+        return _api_response({"error": "Source not found or unavailable"}, status_code=404, cache_control="private, no-store")
 
     chosen_variant = clean_rendition
     stream_url, active_cache_key, resolved_source_id, last_error = await _pre_play_telegram_stream(
@@ -2036,7 +2041,10 @@ def _descriptor_meta(conn: db.Connection, canonical_id: str) -> dict[str, Any]:
     return meta
 
 
-def _load_descriptor_context(request: Request, token: str, clean_id: str) -> tuple[str, list[str], dict[str, Any]] | None:
+def _load_descriptor_context(
+    request: Request, token: str, clean_id: str, include_sources: bool = False,
+    source_id: str | None = None,
+) -> tuple[str, list[str], dict[str, Any]] | None:
     """Verify the session and load the canonical ID, candidate sources, and metadata, or None when the video is unavailable."""
     conn = _db_connection(request)
     try:
@@ -2046,7 +2054,7 @@ def _load_descriptor_context(request: Request, token: str, clean_id: str) -> tup
         if not _is_video_visible_and_playable(conn, canonical_id):
             return None
         meta = _descriptor_meta(conn, canonical_id)
-        meta["sources"] = _playback_sources(conn, canonical_id, candidates)
+        meta["sources"] = _playback_sources(conn, canonical_id, candidates) if include_sources or source_id else []
         return canonical_id, candidates, meta
     finally:
         conn.close()
@@ -2082,9 +2090,9 @@ async def _playback_source_descriptors(
     preferred_variants: Any,
 ) -> list[dict[str, Any]]:
     """Return safe, source-pinned renditions for the combined player selector."""
-    result = []
     preferred_candidate = preferred_variants.get("video_id") if isinstance(preferred_variants, dict) else None
-    for source in sources:
+
+    async def describe(source: dict[str, str]) -> dict[str, Any] | None:
         candidate = source["candidate"]
         if candidate == preferred_candidate:
             variants_data = preferred_variants
@@ -2092,10 +2100,11 @@ async def _playback_source_descriptors(
             try:
                 _, raw_id = _parse_play_id(candidate)
             except Exception:
-                continue
-            variants_data, error = await _fetch_telegram_variants(candidate, raw_id)
+                return None
+            async with semaphore:
+                variants_data, error = await _fetch_telegram_variants(candidate, raw_id)
             if error is not None:
-                continue
+                return None
 
         renditions = _build_playback_descriptor(canonical_id, variants_data, meta).to_dict()["renditions"]
         for rendition in renditions:
@@ -2104,8 +2113,11 @@ async def _playback_source_descriptors(
             rendition["id"] = f"source:{source['id']}:{rendition['id']}"
             rendition["source_label"] = source["label"]
             rendition["label"] = f"{source['label']} · {rendition['label']}"
-        result.append({"id": source["id"], "label": source["label"], "renditions": renditions})
-    return result
+        return {"id": source["id"], "label": source["label"], "renditions": renditions}
+
+    semaphore = asyncio.Semaphore(3)
+    described = await asyncio.gather(*(describe(source) for source in sources))
+    return [source for source in described if source is not None]
 
 
 def _descriptor_error_response(last_error: Any, clean_id: str) -> JSONResponse:
@@ -2142,11 +2154,12 @@ async def get_playback_descriptor_endpoint(
     request: Request,
     video_id: str,
     source_id: str | None = Query(None),
+    include_sources: bool = Query(False),
 ) -> JSONResponse:
     """Discover playback descriptor and available pre-existing Direct Play renditions."""
-    if any(key != "source_id" for key in request.query_params):
+    if any(key not in {"source_id", "include_sources"} for key in request.query_params):
         return _api_response(
-            {"error": "Query parameters are strictly prohibited on playback descriptor endpoint."},
+            {"error": "Unsupported query parameter on playback descriptor endpoint."},
             status_code=status.HTTP_400_BAD_REQUEST,
             cache_control="private, no-store",
         )
@@ -2165,8 +2178,13 @@ async def get_playback_descriptor_endpoint(
             cache_control="private, no-store",
         )
 
+    if source_id is not None and not _valid_source_id(source_id):
+        return _api_response({"error": "Invalid source_id"}, status_code=400, cache_control="private, no-store")
+
     try:
-        db_res = await _run_in_thread(_load_descriptor_context, request, token, clean_id)
+        db_res = await _run_in_thread(
+            _load_descriptor_context, request, token, clean_id, include_sources, source_id,
+        )
     except (AuthenticationFailed, BoundedValidationError, HTTPException) as exc:
         return _auth_validation_error_response(exc)
     except Exception as exc:
@@ -2187,8 +2205,6 @@ async def get_playback_descriptor_endpoint(
     canonical_id, candidates, meta = db_res
 
     if source_id is not None:
-        if not re.fullmatch(r"[1-9][0-9]{0,18}", source_id):
-            return _api_response({"error": "Invalid source_id"}, status_code=400, cache_control="private, no-store")
         selected = next((source["candidate"] for source in meta.get("sources", []) if source["id"] == source_id), None)
         if selected is None:
             return _api_response({"error": "Source not found or unavailable"}, status_code=404, cache_control="private, no-store")
@@ -2203,13 +2219,12 @@ async def get_playback_descriptor_endpoint(
     source_rows = meta.get("sources", [])
     if source_id is not None:
         source_rows = [source for source in source_rows if source["id"] == source_id]
-        result["stream_path"] += f"?source_id={source_id}"
+        separator = "&" if "?" in result["stream_path"] else "?"
+        result["stream_path"] += f"{separator}source_id={source_id}"
         for rendition in result["renditions"]:
             separator = "&" if "?" in rendition["stream_path"] else "?"
             rendition["stream_path"] += f"{separator}source_id={source_id}"
-    result["sources"] = await _playback_source_descriptors(
-        canonical_id, source_rows, meta, variants_data
-    )
+    result["sources"] = await _playback_source_descriptors(canonical_id, source_rows, meta, variants_data)
     return _api_response(result, status_code=status.HTTP_200_OK, cache_control="private, no-store")
 
 

@@ -170,7 +170,8 @@ class SyncIntegrityTests(PgTestCase):
                               (name, "exampleweb:123"))
         self.conn.commit()
 
-        sync_module.migrate_synced_files(self.conn, self.media)
+        with patch.object(sync_module, "RESOLVER_PUBLIC_URL", "http://resolver"):
+            sync_module.migrate_synced_files(self.conn, self.media)
         self.assertEqual(list(self.media.glob("*.strm")), [])
         self.assertEqual(self.conn.execute("SELECT count(*) FROM synced_files").fetchone()[0], 1)
 
