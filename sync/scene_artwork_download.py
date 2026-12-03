@@ -45,7 +45,7 @@ def _import_scene_sources():
 
 
 def _artwork_target(conn, media_dir: Path, video_id: str) -> Path:
-    """Return the ``.jpg`` path beside the first safe stream file of the video."""
+    """Return the registered ``.jpg`` path for the video."""
     from sync.media_files import resolve_media_path
     file_rows = conn.execute(
         "SELECT file_path FROM synced_files WHERE video_id=%s ORDER BY file_path",
@@ -53,8 +53,7 @@ def _artwork_target(conn, media_dir: Path, video_id: str) -> Path:
     ).fetchall()
     root = media_dir.resolve()
     for file_row in file_rows:
-        stream_path = resolve_media_path(str(file_row[0]), media_dir)
-        candidate = stream_path.with_suffix(".jpg")
+        candidate = resolve_media_path(str(file_row[0]), media_dir)
         if candidate.is_relative_to(root) and not candidate.is_symlink():
             return candidate
     raise ValueError("Target media file not found in library.")

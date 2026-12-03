@@ -173,7 +173,7 @@ except Exception as e:
 # Wszystkie endpointy resolvera mieszkaja pod /admin (panel, api, play, px).
 # Caddy kieruje /admin* wprost tutaj (bez stripowania), a bezposredni
 # dostep :8090 dziala tak samo. Stare sciezki (/health, /api/*, /play/*, /px)
-# odpowiadaja 307 -> /admin/* (kompatybilnosc starych .strm i klientow).
+# odpowiadaja 307 -> /admin/* dla starszych klientów.
 api = APIRouter(prefix="/admin")
 api.include_router(catalog_api_router)
 

@@ -244,9 +244,9 @@ class TestStandaloneInstallerSetup(BaseStandaloneInstallerTestCase):
         mock_docker = make_mock_docker(self.isolated_root)
 
         # Pre-create media, backup, and cache files
-        media_file = self.isolated_root / "standalone" / "media" / "test_clip.strm"
+        media_file = self.isolated_root / "standalone" / "media" / "test_clip.mp4"
         media_file.parent.mkdir(parents=True, exist_ok=True)
-        media_file.write_text("http://127.0.0.1:8090/stream/123\n")
+        media_file.write_bytes(b"sample media")
 
         backup_file = self.isolated_root / "standalone" / "data" / "backups" / "backup_20261106.sql.gz"
         backup_file.parent.mkdir(parents=True, exist_ok=True)
@@ -265,7 +265,7 @@ class TestStandaloneInstallerSetup(BaseStandaloneInstallerTestCase):
 
         # Verify all files remain intact
         self.assertTrue(media_file.exists())
-        self.assertEqual(media_file.read_text(), "http://127.0.0.1:8090/stream/123\n")
+        self.assertEqual(media_file.read_bytes(), b"sample media")
 
         self.assertTrue(backup_file.exists())
         self.assertEqual(backup_file.read_bytes(), b"gzip_compressed_backup_data")

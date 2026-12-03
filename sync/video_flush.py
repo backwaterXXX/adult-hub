@@ -170,10 +170,9 @@ def flush_collected(
     prepared_items = _prepare_collected_items(collected, media_dir, conn, services, errors)
     written, committed_items = _persist_prepared_batch(prepared_items, conn, services, errors)
 
-    # Publish sidecars only after the catalog batch is durable, so a rolled-back
-    # batch cannot leave unmanaged .strm files in the library. A failed
+    # Publish artwork only after the catalog batch is durable. A failed
     # publication leaves the entry registered as nothing at all: its catalog row
-    # survives, the library never sees a half-written item, and
+    # survives, the library never sees a partial item, and
     # republish_pending_videos() retries it from the database on the next pass.
     _publish_committed_items(committed_items, conn, services, errors)
 
@@ -232,7 +231,6 @@ def prepared_from_catalog(comp_id: str, media_dir: Path, conn: db.Connection,
         "comp_id": comp_id, "provider": provider,
         "title": video.get("title") or comp_id, "video": video,
         "genres": genres, "tags": tags,
-        "strm_file": media_dir / f"{base_name}.strm",
         "jpg_file": media_dir / f"{base_name}.jpg",
         "thumb_url": download_thumb_url, "studio": source.get("studio"),
     }

@@ -208,7 +208,6 @@
       ['OSHASH', video.oshash || 'Not available'],
       ['pHash', video.phash || 'Not calculated (available for a subset of videos)'],
       ['Video size', fileSize(video.file_size_bytes)],
-      ['Stream file', localFileLabel(video.local_files?.stream)],
       ['Artwork file', artworkValue]
     ].forEach(([label, value]) => fileFields.append(detailFieldValue(label, value)));
     files.append(fileFields);

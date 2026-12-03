@@ -74,7 +74,6 @@ class TestVideoDuplicateJobs(BaseVideoDuplicateJobsTestCase):
         self.assertIn("moving_files", [event["stage"] for event in terminal_result["events"]])
         self.assertIsNone(self.conn.execute("SELECT 1 FROM videos WHERE id=%s", (self.loser,)).fetchone())
         quarantine = self.root / "duplicate-quarantine" / job_id / "files"
-        self.assertTrue(list(quarantine.rglob("*.strm")))
         self.assertTrue(list(quarantine.rglob("*.jpg")))
 
         # Check video_sources registration
@@ -93,7 +92,6 @@ class TestVideoDuplicateJobs(BaseVideoDuplicateJobsTestCase):
         self.assertEqual(sync.process_video_duplicate_jobs(self.conn, self.media), 1)
         self.assertIsNotNone(self.conn.execute("SELECT 1 FROM videos WHERE id=%s", (self.loser,)).fetchone())
         basename = sync.stable_media_basename(self.loser)
-        self.assertTrue((self.media / f"{basename}.strm").exists())
         self.assertTrue((self.media / f"{basename}.jpg").exists())
         state = self.conn.execute("SELECT state FROM video_duplicate_jobs WHERE id=%s", (undo_id,)).fetchone()[0]
         self.assertEqual(state, "done")
@@ -182,8 +180,8 @@ class TestVideoDuplicateJobs(BaseVideoDuplicateJobsTestCase):
 
         family = self.media / "manual-import" / "unregistered"
         family.parent.mkdir()
-        paths = [family.with_suffix(suffix) for suffix in (".strm", ".jpg")]
-        paths[0].write_text("https://example.invalid/stream", encoding="utf-8")
+        paths = [family.with_suffix(suffix) for suffix in (".jpg", ".thumb_fail")]
+        paths[0].write_bytes(b"orphan artwork")
         paths[1].write_bytes(b"artwork")
         family_files = []
         for path in paths:
@@ -230,22 +228,21 @@ class TestVideoDuplicateJobs(BaseVideoDuplicateJobsTestCase):
             "SELECT keeper_id,state FROM video_duplicate_decisions WHERE loser_id=%s", (self.loser,)).fetchone()
         self.assertEqual(tuple(decision), (self.loser, "active"))
         quarantine = self.root / "duplicate-quarantine" / job_id / "files"
-        self.assertTrue(list(quarantine.rglob("*.strm")))
         self.assertTrue(list(quarantine.rglob("*.jpg")))
 
         undo_id = enqueue_job(self.db_path, "undo", {"operation_id": job_id})
         self.assertEqual(sync.process_video_duplicate_jobs(self.conn, self.media), 1)
         self.assertIsNotNone(self.conn.execute("SELECT 1 FROM videos WHERE id=%s", (self.loser,)).fetchone())
         basename = sync.stable_media_basename(self.loser)
-        self.assertTrue((self.media / f"{basename}.strm").exists())
+        self.assertTrue((self.media / f"{basename}.jpg").exists())
         self.assertEqual(self.conn.execute(
             "SELECT state FROM video_duplicate_jobs WHERE id=%s", (undo_id,)).fetchone()[0], "done")
 
 
-    def test_quarantine_and_undo_when_loser_strm_absent_preserves_video_sources(self):
+    def test_quarantine_and_undo_when_loser_artwork_is_absent_preserves_video_sources(self):
         basename = sync.stable_media_basename(self.loser)
-        strm_path = self.media / f"{basename}.strm"
-        strm_path.unlink()
+        artwork_path = self.media / f"{basename}.jpg"
+        artwork_path.unlink()
 
         initial_source = self.conn.execute(
             "SELECT video_id, source_id, provider, provider_ref, source_url, channel_id, priority, is_active "
@@ -294,7 +291,7 @@ class TestVideoDuplicateJobs(BaseVideoDuplicateJobsTestCase):
         self.assertEqual(self.conn.execute("SELECT action FROM video_duplicate_jobs WHERE id=%s", (restore_id,)).fetchone()[0], "undo")
         self.assertEqual(sync.process_video_duplicate_jobs(self.conn, self.media), 1)
         self.assertIsNotNone(self.conn.execute("SELECT 1 FROM videos WHERE id=%s", (self.loser,)).fetchone())
-        self.assertTrue((self.media / (sync.stable_media_basename(self.loser) + ".strm")).exists())
+        self.assertTrue((self.media / (sync.stable_media_basename(self.loser) + ".jpg")).exists())
         self.assertEqual(self.conn.execute("SELECT state FROM video_duplicate_jobs WHERE id=%s", (restore_id,)).fetchone()[0], "done")
 
 
@@ -328,8 +325,8 @@ class TestVideoDuplicateJobs(BaseVideoDuplicateJobsTestCase):
             "SELECT 1 FROM videos WHERE id=%s", (self.loser,),
         ).fetchone())
         basename = sync.stable_media_basename(self.loser)
-        self.assertFalse((self.media / f"{basename}.strm").exists())
-        quarantine_files = list((self.root / "duplicate-quarantine" / quarantine_id / "files").rglob("*.strm"))
+        self.assertFalse((self.media / f"{basename}.jpg").exists())
+        quarantine_files = list((self.root / "duplicate-quarantine" / quarantine_id / "files").rglob("*.jpg"))
         self.assertEqual(len(quarantine_files), 1)
 
         retry_id = retry_job(self.db_path, restore_id)
@@ -343,7 +340,7 @@ class TestVideoDuplicateJobs(BaseVideoDuplicateJobsTestCase):
         self.assertIsNotNone(self.conn.execute(
             "SELECT 1 FROM videos WHERE id=%s", (self.loser,),
         ).fetchone())
-        self.assertTrue((self.media / f"{basename}.strm").exists())
+        self.assertTrue((self.media / f"{basename}.jpg").exists())
 
 
     def test_restore_worker_rejects_snapshot_path_outside_library(self):
@@ -354,7 +351,7 @@ class TestVideoDuplicateJobs(BaseVideoDuplicateJobsTestCase):
             "SELECT snapshot FROM video_duplicate_decisions WHERE operation_id=%s", (quarantine_id,)
         ).fetchone()
         snapshot = json.loads(decision[0])
-        snapshot["files"][0]["source"] = "/tmp/not-library/escape.strm"
+        snapshot["files"][0]["source"] = "/tmp/not-library/escape.jpg"
         with self.conn:
             self.conn.execute("UPDATE video_duplicate_decisions SET snapshot=%s WHERE operation_id=%s",
                               (json.dumps(snapshot), quarantine_id))
@@ -365,7 +362,7 @@ class TestVideoDuplicateJobs(BaseVideoDuplicateJobsTestCase):
         job = self.conn.execute("SELECT state,result FROM video_duplicate_jobs WHERE id=%s", (restore_id,)).fetchone()
         self.assertEqual(job[0], "failed")
         self.assertIn("Unsafe restore path", json.loads(job[1])["error"])
-        self.assertFalse(Path("/tmp/not-library/escape.strm").exists())
+        self.assertFalse(Path("/tmp/not-library/escape.jpg").exists())
 
 
     def test_restore_worker_conflicts_if_video_was_readded_after_quarantine(self):
@@ -388,7 +385,7 @@ class TestVideoDuplicateJobs(BaseVideoDuplicateJobsTestCase):
         self.assertEqual(self.conn.execute(
             "SELECT state FROM video_duplicate_decisions WHERE loser_id=%s", (self.loser,),
         ).fetchone()[0], "active")
-        self.assertTrue((self.media / (sync.stable_media_basename(self.loser) + ".strm")).exists())
+        self.assertTrue((self.media / (sync.stable_media_basename(self.loser) + ".jpg")).exists())
 
 
     def test_restore_worker_never_overwrites_an_existing_target_file(self):
@@ -396,7 +393,7 @@ class TestVideoDuplicateJobs(BaseVideoDuplicateJobsTestCase):
         quarantine_id = enqueue_job(self.db_path, "quarantine", {"video_id": self.loser})
         self.assertEqual(sync.process_video_duplicate_jobs(self.conn, self.media), 1)
         basename = sync.stable_media_basename(self.loser)
-        target = self.media / f"{basename}.strm"
+        target = self.media / f"{basename}.jpg"
         target.write_text("operator-owned replacement", encoding="utf-8")
         plan = preview_restore(self.db_path, quarantine_id)
         queued = execute_operation(self.db_path, plan["plan_id"])
@@ -461,7 +458,7 @@ class TestVideoDuplicateJobs(BaseVideoDuplicateJobsTestCase):
         self.assertEqual(job[0], "failed")
         self.assertIn("changed after the preview", json.loads(job[1])["error"])
         self.assertIsNotNone(self.conn.execute("SELECT 1 FROM videos WHERE id=%s", (self.loser,)).fetchone())
-        self.assertTrue((self.media / (sync.stable_media_basename(self.loser) + ".strm")).exists())
+        self.assertTrue((self.media / (sync.stable_media_basename(self.loser) + ".jpg")).exists())
 
 
     def test_manual_hide_without_automatic_evidence(self):
@@ -512,7 +509,7 @@ class TestVideoDuplicateJobs(BaseVideoDuplicateJobsTestCase):
         undo_id = enqueue_job(self.db_path, "undo", {"operation_id": job_id})
         self.assertEqual(sync.process_video_duplicate_jobs(self.conn, self.media), 1)
         self.assertIsNotNone(self.conn.execute("SELECT 1 FROM videos WHERE id=%s", (self.loser,)).fetchone())
-        self.assertTrue((self.media / (sync.stable_media_basename(self.loser) + ".strm")).exists())
+        self.assertTrue((self.media / (sync.stable_media_basename(self.loser) + ".jpg")).exists())
         self.assertEqual(self.conn.execute("SELECT state FROM video_duplicate_jobs WHERE id=%s", (undo_id,)).fetchone()[0], "done")
 
 
@@ -545,7 +542,6 @@ class TestVideoDuplicateJobs(BaseVideoDuplicateJobsTestCase):
             self.assertEqual(sync.process_video_duplicate_jobs(self.conn, self.media), 0)
 
         basename = sync.stable_media_basename(self.loser)
-        self.assertTrue((self.media / f"{basename}.strm").exists())
         self.assertTrue((self.media / f"{basename}.jpg").exists())
         self.assertIsNotNone(self.conn.execute("SELECT 1 FROM videos WHERE id=%s", (self.loser,)).fetchone())
         self.assertEqual(self.conn.execute("SELECT state FROM video_duplicate_jobs WHERE id=%s", (job_id,)).fetchone()[0], "failed")
@@ -553,15 +549,15 @@ class TestVideoDuplicateJobs(BaseVideoDuplicateJobsTestCase):
 
     def test_hide_rejects_symlink_to_keeper_files(self):
         loser_base = sync.stable_media_basename(self.loser)
-        keeper_stream = self.media / f"{sync.stable_media_basename(self.keeper)}.strm"
-        loser_stream = self.media / f"{loser_base}.strm"
-        loser_stream.unlink()
-        loser_stream.symlink_to(keeper_stream)
+        keeper_artwork = self.media / f"{sync.stable_media_basename(self.keeper)}.jpg"
+        loser_artwork = self.media / f"{loser_base}.jpg"
+        loser_artwork.unlink()
+        loser_artwork.symlink_to(keeper_artwork)
         job_id = enqueue_job(self.db_path, "hide", {
             "keeper_id": self.keeper, "loser_ids": [self.loser],
         })
         self.assertEqual(sync.process_video_duplicate_jobs(self.conn, self.media), 0)
-        self.assertTrue(keeper_stream.exists())
+        self.assertTrue(keeper_artwork.exists())
         self.assertTrue((self.media / f"{sync.stable_media_basename(self.keeper)}.jpg").exists())
         self.assertIsNotNone(self.conn.execute("SELECT 1 FROM videos WHERE id=%s", (self.loser,)).fetchone())
         state = self.conn.execute("SELECT state FROM video_duplicate_jobs WHERE id=%s", (job_id,)).fetchone()[0]
@@ -574,9 +570,9 @@ class TestVideoDuplicateJobs(BaseVideoDuplicateJobsTestCase):
             "keeper_id": self.keeper, "loser_ids": [self.loser],
         })
         basename = sync.stable_media_basename(self.loser)
-        source = self.media / f"{basename}.strm"
+        source = self.media / f"{basename}.jpg"
         original_source = source.read_text(encoding="utf-8")
-        quarantine = self.root / "duplicate-quarantine" / job_id / "files" / f"{basename}.strm"
+        quarantine = self.root / "duplicate-quarantine" / job_id / "files" / f"{basename}.jpg"
         quarantine.parent.mkdir(parents=True)
         quarantine.symlink_to(source)
 
@@ -618,7 +614,6 @@ class TestVideoDuplicateJobs(BaseVideoDuplicateJobsTestCase):
         undo_id = enqueue_job(self.db_path, "undo", {"operation_id": job_id})
         self.assertEqual(sync.process_video_duplicate_jobs(self.conn, self.media), 1)
         basename = sync.stable_media_basename(self.loser)
-        self.assertTrue((self.media / f"{basename}.strm").exists())
         self.assertTrue((self.media / f"{basename}.jpg").exists())
         self.assertEqual(self.conn.execute("SELECT state FROM video_duplicate_jobs WHERE id=%s", (undo_id,)).fetchone()[0], "done")
 

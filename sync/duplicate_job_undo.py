@@ -146,7 +146,8 @@ def _check_undo_sources(conn, snapshot: dict, video_id: str, k_id: str | None) -
     _check_legacy_undo_sources(conn, snapshot, video_id, k_id)
 
 
-def _check_undo_snapshots(conn, snapshots: list, media_dir, quarantine_root, resuming_undo: bool) -> None:
+def _check_undo_snapshots(conn, snapshots: list, media_dir, quarantine_root, resuming_undo: bool) -> list:
+    legacy_streams = []
     for snapshot in snapshots:
         video_id = snapshot['video']['id']
         if conn.execute('SELECT 1 FROM videos WHERE id=%s', (video_id,)).fetchone():
@@ -154,6 +155,18 @@ def _check_undo_snapshots(conn, snapshots: list, media_dir, quarantine_root, res
         media_root = media_dir.resolve()
         quarantine_base = quarantine_root.resolve()
         _check_undo_move_paths(snapshot, media_root, quarantine_base)
+        retained_moves = []
+        for move in snapshot.get('files', []):
+            source = _core.Path(move['source'])
+            if source.suffix.lower() == '.strm':
+                legacy_streams.append((video_id, source, _core.Path(move['quarantine'])))
+            else:
+                retained_moves.append(move)
+        snapshot['files'] = retained_moves
+        for saved_file in snapshot.get('synced_files', []):
+            path = _core.Path(str(saved_file.get('file_path') or ''))
+            if path.suffix.lower() == '.strm':
+                saved_file['file_path'] = str(path.with_suffix('.jpg'))
         _check_undo_collisions(conn, snapshot)
         if not resuming_undo and any((_core.Path(move['source']).exists() for move in snapshot.get('files', []))):
             raise ValueError('Target path exists; not overwritten.')
@@ -163,6 +176,7 @@ def _check_undo_snapshots(conn, snapshots: list, media_dir, quarantine_root, res
             or snapshot.get('keeper_after', {}).get('video', {}).get('id')
         )
         _check_undo_sources(conn, snapshot, video_id, k_id)
+    return legacy_streams
 
 
 def _restore_undo_files(conn, job_id, snapshots: list, services, run, resuming_undo: bool) -> None:
@@ -182,8 +196,6 @@ def _restore_undo_files(conn, job_id, snapshots: list, services, run, resuming_u
                 else:
                     services.duplicate_move_file(src, dst)
                 run.moved.append((src, dst))
-            elif _core.Path(move['source']).suffix == '.strm' and (not dst.exists()):
-                raise FileNotFoundError('Missing STRM file in quarantine.')
             elif dst.exists():
                 run.moved.append((src, dst))
             restored_count += 1
@@ -402,7 +414,12 @@ def _run_undo(conn, job_id, payload, media_dir, services, quarantine_root, now, 
         resuming_undo = bool(job_stage_row and job_stage_row[0] and ('undo_snapshots' in _core.json.loads(job_stage_row[0])))
     except (TypeError, ValueError):
         resuming_undo = False
-    _check_undo_snapshots(conn, snapshots, media_dir, quarantine_root, resuming_undo)
+    legacy_streams = _check_undo_snapshots(conn, snapshots, media_dir, quarantine_root, resuming_undo)
+    from sync.data_migrations import remove_owned_legacy_stream_file
+
+    for video_id, source, quarantined in legacy_streams:
+        remove_owned_legacy_stream_file(source, video_id)
+        remove_owned_legacy_stream_file(quarantined, video_id)
     _core._store_job_result_field(conn, job_id, 'operation_id', operation)
     _core._store_job_result_field(conn, job_id, 'undo_snapshots', snapshots)
     _restore_undo_files(conn, job_id, snapshots, services, run, resuming_undo)

@@ -83,9 +83,9 @@ def _iso_time(value):
     return None
 
 def _has_local_files(get, local_files):
-    stream_state = local_files.get("stream") if isinstance(local_files, dict) else None
-    return ({"present": True, "missing": False, "unknown": None}.get(stream_state)
-            if stream_state in {"present", "missing", "unknown"}
+    artwork_state = local_files.get("artwork") if isinstance(local_files, dict) else None
+    return ({"present": True, "missing": False, "unknown": None}.get(artwork_state)
+            if artwork_state in {"present", "missing", "unknown"}
             else bool(get("has_local_files", False)))
 
 def _unavailable_reason(raw_reason, dead_stream, playable):
@@ -98,8 +98,7 @@ def _unavailable_reason(raw_reason, dead_stream, playable):
 
 def _add_detail_fields(video, get, local_files):
     video["local_files"] = {
-        role: local_files.get(role, "unknown") if isinstance(local_files, dict) else "unknown"
-        for role in ("stream", "artwork")
+        "artwork": local_files.get("artwork", "unknown") if isinstance(local_files, dict) else "unknown"
     }
     if local_files and local_files.get("artwork") == "present" and not video.get("artwork_url") and get("id"):
         video["artwork_url"] = f"/admin/api/v2/library/videos/{quote(str(get('id') or ''), safe='')}/artwork"
@@ -215,15 +214,15 @@ def _ready_media_root(media_root: str | os.PathLike[str]) -> str | None:
         return None
     return root
 
-def _strm_stem(raw_name: Any) -> str | None:
-    """Return the stem of a plain ``.strm`` file name, or None when the name is rejected."""
+def _media_stem(raw_name: Any) -> str | None:
+    """Return the stem of a registered poster path."""
     if (not isinstance(raw_name, str) or not raw_name or raw_name in {".", ".."}
             or "/" in raw_name or "\\" in raw_name or any(ord(char) < 32 for char in raw_name)):
         return None
     name = os.path.basename(raw_name)
-    if name != raw_name or not name.lower().endswith(".strm"):
+    if name != raw_name or Path(name).suffix.lower() != ".jpg":
         return None
-    return name[:-5]
+    return Path(name).stem
 
 def _local_candidate_state(candidate: str, role: str) -> str:
     try:
@@ -244,23 +243,22 @@ def _local_candidate_state(candidate: str, role: str) -> str:
 
 def _local_file_status(file_names: list[Any], media_root: str | os.PathLike[str]) -> dict[str, str]:
     """Check registered media roles without following or exposing filesystem paths."""
-    unknown = {"stream": "unknown", "artwork": "unknown"}
+    unknown = {"artwork": "unknown"}
     root = _ready_media_root(media_root)
     if root is None:
         return unknown
 
-    role_states = {"stream": [], "artwork": []}
+    role_states = {"artwork": []}
     if not isinstance(file_names, list) or not file_names:
         return unknown
     for raw_name in file_names:
-        stem = _strm_stem(raw_name)
+        stem = _media_stem(raw_name)
         if stem is None:
             for states in role_states.values():
                 states.append("unknown")
             continue
-        for role, suffix in (("stream", ".strm"), ("artwork", ".jpg")):
-            candidate = os.path.join(root, stem + suffix)
-            role_states[role].append(_local_candidate_state(candidate, role))
+        candidate = os.path.join(root, stem + ".jpg")
+        role_states["artwork"].append(_local_candidate_state(candidate, "artwork"))
     return {role: _combine_file_states(states) for role, states in role_states.items()}
 
 def _resolve_media_root(media_root: str | os.PathLike[str]) -> Path | None:
@@ -300,7 +298,7 @@ def _resolve_local_artwork_path(file_names: list[Any], media_root: str | os.Path
         return None
 
     for raw_name in file_names:
-        stem = _strm_stem(raw_name)
+        stem = _media_stem(raw_name)
         if stem is None:
             continue
         candidate = _resolve_artwork_candidate(root, stem)

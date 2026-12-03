@@ -43,14 +43,14 @@ class TestConfigSourcesMigration(PgTestCase):
                 ON CONFLICT (id) DO UPDATE SET provider=EXCLUDED.provider,
                     title=EXCLUDED.title,duration=EXCLUDED.duration,last_seen=EXCLUDED.last_seen
             """, (vid_id, provider, title, duration, last_seen))
-            strm = self.media_dir / f"{title}.strm"
-            strm.write_text("http://stream\n")
+            artwork = self.media_dir / f"{title}.jpg"
+            artwork.write_bytes(b"poster")
             self.conn.execute("""
                 INSERT INTO synced_files (file_path, video_id, category, created_at)
                 VALUES (%s, %s, 'test', %s)
                 ON CONFLICT (file_path) DO UPDATE SET video_id=EXCLUDED.video_id,
                     category=EXCLUDED.category,created_at=EXCLUDED.created_at
-            """, (str(strm), vid_id, last_seen))
+            """, (str(artwork), vid_id, last_seen))
 
     def test_retention_preserves_disabled_provider_and_channel(self):
         """Task 5: cleanup_retention() preserves disabled provider and disabled telegram channel."""

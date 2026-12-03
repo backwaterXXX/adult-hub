@@ -86,29 +86,6 @@ class TestStreamModes(unittest.TestCase):
         self.assertEqual(sync_module.stream_mode_for_provider("telegram:123"), "proxy")
         self.assertEqual(sync_module.stream_mode_for_provider("unknownxyz:123"), "redirect")
 
-    def test_write_stream_file_modes(self):
-        import tempfile
-        sentinel = object()
-        old = sync_module.RESOLVER_PUBLIC_URL
-        old_tg = getattr(sync_module, "STREAM_PUBLIC_URL_TELEGRAM", sentinel)
-        try:
-            sync_module.RESOLVER_PUBLIC_URL = "http://h:8090"
-            sync_module.STREAM_PUBLIC_URL_TELEGRAM = "http://h:8090"
-            with tempfile.TemporaryDirectory() as d:
-                p1 = Path(d) / "a.strm"
-                sync_module.write_stream_file(p1, "telegram:1")
-                self.assertEqual(p1.read_text(), "http://h:8090/admin/play/telegram:1/stream?mode=proxy\n")
-                p2 = Path(d) / "b.strm"
-                sync_module.write_stream_file(p2, "unknownxyz:1")
-                self.assertEqual(p2.read_text(), "http://h:8090/admin/play/unknownxyz:1/stream\n")
-        finally:
-            sync_module.RESOLVER_PUBLIC_URL = old
-            if old_tg is sentinel:
-                if hasattr(sync_module, "STREAM_PUBLIC_URL_TELEGRAM"):
-                    delattr(sync_module, "STREAM_PUBLIC_URL_TELEGRAM")
-            else:
-                sync_module.STREAM_PUBLIC_URL_TELEGRAM = old_tg
-
 
 class TestUnsupportedEmbedHiding(PgTestCase):
     def setUp(self):
@@ -144,11 +121,13 @@ class TestUnsupportedEmbedHiding(PgTestCase):
             v = {"provider": "exampleweb", "provider_video_id": "999",
                  "title": "T", "duration": 600, "performers": []}
             sync_module.sync_unique_video(v, set(), set(), media, self.conn)
-            self.assertEqual(len(list(media.glob("*.strm"))), 1)
+            artwork = media / f"{sync_module.stable_media_basename('exampleweb:999')}.jpg"
+            artwork.write_bytes(b"poster")
+            self.assertEqual(len(list(media.glob("*.jpg"))), 1)
             n = sync_module.purge_videos(self.conn, media, ["exampleweb:999"], "test",
                                          {"exampleweb"})
             self.assertEqual(n, 1)
-            self.assertEqual(list(media.glob("*.strm")), [])
+            self.assertEqual(list(media.glob("*.jpg")), [])
             self.assertEqual(self.conn.execute("SELECT count(*) FROM videos").fetchone()[0], 0)
             self.assertEqual(self.conn.execute("SELECT count(*) FROM synced_files").fetchone()[0], 0)
 

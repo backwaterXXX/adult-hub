@@ -33,7 +33,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
-from unittest.mock import patch
+from unittest.mock import AsyncMock, patch
 
 from PIL import Image
 
@@ -750,6 +750,27 @@ class TestDesktopApiOffline(unittest.TestCase):
             self.assertNotIn("t.me", raw_text)
             self.assertNotIn(".strm", raw_text)
             self.assertNotIn("is_admin", raw_text)
+
+    def test_selected_playback_source_is_pinned_and_private(self):
+        client = TestClient(desktop_test_app)
+        auth = {"Authorization": "Bearer ah_tok_test_dummy"}
+        sources = [{"id": "12", "candidate": "telegram:private:1", "label": "Channel"}]
+        context = ("telegram:canonical", ["telegram:private:1"], {"sources": sources})
+        variants = {"video_id": "telegram:private:1", "variants": [{"id": "original", "is_original": True}]}
+        with patch("resolver.desktop_api._load_descriptor_context", return_value=context), \
+             patch("resolver.desktop_api._first_telegram_variants", new_callable=AsyncMock, return_value=(variants, None)) as fetch:
+            response = client.get("/api/v1/playback/telegram:canonical?source_id=12", headers=auth)
+            self.assertEqual(response.status_code, 200)
+            self.assertEqual(
+                [(source["id"], source["label"]) for source in response.json()["sources"]],
+                [("12", "Channel")],
+            )
+            self.assertEqual(response.json()["sources"][0]["renditions"][0]["id"], "source:12:original")
+            self.assertIn("source_id=12", response.json()["sources"][0]["renditions"][0]["stream_path"])
+            self.assertEqual(response.json()["stream_path"], "/api/v1/playback/stream/telegram:canonical?source_id=12")
+            self.assertNotIn("telegram:private:1", response.text)
+            fetch.assert_awaited_once_with(["telegram:private:1"])
+            self.assertEqual(client.get("/api/v1/playback/telegram:canonical?source_id=13", headers=auth).status_code, 404)
 
     def test_playback_stream_dummy_bytes_range_and_head(self):
         """Direct Play streaming forwards original encoded bytes with proper 200, 206, 416 headers and cleanup."""

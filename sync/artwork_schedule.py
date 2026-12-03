@@ -170,14 +170,12 @@ def _default_bumper_hashes():
 
 
 def _artwork_generation_needed(stored_path: str, media_dir: Path, resolve_media_path, bumper_hashes) -> bool:
-    """Return True when a stored path is a regular media file that lacks valid artwork."""
+    """Return True when a stored poster path is missing or contains invalid artwork."""
     try:
-        stream_path = resolve_media_path(stored_path, media_dir)
+        artwork_path = resolve_media_path(stored_path, media_dir)
     except (OSError, ValueError, TypeError):
         return False
-    if stream_path.is_symlink() or not stream_path.is_file():
-        return False
-    return artwork_needs_generation(stream_path.with_suffix(".jpg"), bumper_hashes=bumper_hashes)
+    return artwork_needs_generation(artwork_path, bumper_hashes=bumper_hashes)
 
 
 def resolve_stale_artwork_findings(conn, media_dir: Path, *, bumper_hashes=None) -> int:
@@ -207,13 +205,13 @@ def resolve_stale_artwork_findings(conn, media_dir: Path, *, bumper_hashes=None)
         if not video_id or not isinstance(stored_path, str) or not stored_path:
             continue
         try:
-            stream_path = resolve_media_path(stored_path, media_dir)
+        artwork_path = resolve_media_path(stored_path, media_dir)
         except (OSError, ValueError, TypeError):
             continue
-        if stream_path.is_symlink() or not stream_path.is_file():
-            # A vanished stream belongs to the missing_stream finding; leave it.
+        if artwork_path.is_symlink() or not artwork_path.is_file():
+            # A missing poster belongs to the local artwork audit; leave it.
             continue
-        if artwork_needs_generation(stream_path.with_suffix(".jpg"), bumper_hashes=bumper_hashes):
+        if artwork_needs_generation(artwork_path, bumper_hashes=bumper_hashes):
             continue
         resolved.append(str(video_id))
     if not resolved:

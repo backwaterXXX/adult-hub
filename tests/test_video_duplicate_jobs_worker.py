@@ -483,7 +483,7 @@ class TestVideoDuplicateJobsWorker(BaseVideoDuplicateJobsTestCase):
 
         mock_resp = MagicMock(status_code=404)
         with patch("httpx.Client.get", return_value=mock_resp), \
-             patch("sync.telegram_unavailable._quarantine_files", return_value=[{"file": "x.strm"}]):
+             patch("sync.telegram_unavailable._quarantine_files", return_value=[{"file": "x.jpg"}]):
             self.assertEqual(
                 sync.process_video_duplicate_jobs(self.conn, self.media, include_long_running=True), 1
             )

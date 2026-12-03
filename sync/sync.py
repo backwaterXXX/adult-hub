@@ -40,12 +40,8 @@ from sync.telegram_pipeline import (
 )
 from sync.telegram_unavailable import reconcile_telegram_channel as _reconcile_telegram_channel_impl
 from sync.media_files import (
-    MediaFileServices,
     resolve_media_path as _resolve_media_path_impl,
-    rewrite_all_stream_files as _rewrite_all_stream_files_impl,
     stable_media_basename as _stable_media_basename_impl,
-    create_stream_file as _create_stream_file_impl,
-    write_stream_file as _write_stream_file_impl,
 )
 from sync.library_cleanup import (
     LibraryCleanupServices,
@@ -57,7 +53,6 @@ from sync.data_migrations import (
     DataMigrationServices,
     CATEGORY_MAPPING_VERSION,
     REDUNDANT_PERFORMERS_VERSION,
-    _STABLE_STRM_RE,
     migrate_synced_files as _migrate_synced_files_impl,
     migrate_categories as _migrate_categories_impl,
     migrate_redundant_performers as _migrate_redundant_performers_impl,
@@ -117,10 +112,6 @@ from sync.duplicate_jobs import (
     DuplicateJobServices,
     process_video_duplicate_jobs_locked as _process_video_duplicate_jobs_impl,
 )
-from sync.media_maintenance import (
-    cleanup_old_transcodes as _cleanup_old_transcodes,
-    cleanup_legacy_folders as _cleanup_legacy_folders,
-)
 from common.duration import parse_duration_seconds
 from common.performers import (
     ACTION_VERBS,
@@ -159,7 +150,6 @@ from sync.sync_helpers import (
 from sync.sync_settings import (
     RESOLVER_PUBLIC_URL,
     RESOLVER_API_URL,
-    STREAM_PUBLIC_URL_TELEGRAM,
     MEDIA_DIR,
     DB_URL,
     DATA_DIR,
@@ -296,56 +286,6 @@ def resolve_media_path(stored_path: str, media_dir: Path) -> Path:
 def stable_media_basename(video_id: str) -> str:
     return _stable_media_basename_impl(video_id)
 
-def write_stream_file(path: Path, video_id: str, mode: Optional[str] = None) -> bool:
-    return _write_stream_file_impl(
-        path, video_id, mode,
-        services=MediaFileServices(
-            stream_mode_for_provider=stream_mode_for_provider,
-            resolver_public_url=RESOLVER_PUBLIC_URL,
-            stream_public_url_telegram=STREAM_PUBLIC_URL_TELEGRAM,
-            is_cleanup_allowed=is_cleanup_allowed,
-            logger=logger,
-        ),
-    )
-
-def create_stream_file(path: Path, video_id: str, mode: Optional[str] = None) -> bool:
-    return _create_stream_file_impl(
-        path, video_id, mode,
-        services=MediaFileServices(
-            stream_mode_for_provider=stream_mode_for_provider,
-            resolver_public_url=RESOLVER_PUBLIC_URL,
-            stream_public_url_telegram=STREAM_PUBLIC_URL_TELEGRAM,
-            is_cleanup_allowed=is_cleanup_allowed,
-            logger=logger,
-        ),
-    )
-
-def rewrite_all_stream_files(conn: db.Connection, media_dir: Path,
-                             providers_succeeded: Optional[Set[str]] = None) -> Tuple[int, int]:
-    """Rewrite every known .strm to the currently configured mode.
-
-    One-shot upkeep: flips stale files (e.g. written before a provider
-    switched redirect->proxy) without waiting for re-sync or retention.
-    Guarded by is_cleanup_allowed(): absent, disabled or failed providers
-    keep their existing .strm bytes untouched (disabling retention alone
-    never changes stored URLs). Returns (checked, rewritten).
-    """
-    return _rewrite_all_stream_files_impl(
-        conn, media_dir, providers_succeeded,
-        services=MediaFileServices(
-            stream_mode_for_provider=stream_mode_for_provider,
-            resolver_public_url=RESOLVER_PUBLIC_URL,
-            stream_public_url_telegram=STREAM_PUBLIC_URL_TELEGRAM,
-            is_cleanup_allowed=is_cleanup_allowed,
-            logger=logger,
-        ),
-        resolve_path_fn=resolve_media_path,
-        write_stream_file_fn=write_stream_file,
-    )
-
-
-
-
 
 DEFAULT_HEADERS = {
     "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
@@ -385,10 +325,8 @@ def http_get(url: str, headers: Optional[Dict[str, str]] = None, timeout: float 
 def _data_migration_services() -> DataMigrationServices:
     return DataMigrationServices(
         logger=logger,
-        video_is_disabled=_video_is_disabled,
         resolve_media_path=resolve_media_path,
         stable_media_basename=stable_media_basename,
-        write_stream_file=write_stream_file,
         map_categories=map_categories,
         prune_redundant_performers=prune_redundant_performers,
     )
@@ -589,7 +527,6 @@ def _video_persistence_services(conn: Optional[db.Connection] = None) -> VideoPe
         normalize_performers=norm_fn,
         thumbnail_urls=thumbnail_urls,
         download_image=download_image,
-        write_stream_file=write_stream_file,
         sync_unique_video=sync_unique_video,
         persist_prepared_video=_persist_prepared_video,
         logger=logger,
@@ -635,14 +572,6 @@ def republish_pending_videos(conn: db.Connection, media_dir: Path,
     )
 
 
-
-
-def cleanup_old_transcodes(transcodes_dir: Optional[Path] = None, max_age_hours: int = 2):
-    return _cleanup_old_transcodes(transcodes_dir, max_age_hours, logger=logger, clock=time)
-
-
-def cleanup_legacy_folders(media_dir: Path):
-    return _cleanup_legacy_folders(media_dir, logger=logger)
 
 
 def cleanup_orphaned_records(media_dir: Path, conn: db.Connection,
@@ -860,7 +789,6 @@ def _duplicate_job_services() -> DuplicateJobServices:
         write_catalog_backup=_write_catalog_backup,
         duplicate_file_matches=_duplicate_file_matches,
         duplicate_move_file=_duplicate_move_file,
-        create_stream_file=create_stream_file,
         resolve_media_path=resolve_media_path,
         probe_stream=probe_stream_via_resolver,
         logger=logger,

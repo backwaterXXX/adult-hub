@@ -404,8 +404,8 @@ class TestMaintenanceUpdateWorkflow(unittest.TestCase):
         custom_config = config_file.read_text().replace("channels: []", "channels:\n      - id: '@mychannel'")
         config_file.write_text(custom_config)
 
-        media_file = self.isolated_root / "standalone" / "media" / "important_video.strm"
-        media_file.write_text("http://127.0.0.1:8090/stream/999\n")
+        media_file = self.isolated_root / "standalone" / "media" / "important_video.mp4"
+        media_file.write_bytes(b"sample media")
 
         backup_file = self.isolated_root / "standalone" / "data" / "backups" / "backup_20261106.sql.gz"
         backup_file.write_bytes(b"existing_db_backup_bytes")
@@ -421,7 +421,7 @@ class TestMaintenanceUpdateWorkflow(unittest.TestCase):
         self.assertEqual(config_file.read_text(), custom_config)
 
         # Assert media and backup files are unchanged
-        self.assertEqual(media_file.read_text(), "http://127.0.0.1:8090/stream/999\n")
+        self.assertEqual(media_file.read_bytes(), b"sample media")
         self.assertEqual(backup_file.read_bytes(), b"existing_db_backup_bytes")
 
         # Assert safe compose invocation (no destructive flags)

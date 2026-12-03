@@ -1,8 +1,7 @@
 """Retention guard tests (5 scenarios on an isolated DB + tmp media).
 
-Every scenario snapshots DB rows, media files and .strm bytes before/after
-running the guarded upkeep (cleanup_retention, cleanup_orphaned_records,
-purge_videos, rewrite_all_stream_files):
+Every scenario snapshots DB rows and poster files before/after running the
+guarded upkeep (cleanup_retention, cleanup_orphaned_records, purge_videos):
 
   (a) provider absent from configuration  -> PROTECT
   (b) provider disabled (enabled:false)   -> PROTECT
@@ -79,8 +78,8 @@ class RetentionGuardTest(PgTestCase):
                 " VALUES (%s, %s, %s, %s, %s) ON CONFLICT (id) DO UPDATE SET "
                 "provider=EXCLUDED.provider,title=EXCLUDED.title,last_seen=EXCLUDED.last_seen,first_seen=EXCLUDED.first_seen",
                 (vid_id, provider, vid_id, OLD, OLD))
-        target = self.media / f"{sync_module.stable_media_basename(vid_id)}.strm"
-        sync_module.write_stream_file(target, vid_id)
+        target = self.media / f"{sync_module.stable_media_basename(vid_id)}.jpg"
+        target.write_bytes(b"poster")
         with self.conn:
             self.conn.execute(
                 "INSERT INTO synced_files (file_path, video_id, category, created_at)"
@@ -93,15 +92,14 @@ class RetentionGuardTest(PgTestCase):
         rows = {r[0]: r[1] for r in
                 self.conn.execute("SELECT id, provider FROM videos").fetchall()}
         files = sorted(p.name for p in self.media.iterdir())
-        strm = {p.name: p.read_bytes() for p in self.media.glob("*.strm")}
-        return rows, files, strm
+        artwork = {p.name: p.read_bytes() for p in self.media.glob("*.jpg")}
+        return rows, files, artwork
 
     def _run_guarded_upkeep(self, succeeded):
         sync_module.cleanup_retention(self.conn, self.media, 30, succeeded)
         sync_module.cleanup_orphaned_records(self.media, self.conn, succeeded)
         ids = [r[0] for r in self.conn.execute("SELECT id FROM videos").fetchall()]
         sync_module.purge_videos(self.conn, self.media, ids, "guard-test", succeeded)
-        sync_module.rewrite_all_stream_files(self.conn, self.media, succeeded)
 
     def test_a_absent_provider_is_protected(self):
         """Provider not present in configuration keeps rows/files/URLs."""
@@ -139,12 +137,7 @@ class RetentionGuardTest(PgTestCase):
         self.assertTrue(target.exists())
 
     def test_a_row_awaiting_publication_is_not_an_orphan(self):
-        """Publication, not the catalog row, is what a synced_files entry means.
-
-        A video persisted in an earlier run whose files could not be written has
-        no registration yet, so the orphan sweep must leave it for the retry
-        pass - while an ordinary missing file is still removed.
-        """
+        """Missing local artwork keeps its registration so an artwork job can repair it."""
         sync_module.CONFIG = _mock_config(exampleweb=_extra_source("exampleweb", enabled=True))
         pending = "exampleweb:pending1"
         with self.conn:
@@ -160,7 +153,10 @@ class RetentionGuardTest(PgTestCase):
         remaining = {r[0] for r in self.conn.execute("SELECT id FROM videos").fetchall()}
         self.assertIn(pending, remaining, "an unpublished entry is not a deletion candidate")
         self.assertIn("exampleweb:keeper11", remaining)
-        self.assertNotIn("exampleweb:gone12", remaining, "a real orphan is still pruned")
+        self.assertIn("exampleweb:gone12", remaining, "missing artwork does not make the video unplayable")
+        self.assertEqual(self.conn.execute(
+            "SELECT file_path FROM synced_files WHERE video_id=%s", ("exampleweb:gone12",),
+        ).fetchone()[0], gone.name)
         self.assertTrue(keeper.exists())
 
     def test_d_active_and_succeeded_provider_may_be_purged(self):
@@ -173,8 +169,8 @@ class RetentionGuardTest(PgTestCase):
                 " VALUES (%s, %s, %s, %s, %s) ON CONFLICT (id) DO UPDATE SET "
                 "provider=EXCLUDED.provider,title=EXCLUDED.title,last_seen=EXCLUDED.last_seen,first_seen=EXCLUDED.first_seen",
                 ("exampleweb:fresh10", "exampleweb", "fresh", NOW, NOW))
-        fresh_target = self.media / f"{sync_module.stable_media_basename('exampleweb:fresh10')}.strm"
-        sync_module.write_stream_file(fresh_target, "exampleweb:fresh10")
+        fresh_target = self.media / f"{sync_module.stable_media_basename('exampleweb:fresh10')}.jpg"
+        fresh_target.write_bytes(b"poster")
         with self.conn:
             self.conn.execute(
                 "INSERT INTO synced_files (file_path, video_id, category, created_at)"

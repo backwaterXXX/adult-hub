@@ -15,7 +15,6 @@ from common.config import (
     get_media_dir,
     get_resolver_api_url,
     get_resolver_public_url,
-    get_stream_public_url_telegram,
     parse_bool,
 )
 from common.logging_setup import configure_logging
@@ -42,7 +41,6 @@ except OSError as e:
 try:
     RESOLVER_PUBLIC_URL = get_resolver_public_url()  # URL exposed to playback clients
     RESOLVER_API_URL = get_resolver_api_url()        # URL for sync to fetch API
-    STREAM_PUBLIC_URL_TELEGRAM = get_stream_public_url_telegram()
     MEDIA_DIR = get_media_dir()
     DB_URL = (os.getenv("DATABASE_URL") or os.getenv("STANDALONE_DATABASE_URL") or "").strip() or None
     DATA_DIR = get_data_dir()

@@ -372,15 +372,6 @@ def get_fansdb_api_url(env: Mapping[str, str] | None = None) -> str:
     return (env_map.get("FANSDB_API_URL") or DEFAULT_FANSDB_API_URL).strip()
 
 
-def get_stream_public_url_telegram(env: Mapping[str, str] | None = None) -> str:
-    """Return Telegram stream public URL, falling back to RESOLVER_PUBLIC_URL."""
-    env_map = os.environ if env is None else env
-    url = (env_map.get("STREAM_PUBLIC_URL_TELEGRAM") or "").strip()
-    if not url:
-        url = (env_map.get("RESOLVER_PUBLIC_URL") or DEFAULT_RESOLVER_PUBLIC_URL).strip()
-    return parse_url(url, DEFAULT_RESOLVER_PUBLIC_URL, name="STREAM_PUBLIC_URL_TELEGRAM")
-
-
 def get_resolver_public_url(env: Mapping[str, str] | None = None) -> str:
     """Return client-facing resolver URL for media stream links."""
     env_map = os.environ if env is None else env

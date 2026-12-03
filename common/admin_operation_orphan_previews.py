@@ -58,7 +58,7 @@ def _safe_orphan_files(raw, media_root: Path, registered_sidecars: set[str] | No
         # Performer portraits live under the media root but are registered in
         # performer_photos, not synced_files; quarantining one would break them.
         registered = bool(registered_sidecars) and posix.as_posix() in registered_sidecars
-        if suffix not in {".strm", ".jpg"} or item.get("suffix") != suffix or registered:
+        if suffix != ".jpg" or item.get("suffix") != suffix or registered:
             return None
         family_key = (posix.parent.as_posix(), posix.stem)
         if family is None:

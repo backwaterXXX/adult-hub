@@ -22,7 +22,6 @@ class VideoPersistenceServices:
     normalize_performers: Callable[[List[str]], List[str]]
     thumbnail_urls: Callable[[Optional[str]], Tuple[str, str]]
     download_image: Callable[[str, Path], None]
-    write_stream_file: Callable[[Path, str], bool]
     sync_unique_video: Callable[..., Any]
     persist_prepared_video: Callable[[db.Connection, Dict[str, Any]], None]
     logger: logging.Logger
@@ -239,21 +238,15 @@ def _record_primary_video_source(
         )
 
 
-def register_stream_file(conn: db.Connection, prepared: Dict[str, Any],
-                         time_fn: Callable[[], float] = time.time) -> None:
-    """Record a stream that is already on disk, so cleanup can track its files.
-
-    Registration happens after publication and never before: an entry whose
-    sidecars could not be written stays unregistered, which keeps
-    ``cleanup_orphaned_records`` from reading a publication failure as an
-    ordinary missing file and deleting the catalog row along with the entry.
-    """
+def register_media_file(conn: db.Connection, prepared: Dict[str, Any],
+                        time_fn: Callable[[], float] = time.time) -> None:
+    """Keep the poster path available to artwork and catalog maintenance code."""
     conn.execute("""INSERT INTO synced_files (file_path, video_id, category, created_at)
         VALUES (%s, %s, %s, %s)
         ON CONFLICT (file_path) DO UPDATE SET
             video_id = EXCLUDED.video_id,
             category = EXCLUDED.category,
-            created_at = EXCLUDED.created_at""", (prepared["strm_file"].name,
+            created_at = EXCLUDED.created_at""", (prepared["jpg_file"].name,
                                  prepared["comp_id"],
                                  ", ".join(sorted(prepared.get("genres") or [])),
                                  int(time_fn())))
@@ -482,7 +475,6 @@ def sync_unique_video(
     title = video.get("title", vid_id)
     base_name = services.stable_media_basename(comp_id)
 
-    strm_file = target_dir / f"{base_name}.strm"
     jpg_file = target_dir / f"{base_name}.jpg"
 
     mapped_genres = services.map_categories(genres, title=title)
@@ -510,7 +502,7 @@ def sync_unique_video(
     prepared = {
         "comp_id": comp_id, "provider": provider, "title": title,
         "video": video, "genres": mapped_genres, "tags": tags,
-        "strm_file": strm_file, "studio": db_studio,
+        "studio": db_studio,
         "jpg_file": jpg_file, "thumb_url": download_thumb_url,
     }
 
@@ -519,19 +511,18 @@ def sync_unique_video(
 
     # Record into DB with relative file path and composite video_id.
     _persist_prepared_with_commit(services, prepared, conn, commit)
-    # The catalog row is durable; publish the stream pointer and artwork.
+    # The catalog row is durable; publish artwork only.
     write_media_files(services, prepared, conn, commit=commit)
     return None
 
 
 def write_media_files(services: VideoPersistenceServices, prepared: Dict[str, Any],
                       conn: db.Connection, *, commit: bool = True) -> None:
-    """Publish the thumbnail and STRM, then register the stream that exists."""
+    """Publish the thumbnail and register its stable artwork path."""
     thumb_url = prepared.get("thumb_url")
     if thumb_url and not prepared["jpg_file"].exists():
         services.download_image(thumb_url, prepared["jpg_file"])
-    services.write_stream_file(prepared["strm_file"], prepared["comp_id"])
-    register_stream_file(conn, prepared, time_fn=services.time_fn)
+    register_media_file(conn, prepared, time_fn=services.time_fn)
     if commit:
         conn.commit()
 

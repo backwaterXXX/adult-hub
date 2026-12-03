@@ -9,7 +9,7 @@ Provides:
   - GET /api/v1/catalog/videos/{video_id} (canonical detail with alias resolution)
   - GET /api/v1/catalog/channels (registered Telegram channels catalog)
   - GET /api/v1/catalog/channels/{channel_id} (channel detail)
-- Zero metadata leaks: no local filesystem paths (.strm, .jpg), no raw Telegram URLs/credentials,
+- Zero metadata leaks: no local filesystem paths or raw Telegram URLs/credentials,
   no internal admin audit fields, no is_admin exposure in client models
 - Strict Cache-Control: private, no-store on sensitive endpoints and error paths
 - Actual bounded pre-auth HTTP body reads (max 32 KB) and typed string enforcement
@@ -202,6 +202,7 @@ class PlaybackDescriptorDTO:
     file_size_bytes: int | None = None
     width: int | None = None
     height: int | None = None
+    sources: list[dict[str, Any]] | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -213,6 +214,7 @@ class PlaybackDescriptorDTO:
             "width": self.width,
             "height": self.height,
             "renditions": [r.to_dict() for r in self.renditions],
+            "sources": self.sources or [],
         }
 
 
@@ -1671,7 +1673,7 @@ async def get_playback_capabilities(request: Request) -> JSONResponse:
 def _unexpected_stream_query_response(request: Request) -> JSONResponse | None:
     """Return a 400 response when a stream request carries any query parameter other than rendition_id."""
     for qkey in request.query_params.keys():
-        if qkey != "rendition_id":
+        if qkey not in {"rendition_id", "source_id"}:
             return _api_response(
                 {"error": f"Unexpected query parameter '{qkey}'"},
                 status_code=status.HTTP_400_BAD_REQUEST,
@@ -1724,6 +1726,46 @@ def _load_stream_candidates(request: Request, token: str, clean_id: str) -> tupl
         if not _is_video_visible_and_playable(conn, canonical_id):
             return None
         return canonical_id, candidates
+    finally:
+        conn.close()
+
+
+def _playback_sources(conn: db.Connection, canonical_id: str, candidates: list[str]) -> list[dict[str, str]]:
+    if "video_sources" not in db.table_names(conn):
+        return []
+    try:
+        from common.config import DEFAULT_CONFIG_PATH
+        from resolver.admin_data import channel_labels
+
+        labels = channel_labels(os.getenv("CONFIG_PATH", DEFAULT_CONFIG_PATH))
+    except Exception:
+        labels = {}
+    rows = conn.execute(
+        "SELECT id, source_id, channel_id FROM video_sources "
+        "WHERE video_id=%s AND provider='telegram' AND is_active=1 ORDER BY priority, id",
+        (canonical_id,),
+    ).fetchall()
+    result = []
+    for row in rows:
+        if row[1] not in candidates:
+            continue
+        channel_id = str(row[2] or "").strip()
+        result.append({
+            "id": str(row[0]),
+            "candidate": str(row[1]),
+            "label": labels.get(channel_id) or channel_id or f"Source {row[0]}",
+        })
+    return result
+
+
+def _select_playback_source(request: Request, token: str, canonical_id: str, candidates: list[str], source_id: str) -> str | None:
+    conn = _db_connection(request)
+    try:
+        _verify_client_session(conn, token)
+        if not _is_video_visible_and_playable(conn, canonical_id):
+            return None
+        return next((source["candidate"] for source in _playback_sources(conn, canonical_id, candidates)
+                     if source["id"] == source_id), None)
     finally:
         conn.close()
 
@@ -1882,6 +1924,7 @@ async def play_stream_direct(
     request: Request,
     video_id: str,
     rendition_id: str | None = Query(None),
+    source_id: str | None = Query(None),
 ) -> Response:
     """Stream video content with RFC 7233 byte-range support and pre-play source fallback."""
     bad_query = _unexpected_stream_query_response(request)
@@ -1922,8 +1965,22 @@ async def play_stream_direct(
 
     canonical_id, candidates = db_res
 
+    selected_source_id = source_id
+    if selected_source_id is not None:
+        if not re.fullmatch(r"[1-9][0-9]{0,18}", selected_source_id):
+            return _api_response({"error": "Invalid source_id"}, status_code=400, cache_control="private, no-store")
+        try:
+            selected = await _run_in_thread(
+                _select_playback_source, request, token, canonical_id, candidates, selected_source_id
+            )
+        except (AuthenticationFailed, BoundedValidationError, HTTPException) as exc:
+            return _auth_validation_error_response(exc)
+        if selected is None:
+            return _api_response({"error": "Source not found or unavailable"}, status_code=404, cache_control="private, no-store")
+        candidates = [selected]
+
     chosen_variant = clean_rendition
-    stream_url, active_cache_key, source_id, last_error = await _pre_play_telegram_stream(
+    stream_url, active_cache_key, resolved_source_id, last_error = await _pre_play_telegram_stream(
         candidates, chosen_variant,
     )
     if not stream_url:
@@ -1942,7 +1999,7 @@ async def play_stream_direct(
         error = exc
         response = _proxy_failure_response(request)
     record_playback_attempt(
-        request.method, canonical_id, response.status_code, source_id=source_id, error=error,
+        request.method, canonical_id, response.status_code, source_id=resolved_source_id, error=error,
     )
     return response
 
@@ -1974,7 +2031,9 @@ def _load_descriptor_context(request: Request, token: str, clean_id: str) -> tup
         canonical_id = _library_video_id(conn, clean_id, candidates)
         if not _is_video_visible_and_playable(conn, canonical_id):
             return None
-        return canonical_id, candidates, _descriptor_meta(conn, canonical_id)
+        meta = _descriptor_meta(conn, canonical_id)
+        meta["sources"] = _playback_sources(conn, canonical_id, candidates)
+        return canonical_id, candidates, meta
     finally:
         conn.close()
 
@@ -2000,6 +2059,39 @@ async def _first_telegram_variants(candidates: list[str]) -> tuple[Any, Any]:
             variants_data = vdata
             break
     return variants_data, last_error
+
+
+async def _playback_source_descriptors(
+    canonical_id: str,
+    sources: list[dict[str, str]],
+    meta: dict[str, Any],
+    preferred_variants: Any,
+) -> list[dict[str, Any]]:
+    """Return safe, source-pinned renditions for the combined player selector."""
+    result = []
+    preferred_candidate = preferred_variants.get("video_id") if isinstance(preferred_variants, dict) else None
+    for source in sources:
+        candidate = source["candidate"]
+        if candidate == preferred_candidate:
+            variants_data = preferred_variants
+        else:
+            try:
+                _, raw_id = _parse_play_id(candidate)
+            except Exception:
+                continue
+            variants_data, error = await _fetch_telegram_variants(candidate, raw_id)
+            if error is not None:
+                continue
+
+        renditions = _build_playback_descriptor(canonical_id, variants_data, meta).to_dict()["renditions"]
+        for rendition in renditions:
+            path = rendition["stream_path"]
+            rendition["stream_path"] = f"{path}{'&' if '?' in path else '?'}source_id={source['id']}"
+            rendition["id"] = f"source:{source['id']}:{rendition['id']}"
+            rendition["source_label"] = source["label"]
+            rendition["label"] = f"{source['label']} · {rendition['label']}"
+        result.append({"id": source["id"], "label": source["label"], "renditions": renditions})
+    return result
 
 
 def _descriptor_error_response(last_error: Any, clean_id: str) -> JSONResponse:
@@ -2032,9 +2124,13 @@ def _descriptor_error_response(last_error: Any, clean_id: str) -> JSONResponse:
 
 @router.get("/api/v1/playback/{video_id:path}")
 @router.get("/api/v1/playback/renditions/{video_id:path}")
-async def get_playback_descriptor_endpoint(request: Request, video_id: str) -> JSONResponse:
+async def get_playback_descriptor_endpoint(
+    request: Request,
+    video_id: str,
+    source_id: str | None = Query(None),
+) -> JSONResponse:
     """Discover playback descriptor and available pre-existing Direct Play renditions."""
-    if request.query_params:
+    if any(key != "source_id" for key in request.query_params):
         return _api_response(
             {"error": "Query parameters are strictly prohibited on playback descriptor endpoint."},
             status_code=status.HTTP_400_BAD_REQUEST,
@@ -2076,12 +2172,31 @@ async def get_playback_descriptor_endpoint(request: Request, video_id: str) -> J
 
     canonical_id, candidates, meta = db_res
 
+    if source_id is not None:
+        if not re.fullmatch(r"[1-9][0-9]{0,18}", source_id):
+            return _api_response({"error": "Invalid source_id"}, status_code=400, cache_control="private, no-store")
+        selected = next((source["candidate"] for source in meta.get("sources", []) if source["id"] == source_id), None)
+        if selected is None:
+            return _api_response({"error": "Source not found or unavailable"}, status_code=404, cache_control="private, no-store")
+        candidates = [selected]
+
     variants_data, last_error = await _first_telegram_variants(candidates)
     if variants_data is None and last_error is not None:
         return _descriptor_error_response(last_error, clean_id)
 
     descriptor = _build_playback_descriptor(canonical_id, variants_data, meta)
-    return _api_response(descriptor.to_dict(), status_code=status.HTTP_200_OK, cache_control="private, no-store")
+    result = descriptor.to_dict()
+    source_rows = meta.get("sources", [])
+    if source_id is not None:
+        source_rows = [source for source in source_rows if source["id"] == source_id]
+        result["stream_path"] += f"?source_id={source_id}"
+        for rendition in result["renditions"]:
+            separator = "&" if "?" in rendition["stream_path"] else "?"
+            rendition["stream_path"] += f"{separator}source_id={source_id}"
+    result["sources"] = await _playback_source_descriptors(
+        canonical_id, source_rows, meta, variants_data
+    )
+    return _api_response(result, status_code=status.HTTP_200_OK, cache_control="private, no-store")
 
 
 # ---------------------------------------------------------------------------

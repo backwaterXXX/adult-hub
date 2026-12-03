@@ -140,9 +140,9 @@ def _local_artwork_count(conn, media_dir: Path | str) -> int | None:
         video_id, file_path = row[0], row[1]
         if (not isinstance(video_id, str) or not video_id or not isinstance(file_path, str)
                 or not file_path or "/" in file_path or "\\" in file_path
-                or not file_path.lower().endswith(".strm")):
+                or not file_path.lower().endswith(".jpg")):
             continue
-        if file_path[:-5] in artwork_stems:
+        if file_path[:-4] in artwork_stems:
             covered.add(video_id)
     return len(covered)
 

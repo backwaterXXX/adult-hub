@@ -213,8 +213,8 @@ TELEGRAM_SESSION_PATH=/data/telegram.session
         self.assertNotEqual(res.returncode, 0)
         self.assertIn("POSTGRES_PASSWORD", res.stderr)
 
-    def test_client_facing_stream_url_defaults_to_resolver_container(self):
-        """Resolver URL written to .strm defaults to http://resolver:8090 inside the Compose networker bridge resolution."""
+    def test_client_facing_resolver_url_defaults_to_resolver_container(self):
+        """Client playback requests can reach the resolver through Compose DNS."""
         compose_file = RELEASE_SOURCE / "docker-compose.yml"
         raw = compose_file.read_text(encoding="utf-8")
         parsed = yaml.safe_load(raw)

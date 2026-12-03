@@ -119,38 +119,36 @@ class TestCatalogReadContract(unittest.TestCase):
         }, detail=True)
         self.assertEqual(video["missing_fields"], ["title", "performers", "studio", "plot", "thumbnail"])
 
-    def test_local_file_status_checks_registered_roles_and_never_follows_symlinks(self):
+    def test_local_file_status_checks_artwork_and_never_follows_symlinks(self):
         import tempfile
         from pathlib import Path
 
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
-            for suffix in (".strm", ".jpg"):
-                (root / f"stable{suffix}").write_text("x", encoding="utf-8")
-            self.assertEqual(admin_library_v2._local_file_status(["stable.strm"], root),
-                             {"stream": "present", "artwork": "present"})
+            (root / "stable.jpg").write_bytes(b"poster")
+            self.assertEqual(admin_library_v2._local_file_status(["stable.jpg"], root),
+                             {"artwork": "present"})
             (root / "stable.jpg").unlink()
-            self.assertEqual(admin_library_v2._local_file_status(["stable.strm"], root),
-                             {"stream": "present", "artwork": "missing"})
-            (root / "stable.strm").unlink()
-            (root / "stable.strm").symlink_to(root / "outside.strm")
-            self.assertEqual(admin_library_v2._local_file_status(["stable.strm"], root)["stream"], "unknown")
-            self.assertEqual(admin_library_v2._local_file_status(["../outside.strm"], root),
-                             {"stream": "unknown", "artwork": "unknown"})
-            self.assertEqual(admin_library_v2._local_file_status(["stable.strm"], root / "missing"),
-                             {"stream": "unknown", "artwork": "unknown"})
+            self.assertEqual(admin_library_v2._local_file_status(["stable.jpg"], root),
+                             {"artwork": "missing"})
+            (root / "stable.jpg").symlink_to(root / "outside.jpg")
+            self.assertEqual(admin_library_v2._local_file_status(["stable.jpg"], root),
+                             {"artwork": "unknown"})
+            self.assertEqual(admin_library_v2._local_file_status(["../outside.jpg"], root),
+                             {"artwork": "unknown"})
+            self.assertEqual(admin_library_v2._local_file_status(["stable.jpg"], root / "missing"),
+                             {"artwork": "unknown"})
             with patch.object(admin_library_v2.os, "scandir", side_effect=PermissionError):
-                self.assertEqual(admin_library_v2._local_file_status(["stable.strm"], root),
-                                 {"stream": "unknown", "artwork": "unknown"})
+                self.assertEqual(admin_library_v2._local_file_status(["stable.jpg"], root),
+                                 {"artwork": "unknown"})
 
             # If artwork file is a black image, report artwork as missing
             from PIL import Image
             black_img = Image.new("RGB", (64, 64), color=(0, 0, 0))
+            (root / "stable.jpg").unlink()
             black_img.save(root / "stable.jpg", format="JPEG")
-            (root / "stable.strm").unlink()
-            (root / "stable.strm").write_text("x", encoding="utf-8")
-            self.assertEqual(admin_library_v2._local_file_status(["stable.strm"], root),
-                             {"stream": "present", "artwork": "missing"})
+            self.assertEqual(admin_library_v2._local_file_status(["stable.jpg"], root),
+                             {"artwork": "missing"})
 
     def test_generate_artwork_endpoint_queues_job_and_wakes_worker(self):
         admin = admin_stub()
@@ -380,7 +378,7 @@ class TestCatalogReadContract(unittest.TestCase):
                     return Result(many=[{"provider": "telegram", "provider_ref": "42",
                                          "channel_id": "-1007", "priority": 1, "is_active": 1}])
                 if "SELECT file_path FROM synced_files" in query:
-                    return Result(many=[{"file_path": "stable.strm"}])
+                    return Result(many=[{"file_path": "stable.jpg"}])
                 if "WHERE v.id" in query:
                     row = dict.fromkeys(admin_library_v2._VIDEO_OPTIONAL_COLUMNS)
                     row.update({"id": "telegram:-1007:42", "provider": "telegram", "title": "Safe",

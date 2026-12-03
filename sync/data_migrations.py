@@ -3,7 +3,6 @@
 import json
 import logging
 import os
-import re
 import shutil
 from common import db
 from dataclasses import dataclass
@@ -17,18 +16,13 @@ from sync.performer_data_migrations import REDUNDANT_PERFORMERS_VERSION  # noqa:
 
 CATEGORY_MAPPING_VERSION = 4
 
-_STABLE_STRM_RE = re.compile(r"^[A-Za-z0-9]+ \[[A-Za-z0-9_-]{1,40}-[0-9a-f]{12}\]\.strm$")
-
-
 @dataclass(frozen=True)
 class DataMigrationServices:
     """Dependencies supplied dynamically by the sync.py facade."""
 
     logger: Any
-    video_is_disabled: Callable
     resolve_media_path: Callable
     stable_media_basename: Callable
-    write_stream_file: Callable
     map_categories: Callable
     prune_redundant_performers: Callable
 
@@ -42,60 +36,36 @@ def _import_media_helpers():
     from sync.media_files import (
         resolve_media_path as _resolve_media_path,
         stable_media_basename as _stable_media_basename,
-        write_stream_file as _write_stream_file,
     )
-    return _resolve_media_path, _stable_media_basename, _write_stream_file
+    return _resolve_media_path, _stable_media_basename
 
 
 def _resolve_default_services(services: Optional[DataMigrationServices]) -> DataMigrationServices:
     if services is not None:
         return services
     _map_categories = _import_map_categories()
-    _resolve_media_path, _stable_media_basename, _write_stream_file = _import_media_helpers()
+    _resolve_media_path, _stable_media_basename = _import_media_helpers()
 
     from common.performers import prune_redundant_performers as _prune_redundant_performers
 
     return DataMigrationServices(
         logger=logging.getLogger("sync.migrations"),
-        video_is_disabled=lambda _vid: False,
         resolve_media_path=_resolve_media_path,
         stable_media_basename=_stable_media_basename,
-        write_stream_file=_write_stream_file,
         map_categories=_map_categories,
         prune_redundant_performers=_prune_redundant_performers,
     )
 
 
-def _all_strm_names_stable(media_dir: Path, svc: DataMigrationServices) -> bool:
-    """Return True when every .strm on disk already uses the stable naming scheme."""
-    try:
-        if media_dir.exists():
-            names = [p.name for p in media_dir.glob("*.strm")]
-            if names and all(_STABLE_STRM_RE.match(n) for n in names):
-                svc.logger.debug("migrate_synced_files: all filenames stable, skipping.")
-                return True
-    except Exception:
-        logger.debug("Ignored exception in migrate_synced_files", exc_info=True)
-    return False
-
-
-def _synced_video_is_migratable(conn: db.Connection, video_id, svc: DataMigrationServices) -> bool:
-    if not video_id or svc.video_is_disabled(video_id):
-        return False
-    return bool(conn.execute("SELECT 1 FROM videos WHERE id = %s", (video_id,)).fetchone())
-
-
 def _copy_sidecar_files(old_path: Path, new_path: Path) -> None:
-    for ext in (".jpg",):
-        source = old_path.with_suffix(ext)
-        target = new_path.with_suffix(ext)
-        if source.exists() and not target.exists():
-            tmp_path = target.with_suffix(ext + ".tmp")
-            try:
-                shutil.copy2(source, tmp_path)
-                os.replace(tmp_path, target)
-            finally:
-                tmp_path.unlink(missing_ok=True)
+    source = old_path
+    if source.exists() and source != new_path and not new_path.exists():
+        tmp_path = new_path.with_suffix(".jpg.tmp")
+        try:
+            shutil.copy2(source, tmp_path)
+            os.replace(tmp_path, new_path)
+        finally:
+            tmp_path.unlink(missing_ok=True)
 
 
 def _replace_synced_file_row(conn: db.Connection, old_name, new_path: Path, video_id, category, created_at) -> None:
@@ -108,38 +78,107 @@ def _replace_synced_file_row(conn: db.Connection, old_name, new_path: Path, vide
             (new_path.name, video_id, category, created_at))
 
 
-def _remove_legacy_stream_files(old_path: Path) -> None:
-    for ext in (".strm", ".jpg"):
-        old_path.with_suffix(ext).unlink(missing_ok=True)
+def remove_owned_legacy_stream_file(path: Path, video_id: str) -> bool:
+    """Remove only a registered pointer that still contains its original Adult Hub route."""
+    from urllib.parse import urlparse
+
+    if path.is_symlink() or not path.is_file():
+        return False
+    try:
+        parsed = urlparse(path.read_text(encoding="utf-8").strip())
+    except (OSError, UnicodeError):
+        return False
+    if parsed.path == f"/admin/play/{video_id}/stream" and parsed.query in {"", "mode=proxy"}:
+        path.unlink()
+        return True
+    return False
+
+
+def _legacy_stream_video_id(path: Path) -> str | None:
+    """Identify old Adult Hub pointers so unregistered duplicates can be retired too."""
+    from urllib.parse import urlparse
+
+    if path.is_symlink() or not path.is_file():
+        return None
+    try:
+        parsed = urlparse(path.read_text(encoding="utf-8").strip())
+    except (OSError, UnicodeError):
+        return None
+    if parsed.scheme not in {"http", "https"} or not parsed.hostname or parsed.username or parsed.password:
+        return None
+    if parsed.query not in {"", "mode=proxy"} or not parsed.path.endswith("/stream"):
+        return None
+    for prefix in ("/admin/play/", "/play/"):
+        if parsed.path.startswith(prefix):
+            video_id = parsed.path[len(prefix):-len("/stream")]
+            return video_id if video_id and "/" not in video_id else None
+    return None
 
 
 def migrate_synced_files(conn: db.Connection, media_dir: Path, *,
                          services: Optional[DataMigrationServices] = None) -> None:
-    """Move legacy title-based names to stable names, including unseen videos."""
+    """Replace legacy stream-file anchors with stable poster paths and remove owned pointers."""
     svc = _resolve_default_services(services)
-    # Fast path: if every .strm on disk already uses the stable naming scheme,
-    # there is nothing to migrate — skip the per-row DB scan entirely.
-    if _all_strm_names_stable(media_dir, svc):
-        return
-    rows = conn.execute("SELECT file_path, video_id, category, created_at FROM synced_files").fetchall()
+    try:
+        artwork_migration = conn.execute(
+            "SELECT value FROM meta WHERE key='synced_files_artwork_version'"
+        ).fetchone()
+    except Exception:
+        artwork_migration = None
+    rows = [] if artwork_migration and artwork_migration[0] == "1" else conn.execute(
+        "SELECT sf.file_path, sf.video_id, sf.category, sf.created_at "
+        "FROM synced_files sf JOIN videos v ON v.id=sf.video_id"
+    ).fetchall()
     for old_name, video_id, category, created_at in rows:
-        if not _synced_video_is_migratable(conn, video_id, svc):
-            continue
         try:
-            old_path = svc.resolve_media_path(old_name, media_dir)
+            old_suffix = Path(str(old_name)).suffix.lower()
+            if old_suffix not in {".jpg", ".strm"}:
+                continue
+            artwork_name = str(old_name) if old_suffix == ".jpg" else str(Path(str(old_name)).with_suffix(".jpg"))
+            old_path = svc.resolve_media_path(artwork_name, media_dir)
         except ValueError as e:
             svc.logger.warning("Skipping unsafe media record: %s", e)
             continue
-        new_path = media_dir / f"{svc.stable_media_basename(video_id)}.strm"
-        if old_path == new_path:
-            svc.write_stream_file(new_path, video_id)
+        new_path = media_dir / f"{svc.stable_media_basename(video_id)}.jpg"
+        if new_path.is_symlink() or (new_path.exists() and not new_path.is_file()):
+            svc.logger.warning("Skipping unsafe artwork target for %s", video_id)
             continue
-
         _copy_sidecar_files(old_path, new_path)
-        svc.write_stream_file(new_path, video_id)
-        _replace_synced_file_row(conn, old_name, new_path, video_id, category, created_at)
-        if not conn.execute("SELECT 1 FROM synced_files WHERE file_path = %s", (old_name,)).fetchone():
-            _remove_legacy_stream_files(old_path)
+        if str(old_name) != new_path.name:
+            _replace_synced_file_row(conn, old_name, new_path, video_id, category, created_at)
+        legacy_stream = old_path.with_suffix(".strm")
+        remove_owned_legacy_stream_file(legacy_stream, str(video_id))
+        old_artwork = old_path
+        if old_artwork != new_path and old_artwork.is_file() and not old_artwork.is_symlink():
+            old_artwork.unlink(missing_ok=True)
+    if not artwork_migration or artwork_migration[0] != "1":
+        with conn:
+            conn.execute(
+                "INSERT INTO meta (key,value) VALUES ('synced_files_artwork_version','1') "
+                "ON CONFLICT (key) DO UPDATE SET value=EXCLUDED.value"
+            )
+    try:
+        cleaned = conn.execute(
+            "SELECT value FROM meta WHERE key='legacy_stream_cleanup_version'"
+        ).fetchone()
+        if cleaned and cleaned[0] == "1":
+            return
+    except Exception:
+        pass
+    if not media_dir.is_dir():
+        return
+    try:
+        for path in media_dir.rglob("*.strm"):
+            video_id = _legacy_stream_video_id(path)
+            if video_id:
+                remove_owned_legacy_stream_file(path, video_id)
+        with conn:
+            conn.execute(
+                "INSERT INTO meta (key,value) VALUES ('legacy_stream_cleanup_version','1') "
+                "ON CONFLICT (key) DO UPDATE SET value=EXCLUDED.value"
+            )
+    except Exception as exc:
+        svc.logger.warning("Could not finish legacy stream cleanup: %s", exc)
 
 
 def _category_mapping_already_applied(conn: db.Connection, category_mapping_version: int,

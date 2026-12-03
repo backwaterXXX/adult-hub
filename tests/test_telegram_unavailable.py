@@ -26,32 +26,31 @@ class TelegramUnavailableTests(unittest.TestCase):
         self.assertEqual(_ref("telegram:-100123:456:doc-id"), ("-100123", 456, "doc-id"))
         self.assertIsNone(_ref("telegram:bad:id"))
 
-    def test_quarantine_moves_full_sidecar_family_and_restores_it(self):
+    def test_quarantine_moves_artwork_sidecars_and_restores_them(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             media = root / "media"
             media.mkdir()
             quarantine = root / "private-quarantine"
-            for suffix in (".strm", ".jpg", ".thumb_fail"):
+            for suffix in (".jpg", ".thumb_fail"):
                 (media / f"stable{suffix}").write_text(suffix, encoding="utf-8")
 
             moved = _quarantine_files(
-                _FilesConn(["stable.strm"]), "telegram:-100123:456:doc", media, quarantine
+                _FilesConn(["stable.jpg"]), "telegram:-100123:456:doc", media, quarantine
             )
 
-            self.assertEqual(len(moved), 3)
-            self.assertFalse((media / "stable.strm").exists())
+            self.assertEqual(len(moved), 2)
+            self.assertFalse((media / "stable.jpg").exists())
             self.assertTrue(all(Path(item["quarantine"]).exists() for item in moved))
             _restore_files(json.dumps(moved))
-            self.assertEqual({p.suffix for p in media.iterdir()},
-                             {".strm", ".jpg", ".thumb_fail"})
+            self.assertEqual({p.suffix for p in media.iterdir()}, {".jpg", ".thumb_fail"})
             self.assertTrue(all(not Path(item["quarantine"]).exists() for item in moved))
 
     def test_restore_keeps_regenerated_media_file(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
-            source = root / "media.strm"
-            archived = root / "quarantine.strm"
+            source = root / "media.jpg"
+            archived = root / "quarantine.jpg"
             source.write_text("new", encoding="utf-8")
             archived.write_text("old", encoding="utf-8")
 
@@ -74,8 +73,8 @@ class TelegramAvailabilityIntegrationTests(PgTestCase):
 
     def seed(self, number, age):
         video = f"telegram:{self.channel}:{number}:doc{number}"
-        name = f"{number}.strm"
-        (self.media / name).write_text("stream")
+        name = f"{number}.jpg"
+        (self.media / name).write_bytes(b"poster")
         with self.conn:
             self.conn.execute("INSERT INTO videos(id,provider,last_seen,first_seen) VALUES (%s,'telegram',%s,%s)", (video, self.now-age, self.now-age))
             self.conn.execute("INSERT INTO synced_files(file_path,video_id) VALUES (%s,%s)", (name, video))
@@ -110,13 +109,13 @@ class TelegramAvailabilityIntegrationTests(PgTestCase):
         def missing(*args, **kwargs):
             return {"status": "missing"}
         self.assertEqual(self.check(missing, now=self.now+86400)["suspect"], 1)
-        self.assertTrue((self.media / "1.strm").exists())
+        self.assertTrue((self.media / "1.jpg").exists())
         self.assertEqual(self.check(missing, now=self.now+2*86400)["quarantined"], 1)
-        self.assertFalse((self.media / "1.strm").exists())
+        self.assertFalse((self.media / "1.jpg").exists())
         def available(*args, **kwargs):
             return {"status": "available"}
         self.assertEqual(self.check(available, now=self.now+3*86400)["restored"], 1)
-        self.assertTrue((self.media / "1.strm").exists())
+        self.assertTrue((self.media / "1.jpg").exists())
         self.assertIsNone(self.conn.execute("SELECT status FROM telegram_unavailable_quarantine WHERE video_id=%s", (video,)).fetchone())
 
     def test_failed_second_quarantine_preserves_first_video(self):
@@ -142,8 +141,8 @@ class TelegramAvailabilityIntegrationTests(PgTestCase):
             "SELECT video_id, status FROM telegram_unavailable_quarantine"
         ).fetchall())
         self.assertEqual(statuses, {first: "quarantined", second: "suspect"})
-        self.assertFalse((self.media / "1.strm").exists())
-        self.assertTrue((self.media / "2.strm").exists())
+        self.assertFalse((self.media / "1.jpg").exists())
+        self.assertTrue((self.media / "2.jpg").exists())
 
 
 if __name__ == "__main__":

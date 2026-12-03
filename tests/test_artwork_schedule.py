@@ -50,8 +50,7 @@ class ArtworkScheduleTests(unittest.TestCase):
             rows = []
             for video_id, name in (("telegram:1", "missing"), ("telegram:2", "black"),
                                    ("telegram:3", "studio"), ("telegram:4", "valid")):
-                (media / f"{name}.strm").write_text("stream", encoding="utf-8")
-                rows.append((video_id, 600, f"{name}.strm"))
+                rows.append((video_id, 600, f"{name}.jpg"))
 
             Image.new("RGB", (80, 80), (0, 0, 0)).save(media / "black.jpg")
             studio_path = media / "studio.jpg"
@@ -83,10 +82,9 @@ class ArtworkScheduleTests(unittest.TestCase):
     def test_jobs_ask_for_a_frame_from_inside_the_film(self):
         with tempfile.TemporaryDirectory() as temp_dir:
             media = Path(temp_dir)
-            (media / "missing.strm").write_text("stream", encoding="utf-8")
 
             jobs = build_artwork_generation_jobs(
-                FakeConnection([("telegram:1", 1500, "missing.strm")]), media,
+                FakeConnection([("telegram:1", 1500, "missing.jpg")]), media,
                 limit=5, bumper_hashes=set(),
             )
 
@@ -98,8 +96,7 @@ class ArtworkScheduleTests(unittest.TestCase):
             rows = []
             for index in range(MAX_ARTWORK_GENERATION_ITEMS + 7):
                 name = f"item-{index}"
-                (media / f"{name}.strm").write_text("stream", encoding="utf-8")
-                rows.append((f"telegram:{index}", 600, f"{name}.strm"))
+                rows.append((f"telegram:{index}", 600, f"{name}.jpg"))
             jobs = build_artwork_generation_jobs(FakeConnection(rows), media, limit=1000,
                                                   bumper_hashes=set())
 
@@ -119,9 +116,8 @@ class ArtworkScheduleTests(unittest.TestCase):
         """Denylisted and unplayable videos must not consume a generation slot."""
         with tempfile.TemporaryDirectory() as temp_dir:
             media = Path(temp_dir)
-            (media / "missing.strm").write_text("stream", encoding="utf-8")
             conn = FakeConnection(
-                [("telegram:1", 600, "missing.strm")],
+                [("telegram:1", 600, "missing.jpg")],
                 tables=("videos", "synced_files", "dead_streams"),
             )
 
@@ -134,8 +130,7 @@ class ArtworkScheduleTests(unittest.TestCase):
     def test_dead_stream_filter_is_optional_for_older_schemas(self):
         with tempfile.TemporaryDirectory() as temp_dir:
             media = Path(temp_dir)
-            (media / "missing.strm").write_text("stream", encoding="utf-8")
-            conn = FakeConnection([("telegram:1", 600, "missing.strm")], tables=("videos",))
+            conn = FakeConnection([("telegram:1", 600, "missing.jpg")], tables=("videos",))
 
             build_artwork_generation_jobs(conn, media, limit=5, bumper_hashes=set())
 
@@ -146,9 +141,8 @@ class ArtworkScheduleTests(unittest.TestCase):
         """A stream ffmpeg cannot decode must not be re-queued forever."""
         with tempfile.TemporaryDirectory() as temp_dir:
             media = Path(temp_dir)
-            (media / "missing.strm").write_text("stream", encoding="utf-8")
             conn = FakeConnection(
-                [("telegram:1", 600, "missing.strm")],
+                [("telegram:1", 600, "missing.jpg")],
                 tables=("videos", "synced_files", "video_duplicate_jobs"),
             )
 
@@ -160,8 +154,7 @@ class ArtworkScheduleTests(unittest.TestCase):
     def test_frame_failure_filter_is_optional_for_older_schemas(self):
         with tempfile.TemporaryDirectory() as temp_dir:
             media = Path(temp_dir)
-            (media / "missing.strm").write_text("stream", encoding="utf-8")
-            conn = FakeConnection([("telegram:1", 600, "missing.strm")], tables=("videos",))
+            conn = FakeConnection([("telegram:1", 600, "missing.jpg")], tables=("videos",))
 
             build_artwork_generation_jobs(conn, media, limit=5, bumper_hashes=set())
 
@@ -214,7 +207,6 @@ class ArtworkScheduleDatabaseTests(PgTestCase):
     def _seed(self, media: Path, video_id: str, failures: int,
               failure_code: str = "artwork_frame_extraction_failed") -> None:
         name = video_id.replace(":", "-")
-        (media / f"{name}.strm").write_text("stream", encoding="utf-8")
         with self.conn:
             self.conn.execute(
                 "INSERT INTO videos (id, title, duration, playable) VALUES (%s, %s, 600, 1)",
@@ -222,7 +214,7 @@ class ArtworkScheduleDatabaseTests(PgTestCase):
             )
             self.conn.execute(
                 "INSERT INTO synced_files (file_path, video_id) VALUES (%s, %s)",
-                (f"{name}.strm", video_id),
+                (f"{name}.jpg", video_id),
             )
             for index in range(failures):
                 payload = json.dumps({"video_id": video_id, "offset_seconds": 60})
@@ -281,19 +273,14 @@ class _OrderedConnection(FakeConnection):
 class BacklogShareTest(unittest.TestCase):
     """The legacy gap cohort must not be starved by newest-first selection."""
 
-    def _strm(self, media: Path, name: str) -> None:
-        (media / f"{name}.strm").write_text("stream", encoding="utf-8")
-
     def test_half_of_the_batch_is_reserved_for_the_oldest_gaps(self):
         with tempfile.TemporaryDirectory() as temp_dir:
             media = Path(temp_dir)
             oldest = []
             newest = []
             for index in range(6):
-                self._strm(media, f"old-{index}")
-                oldest.append((f"telegram:old-{index}", 600, f"old-{index}.strm"))
-                self._strm(media, f"new-{index}")
-                newest.append((f"telegram:new-{index}", 600, f"new-{index}.strm"))
+                oldest.append((f"telegram:old-{index}", 600, f"old-{index}.jpg"))
+                newest.append((f"telegram:new-{index}", 600, f"new-{index}.jpg"))
             conn = _OrderedConnection(oldest, newest)
 
             jobs = build_artwork_generation_jobs(conn, media, limit=6, bumper_hashes=set())
@@ -308,8 +295,7 @@ class BacklogShareTest(unittest.TestCase):
             media = Path(temp_dir)
             rows = []
             for index in range(4):
-                self._strm(media, f"item-{index}")
-                rows.append((f"telegram:item-{index}", 600, f"item-{index}.strm"))
+                rows.append((f"telegram:item-{index}", 600, f"item-{index}.jpg"))
             conn = _OrderedConnection(rows, rows)
 
             jobs = build_artwork_generation_jobs(conn, media, limit=4, bumper_hashes=set())
@@ -321,13 +307,11 @@ class BacklogShareTest(unittest.TestCase):
     def test_recent_pass_fills_the_batch_when_the_backlog_is_clean(self):
         with tempfile.TemporaryDirectory() as temp_dir:
             media = Path(temp_dir)
-            self._strm(media, "old-done")
             Image.new("RGB", (80, 80), (120, 80, 35)).save(media / "old-done.jpg")
             newest = []
             for index in range(3):
-                self._strm(media, f"new-{index}")
-                newest.append((f"telegram:new-{index}", 600, f"new-{index}.strm"))
-            conn = _OrderedConnection([("telegram:old-done", 600, "old-done.strm")], newest)
+                newest.append((f"telegram:new-{index}", 600, f"new-{index}.jpg"))
+            conn = _OrderedConnection([("telegram:old-done", 600, "old-done.jpg")], newest)
 
             jobs = build_artwork_generation_jobs(conn, media, limit=3, bumper_hashes=set())
 
@@ -367,7 +351,6 @@ class ResolveStaleArtworkFindingsTest(unittest.TestCase):
     """The audit snapshot has to follow the library, not the audit history."""
 
     def _seed(self, media: Path, name: str, *, artwork: bool) -> None:
-        (media / f"{name}.strm").write_text("stream", encoding="utf-8")
         if artwork:
             Image.new("RGB", (80, 80), (120, 80, 35)).save(media / f"{name}.jpg")
 
@@ -375,7 +358,7 @@ class ResolveStaleArtworkFindingsTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as temp_dir:
             media = Path(temp_dir)
             self._seed(media, "fixed", artwork=True)
-            conn = _AuditConnection([("telegram:fixed", "fixed.strm")])
+            conn = _AuditConnection([("telegram:fixed", "fixed.jpg")])
 
             resolved = resolve_stale_artwork_findings(conn, media, bumper_hashes=set())
 
@@ -386,7 +369,7 @@ class ResolveStaleArtworkFindingsTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as temp_dir:
             media = Path(temp_dir)
             self._seed(media, "still-missing", artwork=False)
-            conn = _AuditConnection([("telegram:still-missing", "still-missing.strm")])
+            conn = _AuditConnection([("telegram:still-missing", "still-missing.jpg")])
 
             resolved = resolve_stale_artwork_findings(conn, media, bumper_hashes=set())
 
@@ -396,20 +379,19 @@ class ResolveStaleArtworkFindingsTest(unittest.TestCase):
     def test_black_artwork_is_not_treated_as_fixed(self):
         with tempfile.TemporaryDirectory() as temp_dir:
             media = Path(temp_dir)
-            (media / "black.strm").write_text("stream", encoding="utf-8")
             Image.new("RGB", (80, 80), (0, 0, 0)).save(media / "black.jpg")
-            conn = _AuditConnection([("telegram:black", "black.strm")])
+            conn = _AuditConnection([("telegram:black", "black.jpg")])
 
             resolved = resolve_stale_artwork_findings(conn, media, bumper_hashes=set())
 
         self.assertEqual(resolved, 0)
         self.assertEqual(conn.resolved_ids(), [])
 
-    def test_vanished_stream_keeps_its_finding(self):
-        """A missing stream is a missing_stream finding; artwork must not hide it."""
+    def test_missing_artwork_keeps_its_finding_open(self):
+        """A stale missing-artwork finding stays open until a usable poster exists."""
         with tempfile.TemporaryDirectory() as temp_dir:
             media = Path(temp_dir)
-            conn = _AuditConnection([("telegram:gone", "gone.strm")])
+            conn = _AuditConnection([("telegram:gone", "gone.jpg")])
 
             resolved = resolve_stale_artwork_findings(conn, media, bumper_hashes=set())
 
@@ -422,9 +404,9 @@ class ResolveStaleArtworkFindingsTest(unittest.TestCase):
             self._seed(media, "ok", artwork=True)
             self._seed(media, "empty", artwork=False)
             conn = _AuditConnection([
-                ("telegram:ok", "ok.strm"),
-                ("telegram:empty", "empty.strm"),
-                ("telegram:gone", "gone.strm"),
+                ("telegram:ok", "ok.jpg"),
+                ("telegram:empty", "empty.jpg"),
+                ("telegram:gone", "gone.jpg"),
             ])
 
             resolved = resolve_stale_artwork_findings(conn, media, bumper_hashes=set())

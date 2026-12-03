@@ -276,14 +276,14 @@ class TestSourceRemoval(unittest.TestCase):
         services = FakeServices()
         for committed in (False, True):
             with self.subTest(committed=committed):
-                stream = self.media_dir / "video.strm"
-                stream.write_text("stream", encoding="utf-8")
-                source_removal._stage_file_removal(stage / "video", "video", [stream.name],
+                poster = self.media_dir / "video.jpg"
+                poster.write_bytes(b"poster")
+                source_removal._stage_file_removal(stage / "video", "video", [poster.name],
                                                    self.media_dir, services)
-                self.assertFalse(stream.exists())
+                self.assertFalse(poster.exists())
                 conn = FakeConnection({"videos": set() if committed else {"video"}})
                 source_removal._recover_file_removals(conn, stage, self.media_dir, services)
-                self.assertEqual(stream.exists(), not committed)
+                self.assertEqual(poster.exists(), not committed)
                 self.assertEqual(list(stage.iterdir()), [])
 
     @patch.object(source_removal, "_acquire_channel_removal_lock", return_value=None)
@@ -416,17 +416,17 @@ class TestSourceRemoval(unittest.TestCase):
         v_target = "telegram:-10012345:1"
         v_other = "telegram:-12345:1"
 
-        target_strm = self.media_dir / "target" / "video_1.strm"
-        target_strm.parent.mkdir(parents=True, exist_ok=True)
-        target_strm.write_text("http://stream-target", encoding="utf-8")
+        target_poster = self.media_dir / "target" / "video_1.jpg"
+        target_poster.parent.mkdir(parents=True, exist_ok=True)
+        target_poster.write_bytes(b"poster")
 
-        other_strm = self.media_dir / "other" / "video_1.strm"
-        other_strm.parent.mkdir(parents=True, exist_ok=True)
-        other_strm.write_text("http://stream-other", encoding="utf-8")
+        other_poster = self.media_dir / "other" / "video_1.jpg"
+        other_poster.parent.mkdir(parents=True, exist_ok=True)
+        other_poster.write_bytes(b"poster")
 
         data = {
             "videos": {v_target, v_other},
-            "synced_files": [(v_target, "target/video_1.strm"), (v_other, "other/video_1.strm")],
+            "synced_files": [(v_target, "target/video_1.jpg"), (v_other, "other/video_1.jpg")],
             "video_sources": [
                 (v_target, f"{v_target}:src", "telegram", "-10012345", 1),
                 (v_other, f"{v_other}:src", "telegram", "-12345", 1),
@@ -441,14 +441,14 @@ class TestSourceRemoval(unittest.TestCase):
         )
 
         self.assertEqual(res["videos_deleted"], 1)
-        self.assertFalse(target_strm.exists())
+        self.assertFalse(target_poster.exists())
         self.assertNotIn(v_target, conn.data["videos"])
 
         # Crucial regression assertions: other channel's media and catalog MUST NOT be deleted
-        self.assertTrue(other_strm.exists(), "Deleting -10012345 must not delete -12345 media")
+        self.assertTrue(other_poster.exists(), "Deleting -10012345 must not delete -12345 media")
         self.assertIn(v_other, conn.data["videos"], "Deleting -10012345 must not delete -12345 video")
         self.assertEqual(len(conn.data["synced_files"]), 1)
-        self.assertEqual(conn.data["synced_files"][0], (v_other, "other/video_1.strm"))
+        self.assertEqual(conn.data["synced_files"][0], (v_other, "other/video_1.jpg"))
         self.assertTrue(any(row[0] == v_other and row[3] == "-12345" for row in conn.data["video_sources"]))
         self.assertIn("-12345", conn.data["telegram_channel_state"])
 
@@ -459,13 +459,11 @@ class TestSourceRemoval(unittest.TestCase):
         self, mock_history, mock_verify, mock_lock
     ):
         video_id = "telegram:-100123:1"
-        rel_path = "channel_123/video_1.strm"
-        full_strm = self.media_dir / rel_path
-        full_strm.parent.mkdir(parents=True, exist_ok=True)
-        full_strm.write_text("http://stream", encoding="utf-8")
-        full_jpg = full_strm.with_suffix(".jpg")
-        full_jpg.write_bytes(b"\xff\xd8\xff")
-        full_thumb_fail = full_strm.with_suffix(".thumb_fail")
+        rel_path = "channel_123/video_1.jpg"
+        full_poster = self.media_dir / rel_path
+        full_poster.parent.mkdir(parents=True, exist_ok=True)
+        full_poster.write_bytes(b"poster")
+        full_thumb_fail = full_poster.with_suffix(".thumb_fail")
         full_thumb_fail.write_text("fail", encoding="utf-8")
 
         data = {
@@ -488,15 +486,14 @@ class TestSourceRemoval(unittest.TestCase):
         self.assertEqual(res["local_state"], "source_removed")
         self.assertEqual(res["channel_id"], "-100123")
         self.assertEqual(res["videos_deleted"], 1)
-        self.assertEqual(res["files_deleted"], 3)
+        self.assertEqual(res["files_deleted"], 2)
         self.assertEqual(res["synced_files_deleted"], 1)
         self.assertEqual(res["shared_videos_preserved"], 0)
         self.assertEqual(res["history_runs_removed"], 1)
         self.assertEqual(res["history_source_rows_removed"], 2)
 
         # Assert disk files unlinked
-        self.assertFalse(full_strm.exists())
-        self.assertFalse(full_jpg.exists())
+        self.assertFalse(full_poster.exists())
         self.assertFalse(full_thumb_fail.exists())
 
         # Assert DB deletes
@@ -517,10 +514,10 @@ class TestSourceRemoval(unittest.TestCase):
         self, mock_history, mock_verify, mock_lock
     ):
         video_id = "telegram:-100123:shared"
-        rel_path = "shared/video.strm"
-        full_strm = self.media_dir / rel_path
-        full_strm.parent.mkdir(parents=True, exist_ok=True)
-        full_strm.write_text("http://stream", encoding="utf-8")
+        rel_path = "shared/video.jpg"
+        full_poster = self.media_dir / rel_path
+        full_poster.parent.mkdir(parents=True, exist_ok=True)
+        full_poster.write_bytes(b"poster")
 
         data = {
             "videos": {video_id},
@@ -543,7 +540,7 @@ class TestSourceRemoval(unittest.TestCase):
         self.assertEqual(res["shared_videos_preserved"], 1)
 
         # File and DB rows remain intact
-        self.assertTrue(full_strm.exists())
+        self.assertTrue(full_poster.exists())
         self.assertIn(video_id, conn.data["videos"])
         self.assertEqual(len(conn.data["synced_files"]), 1)
 
@@ -555,12 +552,12 @@ class TestSourceRemoval(unittest.TestCase):
     ):
         v1 = "telegram:-100123:1"
         v2 = "telegram:-100123:2"
-        p1 = "chan/safe.strm"
-        p2 = "../unsafe/escape.strm"
+        p1 = "chan/safe.jpg"
+        p2 = "../unsafe/escape.jpg"
 
         full_p1 = self.media_dir / p1
         full_p1.parent.mkdir(parents=True, exist_ok=True)
-        full_p1.write_text("safe", encoding="utf-8")
+        full_p1.write_bytes(b"poster")
 
         data = {
             "videos": {v1, v2},
@@ -594,7 +591,7 @@ class TestSourceRemoval(unittest.TestCase):
     ):
         # 50 videos
         videos = {f"telegram:-100123:{i}" for i in range(50)}
-        synced_files = [(vid, f"chan/video_{i}.strm") for i, vid in enumerate(sorted(videos))]
+        synced_files = [(vid, f"chan/video_{i}.jpg") for i, vid in enumerate(sorted(videos))]
         video_sources = [(vid, f"{vid}:src", "telegram", "-100123", 1) for vid in sorted(videos)]
 
         data = {
@@ -628,12 +625,12 @@ class TestSourceRemoval(unittest.TestCase):
     ):
         v1 = "telegram:-100123:1"
         v2 = "telegram:-100123:2"
-        p1 = "chan/vid1.strm"
-        p2 = "chan/vid2.strm"
+        p1 = "chan/vid1.jpg"
+        p2 = "chan/vid2.jpg"
 
         full_p1 = self.media_dir / p1
         full_p1.parent.mkdir(parents=True, exist_ok=True)
-        full_p1.write_text("v1", encoding="utf-8")
+        full_p1.write_bytes(b"poster-1")
 
         data = {
             "videos": {v1, v2},
@@ -646,8 +643,8 @@ class TestSourceRemoval(unittest.TestCase):
         conn = FakeConnection(data)
 
         full_p2 = self.media_dir / p2
-        full_p2.write_text("v2", encoding="utf-8")
-        thumb = full_p2.with_suffix(".jpg")
+        full_p2.write_bytes(b"poster-2")
+        thumb = full_p2.with_suffix(".thumb_fail")
         thumb.write_bytes(b"thumbnail")
         replace = source_removal.os.replace
 
@@ -666,7 +663,7 @@ class TestSourceRemoval(unittest.TestCase):
         # v1 was deleted, v2 was not
         self.assertNotIn(v1, conn.data["videos"])
         self.assertIn(v2, conn.data["videos"])
-        self.assertEqual(full_p2.read_text(encoding="utf-8"), "v2")
+        self.assertEqual(full_p2.read_bytes(), b"poster-2")
         self.assertEqual(thumb.read_bytes(), b"thumbnail")
 
     @patch.object(source_removal, "_acquire_channel_removal_lock", return_value=None)
@@ -869,12 +866,10 @@ class TestSourceRemoval(unittest.TestCase):
     ):
         """Canonical video and alternate active/inactive sources remain when target channel is removed."""
         v_id = "telegram:-100123:video_shared"
-        rel_path = "target/video_shared.strm"
-        strm_file = self.media_dir / rel_path
-        strm_file.parent.mkdir(parents=True, exist_ok=True)
-        strm_file.write_text("http://stream-shared", encoding="utf-8")
-        jpg_file = strm_file.with_suffix(".jpg")
-        jpg_file.write_bytes(b"\xff\xd8\xff")
+        rel_path = "target/video_shared.jpg"
+        poster_file = self.media_dir / rel_path
+        poster_file.parent.mkdir(parents=True, exist_ok=True)
+        poster_file.write_bytes(b"poster")
 
         data = {
             "videos": {v_id},
@@ -903,8 +898,7 @@ class TestSourceRemoval(unittest.TestCase):
 
         # Canonical video and files remain intact
         self.assertIn(v_id, conn.data["videos"])
-        self.assertTrue(strm_file.exists())
-        self.assertTrue(jpg_file.exists())
+        self.assertTrue(poster_file.exists())
         self.assertEqual(conn.data["synced_files"], [(v_id, rel_path)])
 
         # Target channel source rows removed; alternate active, inactive, and other providers kept
@@ -924,10 +918,10 @@ class TestSourceRemoval(unittest.TestCase):
     ):
         """Invoking removal with channel alias ('123') removes all aliases and keeps alternate sources."""
         v_id = "telegram:-100123:alias_shared"
-        rel_path = "target/alias_shared.strm"
-        strm_file = self.media_dir / rel_path
-        strm_file.parent.mkdir(parents=True, exist_ok=True)
-        strm_file.write_text("http://stream-alias", encoding="utf-8")
+        rel_path = "target/alias_shared.jpg"
+        poster_file = self.media_dir / rel_path
+        poster_file.parent.mkdir(parents=True, exist_ok=True)
+        poster_file.write_bytes(b"poster")
 
         data = {
             "videos": {v_id},
@@ -950,7 +944,7 @@ class TestSourceRemoval(unittest.TestCase):
         self.assertEqual(res["videos_deleted"], 0)
         self.assertEqual(res["shared_videos_preserved"], 1)
         self.assertIn(v_id, conn.data["videos"])
-        self.assertTrue(strm_file.exists())
+        self.assertTrue(poster_file.exists())
 
         remaining_sids = {r[1] for r in conn.data["video_sources"]}
         self.assertNotIn(f"{v_id}:1", remaining_sids)
@@ -966,13 +960,11 @@ class TestSourceRemoval(unittest.TestCase):
     ):
         """When only inactive alternate sources remain, final-source condition is met and video is deleted."""
         v_id = "telegram:-100123:final_v"
-        rel_path = "target/final_v.strm"
-        strm_file = self.media_dir / rel_path
-        strm_file.parent.mkdir(parents=True, exist_ok=True)
-        strm_file.write_text("http://stream-final", encoding="utf-8")
-        jpg_file = strm_file.with_suffix(".jpg")
-        jpg_file.write_bytes(b"\xff\xd8\xff")
-        fail_file = strm_file.with_suffix(".thumb_fail")
+        rel_path = "target/final_v.jpg"
+        poster_file = self.media_dir / rel_path
+        poster_file.parent.mkdir(parents=True, exist_ok=True)
+        poster_file.write_bytes(b"poster")
+        fail_file = poster_file.with_suffix(".thumb_fail")
         fail_file.write_text("fail", encoding="utf-8")
 
         data = {
@@ -993,14 +985,13 @@ class TestSourceRemoval(unittest.TestCase):
         )
 
         self.assertEqual(res["videos_deleted"], 1)
-        self.assertEqual(res["files_deleted"], 3)
+        self.assertEqual(res["files_deleted"], 2)
         self.assertEqual(res["synced_files_deleted"], 1)
         self.assertEqual(res["shared_videos_preserved"], 0)
 
         # Video and managed files deleted
         self.assertNotIn(v_id, conn.data["videos"])
-        self.assertFalse(strm_file.exists())
-        self.assertFalse(jpg_file.exists())
+        self.assertFalse(poster_file.exists())
         self.assertFalse(fail_file.exists())
         self.assertEqual(conn.data["synced_files"], [])
         self.assertEqual([r for r in conn.data["video_sources"] if r[0] == v_id], [])
@@ -1013,10 +1004,10 @@ class TestSourceRemoval(unittest.TestCase):
     ):
         """Canonical video belonging to another channel retains its canonical video while target sources are deleted."""
         v_keeper = "telegram:-100999:keeper"
-        rel_path = "target/keeper.strm"
-        strm_file = self.media_dir / rel_path
-        strm_file.parent.mkdir(parents=True, exist_ok=True)
-        strm_file.write_text("http://stream-keeper", encoding="utf-8")
+        rel_path = "target/keeper.jpg"
+        poster_file = self.media_dir / rel_path
+        poster_file.parent.mkdir(parents=True, exist_ok=True)
+        poster_file.write_bytes(b"poster")
 
         data = {
             "videos": {v_keeper},
@@ -1038,7 +1029,7 @@ class TestSourceRemoval(unittest.TestCase):
         self.assertEqual(res["videos_deleted"], 0)
         self.assertEqual(res["shared_videos_preserved"], 1)
         self.assertIn(v_keeper, conn.data["videos"])
-        self.assertTrue(strm_file.exists())
+        self.assertTrue(poster_file.exists())
 
         remaining_sids = {r[1] for r in conn.data["video_sources"]}
         self.assertIn("telegram:-100999:keeper", remaining_sids)
@@ -1064,10 +1055,10 @@ class TestSourceRemoval(unittest.TestCase):
         raw_input = "   -100123   "
         norm_cid = "-100123"
         v_target = f"telegram:{norm_cid}:1"
-        rel_path = "chan/vid.strm"
-        full_strm = self.media_dir / rel_path
-        full_strm.parent.mkdir(parents=True, exist_ok=True)
-        full_strm.write_text("stream", encoding="utf-8")
+        rel_path = "chan/vid.jpg"
+        full_poster = self.media_dir / rel_path
+        full_poster.parent.mkdir(parents=True, exist_ok=True)
+        full_poster.write_bytes(b"poster")
 
         data = {
             "videos": {v_target},

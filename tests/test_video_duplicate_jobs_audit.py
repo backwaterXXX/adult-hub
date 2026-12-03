@@ -72,114 +72,13 @@ class TestVideoDuplicateJobsAudit(BaseVideoDuplicateJobsTestCase):
         self.assertEqual(json.loads(result)["repaired_artwork_files"], 1)
 
 
-    def test_stream_repair_marks_the_video_unavailable_when_it_cannot_restore(self):
-        """A stream that cannot be recreated must stop advertising playback."""
-        video_id = "telegram:-1001:34:unrestorable"
-        self._add_video(video_id)
-        audit_id = "audit-repair-unrestorable"
-        file_path = self.conn.execute(
-            "SELECT file_path FROM synced_files WHERE video_id=%s", (video_id,)
-        ).fetchone()[0]
-        stream_path = sync.resolve_media_path(file_path, self.media)
-        stream_path.unlink()
-        with self.conn:
-            self.conn.execute("UPDATE videos SET playable=1 WHERE id=%s", (video_id,))
-            self.conn.execute(
-                "INSERT INTO video_duplicate_jobs (id,action,state,payload,result,created_at,updated_at) "
-                "VALUES (%s,'consistency_audit','done','{}','{}',1,1)", (audit_id,)
-            )
-            finding_id = self.conn.execute(
-                "INSERT INTO admin_audit_items (job_id,video_id,kind,status,evidence) "
-                "VALUES (%s,%s,'missing_stream','open','test') RETURNING id", (audit_id, video_id)
-            ).fetchone()[0]
-        plan = preview_audit_repair(self.db_url, audit_id, [int(finding_id)])
-        self.assertEqual(plan["outcome"], "previewed")
-        queued = execute_operation(self.db_url, plan["plan_id"])
-
-        with patch.object(sync, "create_stream_file", return_value=False):
-            self.assertEqual(sync.process_video_duplicate_jobs(self.conn, self.media), 1)
-
-        result = json.loads(self.conn.execute(
-            "SELECT result FROM video_duplicate_jobs WHERE id=%s", (queued["jobs"][0]["job_id"],)
-        ).fetchone()[0])
-        self.assertEqual(result["streams_marked_unavailable"], 1)
-        self.assertEqual(self.conn.execute(
-            "SELECT playable FROM videos WHERE id=%s", (video_id,)
-        ).fetchone()[0], 0)
-        self.assertEqual(self.conn.execute(
-            "SELECT count(*) FROM dead_streams WHERE video_id=%s", (video_id,)
-        ).fetchone()[0], 1)
-
-    def test_audit_stream_repair_recreates_only_registered_stream_and_resolves_finding(self):
-        video_id = "telegram:-1001:33:repairstream"
-        self._add_video(video_id)
-        audit_id = "audit-repair-stream"
-        file_path = self.conn.execute(
-            "SELECT file_path FROM synced_files WHERE video_id=%s", (video_id,)
-        ).fetchone()[0]
-        stream_path = sync.resolve_media_path(file_path, self.media)
-        stream_path.unlink()
-        with self.conn:
-            self.conn.execute(
-                "INSERT INTO video_duplicate_jobs (id,action,state,payload,result,created_at,updated_at) "
-                "VALUES (%s,'consistency_audit','done','{}','{}',1,1)", (audit_id,)
-            )
-            finding_id = self.conn.execute(
-                "INSERT INTO admin_audit_items (job_id,video_id,kind,status,evidence) "
-                "VALUES (%s,%s,'missing_stream','open','test') RETURNING id", (audit_id, video_id)
-            ).fetchone()[0]
-        plan = preview_audit_repair(self.db_url, audit_id, [int(finding_id)])
-        self.assertEqual(plan["outcome"], "previewed")
-        queued = execute_operation(self.db_url, plan["plan_id"])
-        self.assertEqual(sync.process_video_duplicate_jobs(self.conn, self.media), 1)
-        terminal = self.conn.execute("SELECT state,result FROM video_duplicate_jobs WHERE id=%s",
-                                     (queued["jobs"][0]["job_id"],)).fetchone()
-        result = json.loads(terminal[1])
-        self.assertEqual(terminal[0], "done")
-        self.assertEqual(result["restored_streams"], 1)
-        self.assertEqual(result["local_state"], "files_repaired")
-        self.assertTrue(stream_path.is_file())
-        self.assertIn(f"/admin/play/{video_id}/stream", stream_path.read_text())
-        self.assertEqual(self.conn.execute("SELECT status FROM admin_audit_items WHERE id=%s",
-                                           (finding_id,)).fetchone()[0], "resolved")
-
-
-    def test_audit_stream_repair_refuses_to_overwrite_file_that_appears_after_preview(self):
-        video_id = "telegram:-1001:34:repaircollision"
-        self._add_video(video_id)
-        audit_id = "audit-repair-stream-collision"
-        file_path = self.conn.execute(
-            "SELECT file_path FROM synced_files WHERE video_id=%s", (video_id,)
-        ).fetchone()[0]
-        stream_path = sync.resolve_media_path(file_path, self.media)
-        stream_path.unlink()
-        with self.conn:
-            self.conn.execute(
-                "INSERT INTO video_duplicate_jobs (id,action,state,payload,result,created_at,updated_at) "
-                "VALUES (%s,'consistency_audit','done','{}','{}',1,1)", (audit_id,)
-            )
-            finding_id = self.conn.execute(
-                "INSERT INTO admin_audit_items (job_id,video_id,kind,status,evidence) "
-                "VALUES (%s,%s,'missing_stream','open','test') RETURNING id", (audit_id, video_id)
-            ).fetchone()[0]
-        plan = preview_audit_repair(self.db_url, audit_id, [int(finding_id)])
-        queued = execute_operation(self.db_url, plan["plan_id"])
-        stream_path.write_text("unreviewed content", encoding="utf-8")
-        self.assertEqual(sync.process_video_duplicate_jobs(self.conn, self.media), 0)
-        terminal = self.conn.execute("SELECT state,result FROM video_duplicate_jobs WHERE id=%s",
-                                     (queued["jobs"][0]["job_id"],)).fetchone()
-        self.assertEqual(terminal[0], "failed")
-        self.assertIn("different data", json.loads(terminal[1])["error"])
-        self.assertEqual(stream_path.read_text(encoding="utf-8"), "unreviewed content")
-
-
     def test_consistency_audit_is_read_only_and_recovery_replaces_partial_findings(self):
         from common.job_queue import enqueue_job
-        (self.media / "unregistered.strm").write_text("http://example.invalid/placeholder", encoding="utf-8")
+        (self.media / "unregistered.jpg").write_bytes(b"orphan artwork")
         with self.conn:
             self.conn.execute(
                 "INSERT INTO synced_files (file_path,video_id,category,created_at) VALUES (%s,%s,'',1)",
-                ("missing-item.strm", "orphan:catalog-reference"),
+                ("missing-item.jpg", "orphan:catalog-reference"),
             )
         before_videos = self.conn.execute("SELECT count(*) FROM videos").fetchone()[0]
         job_id = enqueue_job(self.db_path, "consistency_audit", {})
@@ -227,7 +126,10 @@ class TestVideoDuplicateJobsAudit(BaseVideoDuplicateJobsTestCase):
 
     def test_file_consistency_mode_does_not_emit_catalog_missing_metadata_findings(self):
         from common.job_queue import enqueue_job
-        self.media.joinpath(f"{sync.stable_media_basename(self.keeper)}.strm").unlink()
+        with self.conn:
+            self.conn.execute("UPDATE videos SET thumbnail='https://images.invalid/poster.jpg' WHERE id=%s",
+                              (self.keeper,))
+        self.media.joinpath(f"{sync.stable_media_basename(self.keeper)}.jpg").unlink()
         job_id = enqueue_job(self.db_path, "consistency_audit", {"mode": "file_consistency"})
         self.assertEqual(sync.process_video_duplicate_jobs(self.conn, self.media), 1)
         result_row = self.conn.execute("SELECT result FROM video_duplicate_jobs WHERE id=%s", (job_id,)).fetchone()
@@ -237,32 +139,33 @@ class TestVideoDuplicateJobsAudit(BaseVideoDuplicateJobsTestCase):
         ).fetchall()}
         self.assertEqual(result["audit_mode"], "file_consistency")
         self.assertNotIn("missing_metadata", kinds)
-        self.assertIn("missing_stream", kinds)
+        self.assertIn("missing_artwork", kinds)
 
 
-    def test_missing_stream_is_not_reported_for_a_confirmed_dead_video(self):
+    def test_missing_artwork_is_not_reported_for_a_confirmed_dead_video(self):
         from common.job_queue import enqueue_job
         dead_id = "telegram:-1001:dead-stream"
         self._add_video(dead_id)
         with self.conn:
             self.conn.execute("UPDATE videos SET playable=0 WHERE id=%s", (dead_id,))
-        # Both entries lose their .strm; only the live one is a library problem.
+            self.conn.execute("UPDATE videos SET thumbnail='https://images.invalid/poster.jpg' WHERE id = ANY(%s)",
+                              ([self.keeper, dead_id],))
+        # Both entries lose their posters; only the live one is a library problem.
         for video_id in (self.keeper, dead_id):
-            self.media.joinpath(f"{sync.stable_media_basename(video_id)}.strm").unlink()
+            self.media.joinpath(f"{sync.stable_media_basename(video_id)}.jpg").unlink()
 
         job_id = enqueue_job(self.db_path, "consistency_audit", {"mode": "file_consistency"})
         self.assertEqual(sync.process_video_duplicate_jobs(self.conn, self.media), 1)
         findings = self.conn.execute(
-            "SELECT video_id,kind FROM admin_audit_items WHERE job_id=%s AND kind='missing_stream'",
+            "SELECT video_id,kind FROM admin_audit_items WHERE job_id=%s AND kind='missing_artwork'",
             (job_id,),
         ).fetchall()
-        self.assertEqual([(row[0], row[1]) for row in findings], [(self.keeper, "missing_stream")])
+        self.assertEqual([(row[0], row[1]) for row in findings], [(self.keeper, "missing_artwork")])
 
-    def test_consistency_audit_finds_nested_orphan_stream_and_artwork_without_following_symlinks(self):
+    def test_consistency_audit_finds_nested_orphan_artwork_without_following_symlinks(self):
         from common.job_queue import enqueue_job
         nested = self.media / "nested-managed-folder"
         nested.mkdir()
-        (nested / "unregistered.strm").write_text("https://private.invalid/video", encoding="utf-8")
         (nested / "unregistered.jpg").write_bytes(b"artwork")
         outside = self.root / "outside-library"
         outside.mkdir()
@@ -279,10 +182,10 @@ class TestVideoDuplicateJobsAudit(BaseVideoDuplicateJobsTestCase):
             (job_id,),
         ).fetchall()
         self.assertEqual(len(rows), 1)
-        self.assertEqual(rows[0][0], "Unregistered STRM or artwork files share this basename family.")
+        self.assertEqual(rows[0][0], "Unregistered artwork files share this basename family.")
         details = rows[0][1] if isinstance(rows[0][1], dict) else json.loads(rows[0][1])
         self.assertEqual({item["path"] for item in details["files"]}, {
-            "nested-managed-folder/unregistered.strm", "nested-managed-folder/unregistered.jpg",
+            "nested-managed-folder/unregistered.jpg",
         })
         self.assertNotIn(str(self.media), json.dumps(details))
         self.assertNotIn("must-not-be-scanned", json.dumps(details))
@@ -295,7 +198,7 @@ class TestVideoDuplicateJobsAudit(BaseVideoDuplicateJobsTestCase):
 
 
     def test_consistency_audit_ignores_performer_artwork_registered_under_performers(self):
-        """Portraits registered in performer_photos are not orphans just because they have no .strm."""
+        """Portraits registered in performer_photos are not catalog artwork orphans."""
         from common.job_queue import enqueue_job
         performers = self.media / "performers"
         performers.mkdir()
@@ -451,7 +354,7 @@ class TestVideoDuplicateJobsAudit(BaseVideoDuplicateJobsTestCase):
 
 
     def test_consistency_audit_completes_inventory_within_configured_bound(self):
-        for name in ("one.strm", "two.jpg", "three.jpg"):
+        for name in ("one.jpg", "two.jpg", "three.jpg"):
             (self.media / name).write_bytes(b"fixture")
         with patch.object(duplicate_jobs, "_AUDIT_INVENTORY_MAX_ENTRIES", 10):
             _orphans, scanned, complete, _directories = duplicate_jobs._audit_library_inventory(
