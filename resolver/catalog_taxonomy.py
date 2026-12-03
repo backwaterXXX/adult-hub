@@ -77,7 +77,7 @@ def _query_catalog_categories_uncached(
 
     disabled_set = _catalog()._extract_disabled_channel_ids()
     conditions, params = _catalog()._build_visibility_conditions(
-        tables, columns, disabled_channel_ids=disabled_set or None, table_alias="v"
+        tables, columns, disabled_channel_ids=disabled_set or None, table_alias="v", conn=conn
     )
     where_sql = "WHERE " + " AND ".join(conditions) if conditions else ""
 
@@ -190,7 +190,7 @@ def _query_catalog_studios_uncached(
 
     disabled_set = _catalog()._extract_disabled_channel_ids()
     conditions, params = _catalog()._build_visibility_conditions(
-        tables, columns, disabled_channel_ids=disabled_set or None, table_alias="v"
+        tables, columns, disabled_channel_ids=disabled_set or None, table_alias="v", conn=conn
     )
     studio_expr = _catalog()._effective_value("studio", columns, has_overrides)
 
@@ -285,7 +285,7 @@ def _query_catalog_tags_uncached(
 
     disabled_set = _catalog()._extract_disabled_channel_ids()
     conditions, params = _catalog()._build_visibility_conditions(
-        tables, columns, disabled_channel_ids=disabled_set or None, table_alias="v"
+        tables, columns, disabled_channel_ids=disabled_set or None, table_alias="v", conn=conn
     )
     where_sql = "WHERE " + " AND ".join(conditions) if conditions else ""
 

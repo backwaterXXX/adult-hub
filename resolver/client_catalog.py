@@ -51,7 +51,7 @@ from resolver.catalog_user_state import (
     _lookup_progress_map, _lookup_user_states, hidden_video_condition, lookup_hidden_ids, user_video_targets,
     unwatched_video_condition,
 )
-from resolver.catalog_search import append_name_search
+from resolver.catalog_search import append_name_search, name_search_arms
 
 # The catalog schema is fixed for the life of a deployment, but every read
 # previously asked pg_catalog and information_schema for it again (two queries,
@@ -725,12 +725,33 @@ def _extract_disabled_channel_ids(
 # Shared Visibility Logic
 # ---------------------------------------------------------------------------
 
+def _hidden_channel_like_patterns(conn: Any) -> list[str] | None:
+    """Precompute LIKE patterns for hidden/withdrawn channels (a tiny table).
+
+    Lets the planner replace the per-row correlated EXISTS on
+    telegram_channel_access with a single ANY check.
+    """
+    try:
+        rows = conn.execute(
+            "SELECT channel_id FROM telegram_channel_access WHERE status IN ('hidden', 'withdrawn')"
+        ).fetchall()
+    except Exception:
+        return None
+    aliases: set[str] = set()
+    for row in rows:
+        cid = str(row[0] or "").strip()
+        if cid:
+            aliases.update(channel_aliases(cid))
+    return [_escape_channel_like_pattern(alias) for alias in sorted(aliases)]
+
+
 def _build_visibility_conditions(  # noqa: C901 - SQL branches are kept together for one visibility contract
     tables: set[str],
     columns: set[str],
     *,
     disabled_channel_ids: set[str] | None = None,
     table_alias: str = "v",
+    conn: Any = None,
 ) -> tuple[list[str], list[Any]]:
     """Build shared, consistent visibility conditions across browse, detail, and counts.
 
@@ -798,17 +819,22 @@ def _build_visibility_conditions(  # noqa: C901 - SQL branches are kept together
 
     # 6. Persisted unavailable (hidden/withdrawn) Telegram channels with confirmed accessible alternate source
     if "telegram_channel_access" in tables:
+        hidden_patterns = _hidden_channel_like_patterns(conn) if conn is not None else None
         if has_sources:
-            conditions.append(
-                f"""NOT (
-                    EXISTS (
+            if hidden_patterns is not None:
+                hidden_head = f"{table_alias}.id LIKE ANY(%s)"
+            else:
+                hidden_head = """EXISTS (
                         SELECT 1 FROM telegram_channel_access tca
                         WHERE tca.status IN ('hidden', 'withdrawn')
                           AND (
                               {table_alias}.id LIKE ('telegram:' || tca.channel_id || ':%%')
                               OR {table_alias}.id LIKE ('telegram:-100' || tca.channel_id || ':%%')
                           )
-                    )
+                    )""".format(table_alias=table_alias)
+            conditions.append(
+                f"""NOT (
+                    {hidden_head}
                     AND NOT EXISTS (
                         SELECT 1 FROM video_sources vs
                         JOIN telegram_channel_access tca2
@@ -824,6 +850,8 @@ def _build_visibility_conditions(  # noqa: C901 - SQL branches are kept together
                     )
                 )"""
             )
+            if hidden_patterns is not None:
+                params.append(hidden_patterns)
             # Also hide videos whose primary source was deactivated unless a confirmed accessible backup exists.
             conditions.append(
                 f"""NOT (
@@ -850,8 +878,12 @@ def _build_visibility_conditions(  # noqa: C901 - SQL branches are kept together
                 )"""
             )
         else:
-            conditions.append(
-                f"""NOT EXISTS (
+            if hidden_patterns is not None:
+                conditions.append(f"{table_alias}.id NOT LIKE ANY(%s)")
+                params.append(hidden_patterns)
+            else:
+                conditions.append(
+                    f"""NOT EXISTS (
                     SELECT 1 FROM telegram_channel_access tca
                     WHERE tca.status IN ('hidden', 'withdrawn')
                       AND (
@@ -859,7 +891,7 @@ def _build_visibility_conditions(  # noqa: C901 - SQL branches are kept together
                           OR {table_alias}.id LIKE ('telegram:-100' || tca.channel_id || ':%%')
                       )
                 )"""
-            )
+                )
 
     # 7. Quarantined unavailable Telegram items unless a confirmed accessible alternate source is available
     if "telegram_unavailable_quarantine" in tables:
@@ -1128,39 +1160,54 @@ def _append_search_filter(
     columns: set[str],
     has_overrides: bool,
     conn: Any,
+    table_alias: str = "v",
 ) -> None:
-    """Search public text, exact IDs, tolerant titles and vetted cast names."""
+    """Search public text, exact IDs, tolerant titles and vetted cast names.
+
+    Phase one runs the match as a UNION of single-condition arms so the
+    planner can drive every arm from its own trigram index; phase two filters
+    the outer rows with one hashed ``id = ANY(...)``. A single big OR would
+    force a sequential scan with per-row trigram evaluation over the catalog.
+    """
     if not q or not str(q).strip():
         return
     search_term = str(q).strip()
     escaped_q = _escape_like_pattern(search_term)
     search_val = f"%{escaped_q}%"
-    search_parts: list[str] = []
-    search_params: list[Any] = []
+    arms: list[str] = []
+    arm_params: list[Any] = []
     for field_name in ("title", "plot", "studio"):
         if field_name not in columns:
             continue
         if has_overrides:
-            search_parts.append(
-                f"((mo.fields IS NULL OR NOT (mo.fields ? '{field_name}')) "
-                f"AND v.{field_name} ILIKE %s ESCAPE '\\')"
+            arms.append(
+                f"SELECT sv.id FROM videos sv "
+                f"LEFT JOIN video_metadata_overrides smo ON smo.video_id = sv.id "
+                f"WHERE (smo.fields IS NULL OR NOT (smo.fields ? '{field_name}')) "
+                f"AND sv.{field_name} ILIKE %s ESCAPE '\\'"
             )
         else:
-            search_parts.append(f"v.{field_name} ILIKE %s ESCAPE '\\'")
-        search_params.append(search_val)
+            arms.append(f"SELECT id FROM videos WHERE {field_name} ILIKE %s ESCAPE '\\'")
+        arm_params.append(search_val)
     if "id" in columns:
-        search_parts.append("v.id = %s")
-        search_params.append(search_term)
+        arms.append("SELECT id FROM videos WHERE id = %s")
+        arm_params.append(search_term)
     if has_overrides:
         override_ids = _override_search_ids(conn, search_term)
         if override_ids:
-            search_parts.append("v.id = ANY(%s)")
-            search_params.append(override_ids)
-    append_name_search(search_parts, search_params, search_term, tables, columns, has_overrides, conn)
-    if not search_parts:
+            arms.append("SELECT id FROM videos WHERE id = ANY(%s)")
+            arm_params.append(override_ids)
+    tolerant_arms, tolerant_params = name_search_arms(search_term, tables, columns, has_overrides, conn)
+    arms.extend(tolerant_arms)
+    arm_params.extend(tolerant_params)
+    if not arms:
         return
-    conditions.append("(" + " OR ".join(search_parts) + ")")
-    params.extend(search_params)
+    matched_ids = [row[0] for row in conn.execute(" UNION ".join(arms), arm_params).fetchall()]
+    if not matched_ids:
+        conditions.append("FALSE")
+        return
+    conditions.append(f"({table_alias}.id = ANY(%s))")
+    params.append(matched_ids)
 
 
 def _channel_ids_for_label(conn: Any, label: str) -> list[str]:
@@ -1581,6 +1628,7 @@ def query_catalog_videos(
         columns,
         disabled_channel_ids=disabled_set or None,
         table_alias="v",
+        conn=conn,
     )
 
     # 2. Source-Aware Channel Filter (explicit Telegram provider only)
@@ -1742,6 +1790,7 @@ def _fetch_video_detail_row(
         columns,
         disabled_channel_ids=disabled_set,
         table_alias="v",
+        conn=conn,
     )
 
     conditions = ["v.id = %s"] + vis_conditions
@@ -1858,7 +1907,7 @@ def _recent_recommendation_ids(conn: Any, tables: set[str], user_id: str, table:
 
 def _similar_candidate_items(conn: Any, tables: set[str], columns: set[str], target: VideoItem, target_id: str, favorites: list[str], watched: list[str]) -> dict | None:
     disabled = _extract_disabled_channel_ids()
-    conditions, params = _build_visibility_conditions(tables, columns, disabled_channel_ids=disabled, table_alias="v")
+    conditions, params = _build_visibility_conditions(tables, columns, disabled_channel_ids=disabled, table_alias="v", conn=conn)
     overrides = "video_metadata_overrides" in tables
     matches: list[str] = []
     match_params: list[Any] = []
@@ -2023,6 +2072,7 @@ def _fetch_source_aware_channel_counts_uncached(
         columns,
         disabled_channel_ids=disabled_set if disabled_set else None,
         table_alias="v",
+        conn=conn,
     )
     where_vis = (" WHERE " + " AND ".join(vis_conditions)) if vis_conditions else ""
 
@@ -2450,7 +2500,7 @@ def query_catalog_performers(
 
     disabled_set = _extract_disabled_channel_ids()
     conditions, params = _build_visibility_conditions(
-        tables, columns, disabled_channel_ids=disabled_set or None, table_alias="v"
+        tables, columns, disabled_channel_ids=disabled_set or None, table_alias="v", conn=conn
     )
     from_sql, cat_id_expr, cat_name_expr = _performers_lateral_sql(
         tables, columns, has_overrides
@@ -2808,7 +2858,7 @@ def refresh_performer_stats(conn: Any) -> int:
     from_sql, _cat_id_expr, _cat_name_expr = _performers_lateral_sql(tables, columns, has_overrides)
     disabled_set = _extract_disabled_channel_ids()
     conditions, params = _build_visibility_conditions(
-        tables, columns, disabled_channel_ids=disabled_set or None, table_alias="v"
+        tables, columns, disabled_channel_ids=disabled_set or None, table_alias="v", conn=conn
     )
     where_sql = ("WHERE " + " AND ".join(conditions)) if conditions else ""
     has_photo_expr = (
@@ -3082,7 +3132,7 @@ def query_catalog_performer_detail(
     # Count visible videos
     disabled_set = _extract_disabled_channel_ids()
     conditions, params = _build_visibility_conditions(
-        tables, columns, disabled_channel_ids=disabled_set or None, table_alias="v"
+        tables, columns, disabled_channel_ids=disabled_set or None, table_alias="v", conn=conn
     )
     match_conditions, match_params = _performer_video_match(
         perf_expr,
