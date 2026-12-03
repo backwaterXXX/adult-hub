@@ -61,7 +61,7 @@ def _artwork_endpoint(video_id: Any) -> str | None:
     """
     if not isinstance(video_id, str) or not video_id or len(video_id) > 1000:
         return None
-    return f"/api/v2/library/videos/{quote(video_id, safe='')}/artwork"
+    return f"/admin/api/v2/library/videos/{quote(video_id, safe='')}/artwork"
 
 def _row_value(row, name, fallback=None):
     try:
