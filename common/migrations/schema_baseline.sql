@@ -1474,6 +1474,13 @@ $$;
 CREATE INDEX IF NOT EXISTS idx_videos_normalized_title_trgm
     ON public.videos USING gin (public.catalog_search_normalize(title) gin_trgm_ops);
 
+CREATE INDEX IF NOT EXISTS idx_performer_catalog_normalized_name_trgm
+    ON public.performer_catalog USING gin (public.catalog_search_normalize(name) gin_trgm_ops);
+
+CREATE INDEX IF NOT EXISTS idx_performer_aliases_normalized_trgm
+    ON public.performer_catalog_aliases USING gin (public.catalog_search_normalize(alias) gin_trgm_ops)
+    WHERE approved;
+
 CREATE OR REPLACE FUNCTION public.set_video_title_sort() RETURNS trigger
     LANGUAGE plpgsql
     AS $$
