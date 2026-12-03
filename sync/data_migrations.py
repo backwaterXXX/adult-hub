@@ -94,11 +94,17 @@ def _configured_resolver_public_urls(values: tuple[str, ...] | None = None) -> t
 def _resolver_path_prefixes(parsed, resolver_public_urls: tuple[str, ...] | None) -> tuple[str, ...]:
     if parsed.scheme not in {"http", "https"} or parsed.username or parsed.password:
         return ()
+    try:
+        # Accessing .port raises for an out-of-range port, and such a URL can
+        # never name this resolver, so it must not fall back to the default.
+        parsed_port = parsed.port
+    except ValueError:
+        return ()
+    parsed_port = parsed_port or (443 if parsed.scheme == "https" else 80)
     prefixes = []
     for configured_url in _configured_resolver_public_urls(resolver_public_urls):
         try:
             configured = urlparse(configured_url)
-            parsed_port = parsed.port or (443 if parsed.scheme == "https" else 80)
             configured_port = configured.port or (443 if configured.scheme == "https" else 80)
         except ValueError:
             continue
@@ -246,7 +252,12 @@ def _cleanup_unregistered_legacy_streams(conn: db.Connection, media_dir: Path,
                 if Path(name).suffix.lower() != ".strm":
                     continue
                 path = Path(root) / name
-                video_id = _legacy_stream_video_id(path, svc.resolver_public_urls)
+                try:
+                    video_id = _legacy_stream_video_id(path, svc.resolver_public_urls)
+                except Exception as exc:
+                    # One unreadable pointer must not abort the whole sweep.
+                    svc.logger.debug("Skipping unreadable legacy stream %s: %s", name, exc)
+                    continue
                 if video_id:
                     remove_owned_legacy_stream_file(path, video_id, svc.resolver_public_urls)
         with conn:
