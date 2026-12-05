@@ -122,10 +122,35 @@ def wait_for_host_slot(
     return delay
 
 
-def request_with_host_limit(client, method: str, url: str, *args, **kwargs):
-    """Apply the shared host spacing guard to an HTTPX-like client request."""
-    wait_for_host_slot(url)
-    return getattr(client, method)(url, *args, **kwargs)
+def request_with_host_limit(client, method: str, url: str, *args, max_attempts: int = 3, **kwargs):
+    """Apply the shared host spacing guard to an HTTPX-like client request.
+
+    A 429 response is retried up to ``max_attempts`` times, honouring the
+    ``Retry-After`` header when present, and pushes the host slot out so the
+    next request to the same host waits too.
+    """
+    host = urlsplit(url).netloc
+    for attempt in range(max(1, max_attempts)):
+        wait_for_host_slot(url)
+        response = getattr(client, method)(url, *args, **kwargs)
+        if getattr(response, "status_code", None) != 429 or attempt == max_attempts - 1:
+            return response
+        headers = getattr(response, "headers", {}) or {}
+        try:
+            retry_after = float(headers.get("Retry-After", ""))
+        except (TypeError, ValueError):
+            retry_after = 0.0
+        delay = max(retry_after, HOST_REQUEST_MIN_INTERVAL_SECONDS)
+        now = time.monotonic()
+        with _LOCK:
+            _NEXT_REQUEST_AT[host] = max(now, _NEXT_REQUEST_AT.get(host, now)) + delay
+            _NEXT_REQUEST_AT.move_to_end(host)
+            _STATS["delayed_requests"] += 1
+            _STATS["total_wait_seconds"] += delay
+            _STATS["max_wait_seconds"] = max(_STATS["max_wait_seconds"], delay)
+        _LOGGER.info("HTTP 429 from %s; retrying in %.1fs (attempt %s/%s)", host, delay, attempt + 1, max_attempts)
+        time.sleep(delay)
+    return response
 
 
 def snapshot_host_rate_limit_stats(*, reset: bool = False) -> dict:
