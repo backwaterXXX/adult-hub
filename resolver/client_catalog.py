@@ -51,7 +51,7 @@ from resolver.catalog_user_state import (
     _lookup_progress_map, _lookup_user_states, hidden_video_condition, lookup_hidden_ids, user_video_targets,
     unwatched_video_condition,
 )
-from resolver.catalog_search import append_name_search, name_search_arms
+from resolver.catalog_search import name_search_arms
 
 # The catalog schema is fixed for the life of a deployment, but every read
 # previously asked pg_catalog and information_schema for it again (two queries,
