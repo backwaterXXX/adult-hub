@@ -57,7 +57,7 @@ install-dev:
 
 lock:
 	uv pip compile --universal common/pyproject.toml resolver/requirements.txt --output-file resolver/requirements.lock
-	uv pip compile --universal common/pyproject.toml sync/requirements.txt --output-file sync/requirements.lock
+	uv pip compile --universal common/pyproject.toml sync/requirements.txt --constraint resolver/requirements.lock --output-file sync/requirements.lock
 
 test: python-test ui-contracts js-check js-lint proxy-origin
 
