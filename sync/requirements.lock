@@ -70,6 +70,14 @@ psycopg-binary==3.2.10 ; implementation_name != 'pypy'
     # via
     #   -c resolver/requirements.lock
     #   psycopg
+pyaes==1.6.1
+    # via
+    #   -c resolver/requirements.lock
+    #   telethon
+pyasn1==0.6.4
+    # via
+    #   -c resolver/requirements.lock
+    #   rsa
 pydantic==2.13.5
     # via
     #   -c resolver/requirements.lock
@@ -85,6 +93,10 @@ pyyaml==6.0.3
     #   adult-hub-common (common/pyproject.toml)
 requests==2.34.2
     # via -r sync/requirements.txt
+rsa==4.9.1
+    # via
+    #   -c resolver/requirements.lock
+    #   telethon
 scipy==1.18.1
     # via
     #   -c resolver/requirements.lock
@@ -94,6 +106,10 @@ starlette==1.7.0
     #   -c resolver/requirements.lock
     #   fastapi
 stash-phash @ git+https://github.com/hyper440/stash-phash.git@689a6b400625d6da2afb58a7f908c88bcdb6f8ab
+    # via
+    #   -c resolver/requirements.lock
+    #   -r sync/requirements.txt
+telethon==1.45.0
     # via
     #   -c resolver/requirements.lock
     #   -r sync/requirements.txt

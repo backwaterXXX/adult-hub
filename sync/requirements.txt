@@ -6,3 +6,4 @@ requests==2.34.2
 Pillow==12.3.0
 stash-phash @ git+https://github.com/hyper440/stash-phash.git@689a6b400625d6da2afb58a7f908c88bcdb6f8ab
 fastapi==0.142.2
+telethon==1.45.0
