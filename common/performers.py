@@ -474,6 +474,8 @@ NON_PERFORMER_LABELS = {
     "that's big", "the big lucas", "the young", "toys",
     "twink boy media young", "twinks study hard", "young bang along",
     "4 play",
+    # Technical quality tags that leak into credits from titles.
+    "ai upscaled to1080p",
 }
 
 SCENE_CODE_RE = re.compile(
