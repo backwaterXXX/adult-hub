@@ -13,6 +13,11 @@ from pathlib import Path
 from urllib.parse import urlsplit
 
 HOST_REQUEST_MIN_INTERVAL_SECONDS = 0.25
+# Hosts that rate-limit harder than the default; the value is the minimum
+# spacing between two outbound requests to that host.
+HOST_MIN_INTERVALS: "dict[str, float]" = {
+    "api.theporndb.net": 1.0,
+}
 _LOCK = threading.Lock()
 _NEXT_REQUEST_AT: "OrderedDict[str, float]" = OrderedDict()
 _MAX_TRACKED_HOSTS = 512
@@ -86,9 +91,12 @@ def wait_for_host_slot(
     active and a warning is logged once.
     """
     host = urlsplit(str(url)).hostname
-    if not host or min_interval <= 0:
+    if not host:
         return 0.0
     host = host.lower()
+    min_interval = HOST_MIN_INTERVALS.get(host, min_interval)
+    if min_interval <= 0:
+        return 0.0
     global _COORDINATION_MODE, _SHARED_STATE_WARNING_LOGGED
     try:
         scheduled, now = _reserve_shared_slot(host, min_interval)
