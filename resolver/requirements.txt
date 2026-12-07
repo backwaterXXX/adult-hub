@@ -4,6 +4,12 @@ httpx==0.28.1
 pydantic==2.13.5
 telethon==1.45.0
 cryptg==0.6.0
-stash-phash @ git+https://github.com/hyper440/stash-phash.git@689a6b400625d6da2afb58a7f908c88bcdb6f8ab
+# stash-phash is installed from its immutable commit pin in requirements-git.txt
+# (pip cannot hash-verify VCS requirements); its runtime dependencies stay pinned
+# and hash-verified through this lock.
+numpy==2.5.4
+scipy==1.18.1
+pillow==12.3.0
+click==8.5.0
 PyYAML==6.0.3
 psycopg[binary]==3.2.10

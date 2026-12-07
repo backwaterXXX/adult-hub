@@ -4,6 +4,11 @@ psycopg[binary]==3.2.10
 
 requests==2.34.2
 Pillow==12.3.0
-stash-phash @ git+https://github.com/hyper440/stash-phash.git@689a6b400625d6da2afb58a7f908c88bcdb6f8ab
+# stash-phash is installed from its immutable commit pin in requirements-git.txt
+# (pip cannot hash-verify VCS requirements); its runtime dependencies stay pinned
+# and hash-verified through this lock.
+numpy==2.5.4
+scipy==1.18.1
+click==8.5.0
 fastapi==0.142.2
 telethon==1.45.0

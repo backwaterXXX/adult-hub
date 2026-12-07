@@ -20,8 +20,12 @@ RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates
 
 # Install the fully pinned sync dependency set, including the shared
 # package's runtime dependencies, before installing the local package itself.
+# The PyPI set is hash-verified; the one git dependency is content-pinned by
+# its immutable commit instead (pip cannot hash-verify VCS requirements).
+COPY sync/requirements-git.txt ./
+RUN pip install --no-cache-dir --no-deps -r requirements-git.txt
 COPY sync/requirements.lock ./requirements.lock
-RUN pip install --no-cache-dir -r requirements.lock
+RUN pip install --no-cache-dir --require-hashes -r requirements.lock
 COPY common/ ./common/
 RUN pip install --no-cache-dir --no-deps ./common
 

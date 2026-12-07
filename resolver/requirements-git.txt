@@ -1,0 +1,5 @@
+# Content-pinned VCS dependency, installed without pip hash verification
+# (pip cannot hash git requirements; the commit SHA pins the content instead).
+# Its runtime dependencies (numpy, scipy, pillow, click) are pinned and
+# hash-verified through requirements.lock.
+stash-phash @ git+https://github.com/hyper440/stash-phash.git@689a6b400625d6da2afb58a7f908c88bcdb6f8ab
