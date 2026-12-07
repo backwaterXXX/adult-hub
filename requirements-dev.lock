@@ -1,5 +1,7 @@
 # Meta-lock for the complete development environment. The service locks pin
-# every transitive dependency; requirements-dev.txt adds the test/lint tools.
+# every transitive dependency; the hashed tools lock adds the test/lint tooling.
+# Every referenced file carries hashes, so pip's hash-checking mode (which
+# turns on automatically once any requirement has a hash) stays satisfied.
 -r resolver/requirements.lock
 -r sync/requirements.lock
--r requirements-dev.txt
+-r requirements-dev-tools.lock
