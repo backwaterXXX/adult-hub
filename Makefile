@@ -129,7 +129,16 @@ package-release:
 deploy:
 	@printf 'Deploying Adult Hub %s\n' '$(APP_VERSION)'
 	docker compose --project-directory '$(PROD_ROOT)' -f '$(PROD_COMPOSE)' build resolver sync
-	docker compose --project-directory '$(PROD_ROOT)' -f '$(PROD_COMPOSE)' up -d --no-build resolver sync
+	docker compose --project-directory '$(PROD_ROOT)' -f '$(PROD_COMPOSE)' --profile deploy up -d --no-build --wait resolver-standby
+	# Give Caddy (2 s health interval) time to probe the standby before the
+	# primary goes down, so the failover upstream is marked healthy.
+	sleep 4
+	docker compose --project-directory '$(PROD_ROOT)' -f '$(PROD_COMPOSE)' up -d --no-build --wait resolver
+	# Same in reverse: Caddy must mark the new primary healthy before the
+	# standby retires, or there is a moment with no available upstream.
+	sleep 4
+	docker compose --project-directory '$(PROD_ROOT)' -f '$(PROD_COMPOSE)' up -d --no-build sync
+	docker compose --project-directory '$(PROD_ROOT)' -f '$(PROD_COMPOSE)' --profile deploy stop resolver-standby
 
 dev:
 	docker compose -f docker-compose.dev.yml -p adult-hub-dev up --build -d

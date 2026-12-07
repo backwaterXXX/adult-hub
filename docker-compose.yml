@@ -23,6 +23,7 @@ services:
     logging: *logging
     mem_limit: 2g
     pids_limit: 512
+    cpus: 4.0
     networks:
       - default
       - selfhost
@@ -89,6 +90,18 @@ services:
       - ./data:/data
       - ${MEDIA_DIR:-${MEDIA_PATH:-./media/adult}}:/media/adult
 
+  # Warm standby for zero-downtime deploys: started with `--profile deploy`
+  # before the primary is recreated, so Caddy (primary 8090, failover 8092)
+  # never hands a request to a closed connection. Same image, config and
+  # healthcheck as the primary; loopback-only port for the proxy.
+  resolver-standby:
+    extends:
+      service: resolver
+    profiles: ["deploy"]
+    container_name: adult-resolver-standby
+    ports: !override
+      - "127.0.0.1:8092:8090"
+
   sync:
     image: ${SYNC_IMAGE:-adult-hub-sync:${APP_VERSION:-dev}}
     build:
@@ -105,6 +118,7 @@ services:
     stop_grace_period: 4m
     mem_limit: 1g
     pids_limit: 512
+    cpus: 4.0
     networks:
       - default
       - selfhost
