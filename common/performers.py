@@ -476,6 +476,10 @@ NON_PERFORMER_LABELS = {
     "4 play",
     # Technical quality tags that leak into credits from titles.
     "ai upscaled to1080p",
+    # Title fragments that are not stage names (handles, scene numbers, rematch tags).
+    "grayson 2", "tyler 4", "unicorn horn48", "kyle kakes rematch",
+    "nyseed tugs bunny", "aospinad boyfriendtvcom", "muscle hunk leonardo",
+    "love bomber",
 }
 
 SCENE_CODE_RE = re.compile(

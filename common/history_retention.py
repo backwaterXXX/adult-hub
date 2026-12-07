@@ -22,7 +22,7 @@ def _delete_batches(conn: db.Connection, statement: str) -> int:
 
 
 def prune_history(conn: db.Connection | None = None) -> dict[str, int]:
-    """Delete reversible or append-only history older than one calendar month.
+    """Delete reversible or append-only history older than the retention window (10 days).
 
     Current active decisions, active quarantines, and running jobs are retained.
     A quarantine's source audit job is retained until the quarantine record is
@@ -36,7 +36,7 @@ def prune_history(conn: db.Connection | None = None) -> dict[str, int]:
                 WITH expired AS (
                     SELECT operation_id FROM admin_orphan_quarantine
                     WHERE state='restored'
-                      AND created_at < now() - interval '1 month'
+                      AND created_at < now() - interval '10 days'
                     ORDER BY created_at,operation_id LIMIT %s
                     FOR UPDATE SKIP LOCKED
                 )
@@ -46,7 +46,7 @@ def prune_history(conn: db.Connection | None = None) -> dict[str, int]:
             "admin_action_events": """
                 WITH expired AS (
                     SELECT id FROM admin_action_events
-                    WHERE created_at < now() - interval '1 month'
+                    WHERE created_at < now() - interval '10 days'
                     ORDER BY created_at,id LIMIT %s FOR UPDATE SKIP LOCKED
                 )
                 DELETE FROM admin_action_events e USING expired x WHERE e.id=x.id
@@ -54,7 +54,7 @@ def prune_history(conn: db.Connection | None = None) -> dict[str, int]:
             "admin_audit_events": """
                 WITH expired AS (
                     SELECT id FROM admin_audit_events
-                    WHERE created_at < now() - interval '1 month'
+                    WHERE created_at < now() - interval '10 days'
                     ORDER BY created_at,id LIMIT %s FOR UPDATE SKIP LOCKED
                 )
                 DELETE FROM admin_audit_events e USING expired x WHERE e.id=x.id
@@ -62,7 +62,7 @@ def prune_history(conn: db.Connection | None = None) -> dict[str, int]:
             "admin_operation_plans": """
                 WITH expired AS (
                     SELECT plan_id FROM admin_operation_plans
-                    WHERE created_at < now() - interval '1 month'
+                    WHERE created_at < now() - interval '10 days'
                     ORDER BY created_at,plan_id LIMIT %s FOR UPDATE SKIP LOCKED
                 )
                 DELETE FROM admin_operation_plans p USING expired e WHERE p.plan_id=e.plan_id
@@ -70,7 +70,7 @@ def prune_history(conn: db.Connection | None = None) -> dict[str, int]:
             "external_metadata_attempts": """
                 WITH expired AS (
                     SELECT entity_type,entity_key,source FROM external_metadata_attempts
-                    WHERE updated_at < now() - interval '1 month'
+                    WHERE updated_at < now() - interval '10 days'
                     ORDER BY updated_at,entity_type,entity_key,source LIMIT %s
                     FOR UPDATE SKIP LOCKED
                 )
@@ -80,7 +80,7 @@ def prune_history(conn: db.Connection | None = None) -> dict[str, int]:
             "video_availability_checks": """
                 WITH expired AS (
                     SELECT id FROM video_availability_checks
-                    WHERE checked_at < now() - interval '1 month'
+                    WHERE checked_at < now() - interval '10 days'
                     ORDER BY checked_at,id LIMIT %s FOR UPDATE SKIP LOCKED
                 )
                 DELETE FROM video_availability_checks a USING expired e WHERE a.id=e.id
@@ -89,7 +89,7 @@ def prune_history(conn: db.Connection | None = None) -> dict[str, int]:
                 WITH expired AS (
                     SELECT loser_id FROM video_duplicate_decisions
                     WHERE state='undone'
-                      AND created_at < now() - interval '1 month'
+                      AND created_at < now() - interval '10 days'
                     ORDER BY created_at,loser_id LIMIT %s FOR UPDATE SKIP LOCKED
                 )
                 DELETE FROM video_duplicate_decisions d USING expired e WHERE d.loser_id=e.loser_id
@@ -98,7 +98,7 @@ def prune_history(conn: db.Connection | None = None) -> dict[str, int]:
                 WITH expired AS (
                     SELECT left_id,right_id FROM video_duplicate_dismissals
                     WHERE active=0
-                      AND created_at < now() - interval '1 month'
+                      AND created_at < now() - interval '10 days'
                     ORDER BY created_at,left_id,right_id LIMIT %s FOR UPDATE SKIP LOCKED
                 )
                 DELETE FROM video_duplicate_dismissals d USING expired e
@@ -107,7 +107,7 @@ def prune_history(conn: db.Connection | None = None) -> dict[str, int]:
             "video_visual_history": """
                 WITH expired AS (
                     SELECT id FROM video_visual_history
-                    WHERE archived_at < now() - interval '1 month'
+                    WHERE archived_at < now() - interval '10 days'
                     ORDER BY archived_at,id LIMIT %s FOR UPDATE SKIP LOCKED
                 )
                 DELETE FROM video_visual_history h USING expired e WHERE h.id=e.id
@@ -116,7 +116,7 @@ def prune_history(conn: db.Connection | None = None) -> dict[str, int]:
                 WITH expired AS (
                     SELECT video_id FROM video_visual_signatures
                     WHERE contact_sheet IS NOT NULL
-                      AND updated_at < now() - interval '1 month'
+                      AND updated_at < now() - interval '10 days'
                     ORDER BY updated_at,video_id LIMIT %s FOR UPDATE SKIP LOCKED
                 )
                 UPDATE video_visual_signatures s SET contact_sheet=NULL
@@ -126,7 +126,7 @@ def prune_history(conn: db.Connection | None = None) -> dict[str, int]:
                 WITH expired AS (
                     SELECT j.id FROM video_duplicate_jobs j
                     WHERE j.state IN ('done','failed','cancelled')
-                      AND j.created_at < now() - interval '1 month'
+                      AND j.created_at < now() - interval '10 days'
                       AND NOT EXISTS (
                           SELECT 1 FROM admin_orphan_quarantine q WHERE q.audit_id=j.id
                       )
