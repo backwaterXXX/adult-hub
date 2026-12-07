@@ -14,7 +14,7 @@ from pg_helper import PgTestCase
 from common.history_retention import BATCH_SIZE, prune_history
 
 OLD = "CURRENT_TIMESTAMP - INTERVAL '40 days'"
-RECENT = "CURRENT_TIMESTAMP - INTERVAL '10 days'"
+RECENT = "CURRENT_TIMESTAMP - INTERVAL '5 days'"
 
 
 class HistoryRetentionTest(PgTestCase):
@@ -110,7 +110,7 @@ class HistoryRetentionTest(PgTestCase):
         self.assertEqual(counts["video_visual_signatures_contact_sheets"], 1)
         old_rows = self.conn.execute(
             "SELECT record FROM video_visual_history "
-            "WHERE archived_at < now() - interval '1 month'"
+            "WHERE archived_at < now() - interval '10 days'"
         ).fetchall()
         self.assertEqual(old_rows, [])
         self.assertEqual(self.conn.execute(
