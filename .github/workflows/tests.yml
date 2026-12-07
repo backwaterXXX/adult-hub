@@ -66,6 +66,10 @@ jobs:
         run: |
           python -m pip install --upgrade pip
           python -m pip install -r requirements-dev.lock
+          # The git-pinned phash library cannot carry hashes (pip rejects VCS
+          # entries in hash-checking mode), so it installs in its own step —
+          # mirroring the service Dockerfiles.
+          python -m pip install --no-deps -r resolver/requirements-git.txt
           python -m pip install --no-deps ./common
       - name: Set up Node.js for JavaScript lint
         uses: actions/setup-node@v7

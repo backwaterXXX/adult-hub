@@ -2,6 +2,8 @@
 # every transitive dependency; the hashed tools lock adds the test/lint tooling.
 # Every referenced file carries hashes, so pip's hash-checking mode (which
 # turns on automatically once any requirement has a hash) stays satisfied.
+# The one git-pinned library (resolver/sync requirements-git.txt) installs in
+# a separate unhashed step in CI and the service Dockerfiles.
 -r resolver/requirements.lock
 -r sync/requirements.lock
 -r requirements-dev-tools.lock
