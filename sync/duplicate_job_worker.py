@@ -6,6 +6,7 @@ import logging
 logger = logging.getLogger(__name__)
 
 from sync import duplicate_jobs as _core  # noqa: E402
+from common.job_queue import MAX_JOB_ATTEMPTS, fail_exhausted_jobs  # noqa: E402
 from common.queue_primitives import generate_lease_token  # noqa: E402
 from sync import duplicate_job_external_handlers as _external_handlers  # noqa: E402
 from sync.duplicate_job_undo import _run_undo  # noqa: E402
@@ -31,7 +32,7 @@ def _claim_next_job(conn, worker_actions, deferred, services):
     """Atomically move the oldest queued job to 'processing'. Returns None when no job can be claimed."""
     try:
         conn.execute('BEGIN')
-        job = conn.execute("SELECT id, action, payload FROM video_duplicate_jobs WHERE state='queued' AND (action = ANY(%s) OR starts_with(action, %s)) AND NOT id = ANY(%s) ORDER BY created_at, id LIMIT 1 FOR UPDATE SKIP LOCKED", (list(worker_actions), _AUDIT_REPAIR_ACTION_PREFIX, deferred)).fetchone()
+        job = conn.execute("SELECT id, action, payload FROM video_duplicate_jobs WHERE state='queued' AND (action = ANY(%s) OR starts_with(action, %s)) AND NOT id = ANY(%s) AND attempts < %s ORDER BY created_at, id LIMIT 1 FOR UPDATE SKIP LOCKED", (list(worker_actions), _AUDIT_REPAIR_ACTION_PREFIX, deferred, MAX_JOB_ATTEMPTS)).fetchone()
         if not job:
             conn.commit()
             return None
@@ -39,9 +40,9 @@ def _claim_next_job(conn, worker_actions, deferred, services):
         now = int(_core.time.time())
         lease_token = generate_lease_token()
         updated = conn.execute(
-            "UPDATE video_duplicate_jobs SET state='processing', lease_token=%s, updated_at=%s "
-            "WHERE id=%s AND state='queued'",
-            (lease_token, now, job_id),
+            "UPDATE video_duplicate_jobs SET state='processing', lease_token=%s, updated_at=%s, attempts=attempts+1 "
+            "WHERE id=%s AND state='queued' AND attempts < %s",
+            (lease_token, now, job_id, MAX_JOB_ATTEMPTS),
         )
         if not int(getattr(updated, "rowcount", 0) or 0):
             conn.rollback()
@@ -221,11 +222,16 @@ def process_video_duplicate_jobs_locked(conn: _core.db.Connection, media_dir: _c
     now = int(_core.time.time())
     # Jobs left 'processing' belong to a crashed run of this same worker: every
     # caller holds .adult-hub-sync.lock exclusively, so no live worker can own
-    # them and they are requeued immediately.
+    # them and they are requeued immediately. Jobs that burned their claim
+    # budget retire as failed here instead of looping through crashes.
+    retired = fail_exhausted_jobs(conn, actions=list(worker_actions),
+                                  audit_repair_prefix=_AUDIT_REPAIR_ACTION_PREFIX)
+    if retired:
+        services.logger.warning('Retired %s duplicate job(s) that exhausted %s attempts', retired, MAX_JOB_ATTEMPTS)
     recovered = conn.execute(
         "UPDATE video_duplicate_jobs SET state='queued', lease_token=NULL, updated_at=%s "
-        "WHERE state='processing' AND (action = ANY(%s) OR starts_with(action, %s))",
-        (now, list(worker_actions), _AUDIT_REPAIR_ACTION_PREFIX),
+        "WHERE state='processing' AND (action = ANY(%s) OR starts_with(action, %s)) AND attempts < %s",
+        (now, list(worker_actions), _AUDIT_REPAIR_ACTION_PREFIX, MAX_JOB_ATTEMPTS),
     ).rowcount
     if recovered:
         services.logger.info('Requeued %s duplicate job(s) left processing by a dead worker', recovered)

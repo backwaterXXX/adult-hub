@@ -679,6 +679,7 @@ CREATE TABLE public.video_duplicate_jobs (
     updated_at timestamp with time zone NOT NULL,
     lease_token text,
     dedupe_key text,
+    attempts integer DEFAULT 0 NOT NULL,
     CONSTRAINT video_duplicate_jobs_processing_lease_check
         CHECK (state <> 'processing'::text OR lease_token IS NOT NULL)
 );

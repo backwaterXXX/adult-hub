@@ -10,6 +10,7 @@ cannot run inside the jobs-only child that already holds the sync lock).
 from __future__ import annotations
 
 import json
+import os
 import time
 
 from common.db import (
@@ -40,6 +41,18 @@ WORKER_ACTIONS = (
 SYNC_ACTION = "sync"
 ALL_ACTIONS = (*WORKER_ACTIONS, SYNC_ACTION)
 MAX_JOB_RESULT_BYTES = 256 * 1024
+# A claim consumes one attempt. A job whose worker died mid-run is recovered
+# (requeued) until it burns this budget, then fails with ``attempts_exhausted``
+# so a poison job cannot wedge the single worker forever.
+MAX_JOB_ATTEMPTS = 3
+
+
+def _reclaim_stale_seconds() -> int:
+    """Seconds of silent heartbeat before a processing row counts as orphaned."""
+    try:
+        return int(os.environ.get("DUPLICATE_JOB_RECLAIM_SECONDS", "900"))
+    except (TypeError, ValueError):
+        return 900
 
 def connect_queue(db_url: str | None = None) -> Connection:
     """Open the durable queue connection."""
@@ -265,7 +278,9 @@ def claim_job(db_url: str | None, action: str) -> dict | None:
     The returned record carries a fresh ``lease_token``. The other mutators
     (``finish_job``, ``heartbeat_job``) require it, so a worker that lost the
     job (for example after a restart requeued it) cannot finish or keep alive
-    the run another process now owns.
+    the run another process now owns. Each claim consumes one attempt; jobs
+    that already burned ``MAX_JOB_ATTEMPTS`` claims are left for
+    ``reclaim_stale_processing`` to retire.
     """
     conn = _open(db_url)
     if conn is None:
@@ -273,18 +288,19 @@ def claim_job(db_url: str | None, action: str) -> dict | None:
     try:
         conn.row_factory = Record
         row = conn.execute(
-            "SELECT * FROM video_duplicate_jobs WHERE action=%s AND state='queued' "
+            "SELECT * FROM video_duplicate_jobs WHERE action=%s AND state='queued' AND attempts < %s "
             "ORDER BY created_at, id LIMIT 1 FOR UPDATE SKIP LOCKED",
-            (action,)).fetchone()
+            (action, MAX_JOB_ATTEMPTS)).fetchone()
         if row is None:
             conn.commit()
             return None
         record = dict(row)
         token = generate_lease_token()
         changed = conn.execute(
-            "UPDATE video_duplicate_jobs SET state='processing', lease_token=%s, updated_at=%s "
-            "WHERE id=%s AND state='queued'",
-            (token, int(time.time()), record["id"])).rowcount
+            "UPDATE video_duplicate_jobs SET state='processing', lease_token=%s, updated_at=%s, "
+            "attempts=attempts+1 "
+            "WHERE id=%s AND state='queued' AND attempts < %s",
+            (token, int(time.time()), record["id"], MAX_JOB_ATTEMPTS)).rowcount
         if changed != 1:
             conn.rollback()
             return None
@@ -369,7 +385,8 @@ def requeue_processing(db_url: str | None, action: str) -> int:
     in-flight job heartbeated and this blanket flip would double-run it.
     The duplicate decision worker follows the same rule: all of its callers hold
     ``.adult-hub-sync.lock`` exclusively, so any 'processing' row it finds there
-    is an orphan of a crashed run.
+    is an orphan of a crashed run. Jobs that exhausted their claim budget are
+    left untouched here; ``reclaim_stale_processing`` retires them as failed.
     """
     conn = _open(db_url)
     if conn is None:
@@ -377,13 +394,117 @@ def requeue_processing(db_url: str | None, action: str) -> int:
     try:
         cur = conn.execute(
             "UPDATE video_duplicate_jobs SET state='queued', lease_token=NULL, updated_at=%s "
-            "WHERE action=%s AND state='processing'",
-            (int(time.time()), action))
+            "WHERE action=%s AND state='processing' AND attempts < %s",
+            (int(time.time()), action, MAX_JOB_ATTEMPTS))
         changed = cur.rowcount
         conn.commit()
         return changed
     except UndefinedTable:
         conn.rollback()
         return 0
+    finally:
+        conn.close()
+
+
+def _fail_attempts_exhausted(conn, job_id: str, now: int) -> None:
+    """Retire one job with ``attempts_exhausted``, preserving its progress journal."""
+    row = conn.execute("SELECT result FROM video_duplicate_jobs WHERE id=%s", (job_id,)).fetchone()
+    try:
+        result = json.loads(row[0]) if row and row[0] else {}
+    except (TypeError, ValueError):
+        result = {}
+    if not isinstance(result, dict):
+        result = {}
+    result["error"] = ("Job was abandoned by dead workers too many times; "
+                      "marked failed after exhausting its retry budget.")
+    result["failure_code"] = "attempts_exhausted"
+    progress = result.get("progress") if isinstance(result.get("progress"), dict) else {}
+    progress.update(stage="failed", updated_at=now)
+    result["progress"] = progress
+    events = result.get("events") if isinstance(result.get("events"), list) else []
+    events.append({"stage": "failed", "updated_at": now})
+    result["events"] = events[-20:]
+    conn.execute(
+        "UPDATE video_duplicate_jobs SET state='failed', lease_token=NULL, result=%s, updated_at=%s "
+        "WHERE id=%s AND state IN ('queued','processing')",
+        (json.dumps(result, ensure_ascii=False), now, job_id))
+
+
+def fail_exhausted_jobs(conn, *, actions: list[str] | None = None,
+                        audit_repair_prefix: str | None = None) -> int:
+    """Fail queued or processing jobs that burned ``MAX_JOB_ATTEMPTS`` claims.
+
+    The caller owns the rows it names (worker actions under the sync lock) and
+    commits the connection afterwards.
+    """
+    where = "attempts >= %s"
+    params: list = [MAX_JOB_ATTEMPTS]
+    if actions is not None:
+        where += " AND (action = ANY(%s)"
+        params.append(list(actions))
+        if audit_repair_prefix:
+            where += " OR starts_with(action, %s)"
+            params.append(audit_repair_prefix)
+        where += ")"
+    rows = conn.execute(
+        f"SELECT id FROM video_duplicate_jobs WHERE state IN ('queued','processing') AND {where}",
+        tuple(params)).fetchall()
+    now = int(time.time())
+    for (job_id,) in rows:
+        _fail_attempts_exhausted(conn, str(job_id), now)
+    return len(rows)
+
+
+def _reclaim_processing_rows(conn, stale_seconds: int) -> int:
+    """Orphaned-lease recovery on an open connection (caller commits)."""
+    if stale_seconds <= 0:
+        return 0
+    now = int(time.time())
+    cutoff = now - stale_seconds
+    exhausted = conn.execute(
+        "SELECT id FROM video_duplicate_jobs "
+        "WHERE state='processing' AND updated_at < %s AND attempts >= %s",
+        (cutoff, MAX_JOB_ATTEMPTS)).fetchall()
+    exhausted += conn.execute(
+        "SELECT id FROM video_duplicate_jobs WHERE state='queued' AND attempts >= %s",
+        (MAX_JOB_ATTEMPTS,)).fetchall()
+    for (job_id,) in exhausted:
+        _fail_attempts_exhausted(conn, str(job_id), now)
+    requeued = conn.execute(
+        "UPDATE video_duplicate_jobs SET state='queued', lease_token=NULL, updated_at=%s "
+        "WHERE state='processing' AND updated_at < %s AND attempts < %s",
+        (now, cutoff, MAX_JOB_ATTEMPTS)).rowcount
+    return len(exhausted) + int(requeued or 0)
+
+
+def reclaim_stale_processing(db_url: str | None, *, stale_seconds: int | None = None) -> int:
+    """Recover jobs whose worker died, and retire jobs out of retry budget.
+
+    A claimed job heartbeats ``updated_at`` roughly every 10 seconds, so a
+    'processing' row older than the threshold has no live owner: its lease is
+    dead and the row safely returns to the queue (the lease token stops the
+    corpse from finishing it later). Rows that already burned
+    ``MAX_JOB_ATTEMPTS`` claims fail with ``attempts_exhausted`` so a poison
+    job cannot wedge the single worker forever; queued rows over the budget
+    fail the same way instead of being claimed again.
+
+    A hung worker that still heartbeats is deliberately untouched: reclaiming
+    a live run would double-execute destructive jobs. The admin stage-staleness
+    issue surfaces those runs to the operator instead.
+    """
+    threshold = _reclaim_stale_seconds() if stale_seconds is None else int(stale_seconds)
+    conn = _open(db_url)
+    if conn is None:
+        return 0
+    try:
+        changed = _reclaim_processing_rows(conn, threshold)
+        conn.commit()
+        return changed
+    except UndefinedTable:
+        conn.rollback()
+        return 0
+    except Exception:
+        conn.rollback()
+        raise
     finally:
         conn.close()

@@ -25,11 +25,12 @@ except ImportError:
         pass
 
 try:
-    from common.job_queue import claim_job, finish_job, heartbeat_job, requeue_processing, pending_actions, WORKER_ACTIONS, ALL_ACTIONS
+    from common.job_queue import claim_job, finish_job, heartbeat_job, requeue_processing, pending_actions, reclaim_stale_processing, WORKER_ACTIONS, ALL_ACTIONS
 except ImportError:  # pragma: no cover - the shared package ships in both images
     claim_job = finish_job = requeue_processing = None
     heartbeat_job = None
     pending_actions = None
+    reclaim_stale_processing = None
     WORKER_ACTIONS = ()
     ALL_ACTIONS = ()
 
@@ -413,6 +414,18 @@ def _read_pending_actions(timers: _WaitTimers):
         except Exception as e:
             if time.monotonic() >= timers.next_queue_error_log:
                 LOGGER.warning("[sync-daemon] Could not inspect durable queue: %s", e)
+                timers.next_queue_error_log = time.monotonic() + 30.0
+    if reclaim_stale_processing:
+        # Orphaned leases (dead worker, silent heartbeat) return to the queue;
+        # jobs out of retry budget retire as failed. A live run always
+        # heartbeats, so it is never reclaimed.
+        try:
+            recovered = reclaim_stale_processing(DB_URL)
+            if recovered:
+                LOGGER.info("[sync-daemon] Reclaimed %s job(s) left processing by a dead worker.", recovered)
+        except Exception as e:
+            if time.monotonic() >= timers.next_queue_error_log:
+                LOGGER.warning("[sync-daemon] Could not reclaim stale jobs: %s", e)
                 timers.next_queue_error_log = time.monotonic() + 30.0
     return actions
 

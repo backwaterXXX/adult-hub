@@ -7,7 +7,7 @@ import logging
 
 from fastapi import APIRouter, Query, Request
 from resolver.admin_v2_errors import V2ErrorRoute
-from common.admin_job_health import is_processing_stale
+from common.admin_job_health import is_processing_stale, is_stage_stale
 from common.job_queue import ALL_ACTIONS
 from common.job_stages import ALL_STAGES
 from common.job_failures import FAILURE_MESSAGES
@@ -338,6 +338,7 @@ def _safe_job(job: dict, *, now=None) -> dict:
         "created_at": job.get("created_at"),
         "updated_at": job.get("updated_at"),
         "activity_stale": is_processing_stale(state, job.get("updated_at"), now=now),
+        "stage_stale": is_stage_stale(state, progress.get("updated_at"), now=now),
         "stage": stage,
         "progress": safe_progress,
         "events": safe_events[-20:],

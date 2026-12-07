@@ -91,6 +91,41 @@ class TestVideoDuplicateJobsWorker(BaseVideoDuplicateJobsTestCase):
         self.assertEqual(result["entities_enriched"], 28)
 
 
+    def test_exhausted_jobs_retire_at_pass_start_without_running(self):
+        from common.job_queue import MAX_JOB_ATTEMPTS
+
+        queued_id = enqueue_job(self.db_url, "metadata_backfill", {})
+        stranded_id = enqueue_job(self.db_url, "metadata_backfill", {"batch": 2})
+        with self.conn:
+            self.conn.execute(
+                "UPDATE video_duplicate_jobs SET attempts=%s WHERE id=%s",
+                (MAX_JOB_ATTEMPTS, queued_id),
+            )
+            self.conn.execute(
+                "UPDATE video_duplicate_jobs SET state='processing', lease_token='dead', "
+                "attempts=%s, updated_at=%s WHERE id=%s",
+                (MAX_JOB_ATTEMPTS, int(time.time()) - 7200, stranded_id),
+            )
+        executed = []
+
+        def scan(conn, media_dir, report_progress):
+            executed.append(1)
+            return {"providers_completed": 0, "providers_failed": 0,
+                    "entities_checked": 0, "entities_enriched": 0}
+
+        with patch.object(sync, "_run_external_metadata_backfill", side_effect=scan):
+            self.assertEqual(
+                sync.process_video_duplicate_jobs(self.conn, self.media, include_long_running=True), 0)
+
+        self.assertEqual(executed, [])
+        for job_id in (queued_id, stranded_id):
+            state, raw_result = self.conn.execute(
+                "SELECT state,result FROM video_duplicate_jobs WHERE id=%s", (job_id,)
+            ).fetchone()
+            self.assertEqual(state, "failed")
+            self.assertEqual(json.loads(raw_result)["failure_code"], "attempts_exhausted")
+
+
     def test_processing_job_heartbeat_refreshes_activity_without_mutating_result(self):
         job_id = "heartbeat-" + self.keeper.rsplit(":", 1)[-1]
         with self.conn:

@@ -4,7 +4,12 @@ from __future__ import annotations
 
 from urllib.parse import quote
 
-from common.admin_job_health import PROCESSING_STALE_WARNING_SECONDS, is_processing_stale
+from common.admin_job_health import (
+    PROCESSING_STALE_WARNING_SECONDS,
+    is_processing_stale,
+    is_stage_stale,
+    stage_stale_warning_seconds,
+)
 from common.job_queue import ALL_ACTIONS
 from resolver.admin_v2_issue_builder import (
     _issue,
@@ -17,7 +22,29 @@ def _stalled_job_issues(processing_jobs, now) -> list:
     issues = []
     for job in processing_jobs:
         updated_at = _timestamp(job.get("updated_at"))
-        if not is_processing_stale(job.get("state"), updated_at, now=now):
+        activity_stale = is_processing_stale(job.get("state"), updated_at, now=now)
+        progress = job.get("progress") if isinstance(job.get("progress"), dict) else {}
+        stage = str(progress.get("stage") or "starting")
+        if not activity_stale:
+            # Heartbeat-fresh run with a frozen stage journal: review hint for
+            # a hung worker whose heartbeat thread still reports activity.
+            if is_stage_stale(job.get("state"), progress.get("updated_at"), now=now):
+                raw_action = str(job.get("action") or "")
+                action = raw_action if raw_action in ALL_ACTIONS else "task"
+                job_id = str(job.get("id") or "")[:120]
+                threshold_minutes = stage_stale_warning_seconds() // 60
+                issues.append(_issue(
+                    "job_stage_stalled", "medium", "Task stage has not advanced",
+                    f"The “{action}” task has been in the “{stage}” stage for more than {threshold_minutes} minutes "
+                    "while its worker still reports activity. If this is not an expected long operation, "
+                    "restart the sync container to recover the queue.",
+                    "task", job_id,
+                    now, now, "Open task details",
+                    f"/admin/v2/?job_id={quote(job_id, safe='')}#jobs" if job_id else "/admin/v2/#jobs",
+                    operation_id=action,
+                    operation_label=action,
+                    list_route=f"/admin/v2/?job_state=processing&job_action={quote(action, safe='')}#jobs",
+                ))
             continue
         job_id = str(job.get("id") or "")[:120]
         raw_action = str(job.get("action") or "")

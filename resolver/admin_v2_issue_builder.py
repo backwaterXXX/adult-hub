@@ -7,6 +7,7 @@ from datetime import datetime, timezone
 
 from common.admin_job_health import (
     PROCESSING_STALE_WARNING_SECONDS,
+    stage_stale_warning_seconds,
     timestamp_seconds,
 )
 
@@ -267,7 +268,8 @@ def _build_issues(admin, now):
                       "processing_jobs": False, "sync_history": False},
         "thresholds": {"queue_warning_seconds": _queue_warning_seconds(),
                        "backup_warning_seconds": _backup_warning_seconds(),
-                       "processing_stale_warning_seconds": PROCESSING_STALE_WARNING_SECONDS},
+                       "processing_stale_warning_seconds": PROCESSING_STALE_WARNING_SECONDS,
+                       "job_stage_stale_warning_seconds": stage_stale_warning_seconds()},
         "incomplete": True,
     }
 

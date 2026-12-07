@@ -120,7 +120,7 @@ class TestAdminTaskProjection(PgTestCase):
         self.assertNotIn("private-error-detail", str(history))
         self.assertNotIn("private-source-url", str(history))
         general = next(job for job in history["tasks"] if job["queue"] == "jobs")
-        self.assertEqual(general["parameters"], {"source": "-1001", "sync_mode": "new"})
+        self.assertEqual(general["parameters"], {"source": "-1001", "sync_mode": "new", "attempts": 0})
         visual = _list_tasks(self.db_url, queue="visual", state="", action="visual_signature", offset=0, limit=2)
         self.assertEqual((visual["total"], visual["active_total"], visual["truncated"]), (5, 2, True))
         selected = _list_tasks(self.db_url, queue="visual", state="", action="", offset=0, limit=1, job_id="visual-failed")
