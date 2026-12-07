@@ -7,6 +7,7 @@ import re
 import threading
 from contextlib import contextmanager
 from datetime import datetime
+from functools import lru_cache
 from typing import Any, Iterable, Iterator, Sequence
 
 import psycopg
@@ -246,11 +247,23 @@ def _adapt_epoch_comparisons(sql: str) -> str:
     return sql
 
 
+@lru_cache(maxsize=4096)
+def _rewrite_static_sql(sql: str) -> str:
+    """Connection-independent half of the epoch adaptation, memoized.
+
+    The regex passes run on every ``execute()`` and most statements repeat, so
+    the pure rewrite (INSERT value lists and epoch comparisons) is cached per
+    SQL text. ``_adapt_no_column_insert`` reads live table metadata and stays
+    uncached. The bound keeps dynamically assembled statements from growing
+    the cache without limit.
+    """
+    return _adapt_epoch_comparisons(_adapt_insert_values(sql))
+
+
 def _adapt_epoch_sql(sql: str, connection=None) -> str:
     """Keep the existing epoch-seconds API working with timestamptz columns."""
     sql = _adapt_no_column_insert(sql, connection)
-    sql = _adapt_insert_values(sql)
-    return _adapt_epoch_comparisons(sql)
+    return _rewrite_static_sql(sql)
 
 
 def _values_close_index(sql: str, start: int) -> int:
