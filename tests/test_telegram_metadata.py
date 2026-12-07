@@ -4,13 +4,13 @@ import os
 from pathlib import Path
 import unittest
 from unittest.mock import patch
-import yaml
 
 from common.telegram_metadata import (
     build_cast_index,
     extract_telegram_metadata,
     resolve_explicit_cast,
 )
+from tests.compose_loader import load_compose
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -80,8 +80,7 @@ class TestDeploymentConfigContract(unittest.TestCase):
     def setUp(self):
         compose_file = ROOT / "docker-compose.yml"
         self.assertTrue(compose_file.exists(), "docker-compose.yml must exist")
-        with open(compose_file, encoding="utf-8") as f:
-            self.compose_data = yaml.safe_load(f)
+        self.compose_data = load_compose(compose_file.read_text(encoding="utf-8"))
 
     def _get_service_env_dict(self, service_name: str) -> dict[str, str]:
         services = self.compose_data.get("services", {})

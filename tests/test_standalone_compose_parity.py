@@ -14,7 +14,7 @@ test, so the allowlists cannot go stale.
 import unittest
 from pathlib import Path
 
-import yaml
+from tests.compose_loader import load_compose
 
 ROOT = Path(__file__).resolve().parents[1]
 DOCKER_COMPOSE = ROOT / "docker-compose.yml"
@@ -38,7 +38,7 @@ INTENTIONAL_SERVICE_ONLY_IN_RELEASE: dict[str, str] = {}
 
 
 def _load_services(path: Path) -> dict:
-    document = yaml.safe_load(path.read_text(encoding="utf-8"))
+    document = load_compose(path)
     if not isinstance(document, dict) or not isinstance(document.get("services"), dict):
         raise AssertionError(f"{path.name} has no 'services' mapping")
     return document["services"]

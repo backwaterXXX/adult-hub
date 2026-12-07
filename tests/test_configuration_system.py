@@ -526,12 +526,12 @@ sources:
     def test_sync_shutdown_grace_period_strictly_less_than_compose_stop_grace_period(self):
         """A-08: Ensure sync.shutdown_grace_seconds has sufficient margin below compose stop_grace_period."""
         import re
-        import yaml
+        from tests.compose_loader import load_compose
+
         repo_root = Path(__file__).resolve().parents[1]
         compose_path = repo_root / "docker-compose.yml"
         self.assertTrue(compose_path.is_file())
-        with compose_path.open("r", encoding="utf-8") as f:
-            compose = yaml.safe_load(f)
+        compose = load_compose(compose_path)
 
         raw_period = str(compose["services"]["sync"]["stop_grace_period"]).strip()
         match = re.match(r"^(\d+)([smhd])?$", raw_period)

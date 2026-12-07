@@ -18,6 +18,7 @@ from pathlib import Path
 
 import yaml
 
+from tests.compose_loader import load_compose
 from tests.helpers.docker_stub import make_docker_stub
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -33,11 +34,11 @@ class TestStandaloneDeploymentDeclarations(unittest.TestCase):
     def setUpClass(cls):
         with open(STANDALONE_COMPOSE, "r", encoding="utf-8") as f:
             cls.standalone_raw = f.read()
-            cls.standalone_cfg = yaml.safe_load(cls.standalone_raw)
+            cls.standalone_cfg = load_compose(cls.standalone_raw)
 
         with open(PRODUCTION_COMPOSE, "r", encoding="utf-8") as f:
             cls.prod_raw = f.read()
-            cls.prod_cfg = yaml.safe_load(cls.prod_raw)
+            cls.prod_cfg = load_compose(cls.prod_raw)
 
     def test_no_gpu_and_no_hardware_devices_required(self):
         """Standalone deployment must NOT require GPU devices (/dev/dri) or hardware acceleration."""
