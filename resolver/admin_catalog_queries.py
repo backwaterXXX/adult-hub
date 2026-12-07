@@ -30,6 +30,17 @@ from resolver.playback_attempts import last_playback_attempt
 
 logger = logging.getLogger(__name__)
 
+# Original common.db.connect, so test patches of ``db.connect`` keep working
+# while production borrows pooled sessions for per-request catalog reads.
+_DEFAULT_DB_CONNECT = db.connect
+
+
+def _catalog_connect(db_url: str | None):
+    """Open a catalog session through the shared pool when one is available."""
+    if db.connect is not _DEFAULT_DB_CONNECT or not hasattr(db, "pooled_connect"):
+        return db.connect(db_url)
+    return db.pooled_connect(db_url)
+
 
 _MISSING_FIELDS = {"title", "performers", "studio", "plot", "thumbnail"}
 _VIDEO_OPTIONAL_COLUMNS = {
@@ -204,7 +215,7 @@ def _run_catalog_query(
     media_root: str | os.PathLike[str] | None = None,
 ) -> dict[str, Any]:
     try:
-        conn = db.connect(db_url)
+        conn = _catalog_connect(db_url)
     except Exception as exc:
         raise CatalogUnavailable from exc
     conn.row_factory = db.Record
@@ -520,7 +531,7 @@ def _add_missing_conditions(conditions: list[str], params: list[Any], missing, c
 
 def _get_video(db_url: str | None, video_id: str, media_root: str | os.PathLike[str] = "/media/adult") -> dict[str, Any] | None:
     try:
-        conn = db.connect(db_url)
+        conn = _catalog_connect(db_url)
     except Exception as exc:
         raise CatalogUnavailable from exc
     conn.row_factory = db.Record
@@ -602,7 +613,7 @@ def _get_video_artwork_path(db_url: str | None, video_id: str, media_root: str |
     if not video_id or not isinstance(video_id, str):
         return None
     try:
-        conn = db.connect(db_url)
+        conn = _catalog_connect(db_url)
     except Exception:
         logger.debug("Ignored exception in _get_video_artwork_path", exc_info=True)
         return None
@@ -628,7 +639,7 @@ def _get_target_artwork_path(db_url: str | None, video_id: str, media_root: str 
     if not video_id or not isinstance(video_id, str):
         return None
     try:
-        conn = db.connect(db_url)
+        conn = _catalog_connect(db_url)
     except Exception:
         logger.debug("Ignored exception in _get_target_artwork_path", exc_info=True)
         return None

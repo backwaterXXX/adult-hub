@@ -93,8 +93,7 @@ def known_performer_names(conn: db.Connection) -> List[str]:
     """
     try:
         rows = conn.execute("SELECT performers FROM videos").fetchall()
-    except Exception as e:
-        logger.debug("known_performer_names: cannot read videos: %s", e)
+    except db.UndefinedTable:
         return []
     out: List[str] = []
     seen = set()

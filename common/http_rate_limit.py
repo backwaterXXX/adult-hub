@@ -9,6 +9,8 @@ import json
 import logging
 import os
 from collections import OrderedDict
+from datetime import datetime, timezone
+from email.utils import parsedate_to_datetime
 from pathlib import Path
 from urllib.parse import urlsplit
 
@@ -130,6 +132,24 @@ def wait_for_host_slot(
     return delay
 
 
+def parse_retry_after(value, default: float, cap: float = 60.0) -> float:
+    """Parse Retry-After delta-seconds or HTTP-date, returning a capped fallback."""
+    try:
+        raw = str(value).strip()
+        try:
+            seconds = int(raw)
+        except ValueError:
+            retry_at = parsedate_to_datetime(raw)
+            if retry_at.tzinfo is None:
+                retry_at = retry_at.replace(tzinfo=timezone.utc)
+            seconds = (retry_at - datetime.now(timezone.utc)).total_seconds()
+        if seconds < 0:
+            return default
+        return min(float(seconds), cap)
+    except (TypeError, ValueError, AttributeError, OverflowError):
+        return default
+
+
 def request_with_host_limit(client, method: str, url: str, *args, max_attempts: int = 3, **kwargs):
     """Apply the shared host spacing guard to an HTTPX-like client request.
 
@@ -137,22 +157,27 @@ def request_with_host_limit(client, method: str, url: str, *args, max_attempts: 
     ``Retry-After`` header when present, and pushes the host slot out so the
     next request to the same host waits too.
     """
-    host = urlsplit(url).netloc
+    host = urlsplit(str(url)).hostname
+    host = host.lower() if host else None
     for attempt in range(max(1, max_attempts)):
         wait_for_host_slot(url)
         response = getattr(client, method)(url, *args, **kwargs)
         if getattr(response, "status_code", None) != 429 or attempt == max_attempts - 1:
             return response
         headers = getattr(response, "headers", {}) or {}
-        try:
-            retry_after = float(headers.get("Retry-After", ""))
-        except (TypeError, ValueError):
-            retry_after = 0.0
+        retry_after = parse_retry_after(headers.get("Retry-After", ""), default=0.0)
         delay = max(retry_after, HOST_REQUEST_MIN_INTERVAL_SECONDS)
-        now = time.monotonic()
+        if host:
+            # The throttled host must also push the shared slot out: processes
+            # on the same DATA_DIR wait for it exactly like this one does.
+            try:
+                _reserve_shared_slot(host, delay)
+            except OSError:
+                now = time.monotonic()
+                with _LOCK:
+                    _NEXT_REQUEST_AT[host] = max(now, _NEXT_REQUEST_AT.get(host, now)) + delay
+                    _NEXT_REQUEST_AT.move_to_end(host)
         with _LOCK:
-            _NEXT_REQUEST_AT[host] = max(now, _NEXT_REQUEST_AT.get(host, now)) + delay
-            _NEXT_REQUEST_AT.move_to_end(host)
             _STATS["delayed_requests"] += 1
             _STATS["total_wait_seconds"] += delay
             _STATS["max_wait_seconds"] = max(_STATS["max_wait_seconds"], delay)

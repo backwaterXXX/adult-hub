@@ -381,6 +381,22 @@ def _map_history_messages(messages, category_id, title, kp, am, prepared_catalog
     return videos
 
 
+def _map_search_messages(messages, channel_ref, title, needle, kp, am, prepared_catalog):
+    """Filter one channel's history to caption matches away from the event loop."""
+    matched = []
+    for msg in messages or []:
+        data = _message_to_dict(msg, channel_ref)
+        if needle not in (data.get("caption") or "").lower():
+            continue
+        item = message_to_video(
+            data, title, known_performers=kp, aliases=am,
+            prepared_catalog=prepared_catalog,
+        )
+        if item is not None and passes_duration_filter(item.duration):
+            matched.append(item)
+    return matched
+
+
 class ChannelRestrictedError(Exception):
     """Raised when Telegram marks a channel entity as restricted."""
 
@@ -752,16 +768,12 @@ class TelegramProvider(BaseProvider):
                     except Exception:
                         logger.warning("Telegram history fetch failed, skipping")
                         continue
-                    for msg in messages or []:
-                        data = _message_to_dict(msg, channel_ref)
-                        if needle not in (data.get("caption") or "").lower():
-                            continue
-                        item = message_to_video(
-                            data, title, known_performers=known_performers,
-                            aliases=aliases, prepared_catalog=prepared_catalog
-                        )
-                        if item is not None and passes_duration_filter(item.duration):
-                            matched.append(item)
+                    # Caption parsing is the same per-message CPU work that
+                    # _map_history_messages keeps off the loop.
+                    matched.extend(await asyncio.to_thread(
+                        _map_search_messages, messages, channel_ref, title, needle,
+                        known_performers, aliases, prepared_catalog,
+                    ))
             except Exception:
                 logger.warning("Could not acquire client for channel %s in search, skipping", channel_ref)
                 continue

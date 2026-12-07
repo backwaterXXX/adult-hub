@@ -29,6 +29,9 @@ def cache_ttl_for_provider(provider_name: str) -> int:
         return CACHE_TTL_SECONDS
 
 _CACHE_LEN_TTL = 30.0  # seconds between DB count refreshes for __len__
+# Original common.db.connect, kept so test patches of ``db.connect`` (outage
+# simulations) are honoured even while production borrows pooled sessions.
+_DEFAULT_DB_CONNECT = db.connect
 
 
 class PersistentLRUCache:
@@ -41,6 +44,10 @@ class PersistentLRUCache:
         self._memory: OrderedDict[str, Tuple[str, float, float]] = OrderedDict()
         # Persist database recency periodically instead of on every hot hit.
         self._access_persist_interval_seconds = 60.0
+        # The overflow trim counts the persistent table, so it runs on an
+        # interval instead of after every write.
+        self._trim_check_interval_seconds = 60.0
+        self._last_trim_at = 0.0
 
         self.db_url = db_url or db_path or os.getenv("DATABASE_URL") or None
         self._pg_ok = bool(self.db_url)
@@ -50,6 +57,17 @@ class PersistentLRUCache:
         self._cached_len_at: float = 0.0
         self._init_db()
 
+    def _open_cache_session(self):
+        """Borrow a pooled session for cache I/O, respecting test patches of db.connect.
+
+        Every get/set/invalidate used to pay a fresh PostgreSQL session (~6 ms
+        plus a backend process) on the playback hot path; the shared pool
+        reuses idle ones. Callers still own ``close()``.
+        """
+        if db.connect is not _DEFAULT_DB_CONNECT or not hasattr(db, "pooled_connect"):
+            return db.connect(self.db_url)
+        return db.pooled_connect(self.db_url)
+
     def _pg(self, now: Optional[float] = None):
         if not self.db_url:
             return None
@@ -58,7 +76,7 @@ class PersistentLRUCache:
             if current_time < self._pg_recovery_at:
                 return None
         try:
-            conn = db.connect(self.db_url)
+            conn = self._open_cache_session()
             if not self._pg_ok:
                 self._pg_ok = True
                 self._consecutive_errors = 0
@@ -84,7 +102,7 @@ class PersistentLRUCache:
             logger.warning("DATABASE_URL is not set; stream cache is memory-only.")
             return
         try:
-            conn = db.connect(self.db_url)
+            conn = self._open_cache_session()
             try:
                 now = time.time()
                 with conn:
@@ -227,15 +245,17 @@ class PersistentLRUCache:
                         last_accessed = EXCLUDED.last_accessed
                 """, (key, url, exp, now))
 
-                cur = conn.execute("SELECT count(*) FROM stream_cache")
-                count = cur.fetchone()[0]
-                if count > self.max_entries:
-                    overflow = count - self.max_entries
-                    conn.execute("""
-                        DELETE FROM stream_cache WHERE cache_key IN (
-                            SELECT cache_key FROM stream_cache ORDER BY last_accessed ASC LIMIT %s
-                        )
-                    """, (overflow,))
+                if now - self._last_trim_at >= self._trim_check_interval_seconds:
+                    self._last_trim_at = now
+                    cur = conn.execute("SELECT count(*) FROM stream_cache")
+                    count = cur.fetchone()[0]
+                    if count > self.max_entries:
+                        overflow = count - self.max_entries
+                        conn.execute("""
+                            DELETE FROM stream_cache WHERE cache_key IN (
+                                SELECT cache_key FROM stream_cache ORDER BY last_accessed ASC LIMIT %s
+                            )
+                        """, (overflow,))
             self._consecutive_errors = 0
         except Exception as e:
             self._handle_pg_error(e, now)

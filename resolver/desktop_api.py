@@ -67,8 +67,11 @@ from resolver.desktop_streaming import (
 from resolver.desktop_artwork import (
     _ALLOWED_ARTWORK_ENTITIES,
     _artwork_error_response,
+    _artwork_file_etag,
     _artwork_kind_or_error,
+    _artwork_not_modified_response,
     _artwork_success_response,
+    _locate_artwork_file,
     _resolve_artwork_asset,
     _validate_artwork_id,
     _validate_artwork_width,
@@ -85,6 +88,7 @@ from resolver.client_catalog import (
     query_catalog_video_detail,
     query_catalog_videos,
     query_similar_videos,
+    _get_existing_tables,
 )
 
 logger = logging.getLogger("adult_hub.desktop_api")
@@ -907,7 +911,7 @@ def _fetch_video_detail(request: Request, token: str, clean_vid: str) -> dict[st
         if item is None:
             return None
         payload = item.to_dict()
-        if lookup_hidden_ids(conn, db.table_names(conn), user_id, [item.id]):
+        if lookup_hidden_ids(conn, _get_existing_tables(conn), user_id, [item.id]):
             payload["user_state"] = {**(payload.get("user_state") or {}), "is_hidden": True}
         return payload
     finally:
@@ -1414,25 +1418,61 @@ def _lookup_artwork_asset(
     entity_type: str,
     raw_id: str,
     kind: str | None,
-) -> tuple[str | None, bytes | None, str | None]:
-    """Verify the session, check the entity and kind allowlists, and load the artwork bytes."""
+    if_none_match: str | None,
+    width: int | None = None,
+) -> tuple[str | None, str | None, str | None, bytes | None, str | None]:
+    """Verify the session, validate the request, and load the artwork bytes.
+
+    Returns ``(error, clean_id, not_modified_etag, raw_bytes, file_etag)``.
+    A file-backed asset whose cheap identity ETag matches ``If-None-Match``
+    answers 304 before any image bytes are read from disk; ``file_etag`` is
+    passed through so the full response advertises the same ETag.
+    """
     conn = _db_connection(request)
     try:
         _verify_client_session(conn, token)
 
         clean_entity = str(entity_type or "").strip().lower()
         if clean_entity not in _ALLOWED_ARTWORK_ENTITIES:
-            return "ENTITY_NOT_FOUND", None, None
+            return "ENTITY_NOT_FOUND", None, None, None, None
 
         err, effective_kind = _artwork_kind_or_error(clean_entity, kind)
         if err is not None:
-            return err, None, None
+            return err, None, None, None, None
 
         clean_id = _validate_artwork_id(raw_id, clean_entity)
+        file_etag = None
+        try:
+            path = _locate_artwork_file(conn, clean_entity, clean_id, effective_kind)
+            if path is not None:
+                file_etag = _artwork_file_etag(path, width)
+        except Exception:
+            logger.debug("Ignored exception locating artwork for %s", clean_id, exc_info=True)
+        if file_etag is not None and if_none_match and if_none_match.strip() == file_etag:
+            return None, clean_id, file_etag, None, None
         raw_bytes = _resolve_artwork_asset(conn, clean_entity, clean_id, effective_kind, request)
-        return None, raw_bytes, clean_id
+        return None, clean_id, None, raw_bytes, file_etag
     finally:
         conn.close()
+
+
+def _artwork_lookup_error_response(err: str | None, entity_type: str, kind: str | None) -> Response | None:
+    """Map a lookup failure to its error response, or return None on success."""
+    if err == "ENTITY_NOT_FOUND":
+        return _artwork_error_response(
+            "Entity Not Found",
+            status.HTTP_404_NOT_FOUND,
+            f"Unsupported artwork entity type '{entity_type}'",
+            "ARTWORK_ENTITY_NOT_FOUND",
+        )
+    if err == "KIND_NOT_FOUND":
+        return _artwork_error_response(
+            "Artwork Not Found",
+            status.HTTP_404_NOT_FOUND,
+            f"Unsupported artwork kind '{kind}' for entity '{entity_type}'",
+            "ARTWORK_KIND_NOT_FOUND",
+        )
+    return None
 
 
 async def _handle_artwork_request(
@@ -1453,24 +1493,18 @@ async def _handle_artwork_request(
             "UNAUTHORIZED",
         )
 
-    # 2. Database session verification and asset resolution
+    # 2. Database session verification, conditional 304, and asset resolution
     try:
         width = _validate_artwork_width(width)
-        err, raw_bytes, clean_id = await _run_in_thread(_lookup_artwork_asset, request, token, entity_type, raw_id, kind)
-        if err == "ENTITY_NOT_FOUND":
-            return _artwork_error_response(
-                "Entity Not Found",
-                status.HTTP_404_NOT_FOUND,
-                f"Unsupported artwork entity type '{entity_type}'",
-                "ARTWORK_ENTITY_NOT_FOUND",
-            )
-        if err == "KIND_NOT_FOUND":
-            return _artwork_error_response(
-                "Artwork Not Found",
-                status.HTTP_404_NOT_FOUND,
-                f"Unsupported artwork kind '{kind}' for entity '{entity_type}'",
-                "ARTWORK_KIND_NOT_FOUND",
-            )
+        err, clean_id, not_modified_etag, raw_bytes, file_etag = await _run_in_thread(
+            _lookup_artwork_asset, request, token, entity_type, raw_id, kind,
+            request.headers.get("if-none-match"), width,
+        )
+        err_response = _artwork_lookup_error_response(err, entity_type, kind)
+        if err_response is not None:
+            return err_response
+        if not_modified_etag is not None:
+            return _artwork_not_modified_response(not_modified_etag)
         if not raw_bytes:
             return _artwork_error_response(
                 "Artwork Not Found",
@@ -1488,7 +1522,7 @@ async def _handle_artwork_request(
             if derivative:
                 raw_bytes = derivative
 
-        return _artwork_success_response(request, raw_bytes)
+        return _artwork_success_response(request, raw_bytes, etag=file_etag)
 
     except AuthenticationFailed as exc:
         return _artwork_error_response(
@@ -1710,7 +1744,7 @@ def _library_video_id(conn: db.Connection, requested_id: str, candidates: list[s
 
     fallback = candidates[0] if candidates else requested_id
     try:
-        tables = db.table_names(conn)
+        tables = _get_existing_tables(conn)
         canonical_id = str(_pick_canonical_stream_id(conn, requested_id, tables) or "")
         if not canonical_id or "videos" not in tables:
             return fallback
@@ -1740,7 +1774,7 @@ def _load_stream_candidates(
         if not _is_video_visible_and_playable(conn, canonical_id):
             return None
         if source_id is not None:
-            if "video_sources" not in db.table_names(conn):
+            if "video_sources" not in _get_existing_tables(conn):
                 return canonical_id, [], True
             row = conn.execute(
                 "SELECT source_id FROM video_sources "
@@ -1756,7 +1790,7 @@ def _load_stream_candidates(
 
 
 def _playback_sources(conn: db.Connection, canonical_id: str, candidates: list[str]) -> list[dict[str, str]]:
-    if "video_sources" not in db.table_names(conn):
+    if "video_sources" not in _get_existing_tables(conn):
         return []
     try:
         from common.config import DEFAULT_CONFIG_PATH
@@ -2028,7 +2062,7 @@ async def play_stream_direct(
 def _descriptor_meta(conn: db.Connection, canonical_id: str) -> dict[str, Any]:
     """Read duration, file size and codec for a video, or return an empty dict when absent."""
     meta = {}
-    if "videos" in db.table_names(conn):
+    if "videos" in _get_existing_tables(conn):
         try:
             row = conn.execute(
                 "SELECT duration, file_size_bytes, video_codec FROM videos WHERE id = %s",
@@ -2264,7 +2298,7 @@ def _resolve_canonical_video_id(conn: db.Connection, requested_id: str) -> str:
     clean_id = str(requested_id).strip()
     if not clean_id:
         return clean_id
-    tables = db.table_names(conn)
+    tables = _get_existing_tables(conn)
     current_id = clean_id
     visited: set[str] = set()
     for _ in range(5):
@@ -2297,7 +2331,7 @@ def _get_video_alias_ids(conn: db.Connection, requested_id: str) -> tuple[str, l
     """Return canonical ID and all associated alias IDs (keeper, loser, sources)."""
     canonical_id = _resolve_canonical_video_id(conn, requested_id)
     alias_ids = {canonical_id, requested_id.strip()}
-    tables = db.table_names(conn)
+    tables = _get_existing_tables(conn)
     if "video_duplicate_decisions" in tables:
         rows = conn.execute(
             "SELECT loser_id FROM video_duplicate_decisions WHERE keeper_id = %s AND state = 'active'",
@@ -2731,7 +2765,7 @@ async def get_user_favorite_status(request: Request, video_id: str) -> JSONRespo
             session = _verify_client_session(conn, token)
             user_id = session["user_id"]
             canonical_id, alias_ids = _get_video_alias_ids(conn, clean_id)
-            tables = db.table_names(conn)
+            tables = _get_existing_tables(conn)
             is_fav = False
             if "client_user_favorites" in tables:
                 placeholders = ", ".join(["%s"] * len(alias_ids))
@@ -2789,7 +2823,7 @@ async def put_user_favorite(request: Request, video_id: str) -> JSONResponse:
             session = _verify_client_session(conn, token)
             user_id = session["user_id"]
             canonical_id = _resolve_canonical_video_id(conn, clean_id)
-            tables = db.table_names(conn)
+            tables = _get_existing_tables(conn)
             # Verify video exists in catalog
             row = conn.execute("SELECT 1 FROM videos WHERE id = %s", (canonical_id,)).fetchone()
             if not row and "video_sources" in tables:
@@ -2868,7 +2902,7 @@ async def delete_user_favorite(request: Request, video_id: str) -> JSONResponse:
             session = _verify_client_session(conn, token)
             user_id = session["user_id"]
             canonical_id, alias_ids = _get_video_alias_ids(conn, clean_id)
-            tables = db.table_names(conn)
+            tables = _get_existing_tables(conn)
             if "client_user_favorites" in tables:
                 placeholders = ", ".join(["%s"] * len(alias_ids))
                 conn.execute(
@@ -2932,6 +2966,11 @@ def create_desktop_integration_app(db_url: str | None = None) -> FastAPI:
             request.url.path == "/api/v1"
             or request.url.path.startswith("/api/v1/")
         ):
+            # Artwork handlers set their own policy: image bodies are privately
+            # cacheable (ETag + max-age), errors stay no-store. The Cache-Control
+            # presence check keeps unmatched paths (legacy redirects) enforced.
+            if request.url.path.startswith("/api/v1/artwork/") and "Cache-Control" in response.headers:
+                return response
             if request.url.path != "/api/v1/version":
                 response.headers["Cache-Control"] = "private, no-store"
             elif response.status_code >= 400 or "no-store" in response.headers.get("Cache-Control", ""):

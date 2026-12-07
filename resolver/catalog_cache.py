@@ -5,13 +5,16 @@ from __future__ import annotations
 import os
 import threading
 import time
+from collections import OrderedDict
 from dataclasses import replace
 from typing import Any, Sequence
 
 
 _COUNT_CACHE_TTL_SECONDS = float(os.getenv("CATALOG_COUNT_CACHE_TTL_SECONDS", "30"))
 _COUNT_CACHE_MAX_ENTRIES = 512
-_COUNT_CACHE: dict[tuple[str, str, tuple], tuple[float, int]] = {}
+# Ordered by age: full caches evict the least recently used entry instead of
+# dropping everything (a burst of distinct filter sets then keeps its hits).
+_COUNT_CACHE: OrderedDict[tuple[str, str, tuple], tuple[float, int]] = OrderedDict()
 _COUNT_CACHE_LOCK = threading.Lock()
 
 # Taxonomy (categories, studios, tags) and channel counts are catalog-wide: every
@@ -22,7 +25,7 @@ _CATALOG_RESULT_CACHE_TTL_SECONDS = float(
     os.getenv("CATALOG_RESULT_CACHE_TTL_SECONDS", "60")
 )
 _CATALOG_RESULT_CACHE_MAX_ENTRIES = 256
-_CATALOG_RESULT_CACHE: dict[tuple, tuple[float, Any]] = {}
+_CATALOG_RESULT_CACHE: OrderedDict[tuple, tuple[float, Any]] = OrderedDict()
 _CATALOG_RESULT_CACHE_LOCK = threading.Lock()
 
 
@@ -42,6 +45,7 @@ def catalog_result_cache_get(key: tuple) -> Any | None:
         cached = _CATALOG_RESULT_CACHE.get(key)
         if cached is None or now - cached[0] >= ttl:
             return None
+        _CATALOG_RESULT_CACHE.move_to_end(key)
         value = cached[1]
     from resolver.client_catalog import PaginatedTaxonomy
 
@@ -58,7 +62,7 @@ def catalog_result_cache_put(key: tuple, value: Any) -> None:
         return
     with _CATALOG_RESULT_CACHE_LOCK:
         if len(_CATALOG_RESULT_CACHE) >= _CATALOG_RESULT_CACHE_MAX_ENTRIES:
-            _CATALOG_RESULT_CACHE.clear()
+            _CATALOG_RESULT_CACHE.popitem(last=False)
         _CATALOG_RESULT_CACHE[key] = (time.monotonic(), value)
 
 
@@ -90,11 +94,12 @@ def catalog_total(conn: Any, sql: str, params: Sequence[Any], *, cache: bool = T
     with _COUNT_CACHE_LOCK:
         cached = _COUNT_CACHE.get(key)
         if cached is not None and now - cached[0] < ttl:
+            _COUNT_CACHE.move_to_end(key)
             return cached[1]
     total = int(conn.execute(sql, params).fetchone()[0])
     with _COUNT_CACHE_LOCK:
         if len(_COUNT_CACHE) >= _COUNT_CACHE_MAX_ENTRIES:
-            _COUNT_CACHE.clear()
+            _COUNT_CACHE.popitem(last=False)
         _COUNT_CACHE[key] = (now, total)
     return total
 

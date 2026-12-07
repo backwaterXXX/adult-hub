@@ -1372,7 +1372,7 @@ print("__PAYLOAD_START__" + json.dumps(out) + "__PAYLOAD_END__")
         self.assertEqual(res_ver.status_code, 200)
         self.assertIn("public", res_ver.headers.get("Cache-Control", ""))
 
-        # 2. Authenticated artwork endpoint success returns private, no-store
+        # 2. Authenticated artwork endpoint success returns a private cache window
         auth_header = {"Authorization": "Bearer ah_tok_test_dummy"}
         fake_jpeg = b"\xff\xd8\xff\xe0\x00\x10JFIF\x00" + b"\xaa" * 64
         with patch("resolver.desktop_api._db_connection"), \
@@ -1383,7 +1383,7 @@ print("__PAYLOAD_START__" + json.dumps(out) + "__PAYLOAD_END__")
                 headers=auth_header,
             )
             self.assertEqual(res_art.status_code, 200)
-            self.assertEqual(res_art.headers.get("Cache-Control"), "private, no-store")
+            self.assertEqual(res_art.headers.get("Cache-Control"), "private, max-age=3600")
 
         # 3. Path matching does not match loose prefix like /api/v1fake
         res_loose = client.get("/api/v1fake_route")
@@ -1525,7 +1525,7 @@ print("__PAYLOAD_START__" + json.dumps(out) + "__PAYLOAD_END__")
             self.assertEqual(res.status_code, 200)
             self.assertEqual(res.content, fake_jpeg)
             self.assertEqual(res.headers.get("content-type"), "image/jpeg")
-            self.assertEqual(res.headers.get("cache-control"), "private, no-store")
+            self.assertEqual(res.headers.get("cache-control"), "private, max-age=3600")
             etag = res.headers.get("etag")
             self.assertIsNotNone(etag)
             self.assertTrue(etag.startswith('"') and etag.endswith('"'))
@@ -1538,7 +1538,7 @@ print("__PAYLOAD_START__" + json.dumps(out) + "__PAYLOAD_END__")
             self.assertEqual(res_304.status_code, 304)
             self.assertEqual(res_304.content, b"")
             self.assertEqual(res_304.headers.get("etag"), etag)
-            self.assertEqual(res_304.headers.get("cache-control"), "private, no-store")
+            self.assertEqual(res_304.headers.get("cache-control"), "private, max-age=3600")
 
             # Conditional GET with non-matching If-None-Match returns 200
             res_200 = client.get(
@@ -1555,7 +1555,7 @@ print("__PAYLOAD_START__" + json.dumps(out) + "__PAYLOAD_END__")
             self.assertEqual(res_head.headers.get("content-type"), "image/jpeg")
             self.assertEqual(res_head.headers.get("content-length"), str(len(fake_jpeg)))
             self.assertEqual(res_head.headers.get("etag"), etag)
-            self.assertEqual(res_head.headers.get("cache-control"), "private, no-store")
+            self.assertEqual(res_head.headers.get("cache-control"), "private, max-age=3600")
 
     def test_artwork_asset_resolution_and_security_checks(self):
         """_resolve_artwork_asset safely accesses allowed files, checks boundaries, and ignores symlinks/traversals."""

@@ -1905,6 +1905,15 @@ def _recent_recommendation_ids(conn: Any, tables: set[str], user_id: str, table:
     return [aliases.get(vid, vid) for vid in result_ids]
 
 
+# The similar-videos candidate OR (every category/tag/studio/performer of the
+# target) can match a large slice of the catalog on broad entries, so the pool
+# is bounded in SQL before rows are materialized and serialized in Python.
+# first_seen DESC feeds the ranking's recency tie-break first, keeping the
+# candidates the score cannot separate — and the client ultimately sorts by —
+# inside the bounded pool.
+_SIMILAR_CANDIDATE_LIMIT = 3000
+
+
 def _similar_candidate_items(conn: Any, tables: set[str], columns: set[str], target: VideoItem, target_id: str, favorites: list[str], watched: list[str]) -> dict | None:
     disabled = _extract_disabled_channel_ids()
     conditions, params = _build_visibility_conditions(tables, columns, disabled_channel_ids=disabled, table_alias="v", conn=conn)
@@ -1930,7 +1939,11 @@ def _similar_candidate_items(conn: Any, tables: set[str], columns: set[str], tar
     fields = ["v.id", "v.first_seen"]
     fields.extend(f"{_effective_value(field, columns, overrides)} AS {field}"
                   for field in ("studio", "categories", "tags", "performers"))
-    rows = conn.execute(f"SELECT {', '.join(fields)} FROM videos v{join}{where}", params).fetchall()
+    rows = conn.execute(
+        f"SELECT {', '.join(fields)} FROM videos v{join}{where} "
+        "ORDER BY v.first_seen DESC NULLS LAST, v.id ASC LIMIT %s",
+        [*params, _SIMILAR_CANDIDATE_LIMIT],
+    ).fetchall()
     names, ids = _performer_lookup_keys(rows)
     performers = _lookup_performers_catalog(conn, tables, names=list(names), raw_ids=list(ids))
     items = {}

@@ -70,16 +70,39 @@ def artwork_needs_generation(path: Path, *, bumper_hashes=None) -> bool:
         return False
 
 
-def _candidate_rows(conn, *, oldest_first: bool) -> list:
-    """Return playable, unfiltered candidate rows in the requested age order."""
+_ARTWORK_CANDIDATE_BATCH_ROWS = 500
+
+
+def _candidate_rows(conn, *, oldest_first: bool, batch_rows: int = _ARTWORK_CANDIDATE_BATCH_ROWS):
+    """Yield playable, unfiltered candidate rows in the requested age order.
+
+    A server-side cursor streams the library join in bounded batches instead of
+    materializing it; the caller's early break stops the scan (and the poster
+    checks) as soon as the batch is full. ORDER BY semantics are unchanged.
+    Test doubles that only speak execute/fetchall take the plain list path.
+    """
     order = "v.first_seen ASC NULLS LAST" if oldest_first else "v.first_seen DESC NULLS LAST"
-    return conn.execute(
+    query = (
         "SELECT v.id,v.duration,sf.file_path FROM videos v "
         "JOIN synced_files sf ON sf.video_id=v.id "
         f"WHERE COALESCE(v.playable, 1) != 0{_dead_stream_exclusion(conn)}"
         f"{_parked_artwork_exclusion(conn)} "
         f"ORDER BY {order},v.last_seen DESC NULLS LAST,sf.file_path"
-    ).fetchall()
+    )
+    open_cursor = getattr(conn, "cursor", None)
+    if open_cursor is None:
+        yield from conn.execute(query).fetchall()
+        return
+    cursor = open_cursor(name=f"artwork-candidates-{'oldest' if oldest_first else 'newest'}")
+    try:
+        cursor.execute(query)
+        while True:
+            batch = cursor.fetchmany(batch_rows)
+            if not batch:
+                return
+            yield from batch
+    finally:
+        cursor.close()
 
 
 def build_artwork_generation_jobs(conn, media_dir: Path, *, limit: int = MAX_ARTWORK_GENERATION_ITEMS,

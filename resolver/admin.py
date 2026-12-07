@@ -187,6 +187,31 @@ def _wake_worker(action: str, **payload) -> None:
         logger.warning("Could not wake sync runner for %s: %s", action, e)
 
 
+_ADMIN_V2_PAGE_CACHE: tuple[int, int, str] | None = None  # (mtime_ns, size, rendered source)
+
+
+def _admin_v2_page_source() -> str | None:
+    """Render the Admin UI template, cached by file identity.
+
+    The panel is served on every dashboard load; the template only changes with
+    a deploy, so stat the file instead of re-reading and re-rendering each time.
+    """
+    global _ADMIN_V2_PAGE_CACHE
+    template_path = Path(__file__).parent / "templates" / "admin_v2.html"
+    try:
+        stat_result = template_path.stat()
+        identity = (stat_result.st_mtime_ns, stat_result.st_size)
+        cached = _ADMIN_V2_PAGE_CACHE
+        if cached is not None and (cached[0], cached[1]) == identity:
+            return cached[2]
+        source = template_path.read_text(encoding="utf-8").replace(
+            "__APP_VERSION__", html.escape(APP_VERSION))
+        _ADMIN_V2_PAGE_CACHE = (*identity, source)
+        return source
+    except OSError:
+        return None
+
+
 @router.api_route("", methods=["GET", "HEAD"], include_in_schema=False)
 @router.api_route("/", methods=["GET", "HEAD"], include_in_schema=False)
 async def admin_page(request: Request):
@@ -202,10 +227,8 @@ async def admin_v2_page(request: Request):
             "<h1>403</h1><p>Admin is only available locally (blocked on the public domain).</p>",
             status_code=403,
         )
-    template_path = Path(__file__).parent / "templates" / "admin_v2.html"
-    try:
-        source = template_path.read_text(encoding="utf-8").replace("__APP_VERSION__", html.escape(APP_VERSION))
-    except OSError:
+    source = _admin_v2_page_source()
+    if source is None:
         return HTMLResponse("<h1>Admin v2 is unavailable.</h1>", status_code=503)
     return HTMLResponse(
         source,

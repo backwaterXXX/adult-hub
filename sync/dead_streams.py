@@ -71,8 +71,9 @@ def deadlisted_ids(conn: db.Connection) -> Set[str]:
     """Retrieve all video IDs currently marked in the dead_streams table."""
     try:
         return {r[0] for r in conn.execute("SELECT video_id FROM dead_streams").fetchall()}
-    except Exception:
-        logger.debug("Ignored exception in deadlisted_ids", exc_info=True)
+    except db.UndefinedTable:
+        # Only a missing table reads as "nothing denylisted"; other failures
+        # must surface so dead entries can never silently pass the filter.
         return set()
 
 

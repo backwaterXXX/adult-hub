@@ -83,12 +83,18 @@ def _dump_verified_archive(conninfo: str, pg_dump: str, pg_restore: str, env: di
                            raw_tmp, gzip_tmp, dest) -> None:
     import gzip
     import shutil
+    import signal
     import subprocess
-    proc = subprocess.run(
-        [pg_dump, "--dbname", _conninfo_without_password(conninfo), "--format", "custom",
-         "--no-owner", "--no-privileges", "--file", str(raw_tmp)],
-        stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, env=env, check=False,
-    )
+    try:
+        proc = subprocess.run(
+            [pg_dump, "--dbname", _conninfo_without_password(conninfo), "--format", "custom",
+             "--no-owner", "--no-privileges", "--file", str(raw_tmp)],
+            stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, env=env, check=False,
+            timeout=_subprocess_timeout("PG_DUMP_TIMEOUT_SECONDS", DEFAULT_DUMP_TIMEOUT_SECONDS),
+            killsignal=signal.SIGKILL,
+        )
+    except subprocess.TimeoutExpired as exc:
+        raise RuntimeError("pg_dump timed out; the backup job failed instead of hanging") from exc
     if proc.returncode != 0:
         raise RuntimeError(f"pg_dump failed: {proc.stderr.decode()[:300]}")
     try:
@@ -144,6 +150,16 @@ def _env_int(value, name: str, default: int) -> int:
         return int(os.getenv(name, str(default)))
     except (TypeError, ValueError):
         return default
+
+
+DEFAULT_DUMP_TIMEOUT_SECONDS = 4 * 60 * 60
+DEFAULT_RESTORE_TIMEOUT_SECONDS = 4 * 60 * 60
+
+
+def _subprocess_timeout(name: str, default: int) -> int:
+    """Positive subprocess timeout from ``name``; ``0`` or less means the default."""
+    seconds = _env_int(None, name, default)
+    return seconds if seconds > 0 else default
 
 
 _JOB_BACKUP_RE = r"-job-[a-f0-9]{32}[.]dump[.]gz$"
@@ -302,7 +318,7 @@ def pg_restore(dump_path: "object", db_url: str | None = None, *,
             target_path = str(dump_file)
         verify = subprocess.run(
             [pg_restore_bin, "--list", target_path],
-            stdout=subprocess.PIPE, stderr=subprocess.PIPE, check=False,
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, check=False, timeout=30,
         )
         if verify.returncode != 0:
             raise RuntimeError(f"Dump verification failed: {verify.stderr.decode()[:300]}")
@@ -318,10 +334,16 @@ def pg_restore(dump_path: "object", db_url: str | None = None, *,
             cmd.extend(["--clean", "--if-exists"])
         cmd.append(target_path)
 
-        proc = subprocess.run(
-            cmd,
-            stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=env, check=False,
-        )
+        import signal
+        try:
+            proc = subprocess.run(
+                cmd,
+                stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=env, check=False,
+                timeout=_subprocess_timeout("PG_RESTORE_TIMEOUT_SECONDS", DEFAULT_RESTORE_TIMEOUT_SECONDS),
+                killsignal=signal.SIGKILL,
+            )
+        except subprocess.TimeoutExpired as exc:
+            raise RuntimeError("pg_restore timed out; the restore failed instead of hanging") from exc
         if proc.returncode != 0:
             raise RuntimeError(f"pg_restore failed: {proc.stderr.decode()[:400]}")
 

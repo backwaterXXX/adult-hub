@@ -539,7 +539,7 @@ def _video_persistence_services(conn: Optional[db.Connection] = None) -> VideoPe
 
 def sync_unique_video(video: Dict[str, Any], genres: Set[str], tags: Set[str],
                       target_dir: Path, conn: db.Connection, commit: bool = True,
-                      *, _prepare_only: bool = False):
+                      *, _prepare_only: bool = False, _existing_rows: Optional[dict] = None):
     return _sync_unique_video_impl(
         video=video,
         genres=genres,
@@ -548,6 +548,7 @@ def sync_unique_video(video: Dict[str, Any], genres: Set[str], tags: Set[str],
         conn=conn,
         commit=commit,
         _prepare_only=_prepare_only,
+        _existing_rows=_existing_rows,
         services=_video_persistence_services(conn),
     )
 

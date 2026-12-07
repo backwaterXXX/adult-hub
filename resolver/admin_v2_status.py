@@ -316,7 +316,10 @@ def _route_admin_v2_status(router, admin):
         alerts = await asyncio.to_thread(read_alerts, admin.HUB_DB_URL)
         # Keep the dashboard contract explicit: raw DB paths, exception text,
         # and arbitrary status-file keys are never returned to the browser.
-        attention = _attention_fields(admin)
+        # The attention counters hit the database, so like the reads above they
+        # must stay off the event loop (a slow database would stall every
+        # in-flight stream until the supervisor watchdog restarted Uvicorn).
+        attention = await asyncio.to_thread(_attention_fields, admin)
         sync_result = _sanitized_sync_status(sync, sync_stale_after)
         _last_sync_run(sync_result, sync_history)
         return {

@@ -263,6 +263,24 @@ def _requeue_expired_leases() -> None:
         LOGGER.warning("Re-queued %d pHash jobs after expired leases", recovered)
 
 
+def _has_pending_jobs(leader) -> bool:
+    """Cheap leader-side probe: does the queue hold queued or in-flight work?
+
+    Lease recovery, the resolver self-probe and claims each cost a fresh
+    database connection or an HTTP round trip, so an idle queue should skip
+    them. A failed probe (unknown schema, lost session) answers True to keep
+    the previous always-check behaviour: a stuck 'processing' row must never
+    stop recovery.
+    """
+    try:
+        row = leader.execute(
+            "SELECT 1 FROM video_phash_jobs WHERE state IN ('queued', 'processing') LIMIT 1"
+        ).fetchone()
+        return row is not None
+    except Exception:
+        return True
+
+
 def _close_quietly(leader) -> None:
     try:
         leader.close()
@@ -289,6 +307,11 @@ def _acquire_leader(last_recovery: float) -> tuple:
 def _run_cycle(leader, last_recovery: float) -> float:
     """Run one claim cycle as leader. Returns the updated recovery timestamp."""
     leader.execute("SELECT 1")
+    if not _has_pending_jobs(leader):
+        # Idle queue: one cheap probe replaces the per-cycle recovery
+        # connection and resolver self-probe.
+        _stop.wait(POLL_SECONDS)
+        return last_recovery
     if time.monotonic() - last_recovery >= POLL_SECONDS:
         _requeue_expired_leases()
         last_recovery = time.monotonic()

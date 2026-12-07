@@ -2,7 +2,24 @@
 
 from __future__ import annotations
 
+import random
 import time
+
+# The global prune is garbage cleanup, not correctness: run it once per process
+# and then probabilistically, instead of paying a DELETE on every attempt.
+_PRUNE_CHANCE = 0.01
+_pruned_at_startup = False
+
+
+def _prune_expired_windows(conn, global_cutoff: int) -> None:
+    global _pruned_at_startup
+    if _pruned_at_startup and random.random() >= _PRUNE_CHANCE:
+        return
+    conn.execute(
+        "DELETE FROM client_auth_rate_limits WHERE window_epoch < %s",
+        (global_cutoff,),
+    )
+    _pruned_at_startup = True
 
 
 def check_and_increment_rate_limit(
@@ -22,11 +39,7 @@ def check_and_increment_rate_limit(
     window_epoch = (now_epoch // window_seconds) * window_seconds
 
     # Global prune of expired windows older than 1 hour (bounded garbage cleanup)
-    global_cutoff = now_epoch - 3600
-    conn.execute(
-        "DELETE FROM client_auth_rate_limits WHERE window_epoch < %s",
-        (global_cutoff,),
-    )
+    _prune_expired_windows(conn, now_epoch - 3600)
 
     # Atomic upsert attempt count
     cursor = conn.execute(

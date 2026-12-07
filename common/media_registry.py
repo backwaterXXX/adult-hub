@@ -26,7 +26,9 @@ def performer_artwork_paths(conn) -> set[str]:
         rows = conn.execute(
             "SELECT DISTINCT thumb FROM performer_photos WHERE thumb IS NOT NULL"
         ).fetchall()
-    except Exception:
+    except db.UndefinedTable:
+        # Only a missing table reads as "no registered artwork"; any other
+        # failure must surface, because orphan decisions trust this set.
         return set()
     paths: set[str] = set()
     for row in rows:

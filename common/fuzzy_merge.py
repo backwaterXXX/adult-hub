@@ -40,8 +40,8 @@ def preview_performer_merge(db_url, alias, canonical, *, _core):
     conn = _core["connect"](path)
     try:
         tables = _core["table_names"](conn)
-        if "videos" in tables:
-            _count_preview_video_mentions(conn, alias_key, canonical_key, result, _core)
+        if "video_performers" in tables:
+            _count_preview_video_mentions(conn, alias_key, canonical_key, result)
         mapping = _load_alias_mapping(conn, tables)
         existing = mapping.get(alias_key)
         if existing and existing.lower() != canonical_key:
@@ -64,21 +64,18 @@ def preview_performer_merge(db_url, alias, canonical, *, _core):
     return result
 
 
-def _count_preview_video_mentions(conn, alias_key: str, canonical_key: str, result: Dict[str, Any], _core) -> None:
-    """Count videos whose performer list contains the alias and the canonical name."""
-    for (raw,) in conn.execute(
-            "SELECT performers FROM videos WHERE performers <> '[]'::jsonb"):
-        try:
-            names = _core["_json_list"](raw)
-        except (TypeError, ValueError):
-            continue
-        if not isinstance(names, list):
-            continue
-        lowered = {str(name).lower() for name in names if isinstance(name, str)}
-        if alias_key in lowered:
-            result["alias_videos"] += 1
-        if canonical_key in lowered:
-            result["canonical_videos"] += 1
+def _count_preview_video_mentions(conn, alias_key: str, canonical_key: str, result: Dict[str, Any]) -> None:
+    """Count videos whose performer list contains the alias and the canonical name.
+
+    The trigger-maintained ``video_performers`` junction holds the same raw
+    string entries as the JSON lists (blank and non-string entries are dropped
+    on both sides), so two indexed counts replace the full catalog JSON scan.
+    """
+    for name_key, field in ((alias_key, "alias_videos"), (canonical_key, "canonical_videos")):
+        result[field] = int(conn.execute(
+            "SELECT count(DISTINCT video_id) FROM video_performers "
+            "WHERE lower(performer_name) = %s", (name_key,),
+        ).fetchone()[0])
 
 
 def _load_alias_mapping(conn, tables) -> Dict[str, str]:
@@ -181,9 +178,12 @@ def _add_revision_people_tables(conn, tables, alias_key: str, canonical_key: str
                            ("performer_bios", "name,bio,birth,aliases,updated_at")):
         if table not in tables:
             continue
-        records = conn.execute(f"SELECT {columns} FROM {table} ORDER BY lower(name),name").fetchall()
-        payload[table] = [tuple(row) for row in records
-                          if str(row[0] or "").strip().lower() in {alias_key, canonical_key}]
+        records = conn.execute(
+            f"SELECT {columns} FROM {table} WHERE lower(name) IN (%s,%s) "
+            "ORDER BY lower(name),name",
+            (alias_key, canonical_key),
+        ).fetchall()
+        payload[table] = [tuple(row) for row in records]
 
 
 def _name_exists(conn, table, name, *, _core):

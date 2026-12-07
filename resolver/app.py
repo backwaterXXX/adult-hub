@@ -79,7 +79,12 @@ async def prevent_admin_v2_api_caching(request: Request, call_next):
         else:
             response.headers["Cache-Control"] = "no-store"
     elif request.url.path == "/api/v1" or request.url.path.startswith("/api/v1/"):
-        if request.url.path != "/api/v1/version":
+        # Artwork handlers set their own policy: image bodies are privately
+        # cacheable (ETag + max-age), errors stay no-store. The Cache-Control
+        # presence check keeps unmatched paths (legacy redirects) enforced.
+        if request.url.path.startswith("/api/v1/artwork/") and "Cache-Control" in response.headers:
+            pass
+        elif request.url.path != "/api/v1/version":
             response.headers["Cache-Control"] = "private, no-store"
         elif response.status_code >= 400 or "no-store" in response.headers.get("Cache-Control", ""):
             response.headers["Cache-Control"] = "private, no-store"
@@ -601,10 +606,22 @@ def _parse_play_id_or_400(video_id: str) -> Tuple[str, str]:
         raise HTTPException(status_code=400, detail=str(e))
 
 
+# Original common.db.connect, kept so test patches of ``db.connect`` (outage
+# simulations) keep working while production borrows pooled sessions.
+_DEFAULT_DB_CONNECT = db.connect
+
+
+def _playback_db_connect():
+    """Open the catalog session for a play request, reusing the shared pool."""
+    if db.connect is not _DEFAULT_DB_CONNECT or not hasattr(db, "pooled_connect"):
+        return db.connect(os.getenv("DATABASE_URL"))
+    return db.pooled_connect(os.getenv("DATABASE_URL"))
+
+
 def _get_stream_candidate_ids(requested_id: str) -> list[str]:
     """Look up canonical video ID and all active failover sources from the database."""
     try:
-        conn = db.connect(os.getenv("DATABASE_URL"))
+        conn = _playback_db_connect()
         try:
             canonical_id = requested_id
             tables = db.table_names(conn)

@@ -68,6 +68,17 @@ def _collect_stream_candidate_ids(conn: db.Connection, requested_id: str, canoni
     return filter_playable_telegram_candidates(conn, canonical_id, candidates, tables)
 
 
+def _table_names_cached(conn: db.Connection) -> set[str]:
+    """Read table names through the catalog's short-lived schema snapshot.
+
+    Import stays local: client_catalog pulls admin_catalog_queries, which
+    imports this module at import time.
+    """
+    from resolver.client_catalog import _get_existing_tables
+
+    return _get_existing_tables(conn)
+
+
 def _get_stream_candidate_ids(requested_id: str, conn: db.Connection | None = None) -> list[str]:
     """Look up canonical video ID and all active failover sources from the database."""
     close_conn = False
@@ -77,10 +88,13 @@ def _get_stream_candidate_ids(requested_id: str, conn: db.Connection | None = No
         url = _canonical_production_db_url()
         if not url:
             return [requested_id]
-        conn = db.connect(url)
+        if hasattr(db, "pooled_connect"):
+            conn = db.pooled_connect(url)
+        else:
+            conn = db.connect(url)
         close_conn = True
     try:
-        tables = db.table_names(conn)
+        tables = _table_names_cached(conn)
         canonical_id = _pick_canonical_stream_id(conn, requested_id, tables)
         return _collect_stream_candidate_ids(conn, requested_id, canonical_id, tables)
     except Exception as exc:
@@ -93,7 +107,7 @@ def _get_stream_candidate_ids(requested_id: str, conn: db.Connection | None = No
 
 def _is_video_visible_and_playable(conn: db.Connection, canonical_id: str) -> bool:
     """Verify that video exists, is playable, not dead, and not quarantined."""
-    tables = db.table_names(conn)
+    tables = _table_names_cached(conn)
     if "videos" not in tables:
         return True
     row = conn.execute(

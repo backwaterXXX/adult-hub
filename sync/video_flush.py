@@ -56,16 +56,29 @@ def _drop_hidden_duplicates(collected: Dict[str, Dict[str, Any]], source_name: s
 def _merge_stored_metadata(collected: Dict[str, Dict[str, Any]], conn: db.Connection,
                            services: VideoPersistenceServices, errors: List[str]) -> None:
     """Merge previously known genres and tags from DB so we don't lose tags across syncs."""
+    comp_ids = list(collected)
+    stored: Dict[str, Tuple[Any, Any]] = {}
+    try:
+        rows = conn.execute(
+            "SELECT id, categories, tags FROM videos WHERE id = ANY(%s)", (comp_ids,)
+        ).fetchall()
+    except Exception as e:
+        errors.append(f"metadata read: {type(e).__name__}: {e}")
+        services.logger.error("Failed to read existing metadata for %s video(s): %s",
+                              len(comp_ids), e)
+        return
+    for row in rows:
+        stored[str(row[0])] = (row[1], row[2])
     for comp_id, item in collected.items():
+        row = stored.get(comp_id)
+        if not row:
+            continue
         try:
-            cur = conn.execute("SELECT categories, tags FROM videos WHERE id = %s", (comp_id,))
-            row = cur.fetchone()
-            if row:
-                if row[0]:
-                    item["genres"].update(services.map_categories(json.loads(row[0])))
-                if row[1]:
-                    db_tags = [t for t in json.loads(row[1]) if str(t).lower().strip() not in ("telegram", "t.me") and not str(t).strip().startswith("-100")]
-                    item["tags"].update(db_tags)
+            if row[0]:
+                item["genres"].update(services.map_categories(json.loads(row[0])))
+            if row[1]:
+                db_tags = [t for t in json.loads(row[1]) if str(t).lower().strip() not in ("telegram", "t.me") and not str(t).strip().startswith("-100")]
+                item["tags"].update(db_tags)
         except Exception as e:
             errors.append(f"{comp_id} metadata read: {type(e).__name__}: {e}")
             services.logger.error("Failed to read existing metadata for %s: %s", comp_id, e)
@@ -73,6 +86,17 @@ def _merge_stored_metadata(collected: Dict[str, Dict[str, Any]], conn: db.Connec
 
 def _prepare_collected_items(collected: Dict[str, Dict[str, Any]], media_dir: Path, conn: db.Connection,
                              services: VideoPersistenceServices, errors: List[str]) -> List[Dict[str, Any]]:
+    from sync.video_persistence import load_existing_video_rows
+
+    try:
+        existing_rows = load_existing_video_rows(conn, collected.keys())
+    except Exception as e:
+        # Same outcome as every per-video read failing: nothing is prepared and
+        # the flush reports the error instead of writing without preservation.
+        errors.append(f"metadata prefetch: {type(e).__name__}: {e}")
+        services.logger.error("Failed to read existing video rows for %s video(s): %s",
+                              len(collected), e)
+        return []
     prepared_items = []
     for comp_id, item in collected.items():
         try:
@@ -84,6 +108,7 @@ def _prepare_collected_items(collected: Dict[str, Dict[str, Any]], media_dir: Pa
                 conn=conn,
                 commit=False,
                 _prepare_only=True,
+                _existing_rows=existing_rows,
             )
             if prepared is not None:
                 prepared_items.append(prepared)
@@ -103,6 +128,14 @@ def _persist_prepared_batch(prepared_items: List[Dict[str, Any]], conn: db.Conne
         if conn.in_transaction:
             conn.commit()
         conn.execute("BEGIN")
+        if prepared_items:
+            # One junction delete covers the whole batch; each item is marked so
+            # persist_prepared_video skips its own per-video delete.
+            conn.execute(
+                "DELETE FROM video_categories WHERE video_id = ANY(%s)",
+                ([prepared["comp_id"] for prepared in prepared_items],))
+            for prepared in prepared_items:
+                prepared["_categories_predeleted"] = True
         for prepared in prepared_items:
             services.persist_prepared_video(conn, prepared)
             written += 1
@@ -182,7 +215,10 @@ def flush_collected(
             raise RuntimeError("Catalog persistence incomplete: " + "; ".join(errors[:5]))
     else:
         services.logger.info("Successfully saved %s/%s videos%s to %s and DB.", written, count, label, media_dir)
-    collected.clear()
+    # Drop only the rows whose catalog batch committed, so an unwritten batch
+    # stays in memory for the caller instead of being lost silently.
+    for prepared in committed_items:
+        collected.pop(prepared["comp_id"], None)
     return written
 
 

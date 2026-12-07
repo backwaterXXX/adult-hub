@@ -3,11 +3,9 @@
 import json
 import errno
 import time
-from datetime import datetime, timezone
-from email.utils import parsedate_to_datetime
-from typing import Any, Callable, Dict, Optional
+from typing import Callable, Dict, Optional
 import logging
-from common.http_rate_limit import wait_for_host_slot
+from common.http_rate_limit import parse_retry_after, wait_for_host_slot
 
 logger = logging.getLogger(__name__)
 
@@ -56,22 +54,8 @@ def http_get(
         return response.read()
 
 
-def parse_retry_after(value: Any, default: float, cap: float = 60.0) -> float:
-    """Parse Retry-After delta-seconds or HTTP-date, returning a capped fallback."""
-    try:
-        raw = str(value).strip()
-        try:
-            seconds = int(raw)
-        except ValueError:
-            retry_at = parsedate_to_datetime(raw)
-            if retry_at.tzinfo is None:
-                retry_at = retry_at.replace(tzinfo=timezone.utc)
-            seconds = (retry_at - datetime.now(timezone.utc)).total_seconds()
-        if seconds < 0:
-            return default
-        return min(float(seconds), cap)
-    except (TypeError, ValueError, AttributeError, OverflowError):
-        return default
+# ``parse_retry_after`` lives in common.http_rate_limit so the shared limiter
+# and this module parse Retry-After identically; re-exported for importers.
 
 
 def retry_after_from_error(

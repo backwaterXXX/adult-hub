@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 import re
 import threading
 from contextlib import contextmanager
@@ -18,7 +19,7 @@ __all__ = [
     "prune_old_backups",
     "restore_test_target_available",
     "Error", "DatabaseError", "OperationalError", "IntegrityError",
-    "ProgrammingError", "UndefinedTable",
+    "ProgrammingError", "UndefinedTable", "UndefinedColumn",
 ]
 
 Error = psycopg.Error
@@ -27,6 +28,7 @@ OperationalError = psycopg.OperationalError
 IntegrityError = psycopg.IntegrityError
 ProgrammingError = psycopg.ProgrammingError
 UndefinedTable = pg_errors.UndefinedTable
+UndefinedColumn = pg_errors.UndefinedColumn
 
 
 def _postgres_database_identity(value: str | None):
@@ -362,7 +364,12 @@ class Cursor:
         return self
 
     def executemany(self, sql: str, seq: Iterable[Sequence[Any]]) -> "Cursor":
-        self._raw.executemany(_adapt_epoch_sql(sql, self._raw.connection), [tuple(params) for params in seq])
+        # psycopg executemany consumes the sequence lazily (pipelined), so a
+        # generator keeps large batches from doubling in memory. The per-item
+        # tuple() adaptation stays, evaluated as psycopg pulls each row.
+        self._raw.executemany(
+            _adapt_epoch_sql(sql, self._raw.connection),
+            (tuple(params) for params in seq))
         return self
 
     def fetchone(self):
@@ -454,9 +461,17 @@ class Connection:
         self._ensure_open()
         return Cursor(self, self._raw.cursor()).executemany(sql, seq)
 
-    def cursor(self) -> Cursor:
+    def cursor(self, name: str | None = None) -> Cursor:
+        """Return a cursor adapter; a ``name`` selects a server-side cursor.
+
+        Server-side cursors stream their result in ``fetchmany`` batches, so
+        ordered scans of large tables do not have to land in client memory.
+        They live inside the current transaction, which a commit or rollback
+        ends.
+        """
         self._ensure_open()
-        return Cursor(self, self._raw.cursor())
+        raw = self._raw.cursor(name=name) if name else self._raw.cursor()
+        return Cursor(self, raw)
 
     def commit(self) -> None:
         if self._raw.closed:
@@ -484,6 +499,17 @@ class Connection:
             self.rollback()
 
 
+def _env_seconds(name: str, default: int) -> int:
+    """Return the integer environment override ``name``, or ``default`` when unset/invalid."""
+    try:
+        return int(os.getenv(name, str(default)))
+    except (TypeError, ValueError):
+        return default
+
+
+_DEFAULT_IDLE_IN_TRANSACTION_TIMEOUT_SECONDS = 15 * 60
+
+
 def _open_raw(conninfo: str, connect_timeout: int) -> psycopg.Connection:
     raw = psycopg.connect(conninfo, connect_timeout=connect_timeout)
     # Preserve the database layer's long-standing JSON-as-text interface while
@@ -495,6 +521,21 @@ def _open_raw(conninfo: str, connect_timeout: int) -> psycopg.Connection:
     # catalog list: 838 ms with JIT against 341 ms without it, all of it
     # compilation. Nothing here is an analytical scan, so turn it off per session.
     raw.execute("SET jit = off")
+    # A session parked inside an open transaction holds its snapshot and row
+    # locks until it dies, so cap it server-side as leaked-transaction
+    # insurance. Long blocking work (pg_dump, ffmpeg, resolver waits) runs with
+    # the session idle and committed, which this timeout does not touch.
+    idle_txn_seconds = max(0, _env_seconds(
+        "DB_IDLE_IN_TRANSACTION_SESSION_TIMEOUT_SECONDS",
+        _DEFAULT_IDLE_IN_TRANSACTION_TIMEOUT_SECONDS))
+    if idle_txn_seconds:
+        raw.execute(f"SET idle_in_transaction_session_timeout = '{idle_txn_seconds}s'")
+    # Statement timeout stays off by default: queue jobs legitimately run long
+    # single statements (batched deletes, backfills). Opt in per process with
+    # DB_STATEMENT_TIMEOUT_SECONDS where every query must stay bounded.
+    statement_seconds = max(0, _env_seconds("DB_STATEMENT_TIMEOUT_SECONDS", 0))
+    if statement_seconds:
+        raw.execute(f"SET statement_timeout = '{statement_seconds}s'")
     raw.commit()
     return raw
 

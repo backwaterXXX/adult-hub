@@ -138,17 +138,26 @@ def _is_black_artwork_cached(path: Path) -> bool:
     return result
 
 
-def _local_video_artwork(db_url: str | None, cand: str, media_root: Path) -> bytes | None:
-    """Read a video's cached artwork when it is a regular file inside the media root."""
+def _video_artwork_file(db_url: str | None, cand: str, media_root: Path) -> Path | None:
+    """Resolve a video's cached artwork file inside the media root, without reading it."""
     from resolver.admin_catalog_queries import _get_video_artwork_path
 
     art_path = _get_video_artwork_path(db_url, cand, media_root)
     if art_path is not None and art_path.is_file():
         res_path = art_path.resolve()
         if res_path.is_relative_to(media_root) and not stat.S_ISLNK(art_path.lstat().st_mode):
-            content = res_path.read_bytes()
-            if content and not _is_black_artwork_cached(res_path):
-                return content
+            return res_path
+    return None
+
+
+def _local_video_artwork(db_url: str | None, cand: str, media_root: Path) -> bytes | None:
+    """Read a video's cached artwork when it is a regular file inside the media root."""
+    res_path = _video_artwork_file(db_url, cand, media_root)
+    if res_path is None:
+        return None
+    content = res_path.read_bytes()
+    if content and not _is_black_artwork_cached(res_path):
+        return content
     return None
 
 
@@ -215,19 +224,28 @@ def _resolve_video_artwork(conn: db.Connection, clean_id: str, db_url: str | Non
     return None
 
 
-def _first_image_in_subdirs(media_root: Path, subdirs: list[str], stem: str) -> bytes | None:
-    """Return the first non-black image named stem with a known extension in the given subdirectories of the media root."""
-    from common.image_utils import is_black_image
-
+def _first_image_file_in_subdirs(media_root: Path, subdirs: list[str], stem: str) -> Path | None:
+    """Return the first safe image file named stem in the given subdirectories, without reading it."""
     for sub in subdirs:
         sub_dir = (media_root / sub).resolve() if sub else media_root
         if sub_dir.is_dir() and sub_dir.is_relative_to(media_root):
             for ext in [".jpg", ".jpeg", ".png", ".webp"]:
                 candidate = (sub_dir / f"{stem}{ext}").resolve()
                 if candidate.is_file() and not stat.S_ISLNK(candidate.lstat().st_mode) and candidate.is_relative_to(media_root):
-                    content = candidate.read_bytes()
-                    if content and not is_black_image(candidate):
-                        return content
+                    return candidate
+    return None
+
+
+def _first_image_in_subdirs(media_root: Path, subdirs: list[str], stem: str) -> bytes | None:
+    """Return the first non-black image named stem with a known extension in the given subdirectories of the media root."""
+    from common.image_utils import is_black_image
+
+    candidate = _first_image_file_in_subdirs(media_root, subdirs, stem)
+    if candidate is None:
+        return None
+    content = candidate.read_bytes()
+    if content and not is_black_image(candidate):
+        return content
     return None
 
 
@@ -255,10 +273,8 @@ def _performer_canonical_name(conn: db.Connection, clean_id: str, tables: Any) -
     return canonical_name
 
 
-def _performer_thumb_artwork(conn: db.Connection, canonical_name: str, media_root: Path) -> bytes | None:
-    """Return the thumbnail file recorded in performer_photos when it is a local regular file inside the media root."""
-    from common.image_utils import is_black_image
-
+def _performer_thumb_file(conn: db.Connection, canonical_name: str, media_root: Path) -> Path | None:
+    """Return the thumbnail file recorded in performer_photos, without reading it."""
     p_row = conn.execute(
         "SELECT thumb FROM performer_photos WHERE lower(name) = lower(%s) ORDER BY CASE WHEN name = %s THEN 0 ELSE 1 END, updated_at DESC NULLS LAST, name ASC LIMIT 1",
         (canonical_name, canonical_name),
@@ -268,15 +284,28 @@ def _performer_thumb_artwork(conn: db.Connection, canonical_name: str, media_roo
         if not thumb_val.startswith("http://") and not thumb_val.startswith("https://"):
             candidate_path = (media_root / thumb_val).resolve()
             if candidate_path.is_file() and not stat.S_ISLNK(candidate_path.lstat().st_mode) and candidate_path.is_relative_to(media_root):
-                content = candidate_path.read_bytes()
-                if content and not is_black_image(candidate_path):
-                    return content
+                return candidate_path
+    return None
+
+
+def _performer_thumb_artwork(conn: db.Connection, canonical_name: str, media_root: Path) -> bytes | None:
+    """Return the thumbnail file recorded in performer_photos when it is a local regular file inside the media root."""
+    from common.image_utils import is_black_image
+
+    candidate_path = _performer_thumb_file(conn, canonical_name, media_root)
+    if candidate_path is None:
+        return None
+    content = candidate_path.read_bytes()
+    if content and not is_black_image(candidate_path):
+        return content
     return None
 
 
 def _resolve_performer_artwork(conn: db.Connection, clean_id: str, media_root: Path) -> bytes | None:
     """Find performer artwork from the performer_photos table, then from photo files in the media root."""
-    tables = db.table_names(conn)
+    from resolver.client_catalog import _get_existing_tables
+
+    tables = _get_existing_tables(conn)
     canonical_name = _performer_canonical_name(conn, clean_id, tables)
 
     if canonical_name and "performer_photos" in tables:
@@ -326,23 +355,82 @@ def _artwork_kind_or_error(clean_entity: str, kind: str | None) -> tuple[str | N
     return None, effective_kind
 
 
-def _artwork_success_response(request: Request, raw_bytes: bytes) -> Response:
-    """Build the artwork response, returning 304 when If-None-Match matches the ETag and no body for HEAD."""
+def _locate_artwork_file(conn, entity_type: str, clean_id: str, kind: str) -> Path | None:
+    """Resolve the file that serves this artwork request without reading its bytes.
+
+    Mirrors the local-file order of ``_resolve_artwork_asset`` so the cheap
+    conditional check sees the same file the byte loader would read. Sources
+    that are not plain files (the Telegram in-memory thumbnail) have no path
+    here and simply skip the cheap check.
+    """
+    from resolver import admin as admin_module
+
+    db_url = getattr(admin_module, "HUB_DB_URL", None) or os.environ.get("DATABASE_URL")
+    media_dir = getattr(admin_module, "MEDIA_DIR", "/media/adult")
+    media_root = Path(media_dir).resolve()
+
+    if entity_type == "video":
+        from resolver.desktop_api import _get_video_alias_ids
+
+        canonical_id, alias_ids = _get_video_alias_ids(conn, clean_id)
+        for cand in [canonical_id, *[a for a in alias_ids if a != canonical_id]]:
+            path = _video_artwork_file(db_url, cand, media_root)
+            if path is not None:
+                return path
+        return None
+    if entity_type == "performer":
+        from resolver.client_catalog import _get_existing_tables
+
+        tables = _get_existing_tables(conn)
+        canonical_name = _performer_canonical_name(conn, clean_id, tables)
+        if canonical_name and "performer_photos" in tables:
+            path = _performer_thumb_file(conn, canonical_name, media_root)
+            if path is not None:
+                return path
+        return _first_image_file_in_subdirs(media_root, [".photos", "photos", ""], canonical_name)
+    if entity_type == "channel":
+        return _first_image_file_in_subdirs(media_root, ["channels", ""], clean_id)
+    return None
+
+
+_ARTWORK_CACHE_CONTROL = "private, max-age=3600"
+
+
+def _artwork_file_etag(path: Path, width: int | None = None) -> str | None:
+    """Cheap file-identity ETag: it changes whenever the file (or the requested derivative width) does."""
+    try:
+        stat_result = path.stat()
+    except OSError:
+        return None
+    return f'"f{width or 0}-{stat_result.st_mtime_ns:x}-{stat_result.st_size:x}"'
+
+
+def _artwork_not_modified_response(etag: str) -> Response:
+    """304 that lets the client keep its cached copy for the max-age window."""
+    return Response(
+        status_code=status.HTTP_304_NOT_MODIFIED,
+        headers={"Cache-Control": _ARTWORK_CACHE_CONTROL, "ETag": etag},
+    )
+
+
+def _artwork_success_response(request: Request, raw_bytes: bytes, etag: str | None = None) -> Response:
+    """Build the artwork response, returning 304 when If-None-Match matches the ETag and no body for HEAD.
+
+    ``etag`` is the cheap file-identity ETag computed before the bytes were
+    read, so the pre-read conditional check in the caller can answer 304 with
+    no file I/O at all. When the asset did not come from a plain file, the
+    ETag is derived from the bytes themselves.
+    """
     media_type = _detect_image_media_type(raw_bytes)
-    etag = f'"{hashlib.sha256(raw_bytes).hexdigest()[:16]}"'
+    if etag is None:
+        etag = f'"m{hashlib.sha256(raw_bytes).hexdigest()[:16]}"'
 
     if_none_match = request.headers.get("if-none-match")
     if if_none_match and if_none_match.strip() == etag:
-        return Response(
-            status_code=status.HTTP_304_NOT_MODIFIED,
-            headers={
-                "Cache-Control": "private, no-store",
-                "ETag": etag,
-            },
-        )
+        return _artwork_not_modified_response(etag)
 
     headers = {
-        "Cache-Control": "private, no-store",
+        "Cache-Control": _ARTWORK_CACHE_CONTROL,
         "ETag": etag,
         "Content-Length": str(len(raw_bytes)),
     }

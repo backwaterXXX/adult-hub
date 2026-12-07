@@ -174,11 +174,17 @@ def persist_prepared_video(
         """, (comp_id, candidate, normalized, str(proposal.get("matched_text") or ""),
               str(proposal.get("source_field") or ""), str(proposal.get("reason") or ""),
               proposal.get("performer_id")))
-    conn.execute("DELETE FROM video_categories WHERE video_id = %s", (comp_id,))
-    for genre in mapped_genres:
-        if genre and not genre.startswith("Browse"):
-            conn.execute("INSERT INTO video_categories (video_id, category) VALUES (%s, %s) ON CONFLICT DO NOTHING",
-                         (comp_id, genre))
+    # A page flush deletes the junction for the whole batch up front and marks
+    # each item here, so only single-video writes pay the per-row delete.
+    categories_predeleted = bool(prepared.pop("_categories_predeleted", False))
+    if not categories_predeleted:
+        conn.execute("DELETE FROM video_categories WHERE video_id = %s", (comp_id,))
+    genre_rows = [(comp_id, genre) for genre in mapped_genres
+                  if genre and not genre.startswith("Browse")]
+    if genre_rows:
+        conn.executemany(
+            "INSERT INTO video_categories (video_id, category) VALUES (%s, %s) ON CONFLICT DO NOTHING",
+            genre_rows)
     _record_primary_video_source(conn, comp_id, provider, video, time_fn=time_fn)
 
 
@@ -252,24 +258,67 @@ def register_media_file(conn: db.Connection, prepared: Dict[str, Any],
                                  int(time_fn())))
 
 
-def _load_existing_video_row(conn: db.Connection, comp_id: str):
+_EXISTING_VIDEO_ROW_COLUMNS = (
+    "v.first_seen, v.studio, v.performers, v.plot, v.date_released,\n"
+    "                      v.performer_resolution,\n"
+    "                      EXISTS(SELECT 1 FROM video_metadata_overrides o\n"
+    "                             WHERE o.video_id=v.id AND o.fields ? 'performers'),\n"
+    "                      v.title, v.scene_match_source, v.scene_match_external_id,\n"
+    "                      v.scene_match_url,\n"
+    "                      EXISTS(SELECT 1 FROM video_metadata_overrides o\n"
+    "                             WHERE o.video_id=v.id AND o.fields ? 'title')"
+)
+
+
+def load_existing_video_rows(conn: db.Connection, comp_ids) -> dict:
+    """Batch-load the merge-preservation rows for a whole page in one query.
+
+    Values share the layout of :func:`_load_existing_video_row` output and are
+    keyed by video id, so a page of N videos costs one round trip instead of N.
+    """
+    ids = [str(value) for value in comp_ids if value]
+    if not ids:
+        return {}
+    try:
+        rows = conn.execute(
+            f"SELECT v.id, {_EXISTING_VIDEO_ROW_COLUMNS} "
+            "FROM videos v WHERE v.id = ANY(%s)", (ids,)).fetchall()
+    except (db.UndefinedColumn, db.UndefinedTable):
+        # Old catalog without the newer projection columns: the same narrow
+        # fallback the per-video read used, for every row at once.
+        rows = conn.execute(
+            "SELECT id, first_seen, studio, performers FROM videos WHERE id = ANY(%s)",
+            (ids,)).fetchall()
+    return {str(row[0]): row[1:] for row in rows}
+
+
+def _load_existing_video_row(conn: db.Connection, comp_id: str,
+                             _existing_rows: Optional[dict] = None):
+    if _existing_rows is not None:
+        return _existing_rows.get(comp_id)
     try:
         return conn.execute(
-            """SELECT v.first_seen, v.studio, v.performers, v.plot, v.date_released,
-                      v.performer_resolution,
-                      EXISTS(SELECT 1 FROM video_metadata_overrides o
-                             WHERE o.video_id=v.id AND o.fields ? 'performers'),
-                      v.title, v.scene_match_source, v.scene_match_external_id,
-                      v.scene_match_url,
-                      EXISTS(SELECT 1 FROM video_metadata_overrides o
-                             WHERE o.video_id=v.id AND o.fields ? 'title')
+            f"""SELECT {_EXISTING_VIDEO_ROW_COLUMNS}
                FROM videos v WHERE v.id = %s""", (comp_id,)).fetchone()
+    except (db.UndefinedColumn, db.UndefinedTable):
+        pass
+    except db.Error:
+        # A database failure must surface: treating it as "no stored row" would
+        # overwrite preserved performers/studio/title on the write path.
+        raise
     except Exception:
-        try:
-            return conn.execute(
-                "SELECT first_seen, studio, performers FROM videos WHERE id = %s", (comp_id,)).fetchone()
-        except Exception:
-            return None
+        # Non-database stubs keep the historical degrade behaviour: retry with
+        # the narrow projection, then give up as "no stored row".
+        pass
+    try:
+        return conn.execute(
+            "SELECT first_seen, studio, performers FROM videos WHERE id = %s", (comp_id,)).fetchone()
+    except (db.UndefinedColumn, db.UndefinedTable):
+        return None
+    except db.Error:
+        raise
+    except Exception:
+        return None
 
 
 def _backfill_from_row(video: Dict[str, Any], _row, studio_val: str) -> str:
@@ -465,6 +514,7 @@ def sync_unique_video(
     commit: bool = True,
     *,
     _prepare_only: bool = False,
+    _existing_rows: Optional[dict] = None,
     services: VideoPersistenceServices,
 ) -> Optional[Dict[str, Any]]:
     target_dir.mkdir(parents=True, exist_ok=True)
@@ -480,7 +530,7 @@ def sync_unique_video(
     mapped_genres = services.map_categories(genres, title=title)
 
     # Studio (per-source override); starsze wiersze bez studia są backfillowane.
-    _row = _load_existing_video_row(conn, comp_id)
+    _row = _load_existing_video_row(conn, comp_id, _existing_rows)
     studio_val = (video.get("studio") or "").strip()
     studio_val = _backfill_from_row(video, _row, studio_val)
     title = _apply_catalog_title(video, title, provider, _row)
