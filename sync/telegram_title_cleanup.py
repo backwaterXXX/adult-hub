@@ -34,10 +34,20 @@ def _now() -> str:
 
 
 def _iso(value) -> str:
-    """State-safe ISO string for a first_seen value."""
+    """State-safe ISO string for a first_seen value.
+
+    The db row wrapper returns epoch-seconds ints for timestamp columns, and
+    the first v3 pass on production stored such an int; both shapes must
+    normalize to ISO so the next keyset cast (%s::timestamptz) parses.
+    """
     if isinstance(value, datetime):
         return value.isoformat()
-    return str(value or _EPOCH)
+    if isinstance(value, (int, float)):
+        return datetime.fromtimestamp(value, tz=timezone.utc).isoformat()
+    text = str(value or _EPOCH)
+    if text.isdigit():
+        return datetime.fromtimestamp(int(text), tz=timezone.utc).isoformat()
+    return text
 
 
 def _read_state(path: Path) -> dict:
@@ -248,7 +258,7 @@ def cleanup_telegram_titles(conn: db.Connection, media_dir: Path, *,
                 "SELECT 1 FROM videos WHERE provider='telegram' "
                 "AND (COALESCE(first_seen, TIMESTAMPTZ '-infinity'), id) "
                 "> (%s::timestamptz, %s) LIMIT 1",
-                (str(state.get("cursor_seen") or _EPOCH), str(state.get("cursor_id") or "")),
+                (_iso(state.get("cursor_seen") or _EPOCH), str(state.get("cursor_id") or "")),
             ).fetchone()
             if fresh is None:
                 return state
@@ -267,7 +277,7 @@ def cleanup_telegram_titles(conn: db.Connection, media_dir: Path, *,
                 "SELECT count(*) FROM videos WHERE provider='telegram'"
             ).fetchone()[0])
 
-        cursor_seen = str(state.get("cursor_seen") or _EPOCH)
+        cursor_seen = _iso(state.get("cursor_seen") or _EPOCH)
         cursor_id = str(state.get("cursor_id") or "")
         size = max(1, min(int(batch_size), TASK_BATCH_SIZE))
         ad_captions = _load_repeated_captions(conn, AD_CAPTION_REPEAT_THRESHOLD)

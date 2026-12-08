@@ -14,6 +14,9 @@ from sync.telegram_title_cleanup import cleanup_telegram_titles
 AD_CAPTION = "SEJA ASSINANTE PREMIUM"
 AD_CHANNEL = "Gymrat KINK: Locker room & Body Worship"
 SEEN = datetime(2026, 12, 1, tzinfo=timezone.utc)
+# The production db wrapper returns epoch-seconds ints for timestamp columns,
+# so the fake rows must mirror that shape instead of datetime objects.
+SEEN_EPOCH = int(SEEN.timestamp())
 
 
 class Cursor:
@@ -59,7 +62,7 @@ class TestTelegramTitleCleanup(unittest.TestCase):
              scene_source=None, channel=AD_CHANNEL, source_text=None):
         return (
             video_id, title, "slug", caption if source_text is None else source_text,
-            filename, [], [], [], scene_source, overrides or {}, channel, SEEN,
+            filename, [], [], [], scene_source, overrides or {}, channel, SEEN_EPOCH,
         )
 
     def test_repairs_titles_tags_and_genres_while_protecting_overrides(self):
@@ -208,6 +211,30 @@ class TestTelegramTitleCleanup(unittest.TestCase):
             resumed = cleanup_telegram_titles(conn, media_dir, status_path=state_path)
             self.assertEqual(resumed["status"], "complete")
             self.assertEqual(resumed["processed"], 1)
+
+    def test_epoch_cursor_shapes_normalize_to_iso(self):
+        # The first production v3 pass stored an epoch-seconds cursor; the
+        # next keyset cast (%s::timestamptz) must never see a digits-only value.
+        row = self._row("telegram:one", "Clean title", "caption")
+        conn = FakeConnection([row])
+        with tempfile.TemporaryDirectory() as temp_dir:
+            media_dir = Path(temp_dir)
+            state_path = media_dir / "status.json"
+            state_path.write_text(json.dumps({
+                "task_id": "telegram-title-cleanup", "version": 3,
+                "cursor_seen": "1790508981", "cursor_id": "telegram:old",
+                "status": "running", "processed": 500, "total": 28593,
+                "titles_changed": 0, "tags_added": 0, "categories_added": 0,
+            }), encoding="utf-8")
+            result = cleanup_telegram_titles(conn, media_dir, status_path=state_path)
+            self.assertEqual(result["status"], "complete")
+            batch = next(call for call in conn.calls if "SELECT v.id, v.title" in call[0])
+            resumed_cursor = str(batch[1][0])
+            self.assertTrue(resumed_cursor.startswith("20") and "T" in resumed_cursor,
+                            resumed_cursor)
+            saved = json.loads(state_path.read_text(encoding="utf-8"))
+            self.assertTrue(saved["cursor_seen"].startswith("2026-12-01"),
+                            saved["cursor_seen"])
 
     @patch("sync.telegram_title_cleanup.cleanup_telegram_titles", return_value={"status": "complete"})
     def test_action_records_the_cleanup_stage(self, mock_cleanup):
