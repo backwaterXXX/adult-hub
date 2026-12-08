@@ -83,7 +83,6 @@ def _dump_verified_archive(conninfo: str, pg_dump: str, pg_restore: str, env: di
                            raw_tmp, gzip_tmp, dest) -> None:
     import gzip
     import shutil
-    import signal
     import subprocess
     try:
         proc = subprocess.run(
@@ -91,7 +90,6 @@ def _dump_verified_archive(conninfo: str, pg_dump: str, pg_restore: str, env: di
              "--no-owner", "--no-privileges", "--file", str(raw_tmp)],
             stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, env=env, check=False,
             timeout=_subprocess_timeout("PG_DUMP_TIMEOUT_SECONDS", DEFAULT_DUMP_TIMEOUT_SECONDS),
-            killsignal=signal.SIGKILL,
         )
     except subprocess.TimeoutExpired as exc:
         raise RuntimeError("pg_dump timed out; the backup job failed instead of hanging") from exc
@@ -334,13 +332,11 @@ def pg_restore(dump_path: "object", db_url: str | None = None, *,
             cmd.extend(["--clean", "--if-exists"])
         cmd.append(target_path)
 
-        import signal
         try:
             proc = subprocess.run(
                 cmd,
                 stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=env, check=False,
                 timeout=_subprocess_timeout("PG_RESTORE_TIMEOUT_SECONDS", DEFAULT_RESTORE_TIMEOUT_SECONDS),
-                killsignal=signal.SIGKILL,
             )
         except subprocess.TimeoutExpired as exc:
             raise RuntimeError("pg_restore timed out; the restore failed instead of hanging") from exc
