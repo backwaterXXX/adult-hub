@@ -2554,6 +2554,15 @@ def query_catalog_performers(
     if sort in ("video_count", "count"):
         dir_sql = "ASC" if direction == "asc" else "DESC"
         order_sql = f"video_count {dir_sql}, perf.canonical_name ASC, perf.canonical_id ASC"
+    elif sort == "photo_count":
+        dir_sql = "ASC" if direction == "asc" else "DESC"
+        photo_count_col = (
+            "(SELECT count(*) FROM performer_photos ph WHERE lower(ph.name) = lower(perf.canonical_name) "
+            "AND ph.thumb IS NOT NULL AND ph.thumb <> '')"
+            if "performer_photos" in tables
+            else "0"
+        )
+        order_sql = f"{photo_count_col} {dir_sql}, perf.canonical_name ASC, perf.canonical_id ASC"
     else:
         dir_sql = "DESC" if direction == "desc" else "ASC"
         order_sql = f"perf.canonical_name {dir_sql}, video_count DESC, perf.canonical_id ASC"
@@ -2831,7 +2840,9 @@ PERFORMER_STATS_META_TABLE = "performer_stats_meta"
 def _performer_stats_fingerprint() -> str:
     """Fingerprint of the configuration that changes visible performers outside a sync."""
     disabled = sorted(_extract_disabled_channel_ids())
-    payload = json.dumps({"disabled_channels": disabled}, sort_keys=True).encode("utf-8")
+    payload = json.dumps(
+        {"disabled_channels": disabled, "stats_schema": 2}, sort_keys=True
+    ).encode("utf-8")
     return hashlib.sha256(payload).hexdigest()
 
 
@@ -2880,6 +2891,12 @@ def refresh_performer_stats(conn: Any) -> int:
         if "performer_photos" in tables
         else "FALSE"
     )
+    photo_count_expr = (
+        "(SELECT count(*) FROM performer_photos ph WHERE lower(ph.name) = ANY(s.search_names) "
+        "AND ph.thumb IS NOT NULL AND ph.thumb <> '')"
+        if "performer_photos" in tables
+        else "0"
+    )
     rows = conn.execute(
         f"""
         WITH stats AS (
@@ -2892,7 +2909,7 @@ def refresh_performer_stats(conn: Any) -> int:
             {where_sql}
             GROUP BY perf.canonical_id
         )
-        SELECT s.canonical_id, s.canonical_name, s.search_names, s.video_count, {has_photo_expr}
+        SELECT s.canonical_id, s.canonical_name, s.search_names, s.video_count, {has_photo_expr}, {photo_count_expr}
         FROM stats s
         """,
         params,
@@ -2907,10 +2924,13 @@ def refresh_performer_stats(conn: Any) -> int:
         if rows:
             conn.executemany(
                 f"INSERT INTO {PERFORMER_STATS_TABLE} "
-                "(canonical_id,canonical_name,search_names,video_count,has_photo) "
-                "VALUES (%s,%s,%s,%s,%s)",
+                "(canonical_id,canonical_name,search_names,video_count,has_photo,photo_count) "
+                "VALUES (%s,%s,%s,%s,%s,%s)",
                 [
-                    (str(row[0]), str(row[1]), list(row[2] or []), int(row[3]), bool(row[4]))
+                    (
+                        str(row[0]), str(row[1]), list(row[2] or []), int(row[3]),
+                        bool(row[4]), int(row[5] or 0),
+                    )
                     for row in rows
                 ],
             )
@@ -2960,6 +2980,9 @@ def _query_performers_from_stats(
     if sort in ("video_count", "count"):
         dir_sql = "ASC" if direction == "asc" else "DESC"
         order_sql = f"video_count {dir_sql}, canonical_name ASC, canonical_id ASC"
+    elif sort == "photo_count":
+        dir_sql = "ASC" if direction == "asc" else "DESC"
+        order_sql = f"photo_count {dir_sql}, canonical_name ASC, canonical_id ASC"
     else:
         dir_sql = "DESC" if direction == "desc" else "ASC"
         order_sql = f"canonical_name {dir_sql}, video_count DESC, canonical_id ASC"

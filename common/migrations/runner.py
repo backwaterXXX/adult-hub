@@ -43,6 +43,7 @@ from common.migrations.m0023_synced_files_poster_paths import migration as synce
 from common.migrations.m0024_performer_name_trgm_indexes import migration as performer_name_trgm_indexes
 from common.migrations.m0025_duplicate_job_attempts import migration as duplicate_job_attempts
 from common.migrations.m0026_availability_sweep_action import migration as availability_sweep_action
+from common.migrations.m0027_performer_stats_photo_count import migration as performer_stats_photo_count
 
 logger = logging.getLogger(__name__)
 
@@ -75,6 +76,7 @@ MIGRATIONS: tuple[Migration, ...] = (
     performer_name_trgm_indexes,
     duplicate_job_attempts,
     availability_sweep_action,
+    performer_stats_photo_count,
 )
 
 
