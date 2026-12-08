@@ -17,7 +17,7 @@ logger = logging.getLogger(__name__)
 
 
 TASK_ID = "telegram-title-cleanup"
-TASK_VERSION = 3
+TASK_VERSION = 4
 TASK_BATCH_SIZE = 500
 # A caption repeated this many times in one channel is a channel ad, not
 # the title of the attached video; the filename is the real title source.
@@ -120,6 +120,32 @@ def _meaningful_filename_title(source_filename: str) -> str:
     return candidate
 
 
+def _performer_list_title(performers_raw) -> str:
+    """Title built from the performer list when nothing else identifies the video.
+
+    Catalog-quality names ("Dom King", "Alfonso Osnaya") still beat a
+    channel ad caption; tried only when the filename has no real words
+    either. One name stays as-is, two join with "&", three or more use
+    "A, B & C".
+    """
+    names: list[str] = []
+    seen: set[str] = set()
+    for name in _text_list(performers_raw):
+        key = name.casefold()
+        if key not in seen:
+            seen.add(key)
+            names.append(name)
+    if not names:
+        return ""
+    if len(names) == 1:
+        joined = names[0]
+    elif len(names) == 2:
+        joined = f"{names[0]} & {names[1]}"
+    else:
+        joined = ", ".join(names[:-1]) + f" & {names[-1]}"
+    return clean_title_text(joined, max_length=120)
+
+
 def _load_repeated_captions(conn, threshold: int) -> set:
     """(channel, caption) pairs repeated often enough to be channel ads."""
     rows = conn.execute(
@@ -198,7 +224,9 @@ def _clean_title_row(conn, row, map_category, ad_captions) -> tuple:
     can_change_title = "title" not in overrides and not is_catalog_title
     # A caption repeated across many posts of one channel is an ad, and a
     # title that merely repeats one of its lines carries no information about
-    # THIS video. Fall back to the filename when it has real words to offer.
+    # THIS video. Fall back to the filename when it has real words to offer,
+    # then to the performer list (a machine filename still loses to real
+    # names); a video with neither keeps the ad caption.
     if (
         can_change_title
         and (channel_name, source_text) in ad_captions
@@ -207,6 +235,10 @@ def _clean_title_row(conn, row, map_category, ad_captions) -> tuple:
         filename_title = _meaningful_filename_title(str(source_filename or ""))
         if filename_title and filename_title != cleaned_title:
             cleaned_title = filename_title
+        else:
+            performer_title = _performer_list_title(performers_raw)
+            if performer_title and performer_title != cleaned_title:
+                cleaned_title = performer_title
     title_changed = can_change_title and cleaned_title != str(raw_title or "")
 
     mapped = {value for value in (map_category("#" + name) for name in hashtags) if value}

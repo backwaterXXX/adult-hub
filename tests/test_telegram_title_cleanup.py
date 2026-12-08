@@ -9,7 +9,7 @@ from pathlib import Path
 
 from unittest.mock import MagicMock, patch
 
-from sync.telegram_title_cleanup import cleanup_telegram_titles
+from sync.telegram_title_cleanup import TASK_VERSION, cleanup_telegram_titles
 
 AD_CAPTION = "SEJA ASSINANTE PREMIUM"
 AD_CHANNEL = "Gymrat KINK: Locker room & Body Worship"
@@ -59,10 +59,11 @@ class FakeConnection:
 
 class TestTelegramTitleCleanup(unittest.TestCase):
     def _row(self, video_id, title, caption, *, filename="", overrides=None,
-             scene_source=None, channel=AD_CHANNEL, source_text=None):
+             scene_source=None, channel=AD_CHANNEL, source_text=None,
+             performers=None):
         return (
             video_id, title, "slug", caption if source_text is None else source_text,
-            filename, [], [], [], scene_source, overrides or {}, channel, SEEN_EPOCH,
+            filename, list(performers or []), [], [], scene_source, overrides or {}, channel, SEEN_EPOCH,
         )
 
     def test_repairs_titles_tags_and_genres_while_protecting_overrides(self):
@@ -136,6 +137,39 @@ class TestTelegramTitleCleanup(unittest.TestCase):
             updates = [call for call in conn.calls if call[0].startswith("UPDATE videos")]
             # No meaningful replacement exists, so the stored title stays.
             self.assertEqual(updates, [])
+
+    def test_machine_filename_falls_back_to_performers(self):
+        rows = [self._row("telegram:ad", AD_CAPTION, AD_CAPTION,
+                          filename="78541975691486843833654668858523566925.m4v",
+                          performers=["Dom King", "Alfonso Osnaya"])]
+        conn = FakeConnection(rows, repeated=[(AD_CHANNEL, AD_CAPTION)])
+        with tempfile.TemporaryDirectory() as temp_dir:
+            media_dir = Path(temp_dir)
+            cleanup_telegram_titles(conn, media_dir, status_path=media_dir / "status.json")
+            update = next(call for call in conn.calls if call[0].startswith("UPDATE videos"))
+            self.assertEqual(update[1][0], "Dom King & Alfonso Osnaya")
+
+    def test_performer_fallback_joins_three_names_with_oxford_style(self):
+        rows = [self._row("telegram:ad", AD_CAPTION, AD_CAPTION,
+                          filename="13.mp4",
+                          performers=["Dom King", "Alfonso Osnaya", "Igor Lucas"])]
+        conn = FakeConnection(rows, repeated=[(AD_CHANNEL, AD_CAPTION)])
+        with tempfile.TemporaryDirectory() as temp_dir:
+            media_dir = Path(temp_dir)
+            cleanup_telegram_titles(conn, media_dir, status_path=media_dir / "status.json")
+            update = next(call for call in conn.calls if call[0].startswith("UPDATE videos"))
+            self.assertEqual(update[1][0], "Dom King, Alfonso Osnaya & Igor Lucas")
+
+    def test_meaningful_filename_wins_over_performers(self):
+        rows = [self._row("telegram:ad", AD_CAPTION, AD_CAPTION,
+                          filename="Ginger Prince & Michael Lucas.mp4",
+                          performers=["Dom King", "Alfonso Osnaya"])]
+        conn = FakeConnection(rows, repeated=[(AD_CHANNEL, AD_CAPTION)])
+        with tempfile.TemporaryDirectory() as temp_dir:
+            media_dir = Path(temp_dir)
+            cleanup_telegram_titles(conn, media_dir, status_path=media_dir / "status.json")
+            update = next(call for call in conn.calls if call[0].startswith("UPDATE videos"))
+            self.assertEqual(update[1][0], "Ginger Prince & Michael Lucas")
 
     def test_ad_caption_with_a_distinct_title_is_untouched(self):
         rows = [self._row("telegram:good", "Meeting Greyson", AD_CAPTION,
@@ -213,15 +247,17 @@ class TestTelegramTitleCleanup(unittest.TestCase):
             self.assertEqual(resumed["processed"], 1)
 
     def test_epoch_cursor_shapes_normalize_to_iso(self):
-        # The first production v3 pass stored an epoch-seconds cursor; the
-        # next keyset cast (%s::timestamptz) must never see a digits-only value.
+        # The first production pass stored an epoch-seconds cursor; the next
+        # keyset cast (%s::timestamptz) must never see a digits-only value.
+        # (A state from an older TASK_VERSION resets the walk instead of
+        # resuming, so this uses the current version.)
         row = self._row("telegram:one", "Clean title", "caption")
         conn = FakeConnection([row])
         with tempfile.TemporaryDirectory() as temp_dir:
             media_dir = Path(temp_dir)
             state_path = media_dir / "status.json"
             state_path.write_text(json.dumps({
-                "task_id": "telegram-title-cleanup", "version": 3,
+                "task_id": "telegram-title-cleanup", "version": TASK_VERSION,
                 "cursor_seen": "1790508981", "cursor_id": "telegram:old",
                 "status": "running", "processed": 500, "total": 28593,
                 "titles_changed": 0, "tags_added": 0, "categories_added": 0,
