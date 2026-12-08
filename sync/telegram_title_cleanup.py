@@ -17,8 +17,12 @@ logger = logging.getLogger(__name__)
 
 
 TASK_ID = "telegram-title-cleanup"
-TASK_VERSION = 2
+TASK_VERSION = 3
 TASK_BATCH_SIZE = 500
+# A caption repeated this many times in one channel is a channel ad, not
+# the title of the attached video; the filename is the real title source.
+AD_CAPTION_REPEAT_THRESHOLD = 20
+_EPOCH = "1970-01-01T00:00:00+00:00"
 STATUS_PATH = Path(os.getenv(
     "TELEGRAM_TITLE_CLEANUP_STATUS_PATH", "/data/cache/telegram-title-cleanup.json"
 ))
@@ -27,6 +31,13 @@ _CATALOG_SOURCES = ("stashdb", "fansdb", "theporndb", "tpdb")
 
 def _now() -> str:
     return datetime.now(timezone.utc).isoformat()
+
+
+def _iso(value) -> str:
+    """State-safe ISO string for a first_seen value."""
+    if isinstance(value, datetime):
+        return value.isoformat()
+    return str(value or _EPOCH)
 
 
 def _read_state(path: Path) -> dict:
@@ -81,6 +92,48 @@ def _fallback_title(source_filename: str, video_id: str) -> str:
     return clean_title_text(f"Telegram {suffix}", max_length=120)
 
 
+def _meaningful_filename_title(source_filename: str) -> str:
+    """Filename-derived title, but only when it carries real words.
+
+    Machine filenames (long digit runs) must not replace even a promo
+    caption: a wrong title is still better than garbage.
+    """
+    if not source_filename:
+        return ""
+    stem = Path(source_filename).name
+    stem = stem.rsplit(".", 1)[0] if "." in stem else stem
+    candidate = clean_title_text(re.sub(r"[_\-.]+", " ", stem), max_length=120)
+    if not candidate:
+        return ""
+    if not re.search(r"[A-Za-z\u00C0-\u017F]{3,}", candidate):
+        return ""
+    return candidate
+
+
+def _load_repeated_captions(conn, threshold: int) -> set:
+    """(channel, caption) pairs repeated often enough to be channel ads."""
+    rows = conn.execute(
+        "SELECT COALESCE(channel_name, ''), source_text FROM videos "
+        "WHERE provider='telegram' AND source_text <> '' "
+        "GROUP BY COALESCE(channel_name, ''), source_text HAVING COUNT(*) >= %s",
+        (threshold,),
+    ).fetchall()
+    return {(str(row[0]), str(row[1])) for row in rows}
+
+
+def _caption_line_titles(source_text: str) -> set:
+    """Cleaned single-line fragments of a caption."""
+    titles = set()
+    for line in (source_text or "").splitlines():
+        cleaned = clean_title_text(line, max_length=120)
+        if cleaned:
+            titles.add(cleaned)
+    whole = clean_title_text(source_text, max_length=120)
+    if whole:
+        titles.add(whole)
+    return titles
+
+
 def _display_title(title: str, performers: list[str], slug: str) -> str:
     try:
         from sync.display_titles import clean_display_title
@@ -91,27 +144,36 @@ def _display_title(title: str, performers: list[str], slug: str) -> str:
         return title
 
 
-def _fetch_title_batch(conn, cursor: str, size: int) -> tuple[list, bool]:
-    """Return (rows for this batch, whether more rows follow) using a keyset cursor."""
+def _fetch_title_batch(conn, cursor_seen: str, cursor_id: str, size: int) -> tuple[list, bool]:
+    """Return (rows for this batch, whether more rows follow) using a keyset cursor.
+
+    The keyset walks (first_seen, id): unlike the video id, first_seen grows
+    monotonically, so rows inserted behind the previous cursor (a channel
+    whose id sorts early) are still picked up on the next pass.
+    """
     rows = conn.execute("""
         SELECT v.id, v.title, v.slug, v.source_text, v.source_filename, v.performers,
-               v.categories, v.tags, v.scene_match_source, o.fields
+               v.categories, v.tags, v.scene_match_source, o.fields,
+               COALESCE(v.channel_name, ''), v.first_seen
         FROM videos v
         LEFT JOIN video_metadata_overrides o ON o.video_id=v.id
-        WHERE v.provider='telegram' AND v.id > %s
-        ORDER BY v.id LIMIT %s
-    """, (cursor, size + 1)).fetchall()
+        WHERE v.provider='telegram'
+          AND (COALESCE(v.first_seen, TIMESTAMPTZ '-infinity'), v.id) > (%s::timestamptz, %s)
+        ORDER BY COALESCE(v.first_seen, TIMESTAMPTZ '-infinity'), v.id
+        LIMIT %s
+    """, (cursor_seen, cursor_id, size + 1)).fetchall()
     return rows[:size], len(rows) > size
 
 
-def _clean_title_row(conn, row, map_category) -> tuple:
+def _clean_title_row(conn, row, map_category, ad_captions) -> tuple:
     """Clean one video's title, categories and tags; return (title changed, tags added,
     categories added)."""
     (video_id, raw_title, slug, source_text, source_filename, performers_raw,
-     categories_raw, tags_raw, scene_source, overrides_raw) = row
+     categories_raw, tags_raw, scene_source, overrides_raw, channel_name, _first_seen) = row
     video_id = str(video_id)
     overrides = _json_object(overrides_raw)
     source_text = str(source_text or "")
+    channel_name = str(channel_name or "")
     hashtags = extract_title_hashtags(
         source_text + "\n" + str(raw_title or "") + "\n" + str(source_filename or "")
     )
@@ -124,6 +186,17 @@ def _clean_title_row(conn, row, map_category) -> tuple:
         and any(source in str(scene_source).casefold() for source in _CATALOG_SOURCES)
     )
     can_change_title = "title" not in overrides and not is_catalog_title
+    # A caption repeated across many posts of one channel is an ad, and a
+    # title that merely repeats one of its lines carries no information about
+    # THIS video. Fall back to the filename when it has real words to offer.
+    if (
+        can_change_title
+        and (channel_name, source_text) in ad_captions
+        and cleaned_title in _caption_line_titles(source_text)
+    ):
+        filename_title = _meaningful_filename_title(str(source_filename or ""))
+        if filename_title and filename_title != cleaned_title:
+            cleaned_title = filename_title
     title_changed = can_change_title and cleaned_title != str(raw_title or "")
 
     mapped = {value for value in (map_category("#" + name) for name in hashtags) if value}
@@ -161,13 +234,27 @@ def cleanup_telegram_titles(conn: db.Connection, media_dir: Path, *,
 
         if int(state.get("version") or 0) != TASK_VERSION:
             state = {
-                "task_id": TASK_ID, "version": TASK_VERSION, "cursor": "",
+                "task_id": TASK_ID, "version": TASK_VERSION,
+                "cursor_seen": _EPOCH, "cursor_id": "",
                 "processed": 0, "total": None, "titles_changed": 0,
                 "tags_added": 0, "categories_added": 0,
                 "status": "pending", "last_result": None,
             }
         if state.get("status") == "complete":
-            return state
+            # Stay warm: rows first seen after the last pass (new posts)
+            # restart the walk from the cursor instead of waiting for a
+            # version bump.
+            fresh = conn.execute(
+                "SELECT 1 FROM videos WHERE provider='telegram' "
+                "AND (COALESCE(first_seen, TIMESTAMPTZ '-infinity'), id) "
+                "> (%s::timestamptz, %s) LIMIT 1",
+                (str(state.get("cursor_seen") or _EPOCH), str(state.get("cursor_id") or "")),
+            ).fetchone()
+            if fresh is None:
+                return state
+            state["status"] = "pending"
+            state["last_result"] = "new_rows"
+            state["processed"] = 0
 
         started_at = _now()
         state.update({"task_id": TASK_ID, "version": TASK_VERSION,
@@ -180,12 +267,15 @@ def cleanup_telegram_titles(conn: db.Connection, media_dir: Path, *,
                 "SELECT count(*) FROM videos WHERE provider='telegram'"
             ).fetchone()[0])
 
-        cursor = str(state.get("cursor") or "")
+        cursor_seen = str(state.get("cursor_seen") or _EPOCH)
+        cursor_id = str(state.get("cursor_id") or "")
         size = max(1, min(int(batch_size), TASK_BATCH_SIZE))
-        batch, has_more = _fetch_title_batch(conn, cursor, size)
+        ad_captions = _load_repeated_captions(conn, AD_CAPTION_REPEAT_THRESHOLD)
+        batch, has_more = _fetch_title_batch(conn, cursor_seen, cursor_id, size)
         local_titles = local_tags = local_categories = 0
         processed = 0
-        completed_cursor = cursor
+        completed_cursor = cursor_id
+        completed_seen = cursor_seen
         base_processed = int(state.get("processed") or 0)
         base_titles = int(state.get("titles_changed") or 0)
         base_tags = int(state.get("tags_added") or 0)
@@ -196,13 +286,18 @@ def cleanup_telegram_titles(conn: db.Connection, media_dir: Path, *,
             if stop_requested():
                 interrupted = True
                 break
-            title_changed, tag_count, category_count = _clean_title_row(conn, row, map_category)
+            title_changed, tag_count, category_count = _clean_title_row(
+                conn, row, map_category, ad_captions,
+            )
             local_titles += int(title_changed)
             local_tags += tag_count
             local_categories += category_count
             processed += 1
             completed_cursor = str(row[0])
+            completed_seen = _iso(row[11])
             state.update({
+                "cursor_seen": completed_seen,
+                "cursor_id": completed_cursor,
                 "cursor": completed_cursor,
                 "processed": base_processed + processed,
                 "titles_changed": base_titles + local_titles,
@@ -213,6 +308,8 @@ def cleanup_telegram_titles(conn: db.Connection, media_dir: Path, *,
             _write_state(status_path, state)
 
         state["cursor"] = completed_cursor
+        state["cursor_seen"] = completed_seen if processed else cursor_seen
+        state["cursor_id"] = completed_cursor if processed else cursor_id
         done = (not has_more or processed < len(batch)) and not interrupted
         state["status"] = "complete" if done else "pending"
         state["last_result"] = "done" if done else "processing"

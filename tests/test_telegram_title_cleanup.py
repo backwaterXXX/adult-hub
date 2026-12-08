@@ -3,12 +3,17 @@
 import json
 import tempfile
 import unittest
+from datetime import datetime, timezone
 from pathlib import Path
 
 
 from unittest.mock import MagicMock, patch
 
 from sync.telegram_title_cleanup import cleanup_telegram_titles
+
+AD_CAPTION = "SEJA ASSINANTE PREMIUM"
+AD_CHANNEL = "Gymrat KINK: Locker room & Body Worship"
+SEEN = datetime(2026, 12, 1, tzinfo=timezone.utc)
 
 
 class Cursor:
@@ -23,13 +28,19 @@ class Cursor:
 
 
 class FakeConnection:
-    def __init__(self, rows):
-        self.rows = rows
+    def __init__(self, rows, repeated=(), fresh=False):
+        self.rows = list(rows)
+        self.repeated = list(repeated)
+        self.fresh = fresh
         self.calls = []
 
     def execute(self, query, params=None):
         sql = " ".join(query.split())
         self.calls.append((sql, params))
+        if "HAVING COUNT(*) >= %s" in sql:
+            return Cursor(self.repeated)
+        if "SELECT 1 FROM videos" in sql:
+            return Cursor([1] if self.fresh else [])
         if "SELECT count(*) FROM videos" in sql:
             return Cursor([(len(self.rows),)])
         if "SELECT v.id, v.title" in sql:
@@ -44,10 +55,11 @@ class FakeConnection:
 
 
 class TestTelegramTitleCleanup(unittest.TestCase):
-    def _row(self, video_id, title, caption, *, overrides=None, scene_source=None):
+    def _row(self, video_id, title, caption, *, filename="", overrides=None,
+             scene_source=None, channel=AD_CHANNEL, source_text=None):
         return (
-            video_id, title, "slug", caption, "", [], [], [], scene_source,
-            overrides or {},
+            video_id, title, "slug", caption if source_text is None else source_text,
+            filename, [], [], [], scene_source, overrides or {}, channel, SEEN,
         )
 
     def test_repairs_titles_tags_and_genres_while_protecting_overrides(self):
@@ -101,6 +113,63 @@ class TestTelegramTitleCleanup(unittest.TestCase):
             self.assertEqual(update[1][0], "Bareback with Alex")
             self.assertEqual(result["status"], "complete")
 
+    def test_repeated_ad_caption_title_falls_back_to_the_filename(self):
+        rows = [self._row("telegram:ad", AD_CAPTION, AD_CAPTION,
+                          filename="Ginger Prince & Michael Lucas.mp4")]
+        conn = FakeConnection(rows, repeated=[(AD_CHANNEL, AD_CAPTION)])
+        with tempfile.TemporaryDirectory() as temp_dir:
+            media_dir = Path(temp_dir)
+            cleanup_telegram_titles(conn, media_dir, status_path=media_dir / "status.json")
+            update = next(call for call in conn.calls if call[0].startswith("UPDATE videos"))
+            self.assertEqual(update[1][0], "Ginger Prince & Michael Lucas")
+
+    def test_machine_filename_keeps_the_ad_title(self):
+        rows = [self._row("telegram:ad", AD_CAPTION, AD_CAPTION,
+                          filename="78541975691486843833654668858523566925.m4v")]
+        conn = FakeConnection(rows, repeated=[(AD_CHANNEL, AD_CAPTION)])
+        with tempfile.TemporaryDirectory() as temp_dir:
+            media_dir = Path(temp_dir)
+            cleanup_telegram_titles(conn, media_dir, status_path=media_dir / "status.json")
+            updates = [call for call in conn.calls if call[0].startswith("UPDATE videos")]
+            # No meaningful replacement exists, so the stored title stays.
+            self.assertEqual(updates, [])
+
+    def test_ad_caption_with_a_distinct_title_is_untouched(self):
+        rows = [self._row("telegram:good", "Meeting Greyson", AD_CAPTION,
+                          filename="meeting-greyson.mp4")]
+        conn = FakeConnection(rows, repeated=[(AD_CHANNEL, AD_CAPTION)])
+        with tempfile.TemporaryDirectory() as temp_dir:
+            media_dir = Path(temp_dir)
+            cleanup_telegram_titles(conn, media_dir, status_path=media_dir / "status.json")
+            updates = [call for call in conn.calls if call[0].startswith("UPDATE videos")]
+            self.assertEqual(updates, [])
+
+    def test_ad_caption_keeps_override_and_catalog_titles(self):
+        rows = [
+            self._row("telegram:manual", AD_CAPTION, AD_CAPTION,
+                      filename="Ginger Prince & Michael Lucas.mp4",
+                      overrides={"title": "Chosen by operator"}),
+            self._row("telegram:catalog", AD_CAPTION, AD_CAPTION,
+                      filename="Ginger Prince & Michael Lucas.mp4",
+                      scene_source="stashdb"),
+        ]
+        conn = FakeConnection(rows, repeated=[(AD_CHANNEL, AD_CAPTION)])
+        with tempfile.TemporaryDirectory() as temp_dir:
+            media_dir = Path(temp_dir)
+            cleanup_telegram_titles(conn, media_dir, status_path=media_dir / "status.json")
+            updates = [call for call in conn.calls if call[0].startswith("UPDATE videos")]
+            self.assertEqual(updates, [])
+
+    def test_unrepeated_caption_titles_are_untouched(self):
+        rows = [self._row("telegram:once", AD_CAPTION, AD_CAPTION,
+                          filename="Ginger Prince & Michael Lucas.mp4")]
+        conn = FakeConnection(rows)  # nothing repeated
+        with tempfile.TemporaryDirectory() as temp_dir:
+            media_dir = Path(temp_dir)
+            cleanup_telegram_titles(conn, media_dir, status_path=media_dir / "status.json")
+            updates = [call for call in conn.calls if call[0].startswith("UPDATE videos")]
+            self.assertEqual(updates, [])
+
     def test_stop_leaves_cursor_ready_for_the_next_sync(self):
         row = self._row("telegram:one", "💪 Dirty #ANAL", "#ANAL caption")
         conn = FakeConnection([row])
@@ -112,8 +181,30 @@ class TestTelegramTitleCleanup(unittest.TestCase):
             )
             self.assertEqual(paused["status"], "pending")
             self.assertEqual(paused["processed"], 0)
-            self.assertEqual(paused["cursor"], "")
+            self.assertEqual(paused["cursor_id"], "")
 
+            resumed = cleanup_telegram_titles(conn, media_dir, status_path=state_path)
+            self.assertEqual(resumed["status"], "complete")
+            self.assertEqual(resumed["processed"], 1)
+
+    def test_completed_task_resumes_for_rows_seen_after_the_cursor(self):
+        row = self._row("telegram:one", "Clean title", "caption")
+        conn = FakeConnection([row])
+        with tempfile.TemporaryDirectory() as temp_dir:
+            media_dir = Path(temp_dir)
+            state_path = Path(temp_dir) / "status.json"
+            first = cleanup_telegram_titles(conn, media_dir, status_path=state_path)
+            self.assertEqual(first["status"], "complete")
+
+            # No new rows: the completed state is returned untouched.
+            conn.fresh = False
+            again = cleanup_telegram_titles(conn, media_dir, status_path=state_path)
+            self.assertEqual(again["status"], "complete")
+            self.assertEqual(again["processed"], first["processed"])
+
+            # A row first seen after the cursor restarts the walk.
+            conn.fresh = True
+            conn.rows = [self._row("telegram:new", "💪 Dirty #ANAL", "#ANAL caption")]
             resumed = cleanup_telegram_titles(conn, media_dir, status_path=state_path)
             self.assertEqual(resumed["status"], "complete")
             self.assertEqual(resumed["processed"], 1)

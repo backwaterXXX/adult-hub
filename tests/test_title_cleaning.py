@@ -39,6 +39,18 @@ class TestTitleCleaning(unittest.TestCase):
     def test_cleans_before_truncating(self):
         self.assertEqual(clean_title_text("❗️" * 80 + "x" * 140, max_length=120), "x" * 120)
 
+    def test_strips_trailing_media_file_extensions(self):
+        self.assertEqual(
+            clean_title_text("Handjob - Cumshot in our office - Thomas Fiaty.mp4"),
+            "Handjob - Cumshot in our office - Thomas Fiaty",
+        )
+        self.assertEqual(clean_title_text("Scene [1080p].MKV"), "Scene [1080p]")
+        self.assertEqual(clean_title_text("clip.m4v "), "clip")
+
+    def test_keeps_dots_that_are_not_file_extensions(self):
+        self.assertEqual(clean_title_text("Mr. Smith"), "Mr. Smith")
+        self.assertEqual(clean_title_text("Ch. 2 Continues"), "Ch. 2 Continues")
+
 
 if __name__ == "__main__":
     unittest.main()

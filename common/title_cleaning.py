@@ -13,6 +13,11 @@ _WORD_RE = re.compile(r"\w+(?:['’]\w+)*", re.UNICODE)
 _REPEATED_MARKS_RE = re.compile(r"[!?]{2,}")
 _CHANNEL_NAME_RE = re.compile(r"(?<!\w)GYMRAT\s+KINK(?!\w)", re.IGNORECASE)
 _EDGE_PUNCTUATION = " \t\r\n-–—:|,.;!?…'\""
+# A trailing media-file extension is packaging, not part of the title.
+_FILENAME_EXT_RE = re.compile(
+    r"\s*\.(?:mp4|mkv|m4v|mov|avi|wmv|webm|flv|ts|mpg|mpeg|mp3|m4a|wav|jpg|jpeg|png|gif)\s*$",
+    re.IGNORECASE,
+)
 
 
 def _is_category_hashtag(name: str) -> bool:
@@ -111,6 +116,7 @@ def clean_title_text(value: object, max_length: Optional[int] = None) -> str:
     if not isinstance(value, str) or not value:
         return ""
     text = html.unescape(value)
+    text = _FILENAME_EXT_RE.sub("", text)
     text = re.sub(r"[0-9#*]\ufe0f?\u20e3", " ", text)
     text = _remove_category_hashtags(text)
     text = _remove_symbols_and_controls(text)
