@@ -11,7 +11,7 @@ from zoneinfo import ZoneInfo
 from common import db
 
 LOCAL_ZONE = ZoneInfo("Europe/Warsaw")
-ALLOWED_ACTIONS = {"availability_check", "consistency_audit", "metadata_quality_audit", "catalog_full_audit", "backup_create", "duplicate_reconcile"}
+ALLOWED_ACTIONS = {"availability_check", "availability_sweep", "consistency_audit", "metadata_quality_audit", "catalog_full_audit", "backup_create", "duplicate_reconcile"}
 _TIME = re.compile(r"^(?:[01][0-9]|2[0-3]):[0-5][0-9]$")
 
 
@@ -150,6 +150,15 @@ def _validate_availability_payload(payload):
     return {"video_ids": ids}
 
 
+def _validate_availability_sweep_payload(payload):
+    if payload in ({}, None):
+        return {"limit": 200}
+    limit = payload.get("limit") if isinstance(payload, dict) and set(payload) == {"limit"} else None
+    if type(limit) is not int or not 1 <= limit <= 500:
+        raise ValueError("Availability sweep schedules need an integer limit between 1 and 500.")
+    return {"limit": limit}
+
+
 def _validate(name, action, schedule_type, interval_minutes, daily_at, payload, cron_expression=None):
     if not isinstance(name, str) or not 3 <= len(name.strip()) <= 100:
         raise ValueError("Schedule name must be between 3 and 100 characters.")
@@ -158,6 +167,8 @@ def _validate(name, action, schedule_type, interval_minutes, daily_at, payload, 
     cron_expression = _validate_timing(schedule_type, interval_minutes, daily_at, cron_expression)
     if action == "availability_check":
         return _validate_availability_payload(payload), cron_expression if schedule_type == "cron" else None
+    if action == "availability_sweep":
+        return _validate_availability_sweep_payload(payload), cron_expression if schedule_type == "cron" else None
     if payload not in ({}, None):
         raise ValueError("This scheduled action does not accept a payload.")
     return {}, cron_expression if schedule_type == "cron" else None

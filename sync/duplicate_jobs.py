@@ -302,6 +302,11 @@ def _availability_check(conn, job_id: str, payload: dict, services) -> dict:
     return implementation(conn, job_id, payload, services)
 
 
+def _availability_sweep(conn, job_id: str, payload: dict, services) -> dict:
+    from sync.duplicate_job_metadata import _availability_sweep as implementation
+    return implementation(conn, job_id, payload, services)
+
+
 def _metadata_quality_audit(conn, job_id: str, payload: dict | None = None) -> dict:
     from sync.duplicate_job_library_audit import _metadata_quality_audit as implementation
     return implementation(conn, job_id, payload)

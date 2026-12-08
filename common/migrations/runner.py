@@ -42,6 +42,7 @@ from common.migrations.m0022_video_codec import migration as video_codec
 from common.migrations.m0023_synced_files_poster_paths import migration as synced_files_poster_paths
 from common.migrations.m0024_performer_name_trgm_indexes import migration as performer_name_trgm_indexes
 from common.migrations.m0025_duplicate_job_attempts import migration as duplicate_job_attempts
+from common.migrations.m0026_availability_sweep_action import migration as availability_sweep_action
 
 logger = logging.getLogger(__name__)
 
@@ -73,6 +74,7 @@ MIGRATIONS: tuple[Migration, ...] = (
     synced_files_poster_paths,
     performer_name_trgm_indexes,
     duplicate_job_attempts,
+    availability_sweep_action,
 )
 
 

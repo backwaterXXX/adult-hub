@@ -122,6 +122,8 @@ def _execute_action(conn, job_id, action, payload, media_dir, services, quaranti
          lambda: _catalog_result(run, _core._metadata_update(conn, job_id, payload, media_dir, services))),
         (action == 'availability_check',
          lambda: _catalog_result(run, _core._availability_check(conn, job_id, payload, services))),
+        (action == 'availability_sweep',
+         lambda: _catalog_result(run, _core._availability_sweep(conn, job_id, payload, services))),
         (action == 'consistency_audit',
          lambda: _catalog_result(run, _core._consistency_audit(conn, job_id, media_dir, services, payload))),
         (action == 'metadata_quality_audit',

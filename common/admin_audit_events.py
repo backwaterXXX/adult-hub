@@ -215,7 +215,7 @@ def record_schedule_created(conn, *, schedule_id: str, action: str, schedule_typ
                             timezone: str, enabled: bool, video_count: int) -> bool:
     """Record allowlisted effective schedule fields; never store its arbitrary name or IDs."""
     if (not isinstance(schedule_id, str) or not schedule_id or action not in {
-            "availability_check", "consistency_audit", "metadata_quality_audit",
+            "availability_check", "availability_sweep", "consistency_audit", "metadata_quality_audit",
             "catalog_full_audit", "backup_create", "duplicate_reconcile"}
             or schedule_type not in {"interval", "daily", "cron"} or timezone != "Europe/Warsaw"
             or type(enabled) is not bool or type(video_count) is not int or not 0 <= video_count <= 20

@@ -214,6 +214,52 @@ class TestVideoDuplicateJobsWorker(BaseVideoDuplicateJobsTestCase):
         self.assertIsNone(self.conn.execute("SELECT playable FROM videos WHERE id=%s", (self.loser,)).fetchone()[0])
 
 
+    def test_availability_sweep_checks_never_checked_items_before_fresh_ones(self):
+        from common.job_queue import enqueue_job
+        with self.conn:
+            self.conn.execute(
+                "INSERT INTO video_duplicate_jobs (id,action,state,payload,created_at,updated_at) "
+                "VALUES ('manual','availability_check','done','{}',now(),now())"
+            )
+            self.conn.execute(
+                "INSERT INTO video_availability_checks (job_id,video_id,status,checked_at,evidence) "
+                "VALUES ('manual',%s,'available',now(),'recent probe')",
+                (self.keeper,),
+            )
+        job_id = enqueue_job(self.db_path, "availability_sweep", {"limit": 1})
+        with patch.object(sync, "probe_stream_via_resolver_outcome", side_effect=["unavailable"]):
+            self.assertEqual(sync.process_video_duplicate_jobs(self.conn, self.media), 1)
+        checks = self.conn.execute(
+            "SELECT video_id,status FROM video_availability_checks WHERE job_id=%s",
+            (job_id,),
+        ).fetchall()
+        self.assertEqual(checks, [(self.loser, "unavailable")])
+        self.assertEqual(
+            self.conn.execute("SELECT playable FROM videos WHERE id=%s", (self.loser,)).fetchone()[0], 0
+        )
+        self.assertIsNotNone(
+            self.conn.execute("SELECT 1 FROM dead_streams WHERE video_id=%s", (self.loser,)).fetchone()
+        )
+        result = json.loads(
+            self.conn.execute("SELECT result FROM video_duplicate_jobs WHERE id=%s", (job_id,)).fetchone()[0]
+        )
+        self.assertEqual(result["checked"], 1)
+        self.assertEqual(result["counts"]["unavailable"], 1)
+        self.assertEqual(result["local_state"], "availability_checked")
+
+    def test_availability_sweep_falls_back_to_default_limit_for_bad_payload(self):
+        from common.job_queue import enqueue_job
+
+        job_id = enqueue_job(self.db_path, "availability_sweep", {"limit": "many"})
+        with patch.object(sync, "probe_stream_via_resolver_outcome", return_value="unknown"):
+            self.assertEqual(sync.process_video_duplicate_jobs(self.conn, self.media), 1)
+        result = json.loads(
+            self.conn.execute("SELECT result FROM video_duplicate_jobs WHERE id=%s", (job_id,)).fetchone()[0]
+        )
+        # The malformed limit falls back to the default 200, which selects both fixture videos.
+        self.assertEqual(result["checked"], 2)
+        self.assertEqual(result["counts"]["unknown"], 2)
+
     def test_availability_check_restart_reuses_job_without_duplicate_findings(self):
         from common.job_queue import enqueue_job
 

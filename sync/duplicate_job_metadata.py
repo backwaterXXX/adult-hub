@@ -271,3 +271,36 @@ def _availability_check(conn, job_id: str, payload: dict, services) -> dict:
         _core._record_job_progress(conn, job_id, 'checking_availability', completed=index, total=len(video_ids))
     return {'checked': sum(completed.values()) - completed['skipped'], 'counts': completed, 'local_state': 'availability_checked'}
 
+
+DEFAULT_SWEEP_LIMIT = 200
+MAX_SWEEP_LIMIT = 500
+
+
+def _availability_sweep(conn, job_id: str, payload: dict, services) -> dict:
+    """Probe the least recently checked catalog items without manual selection.
+
+    Items with no recorded check go first, then the stalest checks, so an hourly
+    sweep rotates the whole catalog. The per-item probe and every state change
+    are the exact availability_check path; only the candidate selection is new.
+    """
+    limit = payload.get('limit') if isinstance(payload, dict) else None
+    if type(limit) is not int or not 1 <= limit <= MAX_SWEEP_LIMIT:
+        limit = DEFAULT_SWEEP_LIMIT
+    rows = conn.execute(
+        "SELECT v.id FROM videos v "
+        "WHERE EXISTS (SELECT 1 FROM video_sources s WHERE s.video_id=v.id AND s.provider='telegram' AND s.is_active=1) "
+        "ORDER BY (SELECT c.checked_at FROM video_availability_checks c WHERE c.video_id=v.id "
+        "          ORDER BY c.checked_at DESC, c.id DESC LIMIT 1) ASC NULLS FIRST, v.id ASC "
+        "LIMIT %s",
+        (limit,),
+    ).fetchall()
+    video_ids = [str(row[0]) for row in rows]
+    completed = {'available': 0, 'unavailable': 0, 'transient_error': 0, 'unknown': 0, 'skipped': 0}
+    for index, video_id in enumerate(video_ids, start=1):
+        _core._record_job_progress(conn, job_id, 'checking_availability', completed=index - 1, total=len(video_ids))
+        status = _probe_availability_status(services, video_id)
+        _store_availability_status(conn, job_id, video_id, status)
+        completed[status] += 1
+        _core._record_job_progress(conn, job_id, 'checking_availability', completed=index, total=len(video_ids))
+    return {'checked': len(video_ids), 'selected': len(video_ids), 'counts': completed, 'local_state': 'availability_checked'}
+

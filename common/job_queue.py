@@ -29,7 +29,7 @@ from common.queue_primitives import (
 # Actions the generic jobs-only worker can execute while holding its lock.
 WORKER_ACTIONS = (
     "hide", "dismiss", "undo", "undismiss", "performer_merge",
-    "quarantine", "metadata_update", "availability_check",
+    "quarantine", "metadata_update", "availability_check", "availability_sweep",
     "consistency_audit", "metadata_quality_audit", "catalog_full_audit", "audit_repair_files", "orphan_file_operation",
     "backup_create", "backup_restore_test", "metadata_backfill", "telegram_fingerprint_scan", "artwork_download", "artwork_generate", "duplicate_reconcile",
     # One-off triggers for the dependent stages listed in the Schedules UI.

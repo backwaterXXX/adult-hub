@@ -1,6 +1,7 @@
 """Bounded playback availability preview, durable execution, and evidence API."""
 
 from __future__ import annotations
+import json
 import logging
 
 from fastapi import APIRouter, Request
@@ -139,6 +140,67 @@ def _route_execute(router, admin):
     return execute
 
 
+def _summary(db_url):
+    conn = db.connect(db_url)
+    try:
+        totals = conn.execute(
+            "SELECT count(*) FILTER (WHERE playable=1), count(*) FILTER (WHERE playable=0), count(*) "
+            "FROM videos"
+        ).fetchone()
+        never_checked = conn.execute(
+            "SELECT count(*) FROM videos v "
+            "WHERE NOT EXISTS (SELECT 1 FROM video_availability_checks c WHERE c.video_id=v.id)"
+        ).fetchone()[0]
+        checked_last_day = conn.execute(
+            "SELECT count(*) FROM video_availability_checks WHERE checked_at > now() - interval '24 hours'"
+        ).fetchone()[0]
+        dead = conn.execute("SELECT count(*) FROM dead_streams").fetchone()[0]
+        last_sweep_row = conn.execute(
+            "SELECT id, state, updated_at, result FROM video_duplicate_jobs "
+            "WHERE action='availability_sweep' ORDER BY updated_at DESC LIMIT 1"
+        ).fetchone()
+        last_sweep = None
+        if last_sweep_row is not None:
+            counts = None
+            if last_sweep_row[3]:
+                try:
+                    parsed = json.loads(last_sweep_row[3])
+                    counts = parsed.get("counts") if isinstance(parsed, dict) else None
+                except (ValueError, TypeError):
+                    counts = None
+            last_sweep = {
+                "job_id": last_sweep_row[0],
+                "state": last_sweep_row[1],
+                "updated_at": last_sweep_row[2].isoformat() if last_sweep_row[2] else None,
+                "counts": counts,
+            }
+        return {
+            "playable": int(totals[0] or 0),
+            "unavailable": int(totals[1] or 0),
+            "total_videos": int(totals[2] or 0),
+            "never_checked": int(never_checked or 0),
+            "checked_last_24h": int(checked_last_day or 0),
+            "dead_streams": int(dead or 0),
+            "last_sweep": last_sweep,
+        }
+    finally:
+        conn.close()
+
+
+def _route_summary(router, admin):
+    @router.get("/api/v2/availability/summary")
+    def summary(request: Request):
+        if admin._admin_blocked(request):
+            return admin.JSONResponse({"ok": False, "error": "Admin is only available locally."}, status_code=403)
+        try:
+            return {"ok": True, **_summary(admin.HUB_DB_URL)}
+        except Exception:
+            logger.warning("Request failed in availability summary", exc_info=True)
+            return admin.JSONResponse({"ok": False, "error": "Availability summary is unavailable."}, status_code=503)
+
+    return summary
+
+
 def _route_history(router, admin):
     @router.get("/api/v2/availability/history")
     async def history(request: Request, video_id: str, limit: int = 10):
@@ -159,5 +221,6 @@ def build_router(admin):
     router = APIRouter(route_class=V2ErrorRoute)
     _route_preview(router, admin)
     _route_execute(router, admin)
+    _route_summary(router, admin)
     _route_history(router, admin)
     return router

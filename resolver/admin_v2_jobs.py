@@ -40,9 +40,9 @@ def _availability_summary(result: dict) -> str | None:
         )
         values = [counts.get(key, 0) for key, _label in labels]
         skipped = counts.get("skipped", 0)
-        if (all(type(value) is int and 0 <= value <= 20 for value in values)
-                and type(skipped) is int and 0 <= skipped <= 20
-                and sum(values) + skipped <= 20):
+        if (all(type(value) is int and 0 <= value <= 500 for value in values)
+                and type(skipped) is int and 0 <= skipped <= 500
+                and sum(values) + skipped <= 500):
             summary = ", ".join(f"{value} {label}" for value, (_key, label) in zip(values, labels))
             if skipped:
                 summary += f", {skipped} skipped"

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import unittest
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
@@ -312,6 +313,29 @@ class TestScheduleDispatch(PgTestCase):
             schedule_type="daily", daily_at="03:00", payload={"video_ids": ["one", "two"]},
         )
         self.assertTrue(created["id"])
+
+    def test_availability_sweep_schedule_validates_limit(self):
+        with self.assertRaises(ValueError):
+            admin_schedules.create_schedule(
+                self.db_url, name="Sweep too big", action="availability_sweep",
+                schedule_type="interval", interval_minutes=60,
+                payload={"limit": 501},
+            )
+        with self.assertRaises(ValueError):
+            admin_schedules.create_schedule(
+                self.db_url, name="Sweep extra keys", action="availability_sweep",
+                schedule_type="interval", interval_minutes=60,
+                payload={"limit": 100, "video_ids": ["one"]},
+            )
+        default_created = admin_schedules.create_schedule(
+            self.db_url, name="Sweep default", action="availability_sweep",
+            schedule_type="daily", daily_at="03:00", payload={},
+        )
+        self.assertTrue(default_created["id"])
+        stored = self.conn.execute(
+            "SELECT payload FROM admin_schedules WHERE id=%s", (default_created["id"],)
+        ).fetchone()
+        self.assertEqual(json.loads(stored[0])["limit"], 200)
 
     def test_disable_clears_due_time_and_reenable_recomputes_it(self):
         created = admin_schedules.create_schedule(

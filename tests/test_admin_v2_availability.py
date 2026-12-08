@@ -97,6 +97,49 @@ class TestAdminV2Availability(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(connection.closed)
         self.assertIn("LEFT JOIN LATERAL", connection.query)
 
+    def test_summary_counts_and_parses_last_sweep_result_json(self):
+        when = datetime(2026, 10, 7, tzinfo=timezone.utc)
+
+        class Result:
+            def __init__(self, rows):
+                self.rows = rows
+
+            def fetchone(self):
+                return self.rows[0]
+
+        class Connection:
+            closed = False
+
+            def execute(self, query, _params=None):
+                if "FILTER (WHERE playable" in query:
+                    return Result([(5, 2, 8)])
+                if "NOT EXISTS" in query:
+                    return Result([(3,)])
+                if "interval '24 hours'" in query:
+                    return Result([(4,)])
+                if "FROM dead_streams" in query:
+                    return Result([(2,)])
+                if "action='availability_sweep'" in query:
+                    return Result([("job-1", "done", when, '{"counts": {"available": 3, "unavailable": 1}}')])
+                raise AssertionError(f"unexpected query: {query}")
+
+            def close(self):
+                self.closed = True
+
+        connection = Connection()
+        with patch("resolver.admin_v2_availability.db.connect", return_value=connection):
+            summary = admin_v2_availability._summary("postgresql://fixture.invalid/catalog")
+        self.assertEqual(summary["playable"], 5)
+        self.assertEqual(summary["unavailable"], 2)
+        self.assertEqual(summary["total_videos"], 8)
+        self.assertEqual(summary["never_checked"], 3)
+        self.assertEqual(summary["checked_last_24h"], 4)
+        self.assertEqual(summary["dead_streams"], 2)
+        self.assertEqual(summary["last_sweep"]["job_id"], "job-1")
+        self.assertEqual(summary["last_sweep"]["state"], "done")
+        self.assertEqual(summary["last_sweep"]["counts"], {"available": 3, "unavailable": 1})
+        self.assertTrue(connection.closed)
+
 
 if __name__ == "__main__":
     unittest.main()
