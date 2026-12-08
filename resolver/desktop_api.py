@@ -2059,6 +2059,71 @@ async def play_stream_direct(
     return response
 
 
+@router.post("/api/v1/playback/prewarm/{video_id:path}")
+async def prewarm_playback_stream(request: Request, video_id: str) -> JSONResponse:
+    """Warm the Telegram resolve chain for a video before the user presses play.
+
+    Clients fire this when a card gains focus, so the resolve round-trip
+    (channel entity, message, file size, DC connection) overlaps with the
+    user's decision instead of the first playback byte. The work runs in
+    the background and the answer returns immediately, so a slow Telegram
+    never blocks the UI. Deduped server-side: repeat calls for a file that
+    is already warming (or was warmed moments ago) are free.
+    """
+    bad_query = _unexpected_stream_query_response(request)
+    if bad_query is not None:
+        return bad_query
+
+    try:
+        token, clean_id, _clean_rendition = _parse_stream_request_params(request, video_id, None)
+    except (AuthenticationFailed, BoundedValidationError, HTTPException) as exc:
+        return _auth_validation_error_response(exc)
+
+    if not clean_id:
+        return _api_response(
+            {"error": "video_id is required"},
+            status_code=status.HTTP_400_BAD_REQUEST,
+            cache_control="private, no-store",
+        )
+
+    db_res = await _load_stream_candidates_response(request, token, clean_id, None)
+    if isinstance(db_res, Response):
+        return db_res
+
+    if db_res is None:
+        return _api_response(
+            {"error": "Video not found or unavailable"},
+            status_code=status.HTTP_404_NOT_FOUND,
+            cache_control="private, no-store",
+        )
+
+    canonical_id, candidates, source_missing = db_res
+    if source_missing:
+        return _api_response(
+            {"error": "Source not found or unavailable"},
+            status_code=status.HTTP_404_NOT_FOUND,
+            cache_control="private, no-store",
+        )
+
+    stream_url, _cache_key, _resolved_source_id, _last_error = await _pre_play_telegram_stream(candidates, None)
+    if not stream_url or not stream_url.startswith("tg://"):
+        # Nothing Telegram-backed to warm; not an error from the client's view.
+        return _api_response(
+            {"status": "noop", "video_id": canonical_id},
+            status_code=status.HTTP_200_OK,
+            cache_control="private, no-store",
+        )
+
+    from resolver.playback_prewarm import start_prewarm
+
+    prewarm_state = start_prewarm(stream_url[len("tg://"):], canonical_id)
+    return _api_response(
+        {"status": prewarm_state, "video_id": canonical_id},
+        status_code=status.HTTP_202_ACCEPTED,
+        cache_control="private, no-store",
+    )
+
+
 def _descriptor_meta(conn: db.Connection, canonical_id: str) -> dict[str, Any]:
     """Read duration, file size and codec for a video, or return an empty dict when absent."""
     meta = {}
