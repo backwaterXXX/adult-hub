@@ -17,11 +17,14 @@ logger = logging.getLogger(__name__)
 
 
 TASK_ID = "telegram-title-cleanup"
-TASK_VERSION = 4
+TASK_VERSION = 5
 TASK_BATCH_SIZE = 500
 # A caption repeated this many times in one channel is a channel ad, not
 # the title of the attached video; the filename is the real title source.
 AD_CAPTION_REPEAT_THRESHOLD = 20
+# A title shared by this many videos across the whole library is a channel
+# promo or a placeholder, not the title of any one video.
+GENERIC_TITLE_REPEAT_THRESHOLD = 20
 _EPOCH = "1970-01-01T00:00:00+00:00"
 STATUS_PATH = Path(os.getenv(
     "TELEGRAM_TITLE_CLEANUP_STATUS_PATH", "/data/cache/telegram-title-cleanup.json"
@@ -157,6 +160,28 @@ def _load_repeated_captions(conn, threshold: int) -> set:
     return {(str(row[0]), str(row[1])) for row in rows}
 
 
+def _load_generic_titles(conn, threshold: int) -> set:
+    """Cleaned titles shared by many videos across the whole library.
+
+    A caption syndicated as a channel ad is caught per-channel by
+    `_load_repeated_captions`, but a promo can also be stored as the title
+    of posts whose own captions are unique (the sync picked the promo line
+    from elsewhere). Only the exact-same title repeating across unrelated
+    videos marks it as generic; real scene titles do not repeat like that.
+    """
+    rows = conn.execute(
+        "SELECT title FROM videos WHERE provider='telegram' "
+        "GROUP BY title HAVING COUNT(*) >= %s",
+        (threshold,),
+    ).fetchall()
+    generic = set()
+    for row in rows:
+        cleaned = clean_title_text(str(row[0] or ""), max_length=120)
+        if cleaned:
+            generic.add(cleaned)
+    return generic
+
+
 def _caption_line_titles(source_text: str) -> set:
     """Cleaned single-line fragments of a caption."""
     titles = set()
@@ -201,7 +226,7 @@ def _fetch_title_batch(conn, cursor_seen: str, cursor_id: str, size: int) -> tup
     return rows[:size], len(rows) > size
 
 
-def _clean_title_row(conn, row, map_category, ad_captions) -> tuple:
+def _clean_title_row(conn, row, map_category, ad_captions, generic_titles) -> tuple:
     """Clean one video's title, categories and tags; return (title changed, tags added,
     categories added)."""
     (video_id, raw_title, slug, source_text, source_filename, performers_raw,
@@ -224,13 +249,18 @@ def _clean_title_row(conn, row, map_category, ad_captions) -> tuple:
     can_change_title = "title" not in overrides and not is_catalog_title
     # A caption repeated across many posts of one channel is an ad, and a
     # title that merely repeats one of its lines carries no information about
-    # THIS video. Fall back to the filename when it has real words to offer,
+    # THIS video. The same holds for a title that repeats across unrelated
+    # videos library-wide (channel promo stored as title on unique-caption
+    # posts). Fall back to the filename when it has real words to offer,
     # then to the performer list (a machine filename still loses to real
     # names); a video with neither keeps the ad caption.
     if (
         can_change_title
-        and (channel_name, source_text) in ad_captions
-        and cleaned_title in _caption_line_titles(source_text)
+        and (
+            ((channel_name, source_text) in ad_captions
+             and cleaned_title in _caption_line_titles(source_text))
+            or cleaned_title in generic_titles
+        )
     ):
         filename_title = _meaningful_filename_title(str(source_filename or ""))
         if filename_title and filename_title != cleaned_title:
@@ -313,6 +343,7 @@ def cleanup_telegram_titles(conn: db.Connection, media_dir: Path, *,
         cursor_id = str(state.get("cursor_id") or "")
         size = max(1, min(int(batch_size), TASK_BATCH_SIZE))
         ad_captions = _load_repeated_captions(conn, AD_CAPTION_REPEAT_THRESHOLD)
+        generic_titles = _load_generic_titles(conn, GENERIC_TITLE_REPEAT_THRESHOLD)
         batch, has_more = _fetch_title_batch(conn, cursor_seen, cursor_id, size)
         local_titles = local_tags = local_categories = 0
         processed = 0
@@ -329,7 +360,7 @@ def cleanup_telegram_titles(conn: db.Connection, media_dir: Path, *,
                 interrupted = True
                 break
             title_changed, tag_count, category_count = _clean_title_row(
-                conn, row, map_category, ad_captions,
+                conn, row, map_category, ad_captions, generic_titles,
             )
             local_titles += int(title_changed)
             local_tags += tag_count

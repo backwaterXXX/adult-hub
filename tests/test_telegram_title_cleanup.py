@@ -31,15 +31,18 @@ class Cursor:
 
 
 class FakeConnection:
-    def __init__(self, rows, repeated=(), fresh=False):
+    def __init__(self, rows, repeated=(), fresh=False, generic=()):
         self.rows = list(rows)
         self.repeated = list(repeated)
         self.fresh = fresh
+        self.generic = list(generic)
         self.calls = []
 
     def execute(self, query, params=None):
         sql = " ".join(query.split())
         self.calls.append((sql, params))
+        if "HAVING COUNT(*) >= %s" in sql and "GROUP BY title" in sql:
+            return Cursor(self.generic)
         if "HAVING COUNT(*) >= %s" in sql:
             return Cursor(self.repeated)
         if "SELECT 1 FROM videos" in sql:
@@ -170,6 +173,39 @@ class TestTelegramTitleCleanup(unittest.TestCase):
             cleanup_telegram_titles(conn, media_dir, status_path=media_dir / "status.json")
             update = next(call for call in conn.calls if call[0].startswith("UPDATE videos"))
             self.assertEqual(update[1][0], "Ginger Prince & Michael Lucas")
+
+    def test_generic_title_on_unique_caption_falls_back_to_performers(self):
+        # The promo is stored as the title even though the post's own caption
+        # is unique (so the per-channel ad heuristic never fires); a title
+        # repeated across unrelated videos marks it as generic.
+        rows = [self._row("telegram:ad", AD_CAPTION, "Rafael Alencar Bareback Premiere S2",
+                          filename="13.mp4",
+                          performers=["Rafael Alencar", "Dato Foland"])]
+        conn = FakeConnection(rows, generic=[(AD_CAPTION,)])
+        with tempfile.TemporaryDirectory() as temp_dir:
+            media_dir = Path(temp_dir)
+            cleanup_telegram_titles(conn, media_dir, status_path=media_dir / "status.json")
+            update = next(call for call in conn.calls if call[0].startswith("UPDATE videos"))
+            self.assertEqual(update[1][0], "Rafael Alencar & Dato Foland")
+
+    def test_generic_title_without_a_replacement_stays(self):
+        rows = [self._row("telegram:ad", AD_CAPTION, "A unique caption",
+                          filename="13.mp4")]
+        conn = FakeConnection(rows, generic=[(AD_CAPTION,)])
+        with tempfile.TemporaryDirectory() as temp_dir:
+            media_dir = Path(temp_dir)
+            cleanup_telegram_titles(conn, media_dir, status_path=media_dir / "status.json")
+            updates = [call for call in conn.calls if call[0].startswith("UPDATE videos")]
+            self.assertEqual(updates, [])
+
+    def test_distinct_title_is_untouched_even_when_generic_elsewhere(self):
+        rows = [self._row("telegram:good", "Meeting Greyson", AD_CAPTION)]
+        conn = FakeConnection(rows, generic=[("Meeting Greyson",)])
+        with tempfile.TemporaryDirectory() as temp_dir:
+            media_dir = Path(temp_dir)
+            cleanup_telegram_titles(conn, media_dir, status_path=media_dir / "status.json")
+            updates = [call for call in conn.calls if call[0].startswith("UPDATE videos")]
+            self.assertEqual(updates, [])
 
     def test_ad_caption_with_a_distinct_title_is_untouched(self):
         rows = [self._row("telegram:good", "Meeting Greyson", AD_CAPTION,
