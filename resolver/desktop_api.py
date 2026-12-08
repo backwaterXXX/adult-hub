@@ -1299,8 +1299,8 @@ async def get_catalog_performers(
             clean_q = _clean_str_filter(q, "q")
             clean_letter = _clean_str_filter(letter, "letter")
 
-            if sort not in {"name", "video_count", "count"}:
-                raise BoundedValidationError("Invalid sort parameter. Must be 'name', 'video_count', or 'count'.")
+            if sort not in {"name", "video_count", "count", "photo_count"}:
+                raise BoundedValidationError("Invalid sort parameter. Must be 'name', 'video_count', 'photo_count', or 'count'.")
 
             clean_direction = direction.lower().strip() if direction is not None else None
             if clean_direction is not None and clean_direction not in {"asc", "desc"}:
