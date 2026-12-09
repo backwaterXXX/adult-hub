@@ -22,8 +22,12 @@ from sync.scene_scraper_apply import (  # noqa: E402
 )
 from sync.scene_scraper_caption_matches import (  # noqa: E402
     _backfill_caption_title_matches,
+    _backfill_fuzzy_title_matches,
     _backfill_stashdb_caption_matches,
     _load_official_stashdb_performers,
+)
+from sync.scene_scraper_performer_matches import (  # noqa: E402
+    backfill_performer_duration_matches as _backfill_performer_duration_matches,
 )
 from sync.scene_scraper_split_parts import _backfill_split_part_matches  # noqa: E402
 from sync.video_codec_backfill import (  # noqa: E402
@@ -36,7 +40,9 @@ __all__ = [
     "ScrapedScene",
     "_apply_matched_scene",
     "_backfill_caption_title_matches",
+    "_backfill_fuzzy_title_matches",
     "_backfill_linked_scene_artwork",
+    "_backfill_performer_duration_matches",
     "_backfill_split_part_matches",
     "_backfill_stashdb_caption_matches",
     "_backfill_video_codecs",
@@ -239,6 +245,22 @@ def _run_backfill_stages(conn, media_dir, limit, sleep_sec, http_client, _stop) 
     if _stop():
         return checked, updated
 
+    fuzzy_c, fuzzy_u = _backfill_fuzzy_title_matches(
+        conn, media_dir, limit=min(100, limit), sleep_sec=sleep_sec, http_client=http_client,
+    )
+    checked += fuzzy_c
+    updated += fuzzy_u
+    if _stop():
+        return checked, updated
+
+    perf_c, perf_u = _backfill_performer_duration_matches(
+        conn, media_dir, limit=min(100, limit), sleep_sec=sleep_sec, http_client=http_client,
+    )
+    checked += perf_c
+    updated += perf_u
+    if _stop():
+        return checked, updated
+
     art_c, art_u = _backfill_linked_scene_artwork(
         conn, media_dir, limit=min(100, limit), sleep_sec=sleep_sec, http_client=http_client,
     )
@@ -284,7 +306,8 @@ def backfill_scenes(
     )
     _core.logger.info(
         "Telegram metadata backfill complete: checked=%d, enriched=%d "
-        "(fingerprint, split-title/runtime, linked-scene artwork, caption-title and StashDB-alias stages)",
+        "(fingerprint, split-title/runtime, linked-scene artwork, caption-title, "
+        "fuzzy-title, performer-duration and StashDB-alias stages)",
         checked, updated,
     )
     return checked, updated

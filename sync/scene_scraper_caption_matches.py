@@ -140,6 +140,97 @@ def _backfill_caption_title_matches(
     return checked, updated
 
 
+FUZZY_ATTEMPT_SOURCE = "telegram_caption_title_fuzzy_v1"
+
+
+def _fuzzy_title_feature_enabled() -> bool:
+    return _core._fingerprint_feature_enabled("TELEGRAM_FUZZY_TITLE_MATCH", default=True)
+
+
+def _import_fuzzy_title_helpers():
+    """(extract_telegram_metadata, lookup_title_variants, fuzzy search), or None."""
+    try:
+        from common.telegram_metadata import extract_telegram_metadata
+        from common.scene_titles import lookup_title_variants
+        from sync.scene_scraper_text_sources import search_stashdb_scene_by_fuzzy_title
+    except ImportError as exc:
+        _core.logger.warning("Fuzzy title lookup unavailable (%s)", type(exc).__name__)
+        return None
+    return extract_telegram_metadata, lookup_title_variants, search_stashdb_scene_by_fuzzy_title
+
+
+def _process_fuzzy_title_row(conn: Any, media_dir: Path, video_id, source_text, duration, *,
+                             now: int, http_client: Optional[Any], extract, variants, search,
+                             attempt_source: str) -> int:
+    """Try near-title spellings for one caption; apply a unique runtime match."""
+    updated = 0
+    try:
+        metadata = extract(str(source_text or ""))
+        title = str(metadata.get("title") or "").strip()
+        scene = None
+        for variant in variants(title):
+            scene = search(
+                variant, duration=int(duration or 0), http_client=http_client,
+            )
+            if scene is not None:
+                break
+        if scene is not None:
+            with conn:
+                updated += int(_core._apply_matched_scene(
+                    conn, media_dir, str(video_id), scene,
+                    http_client=http_client, now=now,
+                ))
+            outcome = "found"
+            _core.logger.info("Fuzzy title matched %s as %r", video_id, scene.title)
+        else:
+            outcome = "no_match"
+        if _core.record_attempt:
+            _core.record_attempt(conn, "video", video_id, attempt_source, outcome)
+    except Exception as exc:
+        if _core.record_attempt:
+            try:
+                _core.record_attempt(conn, "video", video_id, attempt_source, "error", error=exc)
+            except Exception:
+                _core.logger.debug("Could not save fuzzy title retry state for %s", video_id)
+        _core.logger.warning("Fuzzy title lookup failed for %s (%s)", video_id, type(exc).__name__)
+    return updated
+
+
+def _backfill_fuzzy_title_matches(
+    conn: Any,
+    media_dir: Path,
+    *,
+    limit: int,
+    sleep_sec: float,
+    http_client: Optional[Any],
+) -> Tuple[int, int]:
+    """Retry caption titles with a near-title + runtime lookup on StashDB."""
+    if not _fuzzy_title_feature_enabled():
+        return 0, 0
+    rows = _fetch_caption_title_rows(conn, FUZZY_ATTEMPT_SOURCE, limit)
+    if not rows:
+        return 0, 0
+
+    helpers = _import_fuzzy_title_helpers()
+    if helpers is None:
+        return 0, 0
+    extract, variants, search = helpers
+
+    checked = 0
+    updated = 0
+    now = int(_core.time.time())
+    for index, (video_id, source_text, duration) in enumerate(rows):
+        if index and sleep_sec > 0:
+            _core.time.sleep(sleep_sec)
+        checked += 1
+        updated += _process_fuzzy_title_row(
+            conn, media_dir, video_id, source_text, duration,
+            now=now, http_client=http_client, extract=extract, variants=variants,
+            search=search, attempt_source=FUZZY_ATTEMPT_SOURCE,
+        )
+    return checked, updated
+
+
 def _backfill_stashdb_caption_matches(conn: Any, *, limit: int) -> Tuple[int, int]:
     """Resolve caption mentions only through unique, conservative official aliases.
 

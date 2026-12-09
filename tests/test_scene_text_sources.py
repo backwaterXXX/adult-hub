@@ -84,5 +84,63 @@ class TitleLookupTests(unittest.TestCase):
                 sources.search_scene_by_exact_title("Demo", duration=720)
 
 
+class FuzzyTitleLookupTests(unittest.TestCase):
+    @staticmethod
+    def _payload(*scenes):
+        return _Response({"data": {"searchScenes": {"scenes": list(scenes)}}})
+
+    def test_fuzzy_accepts_one_near_title_and_runtime_match(self):
+        scene = {
+            "id": "fuzz-1", "title": "Turning Out My Step-Uncles: Part 1", "duration": 719,
+            "studio": {"name": "Studio"}, "performers": [{"performer": {"name": "Actor"}}],
+            "tags": [{"name": "Tag"}], "images": [{"url": "https://img/one.jpg"}],
+        }
+        with patch.dict("os.environ", {"STASHDB_API_KEY": "key"}), \
+             patch.object(sources._core, "request_with_host_limit",
+                          return_value=self._payload(scene)):
+            matched = sources.search_stashdb_scene_by_fuzzy_title(
+                "Turning Out My Step-Uncles Part 1", duration=720)
+        self.assertIsNotNone(matched)
+        self.assertEqual(matched.external_id, "fuzz-1")
+        self.assertEqual(matched.source, "stashdb:fuzzy_title_duration_v1")
+        self.assertEqual(matched.performers, ["Actor"])
+
+    def test_fuzzy_refuses_ties_wrong_runtime_and_far_titles(self):
+        near = {"id": "a", "title": "Demo Scene 1", "duration": 719}
+        twin = {"id": "b", "title": "Demo Scene 1", "duration": 721}
+        far = {"id": "c", "title": "Completely Different Feature", "duration": 720}
+        late = {"id": "d", "title": "Demo Scene 1", "duration": 900}
+        with patch.dict("os.environ", {"STASHDB_API_KEY": "key"}), \
+             patch.object(sources._core, "request_with_host_limit",
+                          return_value=self._payload(near, twin)):
+            self.assertIsNone(sources.search_stashdb_scene_by_fuzzy_title(
+                "Demo Scene 1", duration=720))
+        with patch.dict("os.environ", {"STASHDB_API_KEY": "key"}), \
+             patch.object(sources._core, "request_with_host_limit",
+                          return_value=self._payload(far)):
+            self.assertIsNone(sources.search_stashdb_scene_by_fuzzy_title(
+                "Demo Scene 1", duration=720))
+        with patch.dict("os.environ", {"STASHDB_API_KEY": "key"}), \
+             patch.object(sources._core, "request_with_host_limit",
+                          return_value=self._payload(late)):
+            self.assertIsNone(sources.search_stashdb_scene_by_fuzzy_title(
+                "Demo Scene 1", duration=720))
+        with patch.dict("os.environ", {"STASHDB_API_KEY": "key"}), \
+             patch.object(sources._core, "request_with_host_limit",
+                          return_value=self._payload({"id": "e", "title": "Demo Scene 1", "duration": 720})):
+            self.assertIsNone(sources.search_stashdb_scene_by_fuzzy_title(
+                "", duration=720))
+
+    def test_fuzzy_similarity_accepts_benign_variants(self):
+        accept = sources._fuzzy_title_similar
+        self.assertTrue(accept("demoscene1", "demoscene1", sources.FUZZY_TITLE_MIN_RATIO))
+        self.assertTrue(accept("overdrive", "raginstalloverdrive", sources.FUZZY_TITLE_MIN_RATIO))
+        self.assertTrue(accept("turningoutmystepunclespart1",
+                               "turningoutmystepunclespart1", sources.FUZZY_TITLE_MIN_RATIO))
+        self.assertFalse(accept("demosceneone", "demoscene1", sources.FUZZY_TITLE_MIN_RATIO))
+        self.assertFalse(accept("", "demoscene1", sources.FUZZY_TITLE_MIN_RATIO))
+        self.assertFalse(accept("part1", "impart10", sources.FUZZY_TITLE_MIN_RATIO))
+
+
 if __name__ == "__main__":
     unittest.main()

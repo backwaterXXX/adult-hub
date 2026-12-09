@@ -338,8 +338,10 @@ class TestBackfillScenes(PgTestCase):
         with patch("sync.scene_scraper_text_sources.search_scene_by_exact_title", side_effect=no_match), \
              patch("sync.scene_scrapers.backfill_telegram_fingerprints", return_value=(0, 0)), \
              patch("sync.scene_scrapers.backfill_missing_telegram_oshashes", return_value=(0, 0)):
-            self.assertEqual(backfill_scenes(self.conn, self.media_dir, limit=1, sleep_sec=0), (1, 0))
-            self.assertEqual(backfill_scenes(self.conn, self.media_dir, limit=1, sleep_sec=0), (1, 0))
+            # The caption-title stage and its fuzzy retry each advance their own
+            # bounded attempt queue for the same video in one pass.
+            self.assertEqual(backfill_scenes(self.conn, self.media_dir, limit=1, sleep_sec=0), (2, 0))
+            self.assertEqual(backfill_scenes(self.conn, self.media_dir, limit=1, sleep_sec=0), (2, 0))
         self.assertEqual(titles, ["No listing for Alice", "No listing for Bob"])
         states = self.conn.execute(
             "SELECT entity_key,outcome FROM external_metadata_attempts "
@@ -347,6 +349,12 @@ class TestBackfillScenes(PgTestCase):
         ).fetchall()
         self.assertEqual(len(states), 2)
         self.assertTrue(all(row[1] == "no_match" for row in states))
+        fuzzy_states = self.conn.execute(
+            "SELECT entity_key,outcome FROM external_metadata_attempts "
+            "WHERE entity_type='video' AND source='telegram_caption_title_fuzzy_v1' ORDER BY entity_key"
+        ).fetchall()
+        self.assertEqual(len(fuzzy_states), 2)
+        self.assertTrue(all(row[1] == "no_match" for row in fuzzy_states))
 
     def test_telegram_fingerprint_batch_limit_default_and_env(self):
         with patch.dict(os.environ, {}, clear=False):
