@@ -25,6 +25,44 @@ class TestPhashJobs(PgTestCase):
             user_id="test-admin",
         )
 
+    def test_likely_duplicates_claim_before_the_generic_backlog(self):
+        lone = "telegram:-100:1:21"
+        twin = "telegram:-100:1:22"
+        other_twin = "telegram:-100:1:23"
+        self.add_video(lone)
+        self.add_video(twin)
+        self.add_video(other_twin)
+        # The lone video shares nothing with the others; the twins share a
+        # fingerprint and a duration, so their pHash likely proves a duplicate.
+        self.conn.execute("UPDATE videos SET duration=%s WHERE id=%s", (777, lone))
+        for video_id in (twin, other_twin):
+            self.conn.execute(
+                "INSERT INTO video_fingerprints (video_id,algorithm,fingerprint) "
+                "VALUES (%s,'OSHASH','0123456789abcdef')",
+                (video_id,),
+            )
+        self.conn.commit()
+        lone_jobs = self.enqueue(lone)
+        twin_jobs = self.enqueue(twin)
+        other_twin_jobs = self.enqueue(other_twin)
+        self.assertEqual(lone_jobs["job"]["priority"], 100)
+        self.assertEqual(twin_jobs["job"]["priority"], 0)
+        self.assertEqual(other_twin_jobs["job"]["priority"], 0)
+
+        # One worker lane: each claim needs the previous job to finish.
+        claimed = []
+        for _ in range(6):
+            job = phash_jobs.claim_next(self.db_url)
+            if job is None:
+                break
+            claimed.append(job["video_id"])
+            self.assertTrue(phash_jobs.finish_failure(
+                self.db_url, job, "source_unavailable", retryable=True,
+            ))
+        # Both twins (phash and thumbnail each) jump ahead of the lone video.
+        self.assertEqual(claimed[:4], [twin, twin, other_twin, other_twin])
+        self.assertEqual(claimed[4:], [lone, lone])
+
     def test_enqueue_deduplicates_and_claim_allows_only_one_active_job(self):
         first_id = "telegram:-100:1:11"
         second_id = "telegram:-100:1:12"

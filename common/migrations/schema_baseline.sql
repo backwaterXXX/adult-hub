@@ -808,6 +808,7 @@ CREATE TABLE public.video_phash_jobs (
     created_at timestamp with time zone DEFAULT CURRENT_TIMESTAMP NOT NULL,
     updated_at timestamp with time zone DEFAULT CURRENT_TIMESTAMP NOT NULL,
     finished_at timestamp with time zone,
+    priority integer DEFAULT 100 NOT NULL,
     processing_started_at timestamp with time zone,
     processing_duration_ms bigint DEFAULT 0 NOT NULL,
     job_kind text DEFAULT 'combined'::text NOT NULL,

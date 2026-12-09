@@ -14,6 +14,23 @@ MAX_ATTEMPTS = 3
 LEASE_SECONDS = 90
 
 
+def _duplicate_likelihood_priority(conn, video_id: str) -> int:
+    """0 when the video likely has a duplicate waiting on its pHash, else 100."""
+    row = conn.execute(
+        """SELECT EXISTS (
+               SELECT 1 FROM video_fingerprints f
+               JOIN video_fingerprints f2 ON f2.fingerprint = f.fingerprint
+                    AND f2.video_id <> f.video_id
+               WHERE f.video_id = %s)
+           OR EXISTS (
+               SELECT 1 FROM videos v
+               JOIN videos v2 ON v2.duration = v.duration AND v2.id <> v.id
+               WHERE v.id = %s AND v.duration >= 60)""",
+        (video_id, video_id),
+    ).fetchone()
+    return 0 if row and row[0] else 100
+
+
 def enqueue(db_url: str | None, *, video_id: str, duration_us: int,
             algorithm_version: str, decoder_profile: str, user_id: str) -> dict:
     conn = db.connect(db_url)
@@ -51,6 +68,10 @@ def enqueue(db_url: str | None, *, video_id: str, duration_us: int,
         thumbnail_ready = conn.execute(
             "SELECT 1 FROM video_phash_thumbnails WHERE video_id=%s", (video_id,),
         ).fetchone() is not None
+        # The transfer budget is the scarce resource: a job whose video has a
+        # same-fingerprint twin or a same-duration twin likely proves a duplicate
+        # the moment it completes, so it jumps ahead of the generic backlog.
+        priority = _duplicate_likelihood_priority(conn, video_id)
 
         rows = {}
         outcomes = {}
@@ -64,13 +85,14 @@ def enqueue(db_url: str | None, *, video_id: str, duration_us: int,
                 row = conn.execute(
                     """INSERT INTO video_phash_jobs
                        (id,video_id,algorithm_version,decoder_profile,duration_us,submitted_by_user_id,
-                        job_kind,state,fingerprint,finished_at)
-                       VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,CASE WHEN %s THEN CURRENT_TIMESTAMP ELSE NULL END)
+                        job_kind,state,fingerprint,priority,finished_at)
+                       VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,CASE WHEN %s THEN CURRENT_TIMESTAMP ELSE NULL END)
                        RETURNING *""",
                     (("p-" if kind == "phash" else "t-") + generate_job_id(), video_id,
                      algorithm_version, decoder_profile, duration_us, user_id, kind,
-                     'done' if complete else 'queued', current[0] if complete and kind == 'phash' else None,
-                     complete),
+                     'done' if complete else 'queued',
+                     current[0] if complete and kind == 'phash' else None,
+                     priority, complete),
                 ).fetchone()
                 outcome = 'complete' if complete else 'queued'
             elif complete:
@@ -88,11 +110,11 @@ def enqueue(db_url: str | None, *, video_id: str, duration_us: int,
                     and row['error_code'] == 'daily_transfer_budget_exhausted'
                     and (timestamp_seconds(row['updated_at']) or 0) < current_local_day_start_timestamp()):
                 row = conn.execute(
-                    """UPDATE video_phash_jobs SET state='queued',duration_us=%s,attempts=0,
+                    """UPDATE video_phash_jobs SET state='queued',duration_us=%s,attempts=0,priority=%s,
                        available_at=CURRENT_TIMESTAMP,lease_token=NULL,lease_until=NULL,
                        fingerprint=NULL,bytes_read=NULL,error_code=NULL,error_detail='',finished_at=NULL,
                        updated_at=CURRENT_TIMESTAMP WHERE id=%s RETURNING *""",
-                    (duration_us, row['id']),
+                    (duration_us, priority, row['id']),
                 ).fetchone()
                 outcome = 'queued'
             else:
@@ -271,7 +293,7 @@ def claim_next(db_url: str | None) -> dict | None:
         conn.row_factory = db.Record
         row = conn.execute(
             """SELECT * FROM video_phash_jobs WHERE state='queued' AND available_at <= CURRENT_TIMESTAMP
-               ORDER BY available_at,created_at,id LIMIT 1 FOR UPDATE SKIP LOCKED"""
+               ORDER BY priority, available_at, created_at, id LIMIT 1 FOR UPDATE SKIP LOCKED"""
         ).fetchone()
         if row is None:
             conn.commit()
