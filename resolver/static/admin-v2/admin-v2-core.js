@@ -51,6 +51,7 @@
     performers: { title: 'Performers', intro: 'Browse the performer catalog, or review the names that still need a decision.' },
     jobs: { title: 'Tasks', intro: 'The operation queue and history.' },
     schedules: { title: 'Schedules', intro: 'Recurring tasks and their schedules.' },
+    usage: { title: 'Usage', intro: 'Playback, prewarm and internal scan traffic served by the resolver.' },
     system: { title: 'System', intro: 'Service status, backups and maintenance.' }
   };
   const LIBRARY_TABS = ['videos', 'duplicates', 'suggestions', 'quarantine'];
@@ -393,6 +394,7 @@
     setText($('#operationalIntro'), routeInfo[route].intro);
     setText($('#operationalEyebrow'), routeInfo[route].title.toUpperCase());
     $('#systemSchedulesView').hidden = route !== 'schedules';
+    $('#usageView').hidden = route !== 'usage';
     const systemTab = routeState.systemTab || 'status';
     $('#systemStatusView').hidden = route !== 'system' || systemTab !== 'status';
     $('#systemBackupView').hidden = route !== 'system' || systemTab !== 'backups';
