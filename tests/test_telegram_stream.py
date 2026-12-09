@@ -549,6 +549,78 @@ class TestParallelStreamBehavior(unittest.IsolatedAsyncioTestCase):
             await mgr.close()
 
 
+class TestBlockTimeoutRetry(unittest.IsolatedAsyncioTestCase):
+    """Timed-out block fetches get one immediate retry before failing.
+
+    A timeout usually means the Telegram DC connection went stale and is
+    reconnecting in the background; the retry lands on the fresh connection
+    instead of failing playback (users otherwise recover via manual refresh).
+    """
+
+    async def _mgr(self, **kw):
+        _require_stream(self)
+        kw.setdefault("workers", 1)
+        kw.setdefault("global_workers", 1)
+        kw.setdefault("block_size", 8192)
+        kw.setdefault("read_ahead_bytes", 0)
+        kw.setdefault("max_cache_bytes", 8 * 1024 * 1024)
+        kw.setdefault("cache_ttl_seconds", 120)
+        kw.setdefault("download_timeout_seconds", 0.2)
+        kw.setdefault("timeout_retries", 1)
+        return ParallelTelegramStreamManager(**kw)
+
+    @staticmethod
+    def _stalling_source(total, stalls=1):
+        """Fake file whose first ``stalls`` fetch calls hang until cancelled."""
+        data = bytes(i % 256 for i in range(total))
+        calls = {"n": 0}
+
+        async def fetch(offset, length):
+            calls["n"] += 1
+            if calls["n"] <= stalls:
+                await asyncio.sleep(30.0)
+            end = min(len(data), offset + length)
+            return data[offset:end]
+
+        return data, fetch, calls
+
+    async def test_timeout_retry_recovers_stalled_block(self):
+        mgr = await self._mgr()
+        try:
+            total = 8192  # single block
+            data, fetch, calls = self._stalling_source(total)
+            got = await asyncio.wait_for(
+                collect(mgr.stream("stall", 0, None, total, fetch)), timeout=15.0)
+            self.assertEqual(got, data)
+            self.assertEqual(calls["n"], 2, "stalled fetch must be retried once")
+        finally:
+            await mgr.close()
+
+    async def test_timeout_retries_exhausted_fails_stream(self):
+        mgr = await self._mgr()
+        try:
+            total = 8192
+            data, fetch, calls = self._stalling_source(total, stalls=99)
+            with self.assertRaises(asyncio.TimeoutError):
+                await asyncio.wait_for(
+                    collect(mgr.stream("dead", 0, None, total, fetch)), timeout=15.0)
+            self.assertEqual(calls["n"], 2, "default retries is one extra attempt")
+        finally:
+            await mgr.close()
+
+    async def test_timeout_retries_zero_single_attempt(self):
+        mgr = await self._mgr(timeout_retries=0)
+        try:
+            total = 8192
+            data, fetch, calls = self._stalling_source(total, stalls=99)
+            with self.assertRaises(asyncio.TimeoutError):
+                await asyncio.wait_for(
+                    collect(mgr.stream("fast", 0, None, total, fetch)), timeout=15.0)
+            self.assertEqual(calls["n"], 1, "timeout_retries=0 disables the retry")
+        finally:
+            await mgr.close()
+
+
 class TestResolverShutdown(unittest.IsolatedAsyncioTestCase):
     """App shutdown closes provider resources without creating a manager."""
 

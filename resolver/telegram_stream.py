@@ -127,6 +127,7 @@ class ParallelTelegramStreamManager:
         cache_ttl_seconds: float = 120,
         account_workers: Optional[int] = None,
         download_timeout_seconds: float = 300.0,
+        timeout_retries: int = 1,
     ):
         if workers <= 0:
             raise ValueError(f"workers must be > 0, got {workers}")
@@ -146,6 +147,8 @@ class ParallelTelegramStreamManager:
             raise ValueError(f"account_workers must be > 0, got {account_workers}")
         if download_timeout_seconds <= 0:
             raise ValueError(f"download_timeout_seconds must be > 0, got {download_timeout_seconds}")
+        if timeout_retries < 0:
+            raise ValueError(f"timeout_retries must be >= 0, got {timeout_retries}")
 
         self.workers: int = min(workers, global_workers)
         self.global_workers: int = global_workers
@@ -158,6 +161,7 @@ class ParallelTelegramStreamManager:
         self.read_ahead_bytes: int = min(read_ahead_bytes, max_cache_bytes)
         self.cache_ttl_seconds: float = float(cache_ttl_seconds)
         self.download_timeout_seconds: float = float(download_timeout_seconds)
+        self.timeout_retries: int = int(timeout_retries)
 
         self._cache: OrderedDict[Tuple[str, int], _CacheEntry] = OrderedDict()
         self._current_cache_bytes: int = 0
@@ -294,21 +298,39 @@ class ParallelTelegramStreamManager:
                     self._maybe_start_workers()
 
     async def _execute_job(self, job: _Job) -> None:
-        fetch_task = asyncio.create_task(job.fetch_fn(job.offset, job.length))
-        job.fetch_task = fetch_task
         data: Optional[bytes] = None
         exc: Optional[BaseException] = None
         start_time = time.monotonic()
+        timeout_seconds = self.download_timeout_seconds
+        attempts = 1 + self.timeout_retries
         try:
-            timeout_seconds = self.download_timeout_seconds
-            data = await asyncio.wait_for(fetch_task, timeout=timeout_seconds)
-            data = _validate_fetched_block(job, data)
-        except asyncio.TimeoutError:
-            exc = asyncio.TimeoutError(f"Block fetch timed out after {timeout_seconds}s")
-        except asyncio.CancelledError:
-            exc = asyncio.CancelledError()
-        except BaseException as e:
-            exc = e
+            for attempt in range(1, attempts + 1):
+                fetch_task = asyncio.create_task(job.fetch_fn(job.offset, job.length))
+                job.fetch_task = fetch_task
+                try:
+                    data = await asyncio.wait_for(fetch_task, timeout=timeout_seconds)
+                    data = _validate_fetched_block(job, data)
+                    exc = None
+                    break
+                except asyncio.TimeoutError:
+                    exc = asyncio.TimeoutError(f"Block fetch timed out after {timeout_seconds}s")
+                    if attempt < attempts:
+                        # A timed-out fetch usually means the DC connection went
+                        # stale and Telegram is reconnecting it in the background;
+                        # retrying immediately lands on the fresh connection
+                        # instead of failing playback (a manual refresh does the
+                        # same, just slower).
+                        logger.warning(
+                            "Block fetch for %s block %s timed out after %ss "
+                            "(attempt %d/%d); retrying",
+                            job.key, job.block_index, timeout_seconds, attempt, attempts,
+                        )
+                except asyncio.CancelledError:
+                    exc = asyncio.CancelledError()
+                    break
+                except BaseException as e:
+                    exc = e
+                    break
         finally:
             job.fetch_task = None
             async with self._lock:

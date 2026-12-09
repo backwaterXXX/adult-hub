@@ -663,6 +663,31 @@ class TestMilestoneDStreaming(unittest.IsolatedAsyncioTestCase):
             cfg = _get_stream_manager_config()
             self.assertEqual(cfg["account_workers"], 4)
 
+    def test_timeout_retries_constructor_validation_and_env_fallback(self):
+        """timeout_retries rejects negative values; env knob honors 0 as 'off'."""
+        with self.assertRaises(ValueError):
+            ParallelTelegramStreamManager(timeout_retries=-1)
+
+        from resolver.providers.telegram_download import _get_stream_manager_config
+        with patch.dict(os.environ, {"TELEGRAM_DOWNLOAD_TIMEOUT_RETRIES": "3"}):
+            cfg = _get_stream_manager_config()
+            self.assertEqual(cfg["timeout_retries"], 3)
+
+        with patch.dict(os.environ, {"TELEGRAM_DOWNLOAD_TIMEOUT_RETRIES": "0"}):
+            cfg = _get_stream_manager_config()
+            self.assertEqual(cfg["timeout_retries"], 0)
+
+        with patch.dict(os.environ, {"TELEGRAM_DOWNLOAD_TIMEOUT_RETRIES": "invalid"}):
+            cfg = _get_stream_manager_config()
+            self.assertEqual(cfg["timeout_retries"], 1)
+
+        with patch.dict(os.environ, {"TELEGRAM_DOWNLOAD_TIMEOUT_RETRIES": "-5"}):
+            cfg = _get_stream_manager_config()
+            self.assertEqual(cfg["timeout_retries"], 1)
+
+        mgr = ParallelTelegramStreamManager(timeout_retries=0)
+        self.assertEqual(mgr.timeout_retries, 0)
+
     def test_router_max_leases_validation_fallback(self):
         """Finding 10: router validates max_leases_per_account and rejects 0 or negative values."""
         with self.assertRaises(ValueError):

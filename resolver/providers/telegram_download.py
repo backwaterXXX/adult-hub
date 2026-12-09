@@ -39,6 +39,18 @@ def _get_download_timeout_seconds() -> float:
     ))
 
 
+def _get_timeout_retries() -> int:
+    """Extra attempts after a block-fetch timeout (0 disables the retry)."""
+    raw = (os.getenv("TELEGRAM_DOWNLOAD_TIMEOUT_RETRIES") or "").strip()
+    if not raw:
+        return 1
+    try:
+        val = int(raw)
+        return val if val >= 0 else 1
+    except ValueError:
+        return 1
+
+
 def _is_parallel_stream_enabled() -> bool:
     val = (os.getenv("TELEGRAM_PARALLEL_STREAM_ENABLED") or "").strip().lower()
     return val in ("1", "true", "yes", "on")
@@ -74,6 +86,7 @@ def _get_stream_manager_config() -> dict:
         "cache_ttl_seconds": _float_env("TELEGRAM_STREAM_CACHE_TTL_SECONDS", 120.0),
         "account_workers": account_workers,
         "download_timeout_seconds": _get_download_timeout_seconds(),
+        "timeout_retries": _get_timeout_retries(),
     }
 
 
