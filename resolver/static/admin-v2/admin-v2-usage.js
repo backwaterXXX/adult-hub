@@ -356,6 +356,23 @@
     }
   }
 
+  const stale = Symbol('stale');
+
+  async function fetchWithRetry(current, attempt = 0) {
+    const url = `/admin/usage/summary?days=${days}`;
+    try {
+      return await getJson(url);
+    } catch (error) {
+      if (current !== loadSeq) return stale;
+      if (attempt === 0) {
+        await new Promise(resolve => setTimeout(resolve, 800));
+        if (current !== loadSeq) return stale;
+        return fetchWithRetry(current, 1);
+      }
+      throw error;
+    }
+  }
+
   function renderCharts() {
     if (!lastData) return;
     const windowDays = Number(lastData.days) || days;
@@ -388,7 +405,10 @@
       setText(feedback, 'Loading usage…');
     }
     try {
-      const data = await getJson(`/admin/usage/summary?days=${days}`);
+      // A dropped HTTP/3 connection (network switch, suspended laptop) rejects
+      // an otherwise fine request; retry once before surfacing an error.
+      const data = await fetchWithRetry(current);
+      if (data === stale) return;
       if (current !== loadSeq) return;
       render(data);
       if (feedback) {

@@ -195,6 +195,7 @@ function boot(harness) {
 }
 
 const flush = () => new Promise(resolve => setImmediate(resolve));
+const wait = ms => new Promise(resolve => setTimeout(resolve, ms));
 
 async function main() {
   // --- Direct entry through #usage?days=30 at a wide viewport (1440-class host).
@@ -378,15 +379,38 @@ async function main() {
   failing.getJson.set(() => Promise.resolve(JSON.parse(JSON.stringify(fixture))));
   boot(failing);
   await flush(); await flush();
+  const callsBeforeFailure = failing.calls.length;
   failing.getJson.set(() => Promise.reject(new Error('network down (fixture)')));
   failing.byId.usageRefresh.listeners.click[0]();
-  await flush(); await flush();
+  await flush(); await wait(850); await flush();
   assert.equal(failing.byId.usageFeedback.dataset.state, 'error');
   assert.match(failing.byId.usageFeedback.textContent, /^Could not load usage\./);
+  assert.equal(failing.calls.length - callsBeforeFailure, 2,
+    'the failed request is retried exactly once before the error shows');
   assert.equal(failing.byId.usageCards.children.length, 3,
     'the previous render stays visible behind the error');
   assert.match(failing.byId.usageUpdated.textContent, /^Updated \d{2}:\d{2}:\d{2}/,
     'the stamp keeps the last successful update time');
+
+  // --- A dropped connection recovers on the silent retry.
+  const flaky = makeHarness(820);
+  flaky.location.hash = '#usage';
+  let attempts = 0;
+  flaky.getJson.set(() => {
+    attempts += 1;
+    if (attempts === 1) return Promise.reject(new Error('network reset (fixture)'));
+    return Promise.resolve(JSON.parse(JSON.stringify(buildFixture(14, { spike: true }))));
+  });
+  boot(flaky);
+  await flush();
+  assert.equal(flaky.byId.usageFeedback.dataset.state, 'loading',
+    'the retry keeps the loading state instead of flashing an error');
+  await wait(850); await flush();
+  assert.equal(attempts, 2, 'the dropped request is retried once');
+  assert.equal(flaky.byId.usageFeedback.textContent, '', 'a recovered request shows no error');
+  assert.equal(flaky.byId.usageCards.children[0].children[1].textContent,
+    (3 * 13 + 900 + 120).toLocaleString(), 'the retried response renders normally');
+  assert.equal(flaky.byId.usageFeedback.dataset.state, 'ready');
 
   process.stdout.write('PASS: usage view contract — indicators, chart geometry at 820/390 px, tables, empty and error states, range races\n');
 }
