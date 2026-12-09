@@ -150,7 +150,12 @@ def _client_breakdown(conn, window: str) -> list:
     ).fetchall()
     clients = {}
     for client_ip, user_agent, kind, requests, bytes_sent, last_seen, device_id in rows:
-        entry = clients.setdefault(("device", device_id) if device_id else (client_ip, user_agent), {
+        if device_id == "default-device":
+            client_key = ("legacy", client_ip)
+            device_id = None
+        else:
+            client_key = ("device", device_id) if device_id else (client_ip, user_agent)
+        entry = clients.setdefault(client_key, {
             "client_ip": client_ip, "user_agent": user_agent or None, "device_id": device_id or None,
             "requests": 0, "bytes": 0, "last_seen": None, "kinds": {},
         })
@@ -159,7 +164,10 @@ def _client_breakdown(conn, window: str) -> list:
         if last_seen and (entry["last_seen"] is None or last_seen > entry["last_seen"]):
             entry["last_seen"] = last_seen
             entry["client_ip"] = client_ip
-            entry["user_agent"] = user_agent or None
+            if user_agent:
+                entry["user_agent"] = user_agent
+        if user_agent and not entry["user_agent"]:
+            entry["user_agent"] = user_agent
         existing = entry["kinds"].setdefault(kind, {"requests": 0, "bytes": 0})
         existing["requests"] += int(requests)
         existing["bytes"] += int(bytes_sent)

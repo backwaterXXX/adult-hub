@@ -134,6 +134,20 @@ class UsageEventTests(PgTestCase):
         self.assertEqual(clients[0]["kinds"][KIND_PLAYBACK]["bytes"], 300)
         self.assertEqual(set(clients[0]["kinds"]), {KIND_PLAYBACK, KIND_PREWARM})
 
+    def test_default_device_is_not_shared_between_client_ips(self):
+        record_usage_event(KIND_PLAYBACK, "video-1", 206, client_ip="192.0.2.1",
+                           user_agent="Desktop", device_id="default-device", bytes_sent=100)
+        record_usage_event(KIND_PREWARM, "video-1", 202, client_ip="192.0.2.1",
+                           device_id="default-device")
+        record_usage_event(KIND_PLAYBACK, "video-1", 206, client_ip="192.0.2.2",
+                           user_agent="Web player", device_id="default-device", bytes_sent=200)
+        clients = usage_summary(self._conn(), days=7)["by_client"]
+        self.assertEqual(len(clients), 2)
+        desktop = next(row for row in clients if row["client_ip"] == "192.0.2.1")
+        self.assertEqual(desktop["requests"], 2)
+        self.assertEqual(desktop["user_agent"], "Desktop")
+        self.assertIsNone(desktop["device_id"])
+
     def test_summary_exposes_hourly_video_and_error_breakdowns(self):
         record_usage_event(KIND_PLAYBACK, "telegram:1:9", 200, client_ip="192.168.2.105", bytes_sent=700)
         record_usage_event(KIND_PLAYBACK, "telegram:1:9", 200, client_ip="192.168.2.105", bytes_sent=300)

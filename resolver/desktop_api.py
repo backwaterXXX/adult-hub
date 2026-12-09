@@ -22,6 +22,7 @@ from __future__ import annotations
 import asyncio
 from dataclasses import dataclass
 import datetime
+import hashlib
 import inspect
 import json
 import logging
@@ -1777,7 +1778,11 @@ def _load_stream_candidates(
     try:
         session = _verify_client_session(conn, token)
         request.state.usage_device_name = session.get("device_name") or None
-        request.state.usage_device_id = session.get("device_id") or None
+        device_id = session.get("device_id")
+        if not device_id or device_id == "default-device":
+            session_id = session.get("session_id")
+            device_id = f"session:{hashlib.sha256(session_id.encode()).hexdigest()}" if session_id else None
+        request.state.usage_device_id = device_id
         candidates = _get_stream_candidate_ids(clean_id, conn)
         canonical_id = _library_video_id(conn, clean_id, candidates)
         if not _is_video_visible_and_playable(conn, canonical_id):
