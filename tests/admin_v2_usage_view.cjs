@@ -86,6 +86,8 @@ function buildFixture(days, { spike = false, empty = false } = {}) {
     by_client: [
       { client_ip: '192.0.2.10', user_agent: 'Adult Hub TV · TCL 65C845 · Player/1', username: 'owner', requests: 225, bytes: 60 * GIB, last_seen: '2026-12-09 14:23:11.5+00',
         kinds: { playback: { requests: 80, bytes: 59 * GIB }, prewarm: { requests: 25, bytes: 0 }, scan: { requests: 120, bytes: GIB } } },
+      { client_ip: '192.0.2.30', user_agent: 'Adult Hub TV · Adult Hub Mobile/0.1.118 (Android Mobile)', username: 'konrad', requests: 4, bytes: 0, last_seen: '2026-12-09 16:16:30.8+00',
+        kinds: { prewarm: { requests: 4, bytes: 0 } } },
       { client_ip: '192.0.2.20', requests: 40, bytes: 40 * GIB, last_seen: '2026-12-08 22:01:44.1+00',
         kinds: { playback: { requests: 40, bytes: 40 * GIB } } },
     ],
@@ -274,13 +276,20 @@ async function main() {
 
   // Tables: per-kind client split, wrapped titles, failure rows.
   const clientRows = wide.byId.usageClients.children;
-  assert.equal(clientRows.length, 2);
-  assert.equal(clientRows[0].children[0].textContent, 'owner · Adult Hub TV · TCL 65C845 · 192.0.2.10');
+  assert.equal(clientRows.length, 3);
+  assert.equal(clientRows[0].children[0].textContent,
+    'owner · TCL 65C845 · 192.0.2.10',
+    'the identity skips the shared Adult Hub TV app prefix');
+  assert.equal(clientRows[1].children[0].textContent,
+    'konrad · Adult Hub Mobile/0.1.118 (Android Mobile) · 192.0.2.30',
+    'the Android app segment names the client when the prefix matches');
   assert.equal(clientRows[0].children[1].textContent,
     `${(80).toLocaleString()} · ${humanBytes(59 * GIB)}`);
   assert.equal(clientRows[0].children[2].textContent,
     `${(25).toLocaleString()}`, 'the prewarm column counts requests only');
-  assert.equal(clientRows[1].children[2].textContent, '—', 'a missing kind prints a dash');
+  assert.equal(clientRows[1].children[2].textContent,
+    `${(4).toLocaleString()}`, 'the prewarm-only client still counts its requests');
+  assert.equal(clientRows[2].children[2].textContent, '—', 'a missing kind prints a dash');
   assert.equal(clientRows[0].children[3].textContent,
     `${(225).toLocaleString()} · ${humanBytes(60 * GIB)}`);
   assert.equal(clientRows[0].children[4].textContent, '2026-12-09 14:23');

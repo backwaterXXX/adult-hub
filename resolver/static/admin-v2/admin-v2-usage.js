@@ -312,8 +312,11 @@
       const tr = document.createElement('tr');
       const client = document.createElement('td');
       const agent = row.user_agent || '';
-      const separator = agent.lastIndexOf(' · ');
-      const identity = (separator >= 0 ? agent.slice(0, separator) : agent) || 'Unknown device';
+      // The Android apps prefix their UA with the shared app name, so the
+      // first segment is the same for the TV and the phone; the identity is
+      // the first segment that actually names the client.
+      const identity = (agent.split(' · ').filter(Boolean).find(
+        (segment) => segment !== 'Adult Hub TV') || agent) || 'Unknown device';
       client.textContent = [row.username, identity, row.client_ip].filter(Boolean).join(' · ');
       tr.append(client);
       for (const kind of ['playback', 'prewarm']) {
