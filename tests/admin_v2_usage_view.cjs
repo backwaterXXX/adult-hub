@@ -84,7 +84,7 @@ function buildFixture(days, { spike = false, empty = false } = {}) {
       { kind: 'scan', requests: 120, bytes: 10 * GIB },
     ],
     by_client: [
-      { client_ip: '192.0.2.10', requests: 200, bytes: 60 * GIB, last_seen: '2026-12-09 14:23:11.5+00',
+      { client_ip: '192.0.2.10', user_agent: 'Adult Hub TV · TCL 65C845 · Player/1', username: 'owner', requests: 200, bytes: 60 * GIB, last_seen: '2026-12-09 14:23:11.5+00',
         kinds: { playback: { requests: 80, bytes: 59 * GIB }, scan: { requests: 120, bytes: GIB } } },
       { client_ip: '192.0.2.20', requests: 40, bytes: 40 * GIB, last_seen: '2026-12-08 22:01:44.1+00',
         kinds: { playback: { requests: 40, bytes: 40 * GIB } } },
@@ -272,7 +272,7 @@ async function main() {
   // Tables: per-kind client split, wrapped titles, failure rows.
   const clientRows = wide.byId.usageClients.children;
   assert.equal(clientRows.length, 2);
-  assert.equal(clientRows[0].children[0].textContent, '192.0.2.10');
+  assert.equal(clientRows[0].children[0].textContent, 'owner · Adult Hub TV · TCL 65C845 · 192.0.2.10');
   assert.equal(clientRows[0].children[1].textContent,
     `${(80).toLocaleString()} · ${humanBytes(59 * GIB)}`);
   assert.equal(clientRows[0].children[2].textContent, '—', 'a missing kind prints a dash');

@@ -11,6 +11,7 @@ where one exists and the bytes actually served.
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import logging
 
 from common import db
@@ -171,9 +172,31 @@ def _client_breakdown(conn, window: str) -> list:
         existing = entry["kinds"].setdefault(kind, {"requests": 0, "bytes": 0})
         existing["requests"] += int(requests)
         existing["bytes"] += int(bytes_sent)
-    ordered = sorted(clients.values(), key=lambda item: (-item["bytes"], -item["requests"]))
-    return ordered[:15]
+    ordered = sorted(clients.values(), key=lambda item: (-item["bytes"], -item["requests"]))[:15]
+    _add_client_usernames(conn, ordered)
+    return ordered
 
+
+
+def _add_client_usernames(conn, ordered):
+    device_ids = {row["device_id"] for row in ordered if row["device_id"]}
+    if device_ids:
+        sessions = conn.execute(
+            "SELECT s.id, s.device_id, u.username FROM client_sessions s "
+            "JOIN client_users u ON u.id = s.user_id "
+            "WHERE s.device_id = ANY(%s) OR s.device_id IN ('', 'default-device')",
+            (list(device_ids),),
+        ).fetchall()
+        users = {}
+        for session_id, device_id, username in sessions:
+            if not device_id or device_id == "default-device":
+                device_id = f"session:{hashlib.sha256(session_id.encode()).hexdigest()}"
+            if device_id in device_ids:
+                users.setdefault(device_id, set()).add(username)
+        for row in ordered:
+            names = users.get(row["device_id"], set())
+            if len(names) == 1:
+                row["username"] = next(iter(names))
 
 def _usage_source() -> str:
     return (

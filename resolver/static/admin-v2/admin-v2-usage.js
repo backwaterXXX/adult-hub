@@ -306,8 +306,10 @@
     for (const row of rows) {
       const tr = document.createElement('tr');
       const client = document.createElement('td');
-      const identity = row.user_agent ? `${row.user_agent} · ${row.client_ip}` : row.client_ip;
-      client.textContent = row.device_id ? `${identity} · ID ${row.device_id}` : identity;
+      const agent = row.user_agent || '';
+      const separator = agent.lastIndexOf(' · ');
+      const identity = (separator >= 0 ? agent.slice(0, separator) : agent) || 'Unknown device';
+      client.textContent = [row.username, identity, row.client_ip].filter(Boolean).join(' · ');
       tr.append(client);
       for (const kind of ['playback', 'prewarm']) {
         const cell = document.createElement('td');

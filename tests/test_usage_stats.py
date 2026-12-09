@@ -184,6 +184,29 @@ class UsageEventTests(PgTestCase):
         ).fetchall()
 
 
+class ClientIdentityTests(unittest.TestCase):
+    def test_usernames_require_an_unambiguous_session_or_device(self):
+        import hashlib
+
+        session_id = "session-1"
+        session_key = "session:" + hashlib.sha256(session_id.encode()).hexdigest()
+        rows = [
+            {"device_id": session_key},
+            {"device_id": "shared-device"},
+            {"device_id": "unmatched"},
+        ]
+        conn = mock.Mock()
+        conn.execute.return_value.fetchall.return_value = [
+            (session_id, "default-device", "alice"),
+            ("session-2", "shared-device", "alice"),
+            ("session-3", "shared-device", "bob"),
+        ]
+        usage_stats._add_client_usernames(conn, rows)
+        self.assertEqual(rows[0]["username"], "alice")
+        self.assertNotIn("username", rows[1])
+        self.assertNotIn("username", rows[2])
+
+
 class StreamUsageTests(unittest.TestCase):
     """The response wrapper counts the bytes a streaming body actually serves."""
 
