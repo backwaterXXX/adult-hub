@@ -45,6 +45,8 @@ from common.migrations.m0025_duplicate_job_attempts import migration as duplicat
 from common.migrations.m0026_availability_sweep_action import migration as availability_sweep_action
 from common.migrations.m0027_performer_stats_photo_count import migration as performer_stats_photo_count
 from common.migrations.m0028_resolver_usage_events import migration as resolver_usage_events
+from common.migrations.m0029_resolver_usage_daily import migration as resolver_usage_daily
+from common.migrations.m0030_usage_device_id import migration as usage_device_id
 
 logger = logging.getLogger(__name__)
 
@@ -79,6 +81,8 @@ MIGRATIONS: tuple[Migration, ...] = (
     availability_sweep_action,
     performer_stats_photo_count,
     resolver_usage_events,
+    resolver_usage_daily,
+    usage_device_id,
 )
 
 
@@ -169,6 +173,7 @@ APPLICATION_TABLES: tuple[str, ...] = (
     "external_metadata_attempts",
     "metadata_review_proposals",
     "resolver_usage_events",
+    "resolver_usage_daily",
     *USER_STATE_TABLES,
     *AUTH_TABLES,
 )

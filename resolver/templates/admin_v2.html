@@ -305,10 +305,10 @@
                 <div class="usage-controls">
                   <div class="usage-control-row">
                     <span class="usage-updated" id="usageUpdated"></span>
-                    <label class="usage-range" for="usageDays">Range<select id="usageDays"><option value="7">7 days</option><option value="14">14 days</option><option value="30">30 days</option><option value="90">90 days</option></select></label>
+                    <label class="usage-range" for="usageDays">Range<select id="usageDays"><option value="7">7 days</option><option value="14">14 days</option><option value="30">30 days</option><option value="90">90 days</option><option value="365">1 year</option><option value="3650">10 years</option></select></label>
                     <button class="button button-quiet" type="button" id="usageRefresh">Refresh</button>
                   </div>
-                  <small class="usage-retention">Events are kept for 90 days.</small>
+                  <small class="usage-retention">Detailed events are kept for 14 days; daily totals are retained.</small>
                 </div>
               </div>
               <p class="usage-feedback" id="usageFeedback" role="status" aria-live="polite">Loading usage…</p>
@@ -317,7 +317,7 @@
               <div class="usage-legend" data-usage-legend></div>
               <div class="usage-charts">
                 <section class="usage-chart-block usage-chart-daily" aria-labelledby="usageDailyTitle">
-                  <h3 class="usage-chart-title" id="usageDailyTitle">Daily traffic<span class="usage-chart-note">Bytes per day over the selected range.</span></h3>
+                  <h3 class="usage-chart-title" id="usageDailyTitle">Daily traffic<span class="usage-chart-note">Bytes over the selected range.</span></h3>
                   <svg id="usageChart" class="usage-chart" role="img" aria-label="Daily traffic by kind"></svg>
                 </section>
                 <div class="usage-chart-pair">
@@ -326,7 +326,7 @@
                     <svg id="usageHourlyChart" class="usage-chart" role="img" aria-label="Hourly traffic by kind"></svg>
                   </section>
                   <section class="usage-chart-block" aria-labelledby="usageHourOfDayTitle">
-                    <h3 class="usage-chart-title" id="usageHourOfDayTitle">Hour of day<span class="usage-chart-note">Events from the whole range bucketed by hour of day, UTC.</span></h3>
+                    <h3 class="usage-chart-title" id="usageHourOfDayTitle">Hour of day<span class="usage-chart-note">Events from the last 14 days in the selected range, by hour of day, UTC.</span></h3>
                     <svg id="usageHourOfDayChart" class="usage-chart" role="img" aria-label="Traffic by hour of day"></svg>
                   </section>
                 </div>
@@ -335,27 +335,27 @@
                 <h3 class="usage-section-title" id="usageClientsTitle">Clients</h3>
                 <div id="usageClientsWrap" class="table-wrap" hidden>
                   <table class="video-table usage-clients-table">
-                    <thead><tr><th id="usageClientNameCol">Client</th><th class="numeric">Playback</th><th class="numeric">Prewarm</th><th class="numeric">Scan</th><th class="numeric">Total</th><th>Last seen</th></tr></thead>
+                    <thead><tr><th id="usageClientNameCol">Client</th><th class="numeric">Playback</th><th class="numeric">Prewarm</th><th class="numeric">Total</th><th>Last seen</th></tr></thead>
                     <tbody id="usageClients"></tbody>
                   </table>
                 </div>
                 <p class="usage-empty" id="usageClientsEmpty" hidden>No traffic from any client in this range.</p>
               </section>
               <section class="usage-table-block" aria-labelledby="usageVideosTitle">
-                <h3 class="usage-section-title" id="usageVideosTitle">Most watched</h3>
+                <h3 class="usage-section-title" id="usageVideosTitle">Playback traffic</h3>
                 <div id="usageVideosWrap" class="table-wrap" hidden>
                   <table class="video-table usage-videos-table">
                     <thead><tr><th>Video</th><th class="numeric">Requests</th><th class="numeric">Traffic</th><th>Last played</th></tr></thead>
                     <tbody id="usageVideos"></tbody>
                   </table>
                 </div>
-                <p class="usage-empty" id="usageVideosEmpty" hidden>No playback in this range.</p>
+                <p class="usage-empty" id="usageVideosEmpty" hidden>No playback traffic in this range.</p>
               </section>
               <section class="usage-table-block" aria-labelledby="usageErrorsTitle">
                 <h3 class="usage-section-title" id="usageErrorsTitle">Failed requests</h3>
                 <div id="usageErrorsWrap" class="table-wrap" hidden>
                   <table class="video-table usage-errors-table">
-                    <thead><tr><th>Status</th><th class="numeric">Requests</th></tr></thead>
+                    <thead><tr><th>Status</th><th>Kind</th><th class="numeric">Requests</th></tr></thead>
                     <tbody id="usageErrors"></tbody>
                   </table>
                 </div>

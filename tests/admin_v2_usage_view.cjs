@@ -224,10 +224,10 @@ async function main() {
   const cards = wide.byId.usageCards.children;
   assert.equal(cards.length, 3, 'three main indicators');
   const [requestsCard, trafficCard, failedCard] = cards;
-  const expectedRequests = 3 * 29 + 900 + 120;
-  assert.equal(requestsCard.children[1].textContent, expectedRequests.toLocaleString());
-  assert.equal(requestsCard.children[0].textContent, 'Requests');
-  assert.equal(trafficCard.children[1].textContent, humanBytes((5 * 29 + 80 + 10) * GIB));
+  assert.equal(requestsCard.children[1].textContent, humanBytes((5 * 29 + 80) * GIB));
+  assert.equal(requestsCard.children[0].textContent, 'Client traffic');
+  assert.equal(trafficCard.children[1].textContent, humanBytes(10 * GIB));
+  assert.equal(trafficCard.children[0].textContent, 'Internal scans');
   assert.equal(failedCard.children[1].textContent, '8');
   assert.ok(failedCard.classList.contains('is-warning'), 'a non-zero Failed uses the warning look');
   assert.ok(!requestsCard.classList.contains('is-warning'));
@@ -276,9 +276,9 @@ async function main() {
   assert.equal(clientRows[0].children[1].textContent,
     `${(80).toLocaleString()} · ${humanBytes(59 * GIB)}`);
   assert.equal(clientRows[0].children[2].textContent, '—', 'a missing kind prints a dash');
-  assert.equal(clientRows[0].children[4].textContent,
+  assert.equal(clientRows[0].children[3].textContent,
     `${(200).toLocaleString()} · ${humanBytes(60 * GIB)}`);
-  assert.equal(clientRows[0].children[5].textContent, '2026-12-09 14:23');
+  assert.equal(clientRows[0].children[4].textContent, '2026-12-09 14:23');
   assert.ok(clientRows[0].children[1].classList.contains('numeric'));
   const videoRows = wide.byId.usageVideos.children;
   assert.equal(videoRows.length, 2);
@@ -322,8 +322,23 @@ async function main() {
   await flush(); await flush();
   assert.deepEqual(narrow.calls.slice(-1), ['/admin/usage/summary?days=90']);
   const spikeCards = narrow.byId.usageCards.children;
-  assert.equal(spikeCards[0].children[1].textContent, (3 * 89 + 900 + 120).toLocaleString(),
+  assert.equal(spikeCards[0].children[1].textContent, humanBytes((5 * 89 + 80) * GIB),
     'the spike day dominates the totals');
+
+  // Long ranges group daily data into weeks and months.
+  for (const [range, maximumBars] of [[365, 54], [3650, 121]]) {
+    narrow.byId.usageDays.value = String(range);
+    narrow.getJson.set(() => Promise.resolve(buildFixture(range)));
+    narrow.byId.usageDays.listeners.change[0]({ target: narrow.byId.usageDays });
+    await flush(); await flush();
+    const bars = narrow.byId.usageChart.children.filter(child =>
+      child.tagName === 'rect' && child.getAttribute('class').includes('playback'));
+    assert.ok(bars.length <= maximumBars, `range ${range} must be grouped`);
+  }
+  narrow.byId.usageDays.value = '90';
+  narrow.getJson.set(() => Promise.resolve(JSON.parse(JSON.stringify(ninety))));
+  narrow.byId.usageDays.listeners.change[0]({ target: narrow.byId.usageDays });
+  await flush(); await flush();
 
   // --- Refresh keeps the same range and re-requests.
   const before = narrow.calls.length;
@@ -352,11 +367,11 @@ async function main() {
   early.resolve(JSON.parse(JSON.stringify(buildFixture(7, { spike: true }))));
   await flush(); await flush();
   assert.equal(race.byId.usageCards.children[0].children[1].textContent,
-    (3 * 6 + 900 + 120).toLocaleString(), 'the finished 7-day response renders first');
+    humanBytes((5 * 6 + 80) * GIB), 'the finished 7-day response renders first');
   late.resolve(JSON.parse(JSON.stringify(buildFixture(90, { spike: true }))));
   await flush(); await flush();
   assert.equal(race.byId.usageCards.children[0].children[1].textContent,
-    (3 * 6 + 900 + 120).toLocaleString(),
+    humanBytes((5 * 6 + 80) * GIB),
     'a slow earlier response never overwrites the latest range');
 
   // --- Empty range: zeroed indicators and visible empty states everywhere.
@@ -365,7 +380,7 @@ async function main() {
   emptyRun.getJson.set(() => Promise.resolve(buildFixture(14, { empty: true })));
   boot(emptyRun);
   await flush(); await flush();
-  assert.equal(emptyRun.byId.usageCards.children[0].children[1].textContent, '0');
+  assert.equal(emptyRun.byId.usageCards.children[0].children[1].textContent, '0 B');
   assert.equal(emptyRun.byId.usageCards.children[1].children[1].textContent, '0 B');
   assert.equal(emptyRun.byId.usageCards.children[2].children[1].textContent, '0');
   assert.ok(!emptyRun.byId.usageCards.children[2].classList.contains('is-warning'),
@@ -417,7 +432,7 @@ async function main() {
   assert.equal(attempts, 2, 'the dropped request is retried once');
   assert.equal(flaky.byId.usageFeedback.textContent, '', 'a recovered request shows no error');
   assert.equal(flaky.byId.usageCards.children[0].children[1].textContent,
-    (3 * 13 + 900 + 120).toLocaleString(), 'the retried response renders normally');
+    humanBytes((5 * 13 + 80) * GIB), 'the retried response renders normally');
   assert.equal(flaky.byId.usageFeedback.dataset.state, 'ready');
 
   process.stdout.write('PASS: usage view contract — indicators, chart geometry at 820/390 px, tables, empty and error states, range races\n');

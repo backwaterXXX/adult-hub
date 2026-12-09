@@ -21,32 +21,44 @@ KIND_PLAYBACK = "playback"
 KIND_PREWARM = "prewarm"
 KIND_SCAN = "scan"
 
-USAGE_EVENT_RETENTION_DAYS = 90
+USAGE_EVENT_RETENTION_DAYS = 14
+USAGE_MAX_RANGE_DAYS = 3650
 _PRUNE_EVERY_EVENTS = 512
 
 _events_since_prune = 0
 
 
 def _insert_event(kind, video_id, status, *, client_ip=None, user_agent=None,
-                  bytes_sent=0, detail=None) -> None:
+                  bytes_sent=0, detail=None, device_id=None) -> None:
     global _events_since_prune
     conn = None
     try:
         conn = db.connect()
         conn.execute(
             "INSERT INTO resolver_usage_events "
-            "(kind, video_id, client_ip, user_agent, status, bytes_sent, detail) "
-            "VALUES (%s, %s, %s, %s, %s, %s, %s)",
+            "(kind, video_id, client_ip, user_agent, status, bytes_sent, detail, device_id) "
+            "VALUES (%s, %s, %s, %s, %s, %s, %s, %s)",
             (str(kind), str(video_id), client_ip, user_agent,
-             int(status), int(bytes_sent), detail),
+             int(status), int(bytes_sent), detail, device_id or ""),
         )
         _events_since_prune += 1
         if _events_since_prune >= _PRUNE_EVERY_EVENTS:
             _events_since_prune = 0
+            conn.execute("SELECT pg_advisory_xact_lock(%s)", (0xAD017BEE,))
             conn.execute(
-                "DELETE FROM resolver_usage_events "
-                "WHERE ts < NOW() - (%s || ' days')::interval",
-                (str(USAGE_EVENT_RETENTION_DAYS),),
+                "WITH moved AS (DELETE FROM resolver_usage_events "
+                "WHERE ts < ((NOW() AT TIME ZONE 'UTC')::date - %s)::timestamp AT TIME ZONE 'UTC' "
+                "RETURNING ts, kind, video_id, client_ip, user_agent, status, bytes_sent, device_id) "
+                "INSERT INTO resolver_usage_daily "
+                "(day, kind, video_id, client_ip, user_agent, status, device_id, requests, bytes_sent, last_seen) "
+                "SELECT (ts AT TIME ZONE 'UTC')::date, kind, video_id, COALESCE(client_ip, ''), "
+                "COALESCE(user_agent, ''), status, device_id, COUNT(*), SUM(bytes_sent), MAX(ts) FROM moved "
+                "GROUP BY 1, 2, 3, 4, 5, 6, 7 "
+                "ON CONFLICT (day, kind, video_id, client_ip, user_agent, status, device_id) DO UPDATE SET "
+                "requests = resolver_usage_daily.requests + EXCLUDED.requests, "
+                "bytes_sent = resolver_usage_daily.bytes_sent + EXCLUDED.bytes_sent, "
+                "last_seen = GREATEST(resolver_usage_daily.last_seen, EXCLUDED.last_seen)",
+                (USAGE_EVENT_RETENTION_DAYS,),
             )
         conn.commit()
     except Exception:
@@ -61,18 +73,18 @@ def _insert_event(kind, video_id, status, *, client_ip=None, user_agent=None,
 
 
 def record_usage_event(kind, video_id, status, *, client_ip=None, user_agent=None,
-                       bytes_sent=0, detail=None) -> None:
+                       bytes_sent=0, detail=None, device_id=None) -> None:
     """Fire-and-forget event insert; safe to call from request handlers."""
     try:
         asyncio.get_running_loop()
     except RuntimeError:
         _insert_event(kind, video_id, status, client_ip=client_ip, user_agent=user_agent,
-                      bytes_sent=bytes_sent, detail=detail)
+                      bytes_sent=bytes_sent, detail=detail, device_id=device_id)
         return
     # A dangling task is fine: _insert_event swallows its own failures.
     asyncio.create_task(asyncio.to_thread(
         _insert_event, kind, video_id, status, client_ip=client_ip,
-        user_agent=user_agent, bytes_sent=bytes_sent, detail=detail,
+        user_agent=user_agent, bytes_sent=bytes_sent, detail=detail, device_id=device_id,
     ))
 
 
@@ -82,6 +94,9 @@ def client_from_request(request) -> tuple:
         forwarded = (request.headers.get("x-forwarded-for") or "").split(",")[0].strip()
         ip = forwarded or (request.client.host if request.client else None)
         user_agent = (request.headers.get("user-agent") or "").strip()[:250] or None
+        device_name = getattr(getattr(request, "state", None), "usage_device_name", None)
+        if device_name:
+            user_agent = f"{device_name} · {user_agent}" if user_agent else str(device_name)
     except Exception:
         # Requests from tests or odd clients can lack a headers scope; usage
         # statistics must never break the response they belong to.
@@ -101,6 +116,7 @@ def _chunk_length(chunk) -> int:
 def record_stream_usage(request, response, *, kind, video_id, status=None, detail=None) -> None:
     """Record one response, counting the bytes a streaming body actually serves."""
     client_ip, user_agent = client_from_request(request)
+    device_id = getattr(getattr(request, "state", None), "usage_device_id", None)
     status = response.status_code if status is None else int(status)
     body = getattr(response, "body_iterator", None)
     if body is None:
@@ -108,7 +124,7 @@ def record_stream_usage(request, response, *, kind, video_id, status=None, detai
         record_usage_event(kind, video_id, status, client_ip=client_ip,
                            user_agent=user_agent,
                            bytes_sent=len(body_bytes) if isinstance(body_bytes, (bytes, bytearray)) else 0,
-                           detail=detail)
+                           detail=detail, device_id=device_id)
         return
 
     async def _counting(iterator):
@@ -119,7 +135,7 @@ def record_stream_usage(request, response, *, kind, video_id, status=None, detai
                 yield chunk
         finally:
             record_usage_event(kind, video_id, status, client_ip=client_ip,
-                               user_agent=user_agent, bytes_sent=served, detail=detail)
+                               user_agent=user_agent, bytes_sent=served, detail=detail, device_id=device_id)
 
     response.body_iterator = _counting(body)
 
@@ -127,45 +143,54 @@ def record_stream_usage(request, response, *, kind, video_id, status=None, detai
 def _client_breakdown(conn, window: str) -> list:
     """Per client: totals plus a per-kind split and the last seen timestamp."""
     rows = conn.execute(
-        "SELECT COALESCE(client_ip, 'unknown') AS client_ip, kind, COUNT(*) AS requests, "
-        "COALESCE(SUM(bytes_sent), 0) AS bytes, MAX(ts)::text AS last_seen, "
-        "(array_agg(user_agent ORDER BY ts DESC) FILTER (WHERE user_agent IS NOT NULL AND user_agent <> ''))[1] AS user_agent "
-        "FROM resolver_usage_events WHERE ts >= NOW() - (%s || ' days')::interval "
-        "GROUP BY 1, 2",
-        (window,),
+        "SELECT COALESCE(client_ip, 'unknown'), COALESCE(user_agent, ''), kind, "
+        "SUM(requests), COALESCE(SUM(bytes_sent), 0), MAX(last_seen)::text, device_id "
+        + _usage_source() + " WHERE kind IN (%s, %s) GROUP BY 1, 2, 3, 7",
+        (window, window, KIND_PLAYBACK, KIND_PREWARM),
     ).fetchall()
     clients = {}
-    for client_ip, kind, requests, bytes_sent, last_seen, user_agent in rows:
-        entry = clients.setdefault(client_ip, {
-            "client_ip": client_ip, "requests": 0, "bytes": 0,
-            "last_seen": None, "user_agent": None, "kinds": {},
+    for client_ip, user_agent, kind, requests, bytes_sent, last_seen, device_id in rows:
+        entry = clients.setdefault(("device", device_id) if device_id else (client_ip, user_agent), {
+            "client_ip": client_ip, "user_agent": user_agent or None, "device_id": device_id or None,
+            "requests": 0, "bytes": 0, "last_seen": None, "kinds": {},
         })
         entry["requests"] += int(requests)
         entry["bytes"] += int(bytes_sent)
         if last_seen and (entry["last_seen"] is None or last_seen > entry["last_seen"]):
             entry["last_seen"] = last_seen
-            if user_agent:
-                entry["user_agent"] = user_agent
-        entry["kinds"][kind] = {"requests": int(requests), "bytes": int(bytes_sent)}
+            entry["client_ip"] = client_ip
+            entry["user_agent"] = user_agent or None
+        existing = entry["kinds"].setdefault(kind, {"requests": 0, "bytes": 0})
+        existing["requests"] += int(requests)
+        existing["bytes"] += int(bytes_sent)
     ordered = sorted(clients.values(), key=lambda item: (-item["bytes"], -item["requests"]))
     return ordered[:15]
 
 
+def _usage_source() -> str:
+    return (
+        "FROM (SELECT ts, kind, video_id, client_ip, user_agent, status, bytes_sent, "
+        "1::bigint AS requests, ts AS last_seen, device_id FROM resolver_usage_events "
+        "WHERE ts >= ((NOW() AT TIME ZONE 'UTC')::date - (%s::int - 1))::timestamp AT TIME ZONE 'UTC' "
+        "UNION ALL SELECT day::timestamp AT TIME ZONE 'UTC', kind, video_id, NULLIF(client_ip, ''), "
+        "NULLIF(user_agent, ''), status, bytes_sent, requests, last_seen, device_id FROM resolver_usage_daily "
+        "WHERE day >= (NOW() AT TIME ZONE 'UTC')::date - (%s::int - 1)) usage"
+    )
+
+
 def usage_summary(conn, *, days: int = 14) -> dict:
     """Aggregate the retained events by day, hour, kind, client, and video."""
-    window = str(max(1, min(int(days), USAGE_EVENT_RETENTION_DAYS)))
+    window = str(max(1, min(int(days), USAGE_MAX_RANGE_DAYS)))
     by_day = conn.execute(
-        "SELECT to_char(date_trunc('day', ts), 'YYYY-MM-DD') AS day, kind, "
-        "COUNT(*) AS requests, COALESCE(SUM(bytes_sent), 0) AS bytes "
-        "FROM resolver_usage_events WHERE ts >= NOW() - (%s || ' days')::interval "
-        "GROUP BY 1, 2 ORDER BY 1, 2",
-        (window,),
+        "SELECT to_char(ts AT TIME ZONE 'UTC', 'YYYY-MM-DD') AS day, kind, "
+        "SUM(requests) AS requests, COALESCE(SUM(bytes_sent), 0) AS bytes "
+        + _usage_source() + " GROUP BY 1, 2 ORDER BY 1, 2",
+        (window, window),
     ).fetchall()
     by_kind = conn.execute(
-        "SELECT kind, COUNT(*) AS requests, COALESCE(SUM(bytes_sent), 0) AS bytes "
-        "FROM resolver_usage_events WHERE ts >= NOW() - (%s || ' days')::interval "
-        "GROUP BY 1 ORDER BY bytes DESC",
-        (window,),
+        "SELECT kind, SUM(requests) AS requests, COALESCE(SUM(bytes_sent), 0) AS bytes "
+        + _usage_source() + " GROUP BY 1 ORDER BY bytes DESC",
+        (window, window),
     ).fetchall()
     by_hour = conn.execute(
         "SELECT to_char(date_trunc('hour', ts), 'YYYY-MM-DD\"T\"HH24') AS hour, kind, "
@@ -178,21 +203,19 @@ def usage_summary(conn, *, days: int = 14) -> dict:
         "COALESCE(SUM(bytes_sent), 0) AS bytes "
         "FROM resolver_usage_events WHERE ts >= NOW() - (%s || ' days')::interval "
         "GROUP BY 1, 2 ORDER BY 1, 2",
-        (window,),
+        (str(min(int(window), USAGE_EVENT_RETENTION_DAYS)),)
     ).fetchall()
     by_video = conn.execute(
-        "SELECT e.video_id, COALESCE(v.title, '') AS title, COUNT(*) AS requests, "
-        "COALESCE(SUM(e.bytes_sent), 0) AS bytes, MAX(e.ts)::text AS last_seen "
-        "FROM resolver_usage_events e LEFT JOIN videos v ON v.id = e.video_id "
-        "WHERE e.kind = %s AND e.ts >= NOW() - (%s || ' days')::interval "
-        "GROUP BY 1, 2 ORDER BY bytes DESC, requests DESC LIMIT 10",
-        (KIND_PLAYBACK, window),
+        "SELECT usage.video_id, COALESCE(v.title, '') AS title, SUM(usage.requests) AS requests, "
+        "COALESCE(SUM(usage.bytes_sent), 0) AS bytes, MAX(usage.last_seen)::text AS last_seen "
+        + _usage_source() + " LEFT JOIN videos v ON v.id = usage.video_id "
+        "WHERE usage.kind = %s GROUP BY 1, 2 ORDER BY bytes DESC, requests DESC LIMIT 10",
+        (window, window, KIND_PLAYBACK),
     ).fetchall()
     errors = conn.execute(
-        "SELECT status, COUNT(*) AS requests FROM resolver_usage_events "
-        "WHERE status >= 300 AND ts >= NOW() - (%s || ' days')::interval "
-        "GROUP BY 1 ORDER BY requests DESC",
-        (window,),
+        "SELECT status, kind, SUM(requests) AS requests " + _usage_source() +
+        " WHERE status >= 400 GROUP BY 1, 2 ORDER BY requests DESC",
+        (window, window),
     ).fetchall()
     return {
         "days": int(window),
@@ -219,7 +242,7 @@ def usage_summary(conn, *, days: int = 14) -> dict:
             for row in by_video
         ],
         "errors": [
-            {"status": int(row[0]), "requests": int(row[1])}
+            {"status": int(row[0]), "kind": row[1], "requests": int(row[2])}
             for row in errors
         ],
     }

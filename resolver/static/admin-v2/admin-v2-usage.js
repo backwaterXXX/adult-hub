@@ -12,7 +12,7 @@
     prewarm: { label: 'Prewarm', color: 'var(--usage-prewarm)' },
     scan: { label: 'Scan', color: 'var(--usage-scan)' },
   };
-  const DAY_CHOICES = [7, 14, 30, 90];
+  const DAY_CHOICES = [7, 14, 30, 90, 365, 3650];
   const DEFAULT_DAYS = 14;
 
   let active = false;
@@ -72,10 +72,12 @@
     const wrap = $('#usageCards');
     if (!wrap) return;
     wrap.replaceChildren();
+    const clientRequests = totals.kinds.playback.requests + totals.kinds.prewarm.requests;
+    const clientBytes = totals.kinds.playback.bytes + totals.kinds.prewarm.bytes;
     const cards = [
-      { kicker: 'Requests', value: totals.requests.toLocaleString(), sub: 'all kinds in range' },
-      { kicker: 'Traffic', value: humanBytes(totals.bytes), sub: 'bytes served in range' },
-      { kicker: 'Failed', value: failed.toLocaleString(), sub: 'status 3xx/4xx/5xx', warning: failed > 0 },
+      { kicker: 'Client traffic', value: humanBytes(clientBytes), sub: `${clientRequests.toLocaleString()} requests` },
+      { kicker: 'Internal scans', value: humanBytes(totals.kinds.scan.bytes), sub: `${totals.kinds.scan.requests.toLocaleString()} requests` },
+      { kicker: 'Failed', value: failed.toLocaleString(), sub: 'status 4xx/5xx', warning: failed > 0 },
     ];
     for (const card of cards) {
       const node = create('div', 'usage-card');
@@ -157,7 +159,7 @@
       KIND_ORDER.reduce((sum, kind) => sum + (slot.kinds[kind]?.bytes || 0), 0)));
     const scale = value => (value / maxValue) * plotHeight;
     const slotWidth = plotWidth / Math.max(1, slots.length);
-    const barWidth = Math.max(2, slotWidth * 0.62);
+    const barWidth = Math.max(0.5, slotWidth * 0.62);
 
     for (let i = 0; i <= 4; i += 1) {
       const y = margin.top + plotHeight - (plotHeight * i) / 4;
@@ -221,18 +223,35 @@
   }
 
   function dailySlots(byDay, windowDays) {
-    const byDate = new Map();
-    for (const row of byDay || []) {
-      let slot = byDate.get(row.day);
-      if (!slot) { slot = {}; byDate.set(row.day, slot); }
-      slot[row.kind] = { requests: row.requests || 0, bytes: row.bytes || 0 };
-    }
-    const slots = [];
+    const slots = new Map();
+    const daily = windowDays <= 90;
     for (let i = windowDays - 1; i >= 0; i -= 1) {
       const day = isoDaysAgo(i);
-      slots.push({ label: day, kinds: byDate.get(day) || {} });
+      let key = day;
+      if (windowDays > 365) key = day.slice(0, 7);
+      else if (!daily) {
+        const date = new Date(`${day}T00:00:00Z`);
+        date.setUTCDate(date.getUTCDate() - (date.getUTCDay() + 6) % 7);
+        key = date.toISOString().slice(0, 10);
+      }
+      if (!slots.has(key)) slots.set(key, { label: key, kinds: {} });
     }
-    return slots;
+    for (const row of byDay || []) {
+      let key = row.day;
+      if (windowDays > 365) key = row.day.slice(0, 7);
+      else if (!daily) {
+        const date = new Date(`${row.day}T00:00:00Z`);
+        date.setUTCDate(date.getUTCDate() - (date.getUTCDay() + 6) % 7);
+        key = date.toISOString().slice(0, 10);
+      }
+      const slot = slots.get(key);
+      if (!slot) continue;
+      const total = slot.kinds[row.kind] || { requests: 0, bytes: 0 };
+      total.requests += row.requests || 0;
+      total.bytes += row.bytes || 0;
+      slot.kinds[row.kind] = total;
+    }
+    return [...slots.values()];
   }
 
   function hourlySlots(byHour) {
@@ -287,9 +306,10 @@
     for (const row of rows) {
       const tr = document.createElement('tr');
       const client = document.createElement('td');
-      client.textContent = row.user_agent ? `${row.user_agent} · ${row.client_ip}` : row.client_ip;
+      const identity = row.user_agent ? `${row.user_agent} · ${row.client_ip}` : row.client_ip;
+      client.textContent = row.device_id ? `${identity} · ID ${row.device_id}` : identity;
       tr.append(client);
-      for (const kind of KIND_ORDER) {
+      for (const kind of ['playback', 'prewarm']) {
         const cell = document.createElement('td');
         cell.className = 'numeric';
         cell.textContent = kindCell(row.kinds?.[kind]);
@@ -348,10 +368,12 @@
       const tr = document.createElement('tr');
       const status = document.createElement('td');
       status.textContent = row.status;
+      const kind = document.createElement('td');
+      kind.textContent = KIND_META[row.kind]?.label || row.kind || 'Unknown';
       const requests = document.createElement('td');
       requests.className = 'numeric';
       requests.textContent = (row.requests || 0).toLocaleString();
-      tr.append(status, requests);
+      tr.append(status, kind, requests);
       body.append(tr);
     }
   }
@@ -376,8 +398,11 @@
   function renderCharts() {
     if (!lastData) return;
     const windowDays = Number(lastData.days) || days;
+    const chartTitle = $('#usageDailyTitle');
+    const note = chartTitle?.querySelector('.usage-chart-note');
+    if (note) note.textContent = windowDays > 365 ? 'Bytes per month.' : windowDays > 90 ? 'Bytes per week.' : 'Bytes per day.';
     renderStackedChart($('#usageChart'), dailySlots(lastData.by_day, windowDays),
-      slot => slot.label.slice(5), { height: 260 });
+      slot => windowDays > 365 ? slot.label : slot.label.slice(5), { height: 260 });
     renderStackedChart($('#usageHourlyChart'), hourlySlots(lastData.by_hour),
       slot => slot.label, { height: 200 });
     renderStackedChart($('#usageHourOfDayChart'), hourOfDaySlots(lastData.hour_of_day),

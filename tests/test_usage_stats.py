@@ -72,6 +72,25 @@ class UsageEventTests(PgTestCase):
         self.assertEqual(len(rows), 1)
         self.assertEqual(rows[0][4], "telegram:1:3")
 
+    def test_rollup_preserves_daily_totals_and_is_repeatable(self):
+        conn = self._conn()
+        conn.execute(
+            "INSERT INTO resolver_usage_events (ts, kind, video_id, client_ip, user_agent, status, bytes_sent) "
+            "VALUES (NOW() - INTERVAL '30 days', 'playback', 'video-1', '192.0.2.1', 'Player', 404, 123)"
+        )
+        conn.commit()
+        with mock.patch.object(usage_stats, "_PRUNE_EVERY_EVENTS", 1):
+            record_usage_event(KIND_SCAN, "scan-1", 200)
+            record_usage_event(KIND_SCAN, "scan-2", 200)
+        summary = usage_summary(conn, days=90)
+        playback = next(row for row in summary["by_kind"] if row["kind"] == KIND_PLAYBACK)
+        self.assertEqual((playback["requests"], playback["bytes"]), (1, 123))
+        self.assertEqual(summary["by_client"][0]["user_agent"], "Player")
+        self.assertEqual(summary["by_video"][0]["video_id"], "video-1")
+        self.assertEqual(summary["errors"], [{"status": 404, "kind": "playback", "requests": 1}])
+        self.assertEqual(conn.execute("SELECT COUNT(*) FROM resolver_usage_daily").fetchone()[0], 1)
+        self.assertEqual(conn.execute("SELECT COUNT(*) FROM resolver_usage_events WHERE video_id = %s", ("video-1",)).fetchone()[0], 0)
+
     def test_summary_aggregates_by_day_kind_and_client(self):
         record_usage_event(KIND_PLAYBACK, "telegram:1:2", 206, client_ip="192.168.1.50", bytes_sent=1000)
         record_usage_event(KIND_PLAYBACK, "telegram:1:2", 206, client_ip="192.168.1.50", bytes_sent=3000)
@@ -90,7 +109,7 @@ class UsageEventTests(PgTestCase):
         clients = {row["client_ip"]: row for row in summary["by_client"]}
         self.assertEqual(
             [row["client_ip"] for row in summary["by_client"]],
-            ["unknown", "192.168.1.50", "100.64.0.1"],
+            ["192.168.1.50", "100.64.0.1"],
         )
         self.assertEqual(clients["192.168.1.50"]["bytes"], 4000)
         self.assertEqual(clients["192.168.1.50"]["kinds"][KIND_PLAYBACK],
@@ -100,6 +119,20 @@ class UsageEventTests(PgTestCase):
         self.assertIn("last_seen", clients["192.168.1.50"])
         self.assertTrue(clients["192.168.1.50"]["last_seen"])
         self.assertEqual(summary["days"], 7)
+
+    def test_client_device_id_survives_ip_and_app_changes(self):
+        record_usage_event(KIND_PLAYBACK, "video-1", 200, client_ip="192.0.2.1",
+                           user_agent="TV · Player 1", device_id="device-1", bytes_sent=100)
+        record_usage_event(KIND_PLAYBACK, "video-1", 206, client_ip="192.0.2.2",
+                           user_agent="TV · Player 2", device_id="device-1", bytes_sent=200)
+        record_usage_event(KIND_PREWARM, "video-1", 202, client_ip="192.0.2.2",
+                           user_agent="TV · Player 2", device_id="device-1", bytes_sent=0)
+        clients = usage_summary(self._conn(), days=7)["by_client"]
+        self.assertEqual(len(clients), 1)
+        self.assertEqual(clients[0]["device_id"], "device-1")
+        self.assertEqual(clients[0]["requests"], 3)
+        self.assertEqual(clients[0]["kinds"][KIND_PLAYBACK]["bytes"], 300)
+        self.assertEqual(set(clients[0]["kinds"]), {KIND_PLAYBACK, KIND_PREWARM})
 
     def test_summary_exposes_hourly_video_and_error_breakdowns(self):
         record_usage_event(KIND_PLAYBACK, "telegram:1:9", 200, client_ip="192.168.2.105", bytes_sent=700)
@@ -124,7 +157,7 @@ class UsageEventTests(PgTestCase):
         self.assertEqual(summary["by_video"][0]["bytes"], 1000)
         self.assertEqual(summary["by_video"][0]["title"], "")
         self.assertTrue(summary["by_video"][0]["last_seen"])
-        self.assertEqual(summary["errors"], [{"status": 404, "requests": 1}])
+        self.assertEqual(summary["errors"], [{"status": 404, "kind": "playback", "requests": 1}])
 
     def _conn(self):
         conn = usage_stats.db.connect(self.db_url)
@@ -159,7 +192,7 @@ class StreamUsageTests(unittest.TestCase):
 
         record.assert_called_once_with(
             KIND_PLAYBACK, "telegram:1:2", 200,
-            client_ip=None, user_agent=None, bytes_sent=4, detail=None,
+            client_ip=None, user_agent=None, bytes_sent=4, detail=None, device_id=None,
         )
 
     def test_xff_wins_over_direct_peer_and_ua_is_kept(self):
@@ -177,7 +210,7 @@ class StreamUsageTests(unittest.TestCase):
             record_stream_usage(self._request(), response, kind=KIND_PLAYBACK, video_id="telegram:1:2")
         record.assert_called_once_with(KIND_PLAYBACK, "telegram:1:2", 404,
                                       client_ip="192.168.1.50", user_agent=None,
-                                      bytes_sent=4, detail=None)
+                                      bytes_sent=4, detail=None, device_id=None)
 
     def test_streaming_response_counts_yielded_bytes(self):
         async def body():
@@ -198,7 +231,7 @@ class StreamUsageTests(unittest.TestCase):
         self.assertEqual(drained, b"abcde")
         record.assert_called_once_with(KIND_PLAYBACK, "telegram:1:2", 206,
                                       client_ip="192.168.1.50", user_agent=None,
-                                      bytes_sent=5, detail="alt_1")
+                                      bytes_sent=5, detail="alt_1", device_id=None)
 
     def test_client_disconnect_still_records_the_bytes_served(self):
         async def body():

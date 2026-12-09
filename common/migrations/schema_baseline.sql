@@ -532,6 +532,20 @@ CREATE TABLE public.synced_files (
     created_at timestamp with time zone
 );
 
+CREATE TABLE public.resolver_usage_daily (
+    day date NOT NULL,
+    kind text NOT NULL,
+    video_id text NOT NULL,
+    client_ip text NOT NULL,
+    user_agent text NOT NULL,
+    status integer NOT NULL,
+    requests bigint NOT NULL,
+    bytes_sent bigint NOT NULL,
+    last_seen timestamp with time zone NOT NULL,
+    device_id text DEFAULT ''::text NOT NULL,
+    CONSTRAINT resolver_usage_daily_pkey PRIMARY KEY (day, kind, video_id, client_ip, user_agent, status, device_id)
+);
+
 CREATE TABLE public.resolver_usage_events (
     id bigint NOT NULL,
     ts timestamp with time zone DEFAULT now() NOT NULL,
@@ -541,7 +555,8 @@ CREATE TABLE public.resolver_usage_events (
     user_agent text,
     status integer NOT NULL,
     bytes_sent bigint DEFAULT 0 NOT NULL,
-    detail text
+    detail text,
+    device_id text DEFAULT ''::text NOT NULL
 );
 
 CREATE TABLE public.telegram_accounts (

@@ -111,7 +111,7 @@
         player.playsInline = true;
         player.preload = 'metadata';
         if (artwork) player.poster = artwork;
-        player.src = `/admin/play/${encodeURIComponent(String(playableId))}/stream?mode=proxy`;
+        player.src = `/admin/play/${encodeURIComponent(String(playableId))}/stream?mode=proxy&usage=playback`;
         player.addEventListener('loadedmetadata', refreshPlaybackDiagnostics, { once: true });
         player.addEventListener('error', () => {
           void refreshPlaybackDiagnostics();

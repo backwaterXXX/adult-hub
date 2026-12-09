@@ -59,6 +59,7 @@ from resolver.playback_attempts import record_playback_attempt
 from resolver.usage_stats import (
     KIND_PLAYBACK,
     KIND_PREWARM,
+    client_from_request,
     record_stream_usage,
     record_usage_event,
 )
@@ -1774,7 +1775,9 @@ def _load_stream_candidates(
     """Verify once and return the canonical ID, playable candidates, and source-missing flag."""
     conn = _db_connection(request)
     try:
-        _verify_client_session(conn, token)
+        session = _verify_client_session(conn, token)
+        request.state.usage_device_name = session.get("device_name") or None
+        request.state.usage_device_id = session.get("device_id") or None
         candidates = _get_stream_candidate_ids(clean_id, conn)
         canonical_id = _library_video_id(conn, clean_id, candidates)
         if not _is_video_visible_and_playable(conn, canonical_id):
@@ -2039,7 +2042,9 @@ async def play_stream_direct(
 
     if db_res is None:
         record_playback_attempt(request.method, clean_id, 404)
-        record_usage_event(KIND_PLAYBACK, clean_id, 404)
+        client_ip, user_agent = client_from_request(request)
+        record_usage_event(KIND_PLAYBACK, clean_id, 404, client_ip=client_ip, user_agent=user_agent,
+                           device_id=getattr(request.state, "usage_device_id", None))
         return _api_response(
             {"error": "Video not found or unavailable"},
             status_code=status.HTTP_404_NOT_FOUND,
@@ -2126,7 +2131,10 @@ async def prewarm_playback_stream(request: Request, video_id: str) -> JSONRespon
     from resolver.playback_prewarm import start_prewarm
 
     prewarm_state = start_prewarm(stream_url[len("tg://"):], canonical_id)
-    record_usage_event(KIND_PREWARM, canonical_id, status.HTTP_202_ACCEPTED)
+    client_ip, user_agent = client_from_request(request)
+    record_usage_event(KIND_PREWARM, canonical_id, status.HTTP_202_ACCEPTED,
+                       client_ip=client_ip, user_agent=user_agent,
+                       device_id=getattr(request.state, "usage_device_id", None))
     return _api_response(
         {"status": prewarm_state, "video_id": canonical_id},
         status_code=status.HTTP_202_ACCEPTED,
