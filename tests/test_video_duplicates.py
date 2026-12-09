@@ -150,6 +150,80 @@ class TestAutomaticDuplicateRules(unittest.TestCase):
             video_duplicate_automation.reconcile(None, execute_merges=True, merge_telegram_file_id=False)
             self.assertEqual(len(enqueued_batches), 0)
 
+    def _reconcile_capture_mixed_component(self, rows, cols):
+        """Reconcile one mocked scan pair against mocked rows; return (result, work)."""
+        scan_mock = {
+            "complete": True,
+            "scanned": len(rows),
+            "pairs": [{
+                "evidence": "stashdb_scene",
+                "left": {"id": next(reversed(rows.keys()))}, "right": {"id": sorted(rows.keys())[1]},
+                "members": [{"id": video_id} for video_id in rows],
+                "reasons": ["Matching OSHASH fingerprint across Telegram messages"],
+            }],
+        }
+        enqueued_batches = []
+
+        class MockRow(dict):
+            pass
+
+        class MockConn:
+            def __enter__(self): return self
+            def __exit__(self, *args): pass
+            def close(self): pass
+            def commit(self): pass
+            def execute(self, sql, params=()):
+                class Result:
+                    def fetchall(self_inner):
+                        if "SELECT v.id" in sql:
+                            return [MockRow(zip(cols, rows[video_id])) for video_id in rows]
+                        return []
+                    def fetchone(self_inner):
+                        return (100,)
+                return Result()
+
+        def selective_pair_evidence(conn, keeper_id, loser_id):
+            fid = str(keeper_id).rsplit(":", 1)[-1]
+            return {"type": "telegram_file_id", "file_id": fid} if str(loser_id).endswith(":" + fid) else None
+
+        with patch("resolver.video_duplicates.scan_duplicate_index", return_value=scan_mock), \
+             patch.object(video_duplicate_automation, "_reconcile_visual", return_value={}), \
+             patch("common.db.connect", return_value=MockConn()), \
+             patch("common.duplicate_evidence.pair_evidence", side_effect=selective_pair_evidence), \
+             patch("common.job_queue.enqueue_jobs_batch", side_effect=lambda db_url, work: [enqueued_batches.extend(work) or "job-1"]):
+            res = video_duplicate_automation.reconcile(None, execute_merges=True)
+        return res, enqueued_batches
+
+    def test_mixed_component_hides_exact_same_file_cluster_only(self):
+        """A scene-matched twin must not strand the exact same-file cluster."""
+        trio_a = "telegram:-1001:661:doc999"
+        trio_b = "telegram:-1001:881:doc999"
+        trio_c = "telegram:-1001:12738:doc999"
+        twin = "telegram:-1002:2756:doc888"
+        cols = [
+            "id", "title", "duration", "playable", "file_size_bytes", "scene_match_source",
+            "scene_match_external_id", "source_filename", "source_text", "performers",
+            "fingerprint", "media_probe_data",
+        ]
+        rows = {
+            trio_a: (trio_a, "Dup A", 1359, True, 1038351436, "stashdb:oshash", "scene-1", "f.mp4", "", "[]", None, None),
+            trio_b: (trio_b, "Going Down Memory Lane", 1359, True, 1038351436, "stashdb:oshash", "scene-1", "f.mp4", "", "[]", None, None),
+            trio_c: (trio_c, "Dup C", 1359, True, 1038351436, "stashdb:oshash", "scene-1", "f.mp4", "", "[]", None, None),
+            twin: (twin, "Twin", 1359, True, 2058841024, "stashdb:oshash", "scene-1", "g.mp4", "", "[]", None, None),
+        }
+
+        res, enqueued_batches = self._reconcile_capture_mixed_component(rows, cols)
+
+        self.assertEqual(res["outcome"], "completed")
+        self.assertEqual(res["mode"], "automatic")
+        self.assertEqual(len(enqueued_batches), 1)
+        action, payload = enqueued_batches[0]
+        self.assertEqual(action, "hide")
+        self.assertEqual(payload["evidence"], "telegram_file_id")
+        self.assertEqual(payload["keeper_id"], trio_b)
+        self.assertEqual(sorted(payload["loser_ids"]), sorted([trio_a, trio_c]))
+        self.assertNotIn(twin, [payload["keeper_id"], *payload["loser_ids"]])
+
     def test_find_duplicate_candidates_can_exclude_same_telegram_file_for_decision_panel(self):
         found_mock = [
             {"evidence": "telegram_file_id", "category": "Same file", "reasons": ["Same Telegram file, different messages"]},

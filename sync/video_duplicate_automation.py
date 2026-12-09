@@ -1,6 +1,7 @@
 """Conservative, repeatable automatic duplicate reconciliation."""
 
 from __future__ import annotations
+from collections import defaultdict
 import logging
 import os
 
@@ -19,6 +20,9 @@ MAX_AUTO_LOSERS = int(os.getenv("DUPLICATE_AUTO_MERGE_LIMIT", "1000"))
 VISUAL_SIGNATURES_PER_RUN = 100
 VISUAL_PAIR_CHECKS_PER_RUN = 100_000
 VISUAL_VERIFICATIONS_PER_RUN = 25
+_AUTO_EVIDENCE = {
+    "telegram_file_id", "oshash", "phash", "stashdb_scene", "phash_near", "visual_sequence",
+}
 
 
 def _as_json(value):
@@ -306,36 +310,32 @@ def _loser_blocked(db_url, keeper: dict, loser: dict, evidence: str) -> bool:
     return not proof
 
 
-def _safe_losers_for_pair(db_url, pair: dict, evidence: str, keeper: dict, losers: list) -> tuple[list, int]:
+def _safe_losers_for_pool(db_url, dismissed_pairs, evidence: str, keeper: dict, losers: list) -> tuple[list, int]:
+    dismissed = {tuple(sorted(map(str, item))) for item in (dismissed_pairs or [])
+                 if isinstance(item, (list, tuple)) and len(item) == 2}
     safe_losers = []
     skipped = 0
     for loser in losers:
         if _loser_blocked(db_url, keeper, loser, evidence):
             skipped += 1
             continue
-        dismissed = {tuple(sorted(map(str, item))) for item in pair.get("dismissed_pairs", [])
-                     if isinstance(item, (list, tuple)) and len(item) == 2}
         if tuple(sorted((str(keeper["id"]), str(loser["id"])))) in dismissed:
             continue
         safe_losers.append(str(loser["id"]))
     return safe_losers, skipped
 
 
-def _auto_group_for_pair(db_url, pair: dict, by_id: dict, active_losers: set) -> tuple:
-    """Return (group key, payload or None, skipped count) for one scan pair."""
-    evidence = str(pair.get("evidence") or "")
-    members = pair.get("members") or [pair.get("left"), pair.get("right")]
-    members = [by_id[str(member["id"])] for member in members
-               if isinstance(member, dict) and str(member.get("id")) in by_id]
-    if len(members) < 2 or evidence not in {
-            "telegram_file_id", "oshash", "phash", "stashdb_scene", "phash_near", "visual_sequence"}:
+def _auto_group_for_members(db_url, member_rows: list, evidence: str, dismissed_pairs,
+                            active_losers: set) -> tuple:
+    """Return (group key, payload or None, skipped count) for one member pool."""
+    if len(member_rows) < 2 or evidence not in _AUTO_EVIDENCE:
         return None, None, 0
-    keeper_pool = [row for row in members if row["id"] not in active_losers]
+    keeper_pool = [row for row in member_rows if row["id"] not in active_losers]
     if len(keeper_pool) < 2:
         return None, None, 0
     keeper_pool.sort(key=_quality, reverse=True)
     keeper = keeper_pool[0]
-    safe_losers, skipped = _safe_losers_for_pair(db_url, pair, evidence, keeper, keeper_pool[1:])
+    safe_losers, skipped = _safe_losers_for_pool(db_url, dismissed_pairs, evidence, keeper, keeper_pool[1:])
     if not safe_losers:
         return None, None, skipped
     # The hide worker and quarantine snapshots are deliberately bounded.
@@ -349,6 +349,48 @@ def _auto_group_for_pair(db_url, pair: dict, by_id: dict, active_losers: set) ->
     return key, payload, skipped
 
 
+def _auto_groups_for_pair(db_url, pair: dict, by_id: dict, active_losers: set) -> list[tuple]:
+    """Return the auto groups for one scan pair: exact same-file clusters first.
+
+    A connected component can merge an exact same-file cluster with re-encoded
+    twins matched by scene; the component-level evidence then drops to the
+    weakest link and the pair-wise proof requirement correctly refuses the
+    cross-file hides -- which used to strand the exact cluster behind them.
+    Sub-cluster by Telegram file id so same-file members still reconcile
+    among themselves with the hard evidence; the rest keeps the legacy
+    treatment under the component's own evidence.
+    """
+    evidence = str(pair.get("evidence") or "")
+    members = pair.get("members") or [pair.get("left"), pair.get("right")]
+    members = [by_id[str(member["id"])] for member in members
+               if isinstance(member, dict) and str(member.get("id")) in by_id]
+    if len(members) < 2 or evidence not in _AUTO_EVIDENCE:
+        return []
+    dismissed_pairs = pair.get("dismissed_pairs", [])
+    groups = []
+    handled: set = set()
+    if evidence != "telegram_file_id":
+        by_fid: dict = defaultdict(list)
+        for row in members:
+            fid = _telegram_file_id(str(row.get("id") or ""))
+            if fid:
+                by_fid[fid].append(row)
+        for fid_rows in by_fid.values():
+            if len(fid_rows) < 2:
+                continue
+            key, payload, skipped = _auto_group_for_members(
+                db_url, fid_rows, "telegram_file_id", dismissed_pairs, active_losers)
+            if payload is not None:
+                groups.append((key, payload, skipped))
+                handled.update(str(row["id"]) for row in fid_rows)
+    remaining = [row for row in members if str(row["id"]) not in handled]
+    key, payload, skipped = _auto_group_for_members(
+        db_url, remaining, evidence, dismissed_pairs, active_losers)
+    if payload is not None:
+        groups.append((key, payload, skipped))
+    return groups
+
+
 def _build_auto_groups(db_url, pairs: list, by_id: dict, active_losers: set, visual_pairs: list) -> tuple[dict, int]:
     for visual in visual_pairs:
         left, right = by_id.get(str(visual[0])), by_id.get(str(visual[1]))
@@ -358,10 +400,10 @@ def _build_auto_groups(db_url, pairs: list, by_id: dict, active_losers: set, vis
     auto_groups = {}
     skipped = 0
     for pair in pairs:
-        key, payload, pair_skipped = _auto_group_for_pair(db_url, pair, by_id, active_losers)
-        skipped += pair_skipped
-        if payload is not None:
-            auto_groups[key] = payload
+        for key, payload, pair_skipped in _auto_groups_for_pair(db_url, pair, by_id, active_losers):
+            skipped += pair_skipped
+            if payload is not None:
+                auto_groups[key] = payload
     return auto_groups, skipped
 
 
