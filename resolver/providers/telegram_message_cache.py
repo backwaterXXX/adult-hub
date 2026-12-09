@@ -69,11 +69,55 @@ _DIALOG_WARMED: Dict[str, float] = {}
 # must read both folders; that was the remaining cold-start 502 after a restart.
 _ENTITY_RETRY_DELAY = 0.5
 
+# The warm-up window only covers the newest dialogs; a channel the account
+# joined long ago sits below it and never reaches the entity cache. When a
+# numeric ref still fails, scan the whole account (both folders, bounded)
+# and stop at the channel's dialog before giving up. One scan per missing
+# channel per cooldown keeps a channel the account truly lost cheap.
+_DIALOG_DEEP_LIMIT = 800
+_DEEP_WARM_COOLDOWN = 900.0
+_DEEP_WARMED: Dict[str, float] = {}
+
 _UNKNOWN_ENTITY_MARKER = "Could not find the input entity"
 
 
 def _is_unknown_entity_error(exc: BaseException) -> bool:
     return _UNKNOWN_ENTITY_MARKER in str(exc or "")
+
+
+def _channel_numeric_id(channel_ref) -> Optional[int]:
+    """PeerChannel id from a numeric channel ref; None for names/usernames."""
+    digits = str(channel_ref).strip().lstrip("-")
+    if digits.startswith("100"):
+        digits = digits[3:]
+    try:
+        return int(digits)
+    except ValueError:
+        return None
+
+
+async def _deep_warm_dialog_entities(client, client_key: str, channel_ref) -> None:
+    """Scan past the warm-up window until the channel's dialog lands in the cache."""
+    key = f"{client_key}:{channel_ref}"
+    last = _DEEP_WARMED.get(key)
+    now = time.monotonic()
+    if last is not None and now - last < _DEEP_WARM_COOLDOWN:
+        return
+    _DEEP_WARMED[key] = now
+    target = _channel_numeric_id(channel_ref)
+    found = False
+    for archived in (False, True):
+        try:
+            async for dialog in client.iter_dialogs(limit=_DIALOG_DEEP_LIMIT, archived=archived):
+                entity = getattr(dialog, "entity", None)
+                if target is not None and getattr(entity, "id", None) == target:
+                    found = True
+                    break
+        except Exception:
+            logger.debug("Telegram deep dialog scan failed for %s (archived=%s)",
+                         client_key, archived, exc_info=True)
+        if found:
+            break
 
 
 async def _warm_dialog_entities(client, client_key: str, *, force: bool = False) -> None:
@@ -114,22 +158,40 @@ async def _resolve_channel_entity(client, channel_ref: str, client_key: str, *, 
             raise
         logger.info("Telegram channel %s is not cached yet; warming dialogs once", channel_ref)
         await _warm_dialog_entities(client, client_key, force=force_warmup)
-        for attempt in range(2):
-            if attempt:
-                # The warmed access hash can land a moment after the dialog call returns.
-                await asyncio.sleep(_ENTITY_RETRY_DELAY)
-            try:
-                return await asyncio.wait_for(
-                    client.get_entity(ref), timeout=get_telegram_metadata_timeout(),
-                )
-            except (asyncio.TimeoutError, TimeoutError) as retry_exc:
-                logger.warning("Telegram get_entity timeout for %s", channel_ref)
-                raise TimeoutError("Telegram get_entity timed out") from retry_exc
-            except ValueError as retry_exc:
-                if attempt or not _is_unknown_entity_error(retry_exc):
-                    raise
+        return await _get_entity_after_warmup(client, ref, channel_ref, client_key)
+
+
+async def _get_entity_after_warmup(client, ref, channel_ref: str, client_key: str):
+    """Retry a warmed ref, scanning the whole account once before giving up."""
+    deep_scan_done = False
+    for attempt in range(3):
+        if attempt:
+            # The warmed access hash can land a moment after the dialog call returns.
+            await asyncio.sleep(_ENTITY_RETRY_DELAY)
+        try:
+            return await asyncio.wait_for(
+                client.get_entity(ref), timeout=get_telegram_metadata_timeout(),
+            )
+        except (asyncio.TimeoutError, TimeoutError) as retry_exc:
+            logger.warning("Telegram get_entity timeout for %s", channel_ref)
+            raise TimeoutError("Telegram get_entity timed out") from retry_exc
+        except ValueError as retry_exc:
+            if not _is_unknown_entity_error(retry_exc):
+                raise
+            if attempt == 0:
                 logger.info("Telegram channel %s still unknown after the warm-up; retrying",
                             channel_ref)
+            elif not deep_scan_done:
+                # The newest dialogs did not include this channel; the
+                # account may have hundreds more. Scan the whole account
+                # before declaring the ref unresolvable.
+                deep_scan_done = True
+                logger.info("Telegram channel %s is beyond the dialog warm-up window; scanning the account",
+                            channel_ref)
+                await _deep_warm_dialog_entities(client, client_key, channel_ref)
+            else:
+                raise
+    raise ValueError(f"{_UNKNOWN_ENTITY_MARKER} for {channel_ref}")
 
 
 def _client_session_key(client: Any, account_id: Optional[str] = None) -> str:

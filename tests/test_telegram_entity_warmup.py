@@ -6,6 +6,7 @@ entity" (seen at 02:13, 03:13 and 07:00 UTC). These tests pin the one-off dialog
 """
 
 import unittest
+from types import SimpleNamespace
 
 from resolver.providers import telegram_message_cache as cache
 
@@ -48,6 +49,7 @@ class WarmUpTests(unittest.IsolatedAsyncioTestCase):
         cache._ENTITY_CACHE.clear()
         cache._MESSAGE_CACHE.clear()
         cache._DIALOG_WARMED.clear()
+        cache._DEEP_WARMED.clear()
         self.addCleanup(setattr, cache, "_ENTITY_RETRY_DELAY", cache._ENTITY_RETRY_DELAY)
         cache._ENTITY_RETRY_DELAY = 0
 
@@ -81,18 +83,57 @@ class WarmUpTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(entity, ("entity", "-1001"))
         self.assertEqual(self._warmed_folders(client), [False, True])
 
-    async def test_an_unknown_channel_is_retried_once_more_before_failing(self):
+    async def test_an_unknown_channel_is_deep_scanned_and_retried_before_failing(self):
         class NeverCachedClient(FakeClient):
+            def __init__(self, **kwargs):
+                super().__init__(**kwargs)
+                self.deep_calls = []
+
             async def get_dialogs(self, limit=None, archived=None):
                 self.dialogs_calls.append((limit, archived))
                 return []
+
+            async def iter_dialogs(self, limit=None, archived=None):
+                self.deep_calls.append((limit, archived))
+                return
+                yield  # unreachable: the yield makes iter_dialogs a generator
 
         client = NeverCachedClient(unknown_refs={"-1001"})
 
         with self.assertRaises(ValueError):
             await cache._resolve_channel_entity(client, "-1001", "acc:default")
 
-        self.assertEqual(len(client.entity_calls), 3)
+        # Initial try, two warm-up retries, then one more after the deep scan.
+        self.assertEqual(len(client.entity_calls), 4)
+        # Both dialog folders were deep-scanned before the ref was declared dead.
+        self.assertEqual([archived for _limit, archived in client.deep_calls], [False, True])
+
+    async def test_a_channel_beyond_the_warmup_window_is_found_by_the_deep_scan(self):
+        class DeepClient(FakeClient):
+            def __init__(self, **kwargs):
+                super().__init__(**kwargs)
+                self.deep_calls = []
+
+            async def get_dialogs(self, limit=None, archived=None):
+                # The channel is beyond the warm-up window: reading the newest
+                # dialogs does not reach it, so the ref stays uncached.
+                self.dialogs_calls.append((limit, archived))
+                return []
+
+            async def iter_dialogs(self, limit=None, archived=None):
+                self.deep_calls.append((limit, archived))
+                # Walking the account's dialogs warms the client's entity
+                # cache as a side effect; the channel sits far down the list.
+                self.unknown_refs.clear()
+                yield SimpleNamespace(entity=SimpleNamespace(id=1618765010))
+
+        client = DeepClient(unknown_refs={"-1001618765010"})
+
+        entity = await cache._resolve_channel_entity(client, "-1001618765010", "acc:default")
+
+        self.assertEqual(entity, ("entity", "-1001618765010"))
+        # The scan stops at the matching dialog in the first folder.
+        self.assertEqual([archived for _limit, archived in client.deep_calls], [False])
 
     async def test_warmup_runs_once_per_cooldown_window(self):
         client = FakeClient(unknown_refs={"-1001", "-1002"})
@@ -133,7 +174,7 @@ class WarmUpTests(unittest.IsolatedAsyncioTestCase):
 
         self.assertIn("Could not find the input entity", str(raised.exception))
         self.assertEqual(len(client.dialogs_calls), 2)
-        self.assertEqual(len(client.entity_calls), 3)
+        self.assertEqual(len(client.entity_calls), 4)
 
     async def test_get_cached_message_recovers_from_a_cold_client(self):
         message = object()
