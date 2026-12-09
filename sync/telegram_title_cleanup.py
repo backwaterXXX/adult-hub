@@ -17,7 +17,7 @@ logger = logging.getLogger(__name__)
 
 
 TASK_ID = "telegram-title-cleanup"
-TASK_VERSION = 5
+TASK_VERSION = 6
 TASK_BATCH_SIZE = 500
 # A caption repeated this many times in one channel is a channel ad, not
 # the title of the attached video; the filename is the real title source.
@@ -94,15 +94,32 @@ def _merge_values(existing, additions) -> tuple[list[str], int]:
     return merged, added
 
 
-def _fallback_title(source_filename: str, video_id: str) -> str:
+def _channel_number_title(channel_name: str, video_id: str) -> str:
+    """Last-resort title: the posting channel plus the per-channel media index.
+
+    A unique, findable name beats any channel-wide ad caption, so an ad with
+    no filename words and no performers still gets a title the user can tell
+    apart. The channel name is display data straight from the database and
+    must not pass through ``clean_title_text`` (which strips channel
+    branding like "GYMRAT KINK" from captions).
+    """
+    parts = str(video_id or "Telegram").split(":")
+    channel = re.sub(r"\s+", " ", str(channel_name or "")).strip()
+    if channel and len(parts) > 2:
+        return f"{channel} {parts[-2]}"[:120]
+    if channel:
+        return channel[:120]
+    return clean_title_text(f"Telegram {parts[-1]}", max_length=120)
+
+
+def _fallback_title(source_filename: str, video_id: str, channel_name: str = "") -> str:
     if source_filename:
         stem = Path(source_filename).name.rsplit(".", 1)[0]
         fallback = re.sub(r"[_\-.]+", " ", stem)
         title = clean_title_text(fallback, max_length=120)
         if title:
             return title
-    suffix = str(video_id or "Telegram").rsplit(":", 1)[-1]
-    return clean_title_text(f"Telegram {suffix}", max_length=120)
+    return _channel_number_title(channel_name, video_id)
 
 
 def _meaningful_filename_title(source_filename: str) -> str:
@@ -241,7 +258,7 @@ def _clean_title_row(conn, row, map_category, ad_captions, generic_titles) -> tu
 
     cleaned_title = clean_title_text(raw_title, max_length=120)
     if not cleaned_title:
-        cleaned_title = _fallback_title(str(source_filename or ""), video_id)
+        cleaned_title = _fallback_title(str(source_filename or ""), video_id, channel_name)
     is_catalog_title = (
         bool(str(scene_source or "").strip())
         and any(source in str(scene_source).casefold() for source in _CATALOG_SOURCES)
@@ -253,7 +270,8 @@ def _clean_title_row(conn, row, map_category, ad_captions, generic_titles) -> tu
     # videos library-wide (channel promo stored as title on unique-caption
     # posts). Fall back to the filename when it has real words to offer,
     # then to the performer list (a machine filename still loses to real
-    # names); a video with neither keeps the ad caption.
+    # names); a video with neither takes the channel name plus media index
+    # rather than keeping the ad caption.
     if (
         can_change_title
         and (
@@ -269,6 +287,8 @@ def _clean_title_row(conn, row, map_category, ad_captions, generic_titles) -> tu
             performer_title = _performer_list_title(performers_raw)
             if performer_title and performer_title != cleaned_title:
                 cleaned_title = performer_title
+            else:
+                cleaned_title = _channel_number_title(channel_name, video_id)
     title_changed = can_change_title and cleaned_title != str(raw_title or "")
 
     mapped = {value for value in (map_category("#" + name) for name in hashtags) if value}

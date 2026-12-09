@@ -130,16 +130,17 @@ class TestTelegramTitleCleanup(unittest.TestCase):
             update = next(call for call in conn.calls if call[0].startswith("UPDATE videos"))
             self.assertEqual(update[1][0], "Ginger Prince & Michael Lucas")
 
-    def test_machine_filename_keeps_the_ad_title(self):
-        rows = [self._row("telegram:ad", AD_CAPTION, AD_CAPTION,
+    def test_machine_filename_falls_back_to_channel_and_number(self):
+        rows = [self._row("telegram:gymrat:9544:5348160759505366308", AD_CAPTION, AD_CAPTION,
                           filename="78541975691486843833654668858523566925.m4v")]
         conn = FakeConnection(rows, repeated=[(AD_CHANNEL, AD_CAPTION)])
         with tempfile.TemporaryDirectory() as temp_dir:
             media_dir = Path(temp_dir)
             cleanup_telegram_titles(conn, media_dir, status_path=media_dir / "status.json")
-            updates = [call for call in conn.calls if call[0].startswith("UPDATE videos")]
-            # No meaningful replacement exists, so the stored title stays.
-            self.assertEqual(updates, [])
+            update = next(call for call in conn.calls if call[0].startswith("UPDATE videos"))
+            # The machine filename never becomes the title, but the channel
+            # name plus media index outranks the repeated ad caption.
+            self.assertEqual(update[1][0], "Gymrat KINK: Locker room & Body Worship 9544")
 
     def test_machine_filename_falls_back_to_performers(self):
         rows = [self._row("telegram:ad", AD_CAPTION, AD_CAPTION,
@@ -188,24 +189,49 @@ class TestTelegramTitleCleanup(unittest.TestCase):
             update = next(call for call in conn.calls if call[0].startswith("UPDATE videos"))
             self.assertEqual(update[1][0], "Rafael Alencar & Dato Foland")
 
-    def test_generic_title_without_a_replacement_stays(self):
-        rows = [self._row("telegram:ad", AD_CAPTION, "A unique caption",
-                          filename="13.mp4")]
+    def test_generic_title_without_a_replacement_takes_channel_and_number(self):
+        rows = [self._row("telegram:gymrat:9544:5348160759505366308", AD_CAPTION,
+                          "A unique caption", filename="13.mp4")]
         conn = FakeConnection(rows, generic=[(AD_CAPTION,)])
         with tempfile.TemporaryDirectory() as temp_dir:
             media_dir = Path(temp_dir)
             cleanup_telegram_titles(conn, media_dir, status_path=media_dir / "status.json")
-            updates = [call for call in conn.calls if call[0].startswith("UPDATE videos")]
-            self.assertEqual(updates, [])
+            update = next(call for call in conn.calls if call[0].startswith("UPDATE videos"))
+            self.assertEqual(update[1][0], "Gymrat KINK: Locker room & Body Worship 9544")
 
-    def test_distinct_title_is_untouched_even_when_generic_elsewhere(self):
-        rows = [self._row("telegram:good", "Meeting Greyson", AD_CAPTION)]
+    def test_channel_fallback_without_a_channel_name_uses_the_message_id(self):
+        rows = [self._row("telegram:gymrat:9544:5348160759505366308", AD_CAPTION,
+                          AD_CAPTION, filename="13.mp4", channel="")]
+        conn = FakeConnection(rows, repeated=[("", AD_CAPTION)])
+        with tempfile.TemporaryDirectory() as temp_dir:
+            media_dir = Path(temp_dir)
+            cleanup_telegram_titles(conn, media_dir, status_path=media_dir / "status.json")
+            update = next(call for call in conn.calls if call[0].startswith("UPDATE videos"))
+            self.assertEqual(update[1][0], "Telegram 5348160759505366308")
+
+    def test_empty_title_falls_back_to_channel_and_number(self):
+        rows = [self._row("telegram:gymrat:9544:5348160759505366308", "",
+                          "A unique caption")]
+        conn = FakeConnection(rows)
+        with tempfile.TemporaryDirectory() as temp_dir:
+            media_dir = Path(temp_dir)
+            cleanup_telegram_titles(conn, media_dir, status_path=media_dir / "status.json")
+            update = next(call for call in conn.calls if call[0].startswith("UPDATE videos"))
+            self.assertEqual(update[1][0], "Gymrat KINK: Locker room & Body Worship 9544")
+
+    def test_scene_title_marked_generic_takes_channel_and_number(self):
+        # A title that repeats across unrelated videos is a promo or a
+        # placeholder even when it reads like a real scene name; with no
+        # filename words and no performers to offer, the channel name plus
+        # media index replaces it.
+        rows = [self._row("telegram:gymrat:9544:5348160759505366308",
+                          "Meeting Greyson", AD_CAPTION)]
         conn = FakeConnection(rows, generic=[("Meeting Greyson",)])
         with tempfile.TemporaryDirectory() as temp_dir:
             media_dir = Path(temp_dir)
             cleanup_telegram_titles(conn, media_dir, status_path=media_dir / "status.json")
-            updates = [call for call in conn.calls if call[0].startswith("UPDATE videos")]
-            self.assertEqual(updates, [])
+            update = next(call for call in conn.calls if call[0].startswith("UPDATE videos"))
+            self.assertEqual(update[1][0], "Gymrat KINK: Locker room & Body Worship 9544")
 
     def test_ad_caption_with_a_distinct_title_is_untouched(self):
         rows = [self._row("telegram:good", "Meeting Greyson", AD_CAPTION,
