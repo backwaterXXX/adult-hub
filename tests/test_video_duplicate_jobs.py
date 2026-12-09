@@ -104,6 +104,37 @@ class TestVideoDuplicateJobs(BaseVideoDuplicateJobsTestCase):
         )
 
 
+    def test_hiding_a_keeper_repoints_its_earlier_aliases(self):
+        survivor = "telegram:-1001:3:survivorid"
+        self._add_video(survivor)
+        self._confirm_duplicate(self.keeper, self.loser)
+        enqueue_job(self.db_path, "hide", {
+            "keeper_id": self.keeper, "loser_ids": [self.loser],
+        })
+        self.assertEqual(sync.process_video_duplicate_jobs(self.conn, self.media), 1)
+
+        # The keeper itself now loses to a fresh copy; the earlier alias must
+        # follow the chain instead of pointing at a retired video.
+        self._confirm_duplicate(self.keeper, survivor)
+        second_id = enqueue_job(self.db_path, "hide", {
+            "keeper_id": survivor, "loser_ids": [self.keeper],
+        })
+        self.assertEqual(sync.process_video_duplicate_jobs(self.conn, self.media), 1)
+        self.assertEqual(self.conn.execute(
+            "SELECT state FROM video_duplicate_jobs WHERE id=%s", (second_id,)
+        ).fetchone()[0], "done")
+
+        alias = self.conn.execute(
+            "SELECT keeper_id FROM video_duplicate_decisions WHERE loser_id=%s AND state='active'",
+            (self.loser,),
+        ).fetchone()
+        self.assertEqual(alias[0], survivor,
+                         "the earlier alias follows the chain to the surviving keeper")
+        # The single-hop alias resolution lands on a live video.
+        self.assertIsNotNone(self.conn.execute(
+            "SELECT 1 FROM videos WHERE id=%s", (alias[0],)
+        ).fetchone())
+
     def test_hide_merges_metadata_fusion(self):
         k_id = "telegram:-1001:5:kmeta"
         l_id = "telegram:-1002:6:lmeta"

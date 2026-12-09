@@ -48,6 +48,8 @@ from common.migrations.m0028_resolver_usage_events import migration as resolver_
 from common.migrations.m0029_resolver_usage_daily import migration as resolver_usage_daily
 from common.migrations.m0030_usage_device_id import migration as usage_device_id
 from common.migrations.m0031_usage_start_ms import migration as usage_start_ms
+from common.migrations.m0032_flatten_duplicate_alias_chains import migration as flatten_duplicate_alias_chains
+from common.migrations.m0033_phash_job_priority import migration as phash_job_priority
 
 logger = logging.getLogger(__name__)
 
@@ -85,6 +87,8 @@ MIGRATIONS: tuple[Migration, ...] = (
     resolver_usage_daily,
     usage_device_id,
     usage_start_ms,
+    flatten_duplicate_alias_chains,
+    phash_job_priority,
 )
 
 
