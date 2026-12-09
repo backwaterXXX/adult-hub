@@ -78,9 +78,14 @@ def record_usage_event(kind, video_id, status, *, client_ip=None, user_agent=Non
 
 def client_from_request(request) -> tuple:
     """Return (client_ip, user_agent) for a request, preferring X-Forwarded-For."""
-    forwarded = (request.headers.get("x-forwarded-for") or "").split(",")[0].strip()
-    ip = forwarded or (request.client.host if request.client else None)
-    user_agent = (request.headers.get("user-agent") or "").strip()[:250] or None
+    try:
+        forwarded = (request.headers.get("x-forwarded-for") or "").split(",")[0].strip()
+        ip = forwarded or (request.client.host if request.client else None)
+        user_agent = (request.headers.get("user-agent") or "").strip()[:250] or None
+    except Exception:
+        # Requests from tests or odd clients can lack a headers scope; usage
+        # statistics must never break the response they belong to.
+        return None, None
     return ip or None, user_agent
 
 

@@ -111,6 +111,21 @@ class StreamUsageTests(unittest.TestCase):
             client=SimpleNamespace(host=host),
         )
 
+    def test_a_request_without_a_headers_scope_still_records(self):
+        from starlette.requests import Request
+
+        request = Request({"type": "http", "method": "GET"})
+        response = SimpleNamespace(status_code=200, body=b"body", body_iterator=None)
+
+        with mock.patch.object(usage_stats, "record_usage_event") as record:
+            record_stream_usage(request, response, kind=KIND_PLAYBACK,
+                                video_id="telegram:1:2", status=200)
+
+        record.assert_called_once_with(
+            KIND_PLAYBACK, "telegram:1:2", 200,
+            client_ip=None, user_agent=None, bytes_sent=4, detail=None,
+        )
+
     def test_xff_wins_over_direct_peer_and_ua_is_kept(self):
         request = self._request(
             {"x-forwarded-for": "192.168.2.105, 10.0.0.1", "user-agent": "AndroidTV/0.1.116"},
