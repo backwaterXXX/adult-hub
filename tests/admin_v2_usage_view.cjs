@@ -84,8 +84,8 @@ function buildFixture(days, { spike = false, empty = false } = {}) {
       { kind: 'scan', requests: 120, bytes: 10 * GIB },
     ],
     by_client: [
-      { client_ip: '192.0.2.10', user_agent: 'Adult Hub TV · TCL 65C845 · Player/1', username: 'owner', requests: 200, bytes: 60 * GIB, last_seen: '2026-12-09 14:23:11.5+00',
-        kinds: { playback: { requests: 80, bytes: 59 * GIB }, scan: { requests: 120, bytes: GIB } } },
+      { client_ip: '192.0.2.10', user_agent: 'Adult Hub TV · TCL 65C845 · Player/1', username: 'owner', requests: 225, bytes: 60 * GIB, last_seen: '2026-12-09 14:23:11.5+00',
+        kinds: { playback: { requests: 80, bytes: 59 * GIB }, prewarm: { requests: 25, bytes: 0 }, scan: { requests: 120, bytes: GIB } } },
       { client_ip: '192.0.2.20', requests: 40, bytes: 40 * GIB, last_seen: '2026-12-08 22:01:44.1+00',
         kinds: { playback: { requests: 40, bytes: 40 * GIB } } },
     ],
@@ -238,6 +238,9 @@ async function main() {
   assert.equal(kinds[0].children[1].textContent, 'Playback');
   assert.equal(kinds[0].children[2].textContent,
     `${(3 * 29 + 900).toLocaleString()} req · ${humanBytes((5 * 29 + 80) * GIB)}`);
+  assert.equal(kinds[1].children[1].textContent, 'Prewarm');
+  assert.equal(kinds[1].children[2].textContent,
+    `${(0).toLocaleString()} req`, 'prewarm counts requests only; its bytes stay zero');
   assert.equal(kinds[2].children[1].textContent, 'Scan');
   assert.equal(kinds[2].children[2].textContent,
     `${(120).toLocaleString()} req · ${humanBytes(10 * GIB)}`);
@@ -275,9 +278,11 @@ async function main() {
   assert.equal(clientRows[0].children[0].textContent, 'owner · Adult Hub TV · TCL 65C845 · 192.0.2.10');
   assert.equal(clientRows[0].children[1].textContent,
     `${(80).toLocaleString()} · ${humanBytes(59 * GIB)}`);
-  assert.equal(clientRows[0].children[2].textContent, '—', 'a missing kind prints a dash');
+  assert.equal(clientRows[0].children[2].textContent,
+    `${(25).toLocaleString()}`, 'the prewarm column counts requests only');
+  assert.equal(clientRows[1].children[2].textContent, '—', 'a missing kind prints a dash');
   assert.equal(clientRows[0].children[3].textContent,
-    `${(200).toLocaleString()} · ${humanBytes(60 * GIB)}`);
+    `${(225).toLocaleString()} · ${humanBytes(60 * GIB)}`);
   assert.equal(clientRows[0].children[4].textContent, '2026-12-09 14:23');
   assert.ok(clientRows[0].children[1].classList.contains('numeric'));
   const videoRows = wide.byId.usageVideos.children;

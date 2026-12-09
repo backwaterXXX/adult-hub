@@ -7,9 +7,11 @@
   const { $, create, getJson, setText } = AV;
 
   const KIND_ORDER = ['playback', 'prewarm', 'scan'];
+  // A prewarm event is the 202 receipt only; the warming transfer bypasses
+  // usage recording, so its byte count is structurally zero and stays hidden.
   const KIND_META = {
     playback: { label: 'Playback', color: 'var(--usage-playback)' },
-    prewarm: { label: 'Prewarm', color: 'var(--usage-prewarm)' },
+    prewarm: { label: 'Prewarm', color: 'var(--usage-prewarm)', bytes: false },
     scan: { label: 'Scan', color: 'var(--usage-scan)' },
   };
   const DAY_CHOICES = [7, 14, 30, 90, 365, 3650];
@@ -102,11 +104,13 @@
       const chip = create('span', 'usage-chip');
       chip.style.setProperty('background', meta.color);
       chip.setAttribute('aria-hidden', 'true');
+      const numbers = meta.bytes === false
+        ? `${stats.requests.toLocaleString()} req`
+        : `${stats.requests.toLocaleString()} req · ${humanBytes(stats.bytes)}`;
       item.append(
         chip,
         create('span', 'usage-kind-label', meta.label),
-        create('strong', 'usage-kind-numbers',
-          `${stats.requests.toLocaleString()} req · ${humanBytes(stats.bytes)}`),
+        create('strong', 'usage-kind-numbers', numbers),
       );
       wrap.append(item);
     }
@@ -289,8 +293,9 @@
     return slots;
   }
 
-  function kindCell(entry) {
+  function kindCell(entry, kind) {
     if (!entry) return '—';
+    if (KIND_META[kind]?.bytes === false) return entry.requests.toLocaleString();
     return `${entry.requests.toLocaleString()} · ${humanBytes(entry.bytes)}`;
   }
 
@@ -314,7 +319,7 @@
       for (const kind of ['playback', 'prewarm']) {
         const cell = document.createElement('td');
         cell.className = 'numeric';
-        cell.textContent = kindCell(row.kinds?.[kind]);
+        cell.textContent = kindCell(row.kinds?.[kind], kind);
         tr.append(cell);
       }
       const total = document.createElement('td');
