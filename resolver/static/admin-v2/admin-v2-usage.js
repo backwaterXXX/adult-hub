@@ -1,7 +1,8 @@
 (() => {
   'use strict';
-  // Usage section: resolver traffic cards, stacked daily/hourly charts, the
-  // hour-of-day pattern, per-kind client splits, top videos and failures.
+  // Usage section: main traffic indicators, a compact per-kind strip, three
+  // pixel-true stacked charts (daily, last 48 hours, hour of day) and the
+  // client, video and failure tables. All fed by /admin/usage/summary.
   const AV = window.AdminV2;
   const { $, create, getJson, setHidden, setText } = AV;
 
@@ -17,6 +18,8 @@
   let active = false;
   let loadSeq = 0;
   let days = DEFAULT_DAYS;
+  let lastData = null;
+  let resizeFrame = null;
 
   function humanBytes(value) {
     const n = Number(value) || 0;
@@ -60,34 +63,45 @@
     return totals;
   }
 
-  function renderCards(totals, errors) {
+  function renderCards(totals, failed) {
     const wrap = $('#usageCards');
     if (!wrap) return;
     wrap.replaceChildren();
-    const failed = (errors || []).reduce((sum, row) => sum + (row.requests || 0), 0);
     const cards = [
       { kicker: 'Requests', value: totals.requests.toLocaleString(), sub: 'all kinds in range' },
       { kicker: 'Traffic', value: humanBytes(totals.bytes), sub: 'bytes served in range' },
-      { kicker: 'Failed', value: failed.toLocaleString(), sub: 'status 3xx/4xx/5xx' },
+      { kicker: 'Failed', value: failed.toLocaleString(), sub: 'status 3xx/4xx/5xx', warning: failed > 0 },
     ];
+    for (const card of cards) {
+      const node = create('div', 'usage-card');
+      if (card.warning) node.classList.add('is-warning');
+      node.append(
+        create('p', 'usage-card-kicker', card.kicker),
+        create('p', 'usage-card-value', card.value),
+        create('p', 'usage-card-sub', card.sub),
+      );
+      wrap.append(node);
+    }
+  }
+
+  function renderKindStrip(totals) {
+    const wrap = $('#usageKinds');
+    if (!wrap) return;
+    wrap.replaceChildren();
     for (const kind of KIND_ORDER) {
       const meta = KIND_META[kind];
       const stats = totals.kinds[kind];
-      cards.push({
-        kicker: meta.label,
-        value: stats.requests.toLocaleString(),
-        sub: humanBytes(stats.bytes),
-        color: meta.color,
-      });
-    }
-    for (const card of cards) {
-      const node = create('div', 'usage-card');
-      if (card.color) node.style.setProperty('--usage-card-mark', card.color);
-      const kicker = create('p', 'usage-card-kicker', card.kicker);
-      const value = create('p', 'usage-card-value', card.value);
-      const sub = create('p', 'usage-card-sub', card.sub);
-      node.append(kicker, value, sub);
-      wrap.append(node);
+      const item = create('span', 'usage-kind-item');
+      const chip = create('span', 'usage-chip');
+      chip.style.setProperty('background', meta.color);
+      chip.setAttribute('aria-hidden', 'true');
+      item.append(
+        chip,
+        create('span', 'usage-kind-label', meta.label),
+        create('strong', 'usage-kind-numbers',
+          `${stats.requests.toLocaleString()} req · ${humanBytes(stats.bytes)}`),
+      );
+      wrap.append(item);
     }
   }
 
@@ -105,13 +119,29 @@
     }
   }
 
-  // One stacked-bar chart for many series: slots carry per-kind request and
-  // byte counts, labels come from a formatter, gaps stay at zero height.
-  function renderStackedChart(svg, slots, labelOf, labelEvery) {
+  function chartWidth(svg, fallback = 820) {
+    const host = svg && svg.parentElement;
+    try {
+      const width = host && typeof host.getBoundingClientRect === 'function'
+        ? host.getBoundingClientRect().width : 0;
+      return Math.max(300, Math.round(width) || fallback);
+    } catch {
+      return fallback;
+    }
+  }
+
+  // One stacked-bar renderer for all charts. The viewBox matches the host's
+  // CSS pixels, so 11 px axis text stays 11 px at every container width.
+  function renderStackedChart(svg, slots, labelOf, options = {}) {
     if (!svg) return;
-    const width = 820;
-    const height = Number((svg.getAttribute('viewBox') || '0 0 820 240').split(' ')[3]) || 240;
-    const margin = { top: 14, right: 12, bottom: 26, left: 64 };
+    const width = chartWidth(svg, options.fallbackWidth || 820);
+    const height = options.height || 240;
+    const margin = {
+      top: 14,
+      right: 12,
+      bottom: 26,
+      left: width < 480 ? 54 : 64,
+    };
     const plotWidth = width - margin.left - margin.right;
     const plotHeight = height - margin.top - margin.bottom;
     const ns = 'http://www.w3.org/2000/svg';
@@ -131,7 +161,7 @@
       line.setAttribute('x2', width - margin.right);
       line.setAttribute('y1', y);
       line.setAttribute('y2', y);
-      line.setAttribute('class', 'usage-gridline');
+      line.setAttribute('class', i === 0 ? 'usage-gridline usage-zero' : 'usage-gridline');
       svg.append(line);
       const label = document.createElementNS(ns, 'text');
       label.setAttribute('x', margin.left - 8);
@@ -142,6 +172,18 @@
       svg.append(label);
     }
 
+    // Print only as many x labels as fit side by side at this width.
+    const sampleLabel = String(labelOf(slots[0] || { label: '' }, 0));
+    const labelPx = sampleLabel.length * 6 + 8;
+    const labelEvery = Math.max(1, Math.ceil(labelPx / slotWidth));
+    const printed = [];
+    for (let index = 0; index < slots.length; index += labelEvery) printed.push(index);
+    const lastIndex = slots.length - 1;
+    if (lastIndex % labelEvery !== 0 && lastIndex - printed[printed.length - 1] >= labelEvery) {
+      printed.push(lastIndex);
+    }
+
+    const printedSet = new Set(printed);
     slots.forEach((slot, index) => {
       const xCenter = margin.left + slotWidth * (index + 0.5);
       let stacked = 0;
@@ -161,8 +203,7 @@
         svg.append(rect);
         stacked += barHeight;
       }
-      const every = labelEvery || Math.max(1, Math.ceil(slots.length / 12));
-      if (index % every === 0 || index === slots.length - 1) {
+      if (printedSet.has(index)) {
         const label = document.createElementNS(ns, 'text');
         label.setAttribute('x', xCenter);
         label.setAttribute('y', height - 8);
@@ -197,16 +238,14 @@
       slot[row.kind] = { requests: row.requests || 0, bytes: row.bytes || 0 };
     }
     const slots = [];
-    const now = new Date();
+    const now = Date.now();
     for (let i = 47; i >= 0; i -= 1) {
-      const stamp = new Date(now.getTime() - i * 3600 * 1000);
+      const stamp = new Date(now - i * 3600 * 1000);
       const day = stamp.toISOString().slice(0, 10);
       const hour = String(stamp.getUTCHours()).padStart(2, '0');
-      const key = `${day}T${hour}`;
-      const entry = byKey.get(key) || {};
       slots.push({
         label: `${day.slice(5)} ${hour}:00`,
-        kinds: entry,
+        kinds: byKey.get(`${day}T${hour}`) || {},
       });
     }
     return slots;
@@ -233,11 +272,13 @@
 
   function renderClients(byClient) {
     const wrap = $('#usageClientsWrap');
+    const empty = $('#usageClientsEmpty');
     const body = $('#usageClients');
-    if (!wrap || !body) return;
+    if (!wrap || !body || !empty) return;
     const rows = byClient || [];
     body.replaceChildren();
     setHidden(wrap, rows.length === 0);
+    setHidden(empty, rows.length !== 0);
     for (const row of rows) {
       const tr = document.createElement('tr');
       const client = document.createElement('td');
@@ -245,10 +286,12 @@
       tr.append(client);
       for (const kind of KIND_ORDER) {
         const cell = document.createElement('td');
+        cell.className = 'numeric';
         cell.textContent = kindCell(row.kinds?.[kind]);
         tr.append(cell);
       }
       const total = document.createElement('td');
+      total.className = 'numeric';
       total.textContent = `${row.requests.toLocaleString()} · ${humanBytes(row.bytes)}`;
       const last = document.createElement('td');
       last.textContent = compactStamp(row.last_seen);
@@ -259,19 +302,26 @@
 
   function renderVideos(byVideo) {
     const wrap = $('#usageVideosWrap');
+    const empty = $('#usageVideosEmpty');
     const body = $('#usageVideos');
-    if (!wrap || !body) return;
+    if (!wrap || !body || !empty) return;
     const rows = byVideo || [];
     body.replaceChildren();
     setHidden(wrap, rows.length === 0);
+    setHidden(empty, rows.length !== 0);
     for (const row of rows) {
       const tr = document.createElement('tr');
       const video = document.createElement('td');
+      video.className = 'usage-video-title';
+      // The full title stays in the cell and wraps, so it is reachable by
+      // keyboard and touch as well as hover.
       video.textContent = row.title || row.video_id;
       video.title = row.video_id;
       const requests = document.createElement('td');
+      requests.className = 'numeric';
       requests.textContent = (row.requests || 0).toLocaleString();
       const traffic = document.createElement('td');
+      traffic.className = 'numeric';
       traffic.textContent = humanBytes(row.bytes);
       const last = document.createElement('td');
       last.textContent = compactStamp(row.last_seen);
@@ -282,33 +332,44 @@
 
   function renderErrors(errors) {
     const wrap = $('#usageErrorsWrap');
+    const empty = $('#usageErrorsEmpty');
     const body = $('#usageErrors');
-    if (!wrap || !body) return;
+    if (!wrap || !body || !empty) return;
     const rows = errors || [];
     body.replaceChildren();
     setHidden(wrap, rows.length === 0);
+    setHidden(empty, rows.length !== 0);
     for (const row of rows) {
       const tr = document.createElement('tr');
       const status = document.createElement('td');
       status.textContent = row.status;
       const requests = document.createElement('td');
+      requests.className = 'numeric';
       requests.textContent = (row.requests || 0).toLocaleString();
       tr.append(status, requests);
       body.append(tr);
     }
   }
 
+  function renderCharts() {
+    if (!lastData) return;
+    const windowDays = Number(lastData.days) || days;
+    renderStackedChart($('#usageChart'), dailySlots(lastData.by_day, windowDays),
+      slot => slot.label.slice(5), { height: 260 });
+    renderStackedChart($('#usageHourlyChart'), hourlySlots(lastData.by_hour),
+      slot => slot.label, { height: 200 });
+    renderStackedChart($('#usageHourOfDayChart'), hourOfDaySlots(lastData.hour_of_day),
+      slot => slot.label, { height: 200 });
+  }
+
   function render(data) {
-    const windowDays = Number(data?.days) || days;
+    lastData = data;
     const totals = totalsFor(data?.by_day);
-    renderCards(totals, data?.errors);
+    const failed = (data?.errors || []).reduce((sum, row) => sum + (row.requests || 0), 0);
+    renderCards(totals, failed);
+    renderKindStrip(totals);
     renderLegends();
-    renderStackedChart($('#usageChart'), dailySlots(data?.by_day, windowDays),
-      slot => slot.label.slice(5));
-    renderStackedChart($('#usageHourlyChart'), hourlySlots(data?.by_hour),
-      slot => slot.label, 6);
-    renderStackedChart($('#usageHourOfDayChart'), hourOfDaySlots(data?.hour_of_day),
-      slot => slot.label, 3);
+    renderCharts();
     renderClients(data?.by_client);
     renderVideos(data?.by_video);
     renderErrors(data?.errors);
@@ -317,16 +378,34 @@
   async function load({ silent } = {}) {
     const current = ++loadSeq;
     const feedback = $('#usageFeedback');
-    if (!silent && feedback) setText(feedback, 'Loading usage…');
+    if (!silent && feedback) {
+      feedback.dataset.state = 'loading';
+      setText(feedback, 'Loading usage…');
+    }
     try {
       const data = await getJson(`/admin/usage/summary?days=${days}`);
       if (current !== loadSeq) return;
       render(data);
-      if (feedback) setText(feedback, `Showing the last ${days} days. Updated ${new Date().toLocaleTimeString()}.`);
+      if (feedback) {
+        feedback.dataset.state = 'ready';
+        setText(feedback, '');
+      }
+      setText($('#usageUpdated'), `Updated ${new Date().toLocaleTimeString()}`);
     } catch (error) {
       if (current !== loadSeq) return;
-      if (feedback) setText(feedback, `Could not load usage. ${error.message}`);
+      if (feedback) {
+        feedback.dataset.state = 'error';
+        setText(feedback, `Could not load usage. ${error.message}`);
+      }
     }
+  }
+
+  function scheduleChartRender() {
+    if (resizeFrame !== null) return;
+    resizeFrame = requestAnimationFrame(() => {
+      resizeFrame = null;
+      renderCharts();
+    });
   }
 
   function sync(route) {
@@ -346,5 +425,13 @@
   });
   $('#usageRefresh')?.addEventListener('click', () => void load());
   document.addEventListener('adminv2:navigate', event => sync(event.detail?.route));
+
+  if (typeof ResizeObserver !== 'undefined') {
+    for (const block of document.querySelectorAll('.usage-chart-block')) {
+      new ResizeObserver(() => scheduleChartRender()).observe(block);
+    }
+  }
+  window.addEventListener?.('resize', scheduleChartRender);
+
   sync(location.hash.replace(/^#\/?/, '').split(/[/?]/)[0]);
 })();
