@@ -187,6 +187,14 @@ def _retire_loser_rows(conn, keeper: str, loser: str, job_id, snapshot: dict, no
     conn.execute('DELETE FROM video_categories WHERE video_id=%s', (loser,))
     conn.execute('DELETE FROM synced_files WHERE video_id=%s', (loser,))
     conn.execute('DELETE FROM videos WHERE id=%s', (loser,))
+    repointed_aliases = conn.execute(
+        "SELECT loser_id,keeper_id FROM video_duplicate_decisions "
+        "WHERE keeper_id=%s AND state='active' AND loser_id<>%s",
+        (loser, keeper),
+    ).fetchall()
+    snapshot['repointed_aliases'] = [
+        {'loser_id': row[0], 'keeper_id': row[1]} for row in repointed_aliases
+    ]
     # The loser may itself be the keeper of earlier merges; those alias decisions
     # would keep pointing at a retired video. Detail and stream alias resolution
     # follow a single hop, so repoint them to the surviving keeper now.

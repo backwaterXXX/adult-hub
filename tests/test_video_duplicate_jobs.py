@@ -135,6 +135,48 @@ class TestVideoDuplicateJobs(BaseVideoDuplicateJobsTestCase):
             "SELECT 1 FROM videos WHERE id=%s", (alias[0],)
         ).fetchone())
 
+
+    def test_undoing_a_later_merge_restores_alias_chain_for_earlier_undo(self):
+        survivor = "telegram:-1001:3:survivorid"
+        self._add_video(survivor)
+        self._confirm_duplicate(self.keeper, self.loser)
+        first_id = enqueue_job(self.db_path, "hide", {
+            "keeper_id": self.keeper, "loser_ids": [self.loser],
+        })
+        self.assertEqual(sync.process_video_duplicate_jobs(self.conn, self.media), 1)
+
+        self._confirm_duplicate(self.keeper, survivor)
+        second_id = enqueue_job(self.db_path, "hide", {
+            "keeper_id": survivor, "loser_ids": [self.keeper],
+        })
+        self.assertEqual(sync.process_video_duplicate_jobs(self.conn, self.media), 1)
+        self.assertEqual(self.conn.execute(
+            "SELECT keeper_id FROM video_duplicate_decisions WHERE loser_id=%s AND state='active'",
+            (self.loser,),
+        ).fetchone()[0], survivor)
+
+        enqueue_job(self.db_path, "undo", {"operation_id": second_id})
+        self.assertEqual(sync.process_video_duplicate_jobs(self.conn, self.media), 1)
+        self.assertEqual(self.conn.execute(
+            "SELECT keeper_id FROM video_duplicate_decisions WHERE loser_id=%s AND state='active'",
+            (self.loser,),
+        ).fetchone()[0], self.keeper)
+        self.assertEqual(self.conn.execute(
+            "SELECT video_id FROM video_sources WHERE source_id=%s", (self.loser,),
+        ).fetchone()[0], self.keeper)
+
+        enqueue_job(self.db_path, "undo", {"operation_id": first_id})
+        self.assertEqual(sync.process_video_duplicate_jobs(self.conn, self.media), 1)
+        self.assertIsNotNone(self.conn.execute(
+            "SELECT 1 FROM videos WHERE id=%s", (self.loser,),
+        ).fetchone())
+        self.assertEqual(self.conn.execute(
+            "SELECT video_id FROM video_sources WHERE source_id=%s", (self.loser,),
+        ).fetchone()[0], self.loser)
+        self.assertEqual(self.conn.execute(
+            "SELECT state FROM video_duplicate_decisions WHERE loser_id=%s", (self.loser,),
+        ).fetchone()[0], "undone")
+
     def test_hide_merges_metadata_fusion(self):
         k_id = "telegram:-1001:5:kmeta"
         l_id = "telegram:-1002:6:lmeta"

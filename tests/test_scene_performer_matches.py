@@ -66,6 +66,14 @@ class PerformerDurationLookupTests(unittest.TestCase):
         self.assertIsNotNone(result)
         self.assertEqual(result.external_id, "one")
 
+    def test_truncated_filmography_does_not_claim_a_unique_match(self):
+        candidate = _scene("possible-match", 720, ["abc"])
+        full_page = [_scene(f"other-{i}", 600 + i, ["abc"])
+                     for i in range(matches.PAGE_SIZE)]
+        pages = [[candidate, *full_page[1:]], full_page, full_page]
+        result = self._search(pages, ["abc"], 720)
+        self.assertIsNone(result)
+
     def test_requires_token_ids_and_duration(self):
         self.assertIsNone(matches.search_stashdb_scene_by_performers_and_duration(
             ["abc"], duration=0))

@@ -348,6 +348,37 @@ def _restore_snapshot_rows(conn, snapshot: dict) -> None:
         or snapshot.get('keeper_after', {}).get('video', {}).get('id')
     )
     _restore_sources_snapshot(conn, video['id'], snapshot, k_id)
+    _restore_repointed_aliases(conn, video['id'], k_id, snapshot)
+
+
+def _restore_repointed_aliases(conn, restored_video_id: str, current_keeper_id: str | None,
+                               snapshot: dict) -> None:
+    """Point earlier aliases back to the keeper restored by this undo."""
+    if not current_keeper_id:
+        return
+
+    aliases = snapshot.get('repointed_aliases')
+    if aliases is None:
+        # Older merge snapshots predate explicit alias history. Their source
+        # inventory identifies aliases that belonged to the restored keeper.
+        source_ids = {
+            str(record.get('source_id') or '')
+            for record in snapshot.get('sources') or []
+            if record.get('source_id')
+        }
+        aliases = [{'loser_id': source_id, 'keeper_id': restored_video_id}
+                   for source_id in source_ids]
+
+    for alias in aliases:
+        loser_id = str(alias.get('loser_id') or '')
+        previous_keeper_id = str(alias.get('keeper_id') or '')
+        if not loser_id or not previous_keeper_id:
+            continue
+        conn.execute(
+            "UPDATE video_duplicate_decisions SET keeper_id=%s "
+            "WHERE loser_id=%s AND keeper_id=%s AND state='active'",
+            (previous_keeper_id, loser_id, current_keeper_id),
+        )
 
 
 def _restore_keeper_video_fields(conn, keeper_id: str, current: dict, old_video: dict, new_video: dict) -> None:

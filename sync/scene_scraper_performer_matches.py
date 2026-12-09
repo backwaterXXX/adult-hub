@@ -147,6 +147,7 @@ def _performer_duration_candidates(client: Any, token: str, performer_ids: List[
     """Duration-compatible scenes that feature every resolved performer."""
     candidates: List[dict] = []
     seen_ids = set()
+    catalog_exhausted = False
     for page in range(1, MAX_PAGES + 1):
         scenes = _fetch_scenes_page(client, token, performer_ids, page)
         for item in scenes:
@@ -160,7 +161,17 @@ def _performer_duration_candidates(client: Any, token: str, performer_ids: List[
                 continue
             candidates.append(candidate)
         if len(scenes) < PAGE_SIZE:
+            catalog_exhausted = True
             break
+    if not catalog_exhausted:
+        # A unique result in a truncated filmography is not necessarily
+        # unique. Leave it unmatched so the next strategy or a later retry
+        # can resolve it without attaching potentially incorrect metadata.
+        logger.info(
+            "StashDB performer lookup reached %s pages without exhausting the result set",
+            MAX_PAGES,
+        )
+        return []
     return candidates
 
 
