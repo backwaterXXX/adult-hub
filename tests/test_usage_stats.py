@@ -87,7 +87,13 @@ class UsageEventTests(PgTestCase):
         self.assertEqual((playback["requests"], playback["bytes"]), (1, 123))
         self.assertEqual(summary["by_client"][0]["user_agent"], "Player")
         self.assertEqual(summary["by_video"][0]["video_id"], "video-1")
-        self.assertEqual(summary["errors"], [{"status": 404, "kind": "playback", "requests": 1}])
+        self.assertEqual(summary["errors"], [
+            {"status": 404, "kind": "playback", "reason": "unknown", "requests": 1},
+        ])
+        self.assertEqual(summary["by_channel"], [
+            {"channel": "unknown", "requests": 1, "bytes": 123},
+        ])
+        self.assertEqual(summary["start_time"], {"p50": None, "p95": None, "samples": 0})
         self.assertEqual(conn.execute("SELECT COUNT(*) FROM resolver_usage_daily").fetchone()[0], 1)
         self.assertEqual(conn.execute("SELECT COUNT(*) FROM resolver_usage_events WHERE video_id = %s", ("video-1",)).fetchone()[0], 0)
 
@@ -171,7 +177,35 @@ class UsageEventTests(PgTestCase):
         self.assertEqual(summary["by_video"][0]["bytes"], 1000)
         self.assertEqual(summary["by_video"][0]["title"], "")
         self.assertTrue(summary["by_video"][0]["last_seen"])
-        self.assertEqual(summary["errors"], [{"status": 404, "kind": "playback", "requests": 1}])
+        self.assertEqual(summary["errors"], [
+            {"status": 404, "kind": "playback", "reason": "unknown", "requests": 1},
+        ])
+        self.assertEqual(summary["by_channel"], [
+            {"channel": "unknown", "requests": 3, "bytes": 1000},
+        ])
+        self.assertEqual(summary["start_time"], {"p50": None, "p95": None, "samples": 0})
+
+    def test_summary_exposes_channel_traffic_and_start_time(self):
+        conn = self._conn()
+        conn.execute(
+            "INSERT INTO videos (id, title, channel_name) VALUES (%s, %s, %s)",
+            ("telegram:7:1", "Scene title", "D - PREMIUM"),
+        )
+        conn.commit()
+        record_usage_event(KIND_PLAYBACK, "telegram:7:1", 200, bytes_sent=500, start_ms=100)
+        record_usage_event(KIND_PLAYBACK, "telegram:7:1", 200, bytes_sent=500, start_ms=300)
+        record_usage_event(KIND_PLAYBACK, "telegram:7:1", 404, start_ms=9999)
+        record_usage_event(KIND_PREWARM, "telegram:7:1", 202, start_ms=9999)
+
+        summary = usage_summary(self._conn(), days=7)
+
+        self.assertEqual(summary["by_channel"], [
+            {"channel": "D - PREMIUM", "requests": 3, "bytes": 1000},
+        ])
+        self.assertEqual(summary["start_time"]["p50"], 200)
+        self.assertEqual(summary["start_time"]["p95"], 290)
+        self.assertEqual(summary["start_time"]["samples"], 2)
+        self.assertEqual(summary["by_video"][0]["title"], "Scene title")
 
     def _conn(self):
         conn = usage_stats.db.connect(self.db_url)
@@ -230,6 +264,7 @@ class StreamUsageTests(unittest.TestCase):
         record.assert_called_once_with(
             KIND_PLAYBACK, "telegram:1:2", 200,
             client_ip=None, user_agent=None, bytes_sent=4, detail=None, device_id=None,
+            start_ms=None,
         )
 
     def test_xff_wins_over_direct_peer_and_ua_is_kept(self):
@@ -247,7 +282,7 @@ class StreamUsageTests(unittest.TestCase):
             record_stream_usage(self._request(), response, kind=KIND_PLAYBACK, video_id="telegram:1:2")
         record.assert_called_once_with(KIND_PLAYBACK, "telegram:1:2", 404,
                                       client_ip="192.168.1.50", user_agent=None,
-                                      bytes_sent=4, detail=None, device_id=None)
+                                      bytes_sent=4, detail=None, device_id=None, start_ms=None)
 
     def test_streaming_response_counts_yielded_bytes(self):
         async def body():
@@ -268,7 +303,28 @@ class StreamUsageTests(unittest.TestCase):
         self.assertEqual(drained, b"abcde")
         record.assert_called_once_with(KIND_PLAYBACK, "telegram:1:2", 206,
                                       client_ip="192.168.1.50", user_agent=None,
-                                      bytes_sent=5, detail="alt_1", device_id=None)
+                                      bytes_sent=5, detail="alt_1", device_id=None,
+                                      start_ms=None)
+
+    def test_streaming_start_time_is_measured_at_the_first_chunk(self):
+        async def body():
+            yield b"abc"
+            yield b"de"
+        response = SimpleNamespace(status_code=206, body_iterator=body())
+        request = self._request()
+        request.state = SimpleNamespace(usage_start=__import__("time").monotonic() - 0.25)
+
+        with mock.patch.object(usage_stats, "record_usage_event") as record:
+            record_stream_usage(request, response, kind=KIND_PLAYBACK, video_id="telegram:1:2")
+            async def consume():
+                async for _chunk in response.body_iterator:
+                    pass
+            asyncio.run(consume())
+
+        start_ms = record.call_args.kwargs["start_ms"]
+        self.assertIsNotNone(start_ms)
+        self.assertGreaterEqual(start_ms, 150)
+        self.assertLess(start_ms, 5000)
 
     def test_client_disconnect_still_records_the_bytes_served(self):
         async def body():

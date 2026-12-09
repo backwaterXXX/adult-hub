@@ -351,11 +351,21 @@
                 </div>
                 <p class="usage-empty" id="usageVideosEmpty" hidden>No playback traffic in this range.</p>
               </section>
+              <section class="usage-table-block" aria-labelledby="usageChannelsTitle">
+                <h3 class="usage-section-title" id="usageChannelsTitle">Top channels</h3>
+                <div id="usageChannelsWrap" class="table-wrap" hidden>
+                  <table class="video-table usage-channels-table">
+                    <thead><tr><th>Channel</th><th class="numeric">Requests</th><th class="numeric">Traffic</th></tr></thead>
+                    <tbody id="usageChannels"></tbody>
+                  </table>
+                </div>
+                <p class="usage-empty" id="usageChannelsEmpty" hidden>No playback traffic in this range.</p>
+              </section>
               <section class="usage-table-block" aria-labelledby="usageErrorsTitle">
                 <h3 class="usage-section-title" id="usageErrorsTitle">Failed requests</h3>
                 <div id="usageErrorsWrap" class="table-wrap" hidden>
                   <table class="video-table usage-errors-table">
-                    <thead><tr><th>Status</th><th>Kind</th><th class="numeric">Requests</th></tr></thead>
+                    <thead><tr><th>Status</th><th>Kind</th><th>Reason</th><th class="numeric">Requests</th></tr></thead>
                     <tbody id="usageErrors"></tbody>
                   </table>
                 </div>

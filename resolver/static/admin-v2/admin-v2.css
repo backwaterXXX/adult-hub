@@ -919,10 +919,12 @@ h2 { margin-bottom: 0; font-size: 17px; letter-spacing: -.4px; }
 .usage-clients-table td.numeric, .usage-videos-table td.numeric, .usage-errors-table td.numeric { text-align: right; font-variant-numeric: tabular-nums; }
 .usage-clients-table td:first-child { min-width: 130px; }
 .usage-video-title { max-width: 460px; overflow-wrap: anywhere; }
+.usage-error-reason { max-width: 380px; overflow-wrap: anywhere; color: var(--subtle); }
+.usage-channel-name { max-width: 320px; overflow-wrap: anywhere; }
 
 @media (max-width: 600px) {
   .usage-panel { padding: 12px; }
-  .usage-cards { grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 6px; }
+  .usage-cards { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 6px; }
   .usage-card { padding: 8px 7px 8px 9px; border-radius: 8px; }
   .usage-card::before { width: 2px; }
   .usage-card-value { font-size: clamp(16px, 5vw, 22px); margin-top: 4px; }

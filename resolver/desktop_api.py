@@ -2021,6 +2021,7 @@ async def play_stream_direct(
     source_id: str | None = Query(None),
 ) -> Response:
     """Stream video content with RFC 7233 byte-range support and pre-play source fallback."""
+    request.state.usage_start = time.monotonic()
     bad_query = _unexpected_stream_query_response(request)
     if bad_query is not None:
         return bad_query
@@ -2049,7 +2050,10 @@ async def play_stream_direct(
         record_playback_attempt(request.method, clean_id, 404)
         client_ip, user_agent = client_from_request(request)
         record_usage_event(KIND_PLAYBACK, clean_id, 404, client_ip=client_ip, user_agent=user_agent,
-                           device_id=getattr(request.state, "usage_device_id", None))
+                           device_id=getattr(request.state, "usage_device_id", None),
+                           detail="video not found or unavailable",
+                           start_ms=None if request.state.usage_start is None else
+                           max(0, round((time.monotonic() - request.state.usage_start) * 1000)))
         return _api_response(
             {"error": "Video not found or unavailable"},
             status_code=status.HTTP_404_NOT_FOUND,
@@ -2067,14 +2071,16 @@ async def play_stream_direct(
     if not stream_url:
         response = _pre_play_error_response(last_error, chosen_variant, clean_id)
         record_playback_attempt(request.method, canonical_id, response.status_code, error=last_error)
-        record_stream_usage(request, response, kind=KIND_PLAYBACK, video_id=canonical_id)
+        record_stream_usage(request, response, kind=KIND_PLAYBACK, video_id=canonical_id,
+                            detail=str(last_error) if last_error is not None else None)
         return response
 
     response, error = await _proxy_stream_response(request, clean_id, stream_url, active_cache_key)
     record_playback_attempt(
         request.method, canonical_id, response.status_code, source_id=resolved_source_id, error=error,
     )
-    record_stream_usage(request, response, kind=KIND_PLAYBACK, video_id=canonical_id)
+    record_stream_usage(request, response, kind=KIND_PLAYBACK, video_id=canonical_id,
+                        detail=str(error) if error is not None else None)
     return response
 
 

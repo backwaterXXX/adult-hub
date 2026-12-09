@@ -33,6 +33,12 @@
     return `${size >= 100 ? Math.round(size) : (Math.round(size * 10) / 10)} ${units[unit]}`;
   }
 
+  function humanDuration(ms) {
+    const n = Number(ms) || 0;
+    if (n < 1000) return `${Math.round(n)} ms`;
+    return `${Math.round(n / 100) / 10} s`;
+  }
+
   function clockStamp(date = new Date()) {
     const pad = value => String(value).padStart(2, '0');
     return `${pad(date.getHours())}:${pad(date.getMinutes())}:${pad(date.getSeconds())}`;
@@ -70,7 +76,7 @@
     return totals;
   }
 
-  function renderCards(totals, failed) {
+  function renderCards(totals, failed, startTime) {
     const wrap = $('#usageCards');
     if (!wrap) return;
     wrap.replaceChildren();
@@ -79,6 +85,13 @@
     const cards = [
       { kicker: 'Client traffic', value: humanBytes(clientBytes), sub: `${clientRequests.toLocaleString()} requests` },
       { kicker: 'Internal scans', value: humanBytes(totals.kinds.scan.bytes), sub: `${totals.kinds.scan.requests.toLocaleString()} requests` },
+      {
+        kicker: 'Stream start',
+        value: startTime?.p50 != null ? humanDuration(startTime.p50) : '—',
+        sub: startTime?.p95 != null
+          ? `p95 ${humanDuration(startTime.p95)} · ${(startTime.samples || 0).toLocaleString()} starts`
+          : 'no timed playback starts yet',
+      },
       { kicker: 'Failed', value: failed.toLocaleString(), sub: 'status 4xx/5xx', warning: failed > 0 },
     ];
     for (const card of cards) {
@@ -365,6 +378,32 @@
     }
   }
 
+  function renderChannels(byChannel) {
+    const wrap = $('#usageChannelsWrap');
+    const empty = $('#usageChannelsEmpty');
+    const body = $('#usageChannels');
+    if (!wrap || !body || !empty) return;
+    const rows = byChannel || [];
+    body.replaceChildren();
+    wrap.hidden = rows.length === 0;
+    empty.hidden = rows.length !== 0;
+    for (const row of rows) {
+      const tr = document.createElement('tr');
+      const channel = document.createElement('td');
+      channel.className = 'usage-channel-name';
+      channel.textContent = row.channel || 'unknown';
+      channel.title = channel.textContent;
+      const requests = document.createElement('td');
+      requests.className = 'numeric';
+      requests.textContent = (row.requests || 0).toLocaleString();
+      const traffic = document.createElement('td');
+      traffic.className = 'numeric';
+      traffic.textContent = humanBytes(row.bytes || 0);
+      tr.append(channel, requests, traffic);
+      body.append(tr);
+    }
+  }
+
   function renderErrors(errors) {
     const wrap = $('#usageErrorsWrap');
     const empty = $('#usageErrorsEmpty');
@@ -380,10 +419,14 @@
       status.textContent = row.status;
       const kind = document.createElement('td');
       kind.textContent = KIND_META[row.kind]?.label || row.kind || 'Unknown';
+      const reason = document.createElement('td');
+      reason.className = 'usage-error-reason';
+      reason.textContent = row.reason || 'unknown';
+      reason.title = reason.textContent;
       const requests = document.createElement('td');
       requests.className = 'numeric';
       requests.textContent = (row.requests || 0).toLocaleString();
-      tr.append(status, kind, requests);
+      tr.append(status, kind, reason, requests);
       body.append(tr);
     }
   }
@@ -423,12 +466,13 @@
     lastData = data;
     const totals = totalsFor(data?.by_day);
     const failed = (data?.errors || []).reduce((sum, row) => sum + (row.requests || 0), 0);
-    renderCards(totals, failed);
+    renderCards(totals, failed, data?.start_time);
     renderKindStrip(totals);
     renderLegends();
     renderCharts();
     renderClients(data?.by_client);
     renderVideos(data?.by_video);
+    renderChannels(data?.by_channel);
     renderErrors(data?.errors);
   }
 

@@ -36,7 +36,9 @@ from resolver.playback_attempts import record_playback_attempt
 from resolver.usage_stats import (
     KIND_SCAN,
     KIND_PLAYBACK,
+    client_from_request,
     record_stream_usage,
+    record_usage_event,
     usage_summary,
 )
 from resolver.catalog_api import (
@@ -870,10 +872,15 @@ async def play_stream(
     Supports variant selection for alternative video qualities.
     """
     chosen_variant = (variant or variant_id or "").strip() or None
+    request.state.usage_start = time.monotonic()
+    usage_kind = KIND_PLAYBACK if usage == "playback" else KIND_SCAN
     try:
         candidates = await asyncio.to_thread(_get_stream_candidate_ids, video_id)
     except HTTPException as exc:
         record_playback_attempt(request.method, video_id, exc.status_code)
+        client_ip, user_agent = client_from_request(request)
+        record_usage_event(usage_kind, video_id, exc.status_code, client_ip=client_ip,
+                           user_agent=user_agent, detail=str(exc.__cause__ or exc.detail))
         raise
     last_error = None
 
@@ -896,16 +903,22 @@ async def play_stream(
         if cand_id != video_id:
             logger.info("Multi-source failover active for %s: playing fallback %s", video_id, cand_id)
         record_playback_attempt(request.method, video_id, response.status_code, source_id=cand_id)
-        record_stream_usage(request, response, kind=KIND_PLAYBACK if usage == "playback" else KIND_SCAN, video_id=video_id, detail=chosen_variant)
+        record_stream_usage(request, response, kind=usage_kind, video_id=video_id, detail=chosen_variant)
         return response
 
     if isinstance(last_error, HTTPException):
         record_playback_attempt(
             request.method, video_id, last_error.status_code, error=last_error.__cause__,
         )
+        client_ip, user_agent = client_from_request(request)
+        record_usage_event(usage_kind, video_id, last_error.status_code, client_ip=client_ip,
+                           user_agent=user_agent, detail=str(last_error.__cause__ or last_error.detail))
         raise last_error
     logger.error("Failed to resolve stream for %s: %s", video_id, last_error)
     record_playback_attempt(request.method, video_id, 502, error=last_error)
+    client_ip, user_agent = client_from_request(request)
+    record_usage_event(usage_kind, video_id, 502, client_ip=client_ip, user_agent=user_agent,
+                       detail=str(last_error) if last_error is not None else "no candidate resolved")
     raise HTTPException(status_code=502, detail="Failed to resolve stream")
 
 

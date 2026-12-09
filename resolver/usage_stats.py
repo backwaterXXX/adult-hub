@@ -13,6 +13,7 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import logging
+import time
 
 from common import db
 
@@ -30,17 +31,19 @@ _events_since_prune = 0
 
 
 def _insert_event(kind, video_id, status, *, client_ip=None, user_agent=None,
-                  bytes_sent=0, detail=None, device_id=None) -> None:
+                  bytes_sent=0, detail=None, device_id=None, start_ms=None) -> None:
     global _events_since_prune
     conn = None
     try:
         conn = db.connect()
         conn.execute(
             "INSERT INTO resolver_usage_events "
-            "(kind, video_id, client_ip, user_agent, status, bytes_sent, detail, device_id) "
-            "VALUES (%s, %s, %s, %s, %s, %s, %s, %s)",
+            "(kind, video_id, client_ip, user_agent, status, bytes_sent, detail, device_id, start_ms) "
+            "VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s)",
             (str(kind), str(video_id), client_ip, user_agent,
-             int(status), int(bytes_sent), detail, device_id or ""),
+             int(status), int(bytes_sent),
+             str(detail)[:240] if detail else detail, device_id or "",
+             int(start_ms) if start_ms is not None else None),
         )
         _events_since_prune += 1
         if _events_since_prune >= _PRUNE_EVERY_EVENTS:
@@ -74,18 +77,20 @@ def _insert_event(kind, video_id, status, *, client_ip=None, user_agent=None,
 
 
 def record_usage_event(kind, video_id, status, *, client_ip=None, user_agent=None,
-                       bytes_sent=0, detail=None, device_id=None) -> None:
+                       bytes_sent=0, detail=None, device_id=None, start_ms=None) -> None:
     """Fire-and-forget event insert; safe to call from request handlers."""
     try:
         asyncio.get_running_loop()
     except RuntimeError:
         _insert_event(kind, video_id, status, client_ip=client_ip, user_agent=user_agent,
-                      bytes_sent=bytes_sent, detail=detail, device_id=device_id)
+                      bytes_sent=bytes_sent, detail=detail, device_id=device_id,
+                      start_ms=start_ms)
         return
     # A dangling task is fine: _insert_event swallows its own failures.
     asyncio.create_task(asyncio.to_thread(
         _insert_event, kind, video_id, status, client_ip=client_ip,
         user_agent=user_agent, bytes_sent=bytes_sent, detail=detail, device_id=device_id,
+        start_ms=start_ms,
     ))
 
 
@@ -125,20 +130,33 @@ def record_stream_usage(request, response, *, kind, video_id, status=None, detai
         record_usage_event(kind, video_id, status, client_ip=client_ip,
                            user_agent=user_agent,
                            bytes_sent=len(body_bytes) if isinstance(body_bytes, (bytes, bytearray)) else 0,
-                           detail=detail, device_id=device_id)
+                           detail=detail, device_id=device_id,
+                           start_ms=_elapsed_ms(request))
         return
 
     async def _counting(iterator):
         served = 0
+        first_ms = None
         try:
             async for chunk in iterator:
+                if first_ms is None:
+                    first_ms = _elapsed_ms(request)
                 served += _chunk_length(chunk)
                 yield chunk
         finally:
             record_usage_event(kind, video_id, status, client_ip=client_ip,
-                               user_agent=user_agent, bytes_sent=served, detail=detail, device_id=device_id)
+                               user_agent=user_agent, bytes_sent=served, detail=detail,
+                               device_id=device_id, start_ms=first_ms)
 
     response.body_iterator = _counting(body)
+
+
+def _elapsed_ms(request) -> int | None:
+    """Milliseconds from the handler start to now; None without a start mark."""
+    start = getattr(getattr(request, "state", None), "usage_start", None)
+    if start is None:
+        return None
+    return max(0, round((time.monotonic() - start) * 1000))
 
 
 def _client_breakdown(conn, window: str) -> list:
@@ -201,10 +219,11 @@ def _add_client_usernames(conn, ordered):
 def _usage_source() -> str:
     return (
         "FROM (SELECT ts, kind, video_id, client_ip, user_agent, status, bytes_sent, "
-        "1::bigint AS requests, ts AS last_seen, device_id FROM resolver_usage_events "
+        "1::bigint AS requests, ts AS last_seen, device_id, detail FROM resolver_usage_events "
         "WHERE ts >= ((NOW() AT TIME ZONE 'UTC')::date - (%s::int - 1))::timestamp AT TIME ZONE 'UTC' "
         "UNION ALL SELECT day::timestamp AT TIME ZONE 'UTC', kind, video_id, NULLIF(client_ip, ''), "
-        "NULLIF(user_agent, ''), status, bytes_sent, requests, last_seen, device_id FROM resolver_usage_daily "
+        "NULLIF(user_agent, ''), status, bytes_sent, requests, last_seen, device_id, "
+        "NULL::text AS detail FROM resolver_usage_daily "
         "WHERE day >= (NOW() AT TIME ZONE 'UTC')::date - (%s::int - 1)) usage"
     )
 
@@ -244,10 +263,24 @@ def usage_summary(conn, *, days: int = 14) -> dict:
         (window, window, KIND_PLAYBACK),
     ).fetchall()
     errors = conn.execute(
-        "SELECT status, kind, SUM(requests) AS requests " + _usage_source() +
-        " WHERE status >= 400 GROUP BY 1, 2 ORDER BY requests DESC",
+        "SELECT status, kind, COALESCE(NULLIF(detail, ''), 'unknown') AS reason, SUM(requests) AS requests "
+        + _usage_source() + " WHERE status >= 400 GROUP BY 1, 2, 3 ORDER BY requests DESC LIMIT 12",
         (window, window),
     ).fetchall()
+    by_channel = conn.execute(
+        "SELECT COALESCE(NULLIF(v.channel_name, ''), 'unknown') AS channel, "
+        "SUM(usage.requests) AS requests, COALESCE(SUM(usage.bytes_sent), 0) AS bytes "
+        + _usage_source() + " LEFT JOIN videos v ON v.id = usage.video_id "
+        "WHERE usage.kind = %s GROUP BY 1 ORDER BY bytes DESC, requests DESC LIMIT 10",
+        (window, window, KIND_PLAYBACK),
+    ).fetchall()
+    start_time = conn.execute(
+        "SELECT percentile_cont(0.5) WITHIN GROUP (ORDER BY start_ms), "
+        "percentile_cont(0.95) WITHIN GROUP (ORDER BY start_ms), COUNT(*) "
+        "FROM resolver_usage_events WHERE kind = %s AND status < 400 AND start_ms IS NOT NULL "
+        "AND ts >= ((NOW() AT TIME ZONE 'UTC')::date - (%s::int - 1))::timestamp AT TIME ZONE 'UTC'",
+        (KIND_PLAYBACK, str(min(int(window), USAGE_EVENT_RETENTION_DAYS))),
+    ).fetchone()
     return {
         "days": int(window),
         "by_day": [
@@ -272,8 +305,17 @@ def usage_summary(conn, *, days: int = 14) -> dict:
              "bytes": int(row[3]), "last_seen": row[4]}
             for row in by_video
         ],
+        "by_channel": [
+            {"channel": row[0], "requests": int(row[1]), "bytes": int(row[2])}
+            for row in by_channel
+        ],
+        "start_time": {
+            "p50": int(start_time[0]) if start_time[0] is not None else None,
+            "p95": int(start_time[1]) if start_time[1] is not None else None,
+            "samples": int(start_time[2]),
+        },
         "errors": [
-            {"status": int(row[0]), "kind": row[1], "requests": int(row[2])}
+            {"status": int(row[0]), "kind": row[1], "reason": row[2], "requests": int(row[3])}
             for row in errors
         ],
     }

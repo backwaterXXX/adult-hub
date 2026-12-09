@@ -47,6 +47,7 @@ from common.migrations.m0027_performer_stats_photo_count import migration as per
 from common.migrations.m0028_resolver_usage_events import migration as resolver_usage_events
 from common.migrations.m0029_resolver_usage_daily import migration as resolver_usage_daily
 from common.migrations.m0030_usage_device_id import migration as usage_device_id
+from common.migrations.m0031_usage_start_ms import migration as usage_start_ms
 
 logger = logging.getLogger(__name__)
 
@@ -83,6 +84,7 @@ MIGRATIONS: tuple[Migration, ...] = (
     resolver_usage_events,
     resolver_usage_daily,
     usage_device_id,
+    usage_start_ms,
 )
 
 

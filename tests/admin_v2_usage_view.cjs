@@ -66,7 +66,7 @@ function utcHourKey(hoursBack) {
 
 function buildFixture(days, { spike = false, empty = false } = {}) {
   if (empty) {
-    return { days, by_day: [], by_kind: [], by_client: [], by_hour: [], hour_of_day: [], by_video: [], errors: [] };
+    return { days, by_day: [], by_kind: [], by_client: [], by_hour: [], hour_of_day: [], by_video: [], by_channel: [], start_time: { p50: null, p95: null, samples: 0 }, errors: [] };
   }
   const byDay = [];
   for (let i = days - 1; i >= 0; i -= 1) {
@@ -100,8 +100,22 @@ function buildFixture(days, { spike = false, empty = false } = {}) {
       { video_id: 'telegram:1:2', title: 'Anonymous feature A', requests: 4, bytes: 6 * GIB, last_seen: '2026-12-09 14:23:11.5+00' },
       { video_id: 'telegram:3:4', title: 'Anonymous feature B with a deliberately long wrapping title for the contract', requests: 2, bytes: 4 * GIB, last_seen: '2026-12-07 09:15:02+00' },
     ],
-    errors: [{ status: 404, requests: 7 }, { status: 502, requests: 1 }],
+    by_channel: [
+      { channel: 'Anonymous channel A', requests: 5, bytes: 8 * GIB },
+      { channel: 'Anonymous channel B with a long name for wrapping', requests: 4, bytes: 2 * GIB },
+    ],
+    start_time: { p50: 420, p95: 2100, samples: 18 },
+    errors: [
+      { status: 404, kind: 'playback', reason: 'video not found or unavailable', requests: 7 },
+      { status: 502, kind: 'playback', reason: 'Failed to resolve stream', requests: 1 },
+    ],
   };
+}
+
+function humanDuration(ms) {
+  const n = Number(ms) || 0;
+  if (n < 1000) return `${Math.round(n)} ms`;
+  return `${Math.round(n / 100) / 10} s`;
 }
 
 function humanBytes(value) {
@@ -121,6 +135,7 @@ function makeHarness(hostWidth) {
     'usageChart', 'usageHourlyChart', 'usageHourOfDayChart',
     'usageClients', 'usageClientsWrap', 'usageClientsEmpty',
     'usageVideos', 'usageVideosWrap', 'usageVideosEmpty',
+    'usageChannels', 'usageChannelsWrap', 'usageChannelsEmpty',
     'usageErrors', 'usageErrorsWrap', 'usageErrorsEmpty',
   ];
   for (const id of ids) byId[id] = new Element(id === 'usageChart' || id === 'usageHourlyChart' || id === 'usageHourOfDayChart' ? 'svg' : 'div');
@@ -224,12 +239,15 @@ async function main() {
 
   // Main indicators from the same API response.
   const cards = wide.byId.usageCards.children;
-  assert.equal(cards.length, 3, 'three main indicators');
-  const [requestsCard, trafficCard, failedCard] = cards;
+  assert.equal(cards.length, 4, 'the four main indicators');
+  const [requestsCard, trafficCard, startCard, failedCard] = cards;
   assert.equal(requestsCard.children[1].textContent, humanBytes((5 * 29 + 80) * GIB));
   assert.equal(requestsCard.children[0].textContent, 'Client traffic');
   assert.equal(trafficCard.children[1].textContent, humanBytes(10 * GIB));
   assert.equal(trafficCard.children[0].textContent, 'Internal scans');
+  assert.equal(startCard.children[0].textContent, 'Stream start');
+  assert.equal(startCard.children[1].textContent, humanDuration(420));
+  assert.equal(startCard.children[2].textContent, `p95 ${humanDuration(2100)} · ${(18).toLocaleString()} starts`);
   assert.equal(failedCard.children[1].textContent, '8');
   assert.ok(failedCard.classList.contains('is-warning'), 'a non-zero Failed uses the warning look');
   assert.ok(!requestsCard.classList.contains('is-warning'));
@@ -300,9 +318,17 @@ async function main() {
     'Anonymous feature B with a deliberately long wrapping title for the contract',
     'the full title stays in the cell so keyboard and touch can read it');
   assert.ok(videoRows[1].children[0].classList.contains('usage-video-title'));
+  const channelRows = wide.byId.usageChannels.children;
+  assert.equal(channelRows.length, 2);
+  assert.equal(channelRows[0].children[0].textContent, 'Anonymous channel A');
+  assert.equal(channelRows[0].children[1].textContent, `${(5).toLocaleString()}`);
+  assert.equal(channelRows[0].children[2].textContent, humanBytes(8 * GIB));
+  assert.ok(wide.byId.usageChannelsWrap.hidden === false && wide.byId.usageChannelsEmpty.hidden === true);
   const errorRows = wide.byId.usageErrors.children;
   assert.equal(errorRows.length, 2);
   assert.equal(errorRows[0].children[0].textContent, '404');
+  assert.equal(errorRows[0].children[2].textContent, 'video not found or unavailable');
+  assert.equal(errorRows[1].children[2].textContent, 'Failed to resolve stream');
   assert.ok(wide.byId.usageErrorsWrap.hidden === false && wide.byId.usageErrorsEmpty.hidden === true);
   assert.match(wide.byId.usageUpdated.textContent, /^Updated \d{2}:\d{2}:\d{2}$/);
   assert.equal(wide.byId.usageFeedback.textContent, '');
@@ -396,11 +422,14 @@ async function main() {
   await flush(); await flush();
   assert.equal(emptyRun.byId.usageCards.children[0].children[1].textContent, '0 B');
   assert.equal(emptyRun.byId.usageCards.children[1].children[1].textContent, '0 B');
-  assert.equal(emptyRun.byId.usageCards.children[2].children[1].textContent, '0');
-  assert.ok(!emptyRun.byId.usageCards.children[2].classList.contains('is-warning'),
+  assert.equal(emptyRun.byId.usageCards.children[2].children[1].textContent, '—',
+    'an empty range has no timed playback starts');
+  assert.equal(emptyRun.byId.usageCards.children[3].children[1].textContent, '0');
+  assert.ok(!emptyRun.byId.usageCards.children[3].classList.contains('is-warning'),
     'zero failures do not use the warning look');
   for (const [wrapId, emptyId] of [
     ['usageClientsWrap', 'usageClientsEmpty'],
+    ['usageChannelsWrap', 'usageChannelsEmpty'],
     ['usageVideosWrap', 'usageVideosEmpty'],
     ['usageErrorsWrap', 'usageErrorsEmpty'],
   ]) {
@@ -424,7 +453,7 @@ async function main() {
   assert.match(failing.byId.usageFeedback.textContent, /^Could not load usage\./);
   assert.equal(failing.calls.length - callsBeforeFailure, 2,
     'the failed request is retried exactly once before the error shows');
-  assert.equal(failing.byId.usageCards.children.length, 3,
+  assert.equal(failing.byId.usageCards.children.length, 4,
     'the previous render stays visible behind the error');
   assert.match(failing.byId.usageUpdated.textContent, /^Updated \d{2}:\d{2}:\d{2}/,
     'the stamp keeps the last successful update time');

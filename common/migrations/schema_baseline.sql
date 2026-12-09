@@ -556,7 +556,8 @@ CREATE TABLE public.resolver_usage_events (
     status integer NOT NULL,
     bytes_sent bigint DEFAULT 0 NOT NULL,
     detail text,
-    device_id text DEFAULT ''::text NOT NULL
+    device_id text DEFAULT ''::text NOT NULL,
+    start_ms integer
 );
 
 CREATE TABLE public.telegram_accounts (
