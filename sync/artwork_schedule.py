@@ -6,12 +6,18 @@ import stat
 from pathlib import Path
 import logging
 
-from common.artwork_parking import ARTWORK_FRAME_FAILURE_CODE, ARTWORK_FRAME_FAILURE_LIMIT
+from common.artwork_parking import (
+    ARTWORK_FRAME_FAILURE_CODE,
+    ARTWORK_FRAME_FAILURE_LIMIT,
+    ARTWORK_POOR_EXPOSURE_CODE,
+    ARTWORK_POOR_EXPOSURE_LIMIT,
+)
 from common.image_utils import (
     artwork_too_small,
     compute_content_dhash,
     is_black_image,
     is_bumper_hash,
+    is_poorly_exposed_frame,
 )
 
 logger = logging.getLogger(__name__)
@@ -55,7 +61,8 @@ def artwork_needs_generation(path: Path, *, bumper_hashes=None) -> bool:
         return False
     if stat.S_ISLNK(info.st_mode) or not stat.S_ISREG(info.st_mode):
         return False
-    if info.st_size <= 0 or is_black_image(path) or artwork_too_small(path):
+    if (info.st_size <= 0 or is_black_image(path) or artwork_too_small(path)
+            or is_poorly_exposed_frame(path)):
         return True
 
     if bumper_hashes is None:
@@ -180,6 +187,7 @@ def _parked_artwork_exclusion(conn) -> str:
     if "video_duplicate_jobs" not in tables:
         return ""
     pattern = f'%"{ARTWORK_FRAME_FAILURE_CODE}"%'
+    poor_pattern = f'%"{ARTWORK_POOR_EXPOSURE_CODE}"%'
     return (
         " AND NOT EXISTS (SELECT 1 FROM ("
         "SELECT j.payload::jsonb ->> 'video_id' AS parked_id "
@@ -189,6 +197,17 @@ def _parked_artwork_exclusion(conn) -> str:
         "GROUP BY 1 HAVING COUNT(*) >= "
         f"{ARTWORK_FRAME_FAILURE_LIMIT}"
         ") parked WHERE parked.parked_id = v.id)"
+        # A film whose every frame is too dark or washed out keeps its best-lit
+        # frame; the generation job marks that, and after a few passes the
+        # batch stops burning its slots on the same dark outcome.
+        " AND NOT EXISTS (SELECT 1 FROM ("
+        "SELECT j.payload::jsonb ->> 'video_id' AS dark_id "
+        "FROM video_duplicate_jobs j "
+        "WHERE j.action = 'artwork_generate' AND j.state = 'done' "
+        f"AND j.result LIKE '{poor_pattern}' "
+        "GROUP BY 1 HAVING COUNT(*) >= "
+        f"{ARTWORK_POOR_EXPOSURE_LIMIT}"
+        ") dark WHERE dark.dark_id = v.id)"
     )
 
 

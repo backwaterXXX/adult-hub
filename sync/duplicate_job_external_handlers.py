@@ -481,9 +481,16 @@ def _action_artwork_generate(conn, job_id, payload, media_dir, services):
     if _artwork_repeats_start_screen(dest):
         _retry_beyond_the_intro(conn, video_id, dest, stream_url, extract_video_frame,
                                 offset=offset, timeout=timeout)
+    poor_exposure_kept = _retry_better_exposure(conn, video_id, dest, stream_url, extract_video_frame,
+                                                offset=offset, timeout=timeout)
     _prewarm_artwork_derivatives(dest)
-    return {"local_state": "artwork_generated",
-            "variant": str(variant or "original")}, True
+    result = {"local_state": "artwork_generated",
+              "variant": str(variant or "original")}
+    if poor_exposure_kept:
+        # Read by the artwork schedule: after a few passes it stops spending
+        # batch slots on a film whose every frame is too dark or washed out.
+        result["artwork_poor_exposure_kept"] = True
+    return result, True
 
 
 # A start screen the channel puts in front of a film is still on the frame the
@@ -493,6 +500,10 @@ def _action_artwork_generate(conn, job_id, payload, media_dir, services):
 ARTWORK_DEEPER_OFFSET_STEP_SECONDS = 60
 ARTWORK_FRAME_EDGE_MARGIN_SECONDS = 30
 ARTWORK_FRAME_LADDER_SHARES = (0.45, 0.6, 0.75)
+# Different points of the film to try when the scheduled frame is unusably
+# dark or washed out; 0.2 covers an early bright scene, 0.5/0.65 land well
+# past the middle where intros and recaps have long ended.
+ARTWORK_EXPOSURE_LADDER_SHARES = (0.2, 0.5, 0.65)
 
 
 def _artwork_repeats_start_screen(dest) -> bool:
@@ -579,6 +590,44 @@ def _retry_beyond_the_intro(conn, video_id, dest, stream_url, extract, *, offset
         tried.append(candidate)
     frames = ", ".join(f"{candidate}s" for candidate in tried)
     raise RuntimeError(f"Failed to generate artwork: the frames at {frames} are still a start screen")
+
+
+def _retry_better_exposure(conn, video_id, dest, stream_url, extract, *, offset, timeout) -> bool:
+    """Re-extract at other offsets when the frame is too dark or washed out.
+
+    A night scene at the scheduled offset is still a real frame, but as a card
+    nobody can recognize it. Walk a few other points of the film and keep the
+    first well-exposed frame; when every offset is unusable the film itself is
+    dark, so the last attempt stays (a dim poster beats none) and the caller
+    marks the job so the daily batch stops re-queuing it.
+    """
+    from common.image_utils import is_poorly_exposed_frame
+
+    if not is_poorly_exposed_frame(dest):
+        return False
+    duration = _video_duration(conn, video_id)
+    candidates: list[int] = []
+    if duration > 0:
+        limit = duration - ARTWORK_FRAME_EDGE_MARGIN_SECONDS
+        for share in ARTWORK_EXPOSURE_LADDER_SHARES:
+            candidate = min(int(duration * share), limit)
+            if candidate > 0 and candidate != offset:
+                candidates.append(candidate)
+    for candidate in candidates:
+        success, _error = _extract_artwork_frame(extract, stream_url, dest,
+                                                 offset=candidate, timeout=timeout)
+        if not success:
+            continue
+        if _artwork_repeats_start_screen(dest):
+            continue
+        if not is_poorly_exposed_frame(dest):
+            logger.info("Artwork for %s came from the better-exposed frame at %ss", video_id, candidate)
+            return False
+    if candidates:
+        logger.info("Artwork for %s stays poorly exposed; every offset of the film is too dark or washed out",
+                    video_id)
+        return True
+    return False
 
 
 def _action_artwork_download(conn, job_id, payload, media_dir, services):

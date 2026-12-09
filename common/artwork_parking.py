@@ -10,6 +10,12 @@ from __future__ import annotations
 ARTWORK_FRAME_FAILURE_CODE = "artwork_frame_extraction_failed"
 ARTWORK_FRAME_FAILURE_LIMIT = 3
 
+# A film that stays too dark or washed out at every offset of the ladder keeps
+# its best-lit frame (a dim poster beats none), and the result is marked so the
+# daily batch stops spending its slots on it after this many passes.
+ARTWORK_POOR_EXPOSURE_CODE = "artwork_poor_exposure_kept"
+ARTWORK_POOR_EXPOSURE_LIMIT = 2
+
 
 def parked_artwork_ids(conn, *, limit: int = ARTWORK_FRAME_FAILURE_LIMIT) -> set[str]:
     """Return the video ids whose artwork extraction failed ``limit`` times."""

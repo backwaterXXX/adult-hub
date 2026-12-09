@@ -12,6 +12,7 @@ from PIL import Image
 
 from pg_helper import PgTestCase
 
+from common.artwork_parking import ARTWORK_POOR_EXPOSURE_LIMIT
 from common.image_utils import compute_dhash
 from sync import artwork_schedule
 from sync.artwork_schedule import (
@@ -187,6 +188,45 @@ class ArtworkScheduleTests(unittest.TestCase):
             build_artwork_generation_jobs(conn, media, limit=5, bumper_hashes=set())
 
         self.assertNotIn("artwork_frame_extraction_failed", conn.sql)
+
+    def test_a_poorly_exposed_frame_is_regenerated(self):
+        """A night-scene frame above the black thresholds still makes a card nobody can recognize."""
+        with tempfile.TemporaryDirectory() as temp_dir:
+            media = Path(temp_dir)
+            night = media / "night.jpg"
+            Image.new("RGB", (320, 180), (36, 34, 32)).save(night)
+
+            self.assertTrue(artwork_needs_generation(night, bumper_hashes=set()))
+
+    def test_a_washed_out_frame_is_regenerated(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            media = Path(temp_dir)
+            washed = media / "washed.jpg"
+            Image.new("RGB", (320, 180), (252, 252, 252)).save(washed)
+
+            self.assertTrue(artwork_needs_generation(washed, bumper_hashes=set()))
+
+    def test_a_dim_but_legible_frame_is_kept(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            media = Path(temp_dir)
+            dim = media / "dim.jpg"
+            Image.new("RGB", (320, 180), (60, 58, 55)).save(dim)
+
+            self.assertFalse(artwork_needs_generation(dim, bumper_hashes=set()))
+
+    def test_dark_films_stop_re_queuing_after_two_marked_passes(self):
+        """A film whose every frame is too dark must not burn batch slots forever."""
+        with tempfile.TemporaryDirectory() as temp_dir:
+            media = Path(temp_dir)
+            conn = FakeConnection(
+                [("telegram:1", 600, "missing.jpg")],
+                tables=("videos", "synced_files", "video_duplicate_jobs"),
+            )
+
+            build_artwork_generation_jobs(conn, media, limit=5, bumper_hashes=set())
+
+        self.assertIn("artwork_poor_exposure_kept", conn.sql)
+        self.assertIn(f"HAVING COUNT(*) >= {ARTWORK_POOR_EXPOSURE_LIMIT}", conn.sql)
 
 class ArtworkBatchWiringTests(unittest.TestCase):
     """Repeated posters are refreshed into the bumper cache before the batch runs."""

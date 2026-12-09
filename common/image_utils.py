@@ -106,6 +106,50 @@ def _has_dark_mean(img: Image.Image, mean_threshold: float) -> bool:
     return False
 
 
+# A frame whose mean grayscale luminance sits outside this band makes a card
+# nobody can recognize; measured on the library, real artwork lands between
+# roughly 70 and 180 while unusable frames come out below ~30 or above ~230.
+ARTWORK_DARK_MEAN_THRESHOLD = 40.0
+ARTWORK_BRIGHT_MEAN_THRESHOLD = 220.0
+
+
+def mean_frame_luminance(data_or_path: Union[bytes, str, Path, Image.Image]) -> Optional[float]:
+    """Return the mean grayscale luminance of an image, or None on failure."""
+    img = None
+    try:
+        img = _open_image_for_black_check(data_or_path)
+        if img is None:
+            return None
+        stat = ImageStat.Stat(img.convert("L"))
+        return float(stat.mean[0]) if stat.mean else None
+    except Exception as exc:
+        logger.debug("Could not measure frame luminance: %s", exc)
+        return None
+    finally:
+        if img is not None and not isinstance(data_or_path, Image.Image):
+            try:
+                img.close()
+            except Exception:
+                pass
+
+
+def is_poorly_exposed_frame(
+    data_or_path: Union[bytes, str, Path, Image.Image],
+    dark_mean_threshold: float = ARTWORK_DARK_MEAN_THRESHOLD,
+    bright_mean_threshold: float = ARTWORK_BRIGHT_MEAN_THRESHOLD,
+) -> bool:
+    """Return True when the frame is too dark or too washed out for artwork.
+
+    ``is_black_image`` covers the degenerate all-black poster; a night scene
+    or a fade-to-white flash is still a real frame, but as a card nobody can
+    recognize it. Mean grayscale luminance outside the band marks exactly those.
+    """
+    mean = mean_frame_luminance(data_or_path)
+    if mean is None:
+        return False
+    return mean < dark_mean_threshold or mean > bright_mean_threshold
+
+
 # The smallest artwork any client draws a card from (a Telegram "m" preview is
 # 320x180 and a portrait poster 180x320). Anything below it — the 90x50 preview
 # some uploads carry — is not a poster, it is a thumbnail of one.

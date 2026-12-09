@@ -19,7 +19,9 @@ from common.image_utils import (
     artwork_too_small,
     is_black_image,
     is_bumper_hash,
+    is_poorly_exposed_frame,
     load_bumper_hashes,
+    mean_frame_luminance,
     save_bumper_hashes,
 )
 
@@ -85,6 +87,35 @@ class TestImageUtils(unittest.TestCase):
         self.assertFalse(is_black_image(b""))
         self.assertFalse(is_black_image(b"x" * 50))
         self.assertFalse(is_black_image(b"x" * 500))
+
+
+class TestPoorExposure(unittest.TestCase):
+    """A legible-but-unusable band: darker than a night scene, brighter than a fade."""
+
+    def test_a_dim_night_frame_is_poorly_exposed(self):
+        # Gray 34 is above the all-black threshold but nobody recognizes this card.
+        dark = Image.new("RGB", (320, 180), color=(36, 34, 32))
+        self.assertLess(mean_frame_luminance(dark), 40.0)
+        self.assertTrue(is_poorly_exposed_frame(dark))
+
+    def test_a_washed_out_frame_is_poorly_exposed(self):
+        bright = Image.new("RGB", (320, 180), color=(252, 252, 252))
+        self.assertGreater(mean_frame_luminance(bright), 220.0)
+        self.assertTrue(is_poorly_exposed_frame(bright))
+
+    def test_realistic_frames_stay_usable(self):
+        for rgb in [(120, 80, 35), (110, 95, 80), (60, 58, 55)]:
+            frame = Image.new("RGB", (320, 180), color=rgb)
+            self.assertFalse(is_poorly_exposed_frame(frame), rgb)
+
+    def test_paths_and_garbage_are_handled_safely(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            poster = Path(temp_dir) / "poster.jpg"
+            Image.new("RGB", (320, 180), color=(36, 34, 32)).save(poster, format="JPEG")
+            self.assertTrue(is_poorly_exposed_frame(str(poster)))
+        self.assertIsNone(mean_frame_luminance(b"not an image"))
+        self.assertFalse(is_poorly_exposed_frame(b"not an image"))
+        self.assertFalse(is_poorly_exposed_frame(Path("/nonexistent/poster.jpg")))
 
     def test_dhash_computation_and_distance(self):
         img1 = Image.new("RGB", (64, 64), color=(50, 50, 50))
