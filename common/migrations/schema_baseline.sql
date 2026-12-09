@@ -532,6 +532,18 @@ CREATE TABLE public.synced_files (
     created_at timestamp with time zone
 );
 
+CREATE TABLE public.resolver_usage_events (
+    id bigint NOT NULL,
+    ts timestamp with time zone DEFAULT now() NOT NULL,
+    kind text NOT NULL,
+    video_id text NOT NULL,
+    client_ip text,
+    user_agent text,
+    status integer NOT NULL,
+    bytes_sent bigint DEFAULT 0 NOT NULL,
+    detail text
+);
+
 CREATE TABLE public.telegram_accounts (
     account_id text NOT NULL,
     label text DEFAULT ''::text NOT NULL,
@@ -604,6 +616,15 @@ CREATE SEQUENCE public.telegram_performer_proposals_id_seq
     CACHE 1;
 
 ALTER SEQUENCE public.telegram_performer_proposals_id_seq OWNED BY public.telegram_performer_proposals.id;
+
+CREATE SEQUENCE public.resolver_usage_events_id_seq
+    START WITH 1
+    INCREMENT BY 1
+    NO MINVALUE
+    NO MAXVALUE
+    CACHE 1;
+
+ALTER SEQUENCE public.resolver_usage_events_id_seq OWNED BY public.resolver_usage_events.id;
 
 CREATE TABLE public.telegram_performer_rebuild_backup (
     run_id uuid NOT NULL,
@@ -966,6 +987,8 @@ ALTER TABLE ONLY public.metadata_review_proposals ALTER COLUMN id SET DEFAULT ne
 
 ALTER TABLE ONLY public.performer_catalog_aliases ALTER COLUMN id SET DEFAULT nextval('public.performer_catalog_aliases_id_seq'::regclass);
 
+ALTER TABLE ONLY public.resolver_usage_events ALTER COLUMN id SET DEFAULT nextval('public.resolver_usage_events_id_seq'::regclass);
+
 ALTER TABLE ONLY public.telegram_performer_proposals ALTER COLUMN id SET DEFAULT nextval('public.telegram_performer_proposals_id_seq'::regclass);
 
 ALTER TABLE ONLY public.video_visual_history ALTER COLUMN id SET DEFAULT nextval('public.video_visual_history_id_seq'::regclass);
@@ -1038,6 +1061,9 @@ ALTER TABLE ONLY public.performer_catalog_aliases
 
 ALTER TABLE ONLY public.performer_catalog_aliases
     ADD CONSTRAINT performer_catalog_aliases_pkey PRIMARY KEY (id);
+
+ALTER TABLE ONLY public.resolver_usage_events
+    ADD CONSTRAINT resolver_usage_events_pkey PRIMARY KEY (id);
 
 ALTER TABLE ONLY public.performer_catalog
     ADD CONSTRAINT performer_catalog_pkey PRIMARY KEY (id);
@@ -1516,3 +1542,7 @@ CREATE TRIGGER videos_refresh_title_sort BEFORE INSERT OR UPDATE OF title
 CREATE TRIGGER video_metadata_overrides_refresh_title_sort
     AFTER INSERT OR UPDATE OF fields OR DELETE ON public.video_metadata_overrides
     FOR EACH ROW EXECUTE FUNCTION public.refresh_video_title_sort();
+
+CREATE INDEX resolver_usage_events_ts_idx ON public.resolver_usage_events USING btree (ts);
+
+CREATE INDEX resolver_usage_events_kind_ts_idx ON public.resolver_usage_events USING btree (kind, ts);

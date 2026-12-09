@@ -56,6 +56,12 @@ from common.client_auth.service import (
 )
 from resolver import artwork_derivatives
 from resolver.playback_attempts import record_playback_attempt
+from resolver.usage_stats import (
+    KIND_PLAYBACK,
+    KIND_PREWARM,
+    record_stream_usage,
+    record_usage_event,
+)
 from resolver.catalog_user_state import lookup_hidden_ids
 from resolver.desktop_streaming import (
     _build_playback_descriptor,
@@ -2033,6 +2039,7 @@ async def play_stream_direct(
 
     if db_res is None:
         record_playback_attempt(request.method, clean_id, 404)
+        record_usage_event(KIND_PLAYBACK, clean_id, 404)
         return _api_response(
             {"error": "Video not found or unavailable"},
             status_code=status.HTTP_404_NOT_FOUND,
@@ -2050,12 +2057,14 @@ async def play_stream_direct(
     if not stream_url:
         response = _pre_play_error_response(last_error, chosen_variant, clean_id)
         record_playback_attempt(request.method, canonical_id, response.status_code, error=last_error)
+        record_stream_usage(request, response, kind=KIND_PLAYBACK, video_id=canonical_id)
         return response
 
     response, error = await _proxy_stream_response(request, clean_id, stream_url, active_cache_key)
     record_playback_attempt(
         request.method, canonical_id, response.status_code, source_id=resolved_source_id, error=error,
     )
+    record_stream_usage(request, response, kind=KIND_PLAYBACK, video_id=canonical_id)
     return response
 
 
@@ -2117,6 +2126,7 @@ async def prewarm_playback_stream(request: Request, video_id: str) -> JSONRespon
     from resolver.playback_prewarm import start_prewarm
 
     prewarm_state = start_prewarm(stream_url[len("tg://"):], canonical_id)
+    record_usage_event(KIND_PREWARM, canonical_id, status.HTTP_202_ACCEPTED)
     return _api_response(
         {"status": prewarm_state, "video_id": canonical_id},
         status_code=status.HTTP_202_ACCEPTED,

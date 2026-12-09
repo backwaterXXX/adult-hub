@@ -33,6 +33,11 @@ from resolver.pairing_routes import admin_pairing_router
 from common.app_version import __version__ as APP_VERSION
 from resolver.metrics import resolver_metrics
 from resolver.playback_attempts import record_playback_attempt
+from resolver.usage_stats import (
+    KIND_SCAN,
+    record_stream_usage,
+    usage_summary,
+)
 from resolver.catalog_api import (
     router as catalog_api_router,
 )
@@ -450,6 +455,24 @@ async def health_readiness():
             logger.debug("Database unavailable in health_readiness: %s", exc)
         return JSONResponse({"status": "not_ready", "database": "unavailable"}, status_code=503)
     return {**(await asyncio.to_thread(_provider_health)), "database": "ok"}
+
+
+@api.get("/usage/summary")
+async def admin_usage_summary(request: Request, days: int = Query(14, ge=1, le=90)):
+    """Persisted usage statistics: playback, prewarms, and internal scan traffic."""
+    if admin_module._admin_blocked(request):
+        return Response(status_code=404)
+    def _summary():
+        conn = db.connect(admin_module.HUB_DB_URL)
+        try:
+            return usage_summary(conn, days=days)
+        finally:
+            conn.close()
+    try:
+        return JSONResponse(await asyncio.to_thread(_summary))
+    except Exception:
+        logger.warning("Usage summary failed", exc_info=True)
+        return JSONResponse({"error": "usage summary unavailable"}, status_code=503)
 
 
 @app.get("/metrics", include_in_schema=False)
@@ -871,6 +894,7 @@ async def play_stream(
         if cand_id != video_id:
             logger.info("Multi-source failover active for %s: playing fallback %s", video_id, cand_id)
         record_playback_attempt(request.method, video_id, response.status_code, source_id=cand_id)
+        record_stream_usage(request, response, kind=KIND_SCAN, video_id=video_id, detail=chosen_variant)
         return response
 
     if isinstance(last_error, HTTPException):

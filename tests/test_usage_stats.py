@@ -1,0 +1,174 @@
+"""Persisted usage events: playback, prewarms, and internal scan traffic.
+
+The in-memory attempt panel resets with the process, so usage statistics have
+to live in the database -- including the bytes a streaming body actually
+served and the client IP of the device behind the request.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import unittest
+from types import SimpleNamespace
+from unittest import mock
+
+from pg_helper import PgTestCase
+
+from common import db as common_db
+from resolver import usage_stats
+from resolver.usage_stats import (
+    KIND_PLAYBACK,
+    KIND_SCAN,
+    client_from_request,
+    record_stream_usage,
+    record_usage_event,
+    usage_summary,
+)
+
+_real_connect = common_db.connect
+
+
+class UsageEventTests(PgTestCase):
+    def setUp(self):
+        super().setUp()
+        # The production recorder resolves the URL from deployment config; in
+        # tests every connection goes to the explicit test database instead.
+        self._connect = mock.patch.object(
+            usage_stats.db, "connect",
+            side_effect=lambda url=None: _real_connect(url or self.db_url),
+        )
+        self._connect.start()
+        self.addCleanup(self._connect.stop)
+    def test_events_are_persisted_with_client_and_bytes(self):
+        record_usage_event(KIND_PLAYBACK, "telegram:1:2", 206,
+                           client_ip="192.168.1.50", user_agent="Desktop/1.0",
+                           bytes_sent=1024, detail=None)
+        record_usage_event(KIND_SCAN, "telegram:1:2", 200, bytes_sent=4096)
+        record_usage_event(KIND_PLAYBACK, "telegram:1:3", 404)
+
+        rows = self._rows()
+        self.assertEqual(len(rows), 3)
+        self.assertEqual([row[0] for row in rows].count(KIND_PLAYBACK), 2)
+        playback = rows[0]
+        self.assertEqual(playback[1], "192.168.1.50")
+        self.assertEqual(playback[2], 206)
+        self.assertEqual(playback[3], 1024)
+
+    def test_events_never_raise_when_the_table_is_missing(self):
+        with mock.patch.object(usage_stats.db, "connect", side_effect=RuntimeError("no db")):
+            record_usage_event(KIND_PLAYBACK, "telegram:1:2", 200)
+        # No exception: playback must not break over statistics.
+
+    def test_old_events_are_pruned_periodically(self):
+        with mock.patch.object(usage_stats, "_PRUNE_EVERY_EVENTS", 1), \
+                mock.patch.object(usage_stats, "USAGE_EVENT_RETENTION_DAYS", 30):
+            record_usage_event(KIND_SCAN, "telegram:1:2", 200)
+            conn = self._conn()
+            conn.execute("UPDATE resolver_usage_events SET ts = NOW() - INTERVAL '60 days'")
+            conn.commit()
+            record_usage_event(KIND_SCAN, "telegram:1:3", 200)
+        rows = self._rows()
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(rows[0][4], "telegram:1:3")
+
+    def test_summary_aggregates_by_day_kind_and_client(self):
+        record_usage_event(KIND_PLAYBACK, "telegram:1:2", 206, client_ip="192.168.1.50", bytes_sent=1000)
+        record_usage_event(KIND_PLAYBACK, "telegram:1:2", 206, client_ip="192.168.1.50", bytes_sent=3000)
+        record_usage_event(KIND_PLAYBACK, "telegram:1:2", 206, client_ip="100.64.0.1", bytes_sent=500)
+        record_usage_event(KIND_SCAN, "telegram:1:3", 200, bytes_sent=9000)
+        record_usage_event(KIND_SCAN, "telegram:1:3", 200, bytes_sent=9000)
+
+        summary = usage_summary(self._conn(), days=7)
+
+        kinds = {row["kind"]: row for row in summary["by_kind"]}
+        self.assertEqual(kinds[KIND_PLAYBACK]["requests"], 3)
+        self.assertEqual(kinds[KIND_PLAYBACK]["bytes"], 4500)
+        self.assertEqual(kinds[KIND_SCAN]["requests"], 2)
+        self.assertEqual(kinds[KIND_SCAN]["bytes"], 18000)
+        clients = summary["by_client"]
+        self.assertEqual(clients[0]["client_ip"], "192.168.1.50")
+        self.assertEqual(clients[0]["bytes"], 4000)
+        self.assertEqual(summary["days"], 7)
+
+    def _conn(self):
+        conn = usage_stats.db.connect(self.db_url)
+        self.addCleanup(conn.close)
+        return conn
+
+    def _rows(self):
+        return self._conn().execute(
+            "SELECT kind, client_ip, status, bytes_sent, video_id FROM resolver_usage_events ORDER BY id"
+        ).fetchall()
+
+
+class StreamUsageTests(unittest.TestCase):
+    """The response wrapper counts the bytes a streaming body actually serves."""
+
+    @staticmethod
+    def _request(headers=None, host="192.168.1.50"):
+        return SimpleNamespace(
+            headers=headers or {},
+            client=SimpleNamespace(host=host),
+        )
+
+    def test_xff_wins_over_direct_peer_and_ua_is_kept(self):
+        request = self._request(
+            {"x-forwarded-for": "192.168.2.105, 10.0.0.1", "user-agent": "AndroidTV/0.1.116"},
+            host="172.29.0.4",
+        )
+        ip, user_agent = client_from_request(request)
+        self.assertEqual(ip, "192.168.2.105")
+        self.assertEqual(user_agent, "AndroidTV/0.1.116")
+
+    def test_plain_response_is_recorded_with_its_body_length(self):
+        response = SimpleNamespace(status_code=404, body=b"nope", body_iterator=None)
+        with mock.patch.object(usage_stats, "record_usage_event") as record:
+            record_stream_usage(self._request(), response, kind=KIND_PLAYBACK, video_id="telegram:1:2")
+        record.assert_called_once_with(KIND_PLAYBACK, "telegram:1:2", 404,
+                                      client_ip="192.168.1.50", user_agent=None,
+                                      bytes_sent=4, detail=None)
+
+    def test_streaming_response_counts_yielded_bytes(self):
+        async def body():
+            yield b"abc"
+            yield b"de"
+        response = SimpleNamespace(status_code=206, body_iterator=body())
+
+        with mock.patch.object(usage_stats, "record_usage_event") as record:
+            record_stream_usage(self._request(), response, kind=KIND_PLAYBACK,
+                                video_id="telegram:1:2", detail="alt_1")
+            async def consume():
+                served = bytearray()
+                async for chunk in response.body_iterator:
+                    served += chunk
+                return bytes(served)
+            drained = asyncio.run(consume())
+
+        self.assertEqual(drained, b"abcde")
+        record.assert_called_once_with(KIND_PLAYBACK, "telegram:1:2", 206,
+                                      client_ip="192.168.1.50", user_agent=None,
+                                      bytes_sent=5, detail="alt_1")
+
+    def test_client_disconnect_still_records_the_bytes_served(self):
+        async def body():
+            yield b"abc"
+            yield b"de"
+            raise asyncio.CancelledError()
+        response = SimpleNamespace(status_code=206, body_iterator=body())
+
+        with mock.patch.object(usage_stats, "record_usage_event") as record:
+            record_stream_usage(self._request(), response, kind=KIND_SCAN, video_id="telegram:1:2")
+            async def consume():
+                try:
+                    async for _chunk in response.body_iterator:
+                        pass
+                except asyncio.CancelledError:
+                    pass
+            asyncio.run(consume())
+
+        record.assert_called_once()
+        self.assertEqual(record.call_args.kwargs["bytes_sent"], 5)
+
+
+if __name__ == "__main__":
+    unittest.main()
