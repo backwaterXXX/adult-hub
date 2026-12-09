@@ -149,7 +149,11 @@ function makeHarness(hostWidth) {
       return node;
     },
     getJson: url => { calls.push(String(url)); return impl(String(url)); },
-    setHidden: (element, value) => { if (element) element.hidden = value; },
+    setHidden: (selector, value) => {
+      assert.equal(typeof selector, 'string', 'setHidden expects a CSS selector');
+      const element = byId[selector.slice(1)];
+      if (element) element.hidden = Boolean(value);
+    },
     setText: (element, value) => { if (element) element.textContent = value; },
   };
   const context = {
@@ -176,7 +180,11 @@ function boot(harness) {
         return node;
       },
       getJson: url => { harness.calls.push(String(url)); return harness.getJson.get()(String(url)); },
-      setHidden: (element, value) => { if (element) element.hidden = value; },
+      setHidden: (selector, value) => {
+        assert.equal(typeof selector, 'string', 'setHidden expects a CSS selector');
+        const element = harness.byId[selector.slice(1)];
+        if (element) element.hidden = Boolean(value);
+      },
       setText: (element, value) => { if (element) element.textContent = value; },
     } },
     document: {

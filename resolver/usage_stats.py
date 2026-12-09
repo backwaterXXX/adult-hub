@@ -128,21 +128,24 @@ def _client_breakdown(conn, window: str) -> list:
     """Per client: totals plus a per-kind split and the last seen timestamp."""
     rows = conn.execute(
         "SELECT COALESCE(client_ip, 'unknown') AS client_ip, kind, COUNT(*) AS requests, "
-        "COALESCE(SUM(bytes_sent), 0) AS bytes, MAX(ts)::text AS last_seen "
+        "COALESCE(SUM(bytes_sent), 0) AS bytes, MAX(ts)::text AS last_seen, "
+        "(array_agg(user_agent ORDER BY ts DESC) FILTER (WHERE user_agent IS NOT NULL AND user_agent <> ''))[1] AS user_agent "
         "FROM resolver_usage_events WHERE ts >= NOW() - (%s || ' days')::interval "
         "GROUP BY 1, 2",
         (window,),
     ).fetchall()
     clients = {}
-    for client_ip, kind, requests, bytes_sent, last_seen in rows:
+    for client_ip, kind, requests, bytes_sent, last_seen, user_agent in rows:
         entry = clients.setdefault(client_ip, {
             "client_ip": client_ip, "requests": 0, "bytes": 0,
-            "last_seen": None, "kinds": {},
+            "last_seen": None, "user_agent": None, "kinds": {},
         })
         entry["requests"] += int(requests)
         entry["bytes"] += int(bytes_sent)
         if last_seen and (entry["last_seen"] is None or last_seen > entry["last_seen"]):
             entry["last_seen"] = last_seen
+            if user_agent:
+                entry["user_agent"] = user_agent
         entry["kinds"][kind] = {"requests": int(requests), "bytes": int(bytes_sent)}
     ordered = sorted(clients.values(), key=lambda item: (-item["bytes"], -item["requests"]))
     return ordered[:15]

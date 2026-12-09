@@ -4,7 +4,7 @@
   // pixel-true stacked charts (daily, last 48 hours, hour of day) and the
   // client, video and failure tables. All fed by /admin/usage/summary.
   const AV = window.AdminV2;
-  const { $, create, getJson, setHidden, setText } = AV;
+  const { $, create, getJson, setText } = AV;
 
   const KIND_ORDER = ['playback', 'prewarm', 'scan'];
   const KIND_META = {
@@ -282,12 +282,12 @@
     if (!wrap || !body || !empty) return;
     const rows = byClient || [];
     body.replaceChildren();
-    setHidden(wrap, rows.length === 0);
-    setHidden(empty, rows.length !== 0);
+    wrap.hidden = rows.length === 0;
+    empty.hidden = rows.length !== 0;
     for (const row of rows) {
       const tr = document.createElement('tr');
       const client = document.createElement('td');
-      client.textContent = row.client_ip;
+      client.textContent = row.user_agent ? `${row.user_agent} · ${row.client_ip}` : row.client_ip;
       tr.append(client);
       for (const kind of KIND_ORDER) {
         const cell = document.createElement('td');
@@ -312,8 +312,8 @@
     if (!wrap || !body || !empty) return;
     const rows = byVideo || [];
     body.replaceChildren();
-    setHidden(wrap, rows.length === 0);
-    setHidden(empty, rows.length !== 0);
+    wrap.hidden = rows.length === 0;
+    empty.hidden = rows.length !== 0;
     for (const row of rows) {
       const tr = document.createElement('tr');
       const video = document.createElement('td');
@@ -342,8 +342,8 @@
     if (!wrap || !body || !empty) return;
     const rows = errors || [];
     body.replaceChildren();
-    setHidden(wrap, rows.length === 0);
-    setHidden(empty, rows.length !== 0);
+    wrap.hidden = rows.length === 0;
+    empty.hidden = rows.length !== 0;
     for (const row of rows) {
       const tr = document.createElement('tr');
       const status = document.createElement('td');
