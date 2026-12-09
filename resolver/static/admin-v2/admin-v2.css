@@ -874,3 +874,6 @@ h2 { margin-bottom: 0; font-size: 17px; letter-spacing: -.4px; }
 .usage-legend-item { display: inline-flex; align-items: center; gap: 6px; }
 .usage-chip { display: inline-block; width: 10px; height: 10px; border-radius: 3px; }
 .usage-clients-table td:last-child { white-space: nowrap; }
+.usage-chart-title { margin: 20px 0 8px; color: var(--text); font-size: 13px; font-weight: 700; letter-spacing: .04em; text-transform: uppercase; }
+.usage-clients-table td, .usage-videos-table td, .usage-errors-table td { white-space: nowrap; }
+.usage-videos-table td:first-child { max-width: 420px; overflow: hidden; text-overflow: ellipsis; }

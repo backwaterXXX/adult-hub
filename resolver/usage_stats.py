@@ -124,32 +124,75 @@ def record_stream_usage(request, response, *, kind, video_id, status=None, detai
     response.body_iterator = _counting(body)
 
 
+def _client_breakdown(conn, window: str) -> list:
+    """Per client: totals plus a per-kind split and the last seen timestamp."""
+    rows = conn.execute(
+        "SELECT COALESCE(client_ip, 'unknown') AS client_ip, kind, COUNT(*) AS requests, "
+        "COALESCE(SUM(bytes_sent), 0) AS bytes, MAX(ts)::text AS last_seen "
+        "FROM resolver_usage_events WHERE ts >= NOW() - (%s || ' days')::interval "
+        "GROUP BY 1, 2",
+        (window,),
+    ).fetchall()
+    clients = {}
+    for client_ip, kind, requests, bytes_sent, last_seen in rows:
+        entry = clients.setdefault(client_ip, {
+            "client_ip": client_ip, "requests": 0, "bytes": 0,
+            "last_seen": None, "kinds": {},
+        })
+        entry["requests"] += int(requests)
+        entry["bytes"] += int(bytes_sent)
+        if last_seen and (entry["last_seen"] is None or last_seen > entry["last_seen"]):
+            entry["last_seen"] = last_seen
+        entry["kinds"][kind] = {"requests": int(requests), "bytes": int(bytes_sent)}
+    ordered = sorted(clients.values(), key=lambda item: (-item["bytes"], -item["requests"]))
+    return ordered[:15]
+
+
 def usage_summary(conn, *, days: int = 14) -> dict:
-    """Aggregate the retained events by day, kind, and playback client."""
-    window = max(1, min(int(days), USAGE_EVENT_RETENTION_DAYS))
+    """Aggregate the retained events by day, hour, kind, client, and video."""
+    window = str(max(1, min(int(days), USAGE_EVENT_RETENTION_DAYS)))
     by_day = conn.execute(
         "SELECT to_char(date_trunc('day', ts), 'YYYY-MM-DD') AS day, kind, "
         "COUNT(*) AS requests, COALESCE(SUM(bytes_sent), 0) AS bytes "
         "FROM resolver_usage_events WHERE ts >= NOW() - (%s || ' days')::interval "
         "GROUP BY 1, 2 ORDER BY 1, 2",
-        (str(window),),
-    ).fetchall()
-    by_client = conn.execute(
-        "SELECT COALESCE(client_ip, 'unknown') AS client_ip, COUNT(*) AS requests, "
-        "COALESCE(SUM(bytes_sent), 0) AS bytes "
-        "FROM resolver_usage_events "
-        "WHERE kind = %s AND ts >= NOW() - (%s || ' days')::interval "
-        "GROUP BY 1 ORDER BY bytes DESC, requests DESC LIMIT 10",
-        (KIND_PLAYBACK, str(window)),
+        (window,),
     ).fetchall()
     by_kind = conn.execute(
         "SELECT kind, COUNT(*) AS requests, COALESCE(SUM(bytes_sent), 0) AS bytes "
         "FROM resolver_usage_events WHERE ts >= NOW() - (%s || ' days')::interval "
         "GROUP BY 1 ORDER BY bytes DESC",
-        (str(window),),
+        (window,),
+    ).fetchall()
+    by_hour = conn.execute(
+        "SELECT to_char(date_trunc('hour', ts), 'YYYY-MM-DD\"T\"HH24') AS hour, kind, "
+        "COUNT(*) AS requests, COALESCE(SUM(bytes_sent), 0) AS bytes "
+        "FROM resolver_usage_events WHERE ts >= NOW() - interval '48 hours' "
+        "GROUP BY 1, 2 ORDER BY 1, 2",
+    ).fetchall()
+    hour_of_day = conn.execute(
+        "SELECT EXTRACT(hour FROM ts)::int AS hour, kind, COUNT(*) AS requests, "
+        "COALESCE(SUM(bytes_sent), 0) AS bytes "
+        "FROM resolver_usage_events WHERE ts >= NOW() - (%s || ' days')::interval "
+        "GROUP BY 1, 2 ORDER BY 1, 2",
+        (window,),
+    ).fetchall()
+    by_video = conn.execute(
+        "SELECT e.video_id, COALESCE(v.title, '') AS title, COUNT(*) AS requests, "
+        "COALESCE(SUM(e.bytes_sent), 0) AS bytes, MAX(e.ts)::text AS last_seen "
+        "FROM resolver_usage_events e LEFT JOIN videos v ON v.id = e.video_id "
+        "WHERE e.kind = %s AND e.ts >= NOW() - (%s || ' days')::interval "
+        "GROUP BY 1, 2 ORDER BY bytes DESC, requests DESC LIMIT 10",
+        (KIND_PLAYBACK, window),
+    ).fetchall()
+    errors = conn.execute(
+        "SELECT status, COUNT(*) AS requests FROM resolver_usage_events "
+        "WHERE status >= 300 AND ts >= NOW() - (%s || ' days')::interval "
+        "GROUP BY 1 ORDER BY requests DESC",
+        (window,),
     ).fetchall()
     return {
-        "days": window,
+        "days": int(window),
         "by_day": [
             {"day": row[0], "kind": row[1], "requests": int(row[2]), "bytes": int(row[3])}
             for row in by_day
@@ -158,8 +201,22 @@ def usage_summary(conn, *, days: int = 14) -> dict:
             {"kind": row[0], "requests": int(row[1]), "bytes": int(row[2])}
             for row in by_kind
         ],
-        "by_client": [
-            {"client_ip": row[0], "requests": int(row[1]), "bytes": int(row[2])}
-            for row in by_client
+        "by_client": _client_breakdown(conn, window),
+        "by_hour": [
+            {"hour": row[0], "kind": row[1], "requests": int(row[2]), "bytes": int(row[3])}
+            for row in by_hour
+        ],
+        "hour_of_day": [
+            {"hour": int(row[0]), "kind": row[1], "requests": int(row[2]), "bytes": int(row[3])}
+            for row in hour_of_day
+        ],
+        "by_video": [
+            {"video_id": row[0], "title": row[1], "requests": int(row[2]),
+             "bytes": int(row[3]), "last_seen": row[4]}
+            for row in by_video
+        ],
+        "errors": [
+            {"status": int(row[0]), "requests": int(row[1])}
+            for row in errors
         ],
     }

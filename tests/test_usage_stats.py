@@ -18,6 +18,7 @@ from common import db as common_db
 from resolver import usage_stats
 from resolver.usage_stats import (
     KIND_PLAYBACK,
+    KIND_PREWARM,
     KIND_SCAN,
     client_from_request,
     record_stream_usage,
@@ -85,10 +86,45 @@ class UsageEventTests(PgTestCase):
         self.assertEqual(kinds[KIND_PLAYBACK]["bytes"], 4500)
         self.assertEqual(kinds[KIND_SCAN]["requests"], 2)
         self.assertEqual(kinds[KIND_SCAN]["bytes"], 18000)
-        clients = summary["by_client"]
-        self.assertEqual(clients[0]["client_ip"], "192.168.1.50")
-        self.assertEqual(clients[0]["bytes"], 4000)
+        # The per-client table covers every kind, ordered by total bytes.
+        clients = {row["client_ip"]: row for row in summary["by_client"]}
+        self.assertEqual(
+            [row["client_ip"] for row in summary["by_client"]],
+            ["unknown", "192.168.1.50", "100.64.0.1"],
+        )
+        self.assertEqual(clients["192.168.1.50"]["bytes"], 4000)
+        self.assertEqual(clients["192.168.1.50"]["kinds"][KIND_PLAYBACK],
+                         {"requests": 2, "bytes": 4000})
+        self.assertEqual(clients["100.64.0.1"]["kinds"][KIND_PLAYBACK],
+                         {"requests": 1, "bytes": 500})
+        self.assertIn("last_seen", clients["192.168.1.50"])
+        self.assertTrue(clients["192.168.1.50"]["last_seen"])
         self.assertEqual(summary["days"], 7)
+
+    def test_summary_exposes_hourly_video_and_error_breakdowns(self):
+        record_usage_event(KIND_PLAYBACK, "telegram:1:9", 200, client_ip="192.168.2.105", bytes_sent=700)
+        record_usage_event(KIND_PLAYBACK, "telegram:1:9", 200, client_ip="192.168.2.105", bytes_sent=300)
+        record_usage_event(KIND_PLAYBACK, "telegram:1:9", 404, client_ip="192.168.2.105")
+        record_usage_event(KIND_PREWARM, "telegram:1:9", 202, client_ip="192.168.2.105")
+
+        summary = usage_summary(self._conn(), days=7)
+
+        by_hour = {row["kind"]: row for row in summary["by_hour"]}
+        # The 404 counts into playback; the prewarm makes its own row.
+        self.assertEqual(by_hour[KIND_PLAYBACK]["requests"], 3)
+        self.assertEqual(by_hour[KIND_PLAYBACK]["bytes"], 1000)
+        self.assertEqual(by_hour[KIND_PREWARM]["requests"], 1)
+        self.assertIn("T", by_hour[KIND_PLAYBACK]["hour"])
+        self.assertEqual(len(summary["hour_of_day"]), 2)
+        self.assertTrue(all(0 <= row["hour"] <= 23 for row in summary["hour_of_day"]))
+        self.assertEqual({row["kind"] for row in summary["hour_of_day"]},
+                         {KIND_PLAYBACK, KIND_PREWARM})
+        self.assertEqual(summary["by_video"][0]["video_id"], "telegram:1:9")
+        self.assertEqual(summary["by_video"][0]["requests"], 3)
+        self.assertEqual(summary["by_video"][0]["bytes"], 1000)
+        self.assertEqual(summary["by_video"][0]["title"], "")
+        self.assertTrue(summary["by_video"][0]["last_seen"])
+        self.assertEqual(summary["errors"], [{"status": 404, "requests": 1}])
 
     def _conn(self):
         conn = usage_stats.db.connect(self.db_url)

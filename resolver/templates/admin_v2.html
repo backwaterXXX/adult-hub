@@ -305,7 +305,7 @@
                 <div>
                   <p class="eyebrow">RESOLVER TRAFFIC</p>
                   <h2 id="usageTitle">Usage</h2>
-                  <p class="page-intro">Playback, prewarm and internal scan traffic served by the resolver. Events are kept for 90 days.</p>
+                  <p class="page-intro">Playback, prewarm and internal scan traffic served by the resolver: daily and hourly trends, per-client splits, most watched videos and failures. Events are kept for 90 days.</p>
                 </div>
                 <div class="account-actions">
                   <label class="filter-field" for="usageDays">Range<select id="usageDays"><option value="7">7 days</option><option value="14">14 days</option><option value="30">30 days</option><option value="90">90 days</option></select></label>
@@ -315,13 +315,39 @@
               <div id="usageFeedback" class="catalog-feedback" role="status">Loading usage…</div>
               <div id="usageCards" class="usage-cards"></div>
               <div class="usage-chart-wrap">
+                <h3 class="usage-chart-title">Daily traffic</h3>
                 <svg id="usageChart" class="usage-chart" role="img" aria-label="Daily traffic by kind" preserveAspectRatio="xMidYMid meet" viewBox="0 0 820 240"></svg>
-                <div id="usageLegend" class="usage-legend"></div>
+                <div class="usage-legend" data-usage-legend></div>
               </div>
+              <div class="usage-chart-wrap">
+                <h3 class="usage-chart-title">Last 48 hours</h3>
+                <svg id="usageHourlyChart" class="usage-chart" role="img" aria-label="Hourly traffic by kind" preserveAspectRatio="xMidYMid meet" viewBox="0 0 820 200"></svg>
+                <div class="usage-legend" data-usage-legend></div>
+              </div>
+              <div class="usage-chart-wrap">
+                <h3 class="usage-chart-title">Hour of day</h3>
+                <svg id="usageHourOfDayChart" class="usage-chart" role="img" aria-label="Traffic by hour of day" preserveAspectRatio="xMidYMid meet" viewBox="0 0 820 200"></svg>
+                <div class="usage-legend" data-usage-legend></div>
+              </div>
+              <h3 class="usage-chart-title">Clients</h3>
               <div id="usageClientsWrap" class="table-wrap" hidden>
                 <table class="video-table usage-clients-table">
-                  <thead><tr><th>Client</th><th aria-sort="none">Requests</th><th>Bytes</th></tr></thead>
+                  <thead><tr><th>Client</th><th>Playback</th><th>Prewarm</th><th>Scan</th><th>Total</th><th>Last seen</th></tr></thead>
                   <tbody id="usageClients"></tbody>
+                </table>
+              </div>
+              <h3 class="usage-chart-title">Most watched</h3>
+              <div id="usageVideosWrap" class="table-wrap" hidden>
+                <table class="video-table usage-videos-table">
+                  <thead><tr><th>Video</th><th>Requests</th><th>Traffic</th><th>Last played</th></tr></thead>
+                  <tbody id="usageVideos"></tbody>
+                </table>
+              </div>
+              <h3 class="usage-chart-title">Failed requests</h3>
+              <div id="usageErrorsWrap" class="table-wrap" hidden>
+                <table class="video-table usage-errors-table">
+                  <thead><tr><th>Status</th><th>Requests</th></tr></thead>
+                  <tbody id="usageErrors"></tbody>
                 </table>
               </div>
             </section>
