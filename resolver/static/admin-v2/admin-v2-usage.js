@@ -31,6 +31,11 @@
     return `${size >= 100 ? Math.round(size) : (Math.round(size * 10) / 10)} ${units[unit]}`;
   }
 
+  function clockStamp(date = new Date()) {
+    const pad = value => String(value).padStart(2, '0');
+    return `${pad(date.getHours())}:${pad(date.getMinutes())}:${pad(date.getSeconds())}`;
+  }
+
   function compactStamp(value) {
     // Postgres text timestamps look like "2026-12-09 14:23:11.5+00".
     const text = String(value || '');
@@ -390,7 +395,7 @@
         feedback.dataset.state = 'ready';
         setText(feedback, '');
       }
-      setText($('#usageUpdated'), `Updated ${new Date().toLocaleTimeString()}`);
+      setText($('#usageUpdated'), `Updated ${clockStamp()}`);
     } catch (error) {
       if (current !== loadSeq) return;
       if (feedback) {

@@ -281,7 +281,7 @@ async function main() {
   assert.equal(errorRows.length, 2);
   assert.equal(errorRows[0].children[0].textContent, '404');
   assert.ok(wide.byId.usageErrorsWrap.hidden === false && wide.byId.usageErrorsEmpty.hidden === true);
-  assert.match(wide.byId.usageUpdated.textContent, /^Updated \d{2}:\d{2}:\d{2}/);
+  assert.match(wide.byId.usageUpdated.textContent, /^Updated \d{2}:\d{2}:\d{2}$/);
   assert.equal(wide.byId.usageFeedback.textContent, '');
   assert.equal(wide.byId.usageFeedback.dataset.state, 'ready');
 
