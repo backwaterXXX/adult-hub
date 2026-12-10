@@ -865,6 +865,8 @@ h2 { margin-bottom: 0; font-size: 17px; letter-spacing: -.4px; }
 .usage-updated { color: var(--subtle); font-size: 12px; }
 .usage-range { display: flex; align-items: center; gap: 8px; color: var(--muted); font-size: 13px; }
 .usage-range select { min-width: 96px; }
+.usage-filter { display: flex; align-items: center; gap: 8px; color: var(--muted); font-size: 13px; }
+.usage-filter select { min-width: 128px; max-width: 190px; }
 .usage-control-row > button { white-space: nowrap; }
 .usage-retention { color: var(--subtle); font-size: 11px; }
 @media (max-width: 860px) {

@@ -225,26 +225,85 @@ def _client_breakdown(conn, window: str) -> list:
     return ordered
 
 
-
 def _add_client_usernames(conn, ordered):
     device_ids = {row["device_id"] for row in ordered if row["device_id"]}
-    if device_ids:
-        sessions = conn.execute(
-            "SELECT s.id, s.device_id, u.username FROM client_sessions s "
-            "JOIN client_users u ON u.id = s.user_id "
-            "WHERE s.device_id = ANY(%s) OR s.device_id IN ('', 'default-device')",
-            (list(device_ids),),
-        ).fetchall()
-        users = {}
-        for session_id, device_id, username in sessions:
-            if not device_id or device_id == "default-device":
-                device_id = f"session:{hashlib.sha256(session_id.encode()).hexdigest()}"
-            if device_id in device_ids:
-                users.setdefault(device_id, set()).add(username)
-        for row in ordered:
-            names = users.get(row["device_id"], set())
-            if len(names) == 1:
-                row["username"] = next(iter(names))
+    users = _client_usernames(conn, device_ids)
+    for row in ordered:
+        username = users.get(row["device_id"])
+        if username:
+            row["username"] = username
+
+
+def _client_usernames(conn, device_ids: set[str]) -> dict[str, str]:
+    if not device_ids:
+        return {}
+    sessions = conn.execute(
+        "SELECT s.id, s.device_id, u.username FROM client_sessions s "
+        "JOIN client_users u ON u.id = s.user_id "
+        "WHERE s.device_id = ANY(%s) OR s.device_id IN ('', 'default-device')",
+        (list(device_ids),),
+    ).fetchall()
+    users: dict[str, set[str]] = {}
+    for session_id, device_id, username in sessions:
+        if not device_id or device_id == "default-device":
+            device_id = f"session:{hashlib.sha256(session_id.encode()).hexdigest()}"
+        if device_id in device_ids:
+            users.setdefault(device_id, set()).add(username)
+    return {device_id: next(iter(names)) for device_id, names in users.items() if len(names) == 1}
+
+
+def _usage_platform(user_agent: str) -> str:
+    agent = (user_agent or "").casefold()
+    if "web player" in agent or "adult hub web" in agent:
+        return "web"
+    if any(token in agent for token in (
+        "adult hub tv", "android tv", "google tv", "fire tv", "smart tv", "tcl ",
+        "roku", "bravia", "nvidia shield", "television",
+    )):
+        return "tv"
+    if any(token in agent for token in (
+        "adult hub mobile", "android mobile", "iphone", "ipad", "ipod", "mobile safari",
+    )) or " mobile" in agent:
+        return "mobile"
+    if "adult hub desktop" in agent or "desktop" in agent:
+        return "desktop"
+    if any(token in agent for token in ("mozilla/", "chrome/", "safari/", "firefox/", "edg/")):
+        return "web"
+    return "other"
+
+
+def _chart_rows(conn, rows, time_key: str) -> list[dict]:
+    device_ids = {
+        row[3] for row in rows
+        if row[3] and row[3] != "default-device"
+    }
+    usernames = _client_usernames(conn, device_ids)
+    totals = {}
+    for period, kind, user_agent, device_id, requests, bytes_sent in rows:
+        username = usernames.get(device_id)
+        platform = _usage_platform(user_agent)
+        key = (period, kind, username, platform)
+        entry = totals.setdefault(key, {"requests": 0, "bytes": 0})
+        entry["requests"] += int(requests)
+        entry["bytes"] += int(bytes_sent)
+    ordered = sorted(totals.items(), key=lambda item: (item[0][0], item[0][1], item[0][2] or "", item[0][3]))
+    return [
+        {time_key: period, "kind": kind, "username": username, "platform": platform, **values}
+        for (period, kind, username, platform), values in ordered
+    ]
+
+
+def _usage_series_rows(rows, time_key: str) -> list[dict]:
+    totals = {}
+    for period, kind, _user_agent, _device_id, requests, bytes_sent in rows:
+        entry = totals.setdefault((period, kind), {"requests": 0, "bytes": 0})
+        entry["requests"] += int(requests)
+        entry["bytes"] += int(bytes_sent)
+    return [
+        {time_key: period, "kind": kind, **values}
+        for (period, kind), values in sorted(totals.items())
+    ]
+
 
 def _usage_source() -> str:
     return (
@@ -317,10 +376,11 @@ def _playback_quality(conn) -> tuple[dict, list[dict]]:
 def usage_summary(conn, *, days: int = 14) -> dict:
     """Aggregate the retained events by day, hour, kind, client, and video."""
     window = str(max(1, min(int(days), USAGE_MAX_RANGE_DAYS)))
-    by_day = conn.execute(
+    chart_by_day = conn.execute(
         "SELECT to_char(ts AT TIME ZONE 'UTC', 'YYYY-MM-DD') AS day, kind, "
+        "COALESCE(user_agent, ''), COALESCE(device_id, ''), "
         "SUM(requests) AS requests, COALESCE(SUM(bytes_sent), 0) AS bytes "
-        + _usage_source() + " GROUP BY 1, 2 ORDER BY 1, 2",
+        + _usage_source() + " GROUP BY 1, 2, 3, 4 ORDER BY 1, 2, 3, 4",
         (window, window),
     ).fetchall()
     by_kind = conn.execute(
@@ -330,15 +390,17 @@ def usage_summary(conn, *, days: int = 14) -> dict:
     ).fetchall()
     by_hour = conn.execute(
         "SELECT to_char(date_trunc('hour', ts), 'YYYY-MM-DD\"T\"HH24') AS hour, kind, "
+        "COALESCE(user_agent, ''), COALESCE(device_id, ''), "
         "COUNT(*) AS requests, COALESCE(SUM(bytes_sent), 0) AS bytes "
         "FROM resolver_usage_events WHERE ts >= NOW() - interval '48 hours' "
-        "GROUP BY 1, 2 ORDER BY 1, 2",
+        "GROUP BY 1, 2, 3, 4 ORDER BY 1, 2, 3, 4",
     ).fetchall()
     hour_of_day = conn.execute(
-        "SELECT EXTRACT(hour FROM ts)::int AS hour, kind, COUNT(*) AS requests, "
+        "SELECT EXTRACT(hour FROM ts)::int AS hour, kind, COALESCE(user_agent, ''), "
+        "COALESCE(device_id, ''), COUNT(*) AS requests, "
         "COALESCE(SUM(bytes_sent), 0) AS bytes "
         "FROM resolver_usage_events WHERE ts >= NOW() - (%s || ' days')::interval "
-        "GROUP BY 1, 2 ORDER BY 1, 2",
+        "GROUP BY 1, 2, 3, 4 ORDER BY 1, 2, 3, 4",
         (str(min(int(window), USAGE_EVENT_RETENTION_DAYS)),)
     ).fetchall()
     by_video = conn.execute(
@@ -368,26 +430,32 @@ def usage_summary(conn, *, days: int = 14) -> dict:
         (KIND_PLAYBACK, str(min(int(window), USAGE_EVENT_RETENTION_DAYS))),
     ).fetchone()
     quality_summary, quality_by_device = _playback_quality(conn)
+    chart_day_rows = _chart_rows(conn, chart_by_day, "day")
+    chart_hour_rows = _chart_rows(conn, by_hour, "hour")
+    chart_hour_of_day_rows = _chart_rows(conn, hour_of_day, "hour")
+    usage_day_rows = _usage_series_rows(chart_by_day, "day")
+    usage_hour_rows = _usage_series_rows(by_hour, "hour")
+    usage_hour_of_day_rows = _usage_series_rows(hour_of_day, "hour")
     return {
         "days": int(window),
         "quality_days": PLAYBACK_QUALITY_RETENTION_DAYS,
-        "by_day": [
-            {"day": row[0], "kind": row[1], "requests": int(row[2]), "bytes": int(row[3])}
-            for row in by_day
-        ],
+        "charts": {
+            "by_day": chart_day_rows,
+            "by_hour": chart_hour_rows,
+            "hour_of_day": chart_hour_of_day_rows,
+        },
+        "chart_users": sorted({
+            row["username"] for row in chart_day_rows
+            if row["username"] and row["kind"] != KIND_SCAN
+        }, key=str.casefold),
+        "by_day": usage_day_rows,
         "by_kind": [
             {"kind": row[0], "requests": int(row[1]), "bytes": int(row[2])}
             for row in by_kind
         ],
         "by_client": _client_breakdown(conn, window),
-        "by_hour": [
-            {"hour": row[0], "kind": row[1], "requests": int(row[2]), "bytes": int(row[3])}
-            for row in by_hour
-        ],
-        "hour_of_day": [
-            {"hour": int(row[0]), "kind": row[1], "requests": int(row[2]), "bytes": int(row[3])}
-            for row in hour_of_day
-        ],
+        "by_hour": usage_hour_rows,
+        "hour_of_day": usage_hour_of_day_rows,
         "by_video": [
             {"video_id": row[0], "title": row[1], "requests": int(row[2]),
              "bytes": int(row[3]), "last_seen": row[4]}

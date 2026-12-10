@@ -21,6 +21,8 @@
   let loadSeq = 0;
   let days = DEFAULT_DAYS;
   let includeInternal = false;
+  let userFilter = '';
+  let platformFilter = '';
   let lastData = null;
   let resizeFrame = null;
 
@@ -69,9 +71,20 @@
     return params.get('internal') === '1';
   }
 
+  function readChartFiltersFromHash() {
+    const params = new URLSearchParams(location.hash.split('?')[1] || '');
+    return {
+      user: params.get('user') || '',
+      platform: ['tv', 'mobile', 'web', 'desktop', 'other'].includes(params.get('platform'))
+        ? params.get('platform') : '',
+    };
+  }
+
   function usageHash() {
     const params = new URLSearchParams({ days: String(days) });
     if (includeInternal) params.set('internal', '1');
+    if (userFilter) params.set('user', userFilter);
+    if (platformFilter) params.set('platform', platformFilter);
     return `#usage?${params}`;
   }
 
@@ -323,7 +336,10 @@
     for (const row of byHour || []) {
       let slot = byKey.get(row.hour);
       if (!slot) { slot = {}; byKey.set(row.hour, slot); }
-      slot[row.kind] = { requests: row.requests || 0, bytes: row.bytes || 0 };
+      const total = slot[row.kind] || { requests: 0, bytes: 0 };
+      total.requests += row.requests || 0;
+      total.bytes += row.bytes || 0;
+      slot[row.kind] = total;
     }
     const slots = [];
     const now = Date.now();
@@ -344,7 +360,10 @@
     for (const row of hourOfDay || []) {
       let slot = byHour.get(row.hour);
       if (!slot) { slot = {}; byHour.set(row.hour, slot); }
-      slot[row.kind] = { requests: row.requests || 0, bytes: row.bytes || 0 };
+      const total = slot[row.kind] || { requests: 0, bytes: 0 };
+      total.requests += row.requests || 0;
+      total.bytes += row.bytes || 0;
+      slot[row.kind] = total;
     }
     const slots = [];
     for (let hour = 0; hour < 24; hour += 1) {
@@ -535,21 +554,55 @@
 
   function renderCharts() {
     if (!lastData) return;
-    const data = visibleData(lastData);
+    const data = lastData;
+    const chartData = data.charts || data;
+    const filteredRows = rows => (rows || []).filter(row =>
+      (includeInternal || row.kind !== 'scan')
+      && (!userFilter || (row.username || '') === userFilter)
+      && (!platformFilter || row.platform === platformFilter));
     const windowDays = Number(data.days) || days;
+    const filters = [userFilter, platformFilter && $('#usagePlatform option:checked')?.textContent]
+      .filter(Boolean);
+    const scope = filters.length ? ` · ${filters.join(' · ')}` : '';
     const chartTitle = $('#usageDailyTitle');
     const note = chartTitle?.querySelector('.usage-chart-note');
-    if (note) note.textContent = windowDays > 365 ? 'Bytes per month.' : windowDays > 90 ? 'Bytes per week.' : 'Bytes per day.';
-    renderStackedChart($('#usageChart'), dailySlots(data.by_day, windowDays),
+    if (note) {
+      note.textContent = `${windowDays > 365 ? 'Bytes per month.' : windowDays > 90 ? 'Bytes per week.' : 'Bytes per day.'}${scope}`;
+    }
+    const hourlyNote = $('#usageHourlyTitle')?.querySelector('.usage-chart-note');
+    if (hourlyNote) hourlyNote.textContent = `Fixed rolling window in hourly steps, independent of the range.${scope}`;
+    const hourOfDayNote = $('#usageHourOfDayTitle')?.querySelector('.usage-chart-note');
+    if (hourOfDayNote) hourOfDayNote.textContent = `Events from retained days in the selected range, by hour of day, UTC.${scope}`;
+    renderStackedChart($('#usageChart'), dailySlots(filteredRows(chartData.by_day), windowDays),
       slot => windowDays > 365 ? slot.label : slot.label.slice(5), { height: 260 });
-    renderStackedChart($('#usageHourlyChart'), hourlySlots(data.by_hour),
+    renderStackedChart($('#usageHourlyChart'), hourlySlots(filteredRows(chartData.by_hour)),
       slot => slot.label, { height: 200 });
-    renderStackedChart($('#usageHourOfDayChart'), hourOfDaySlots(data.hour_of_day),
+    renderStackedChart($('#usageHourOfDayChart'), hourOfDaySlots(filteredRows(chartData.hour_of_day)),
       slot => slot.label, { height: 200 });
+  }
+
+  function renderUserFilter(data) {
+    const select = $('#usageUser');
+    if (!select) return;
+    const users = [...new Set(data?.chart_users || [])].sort((a, b) => a.localeCompare(b));
+    if (userFilter && !users.includes(userFilter)) users.push(userFilter);
+    const allUsers = document.createElement('option');
+    allUsers.value = '';
+    allUsers.textContent = 'All users';
+    select.replaceChildren(allUsers);
+    for (const username of users) {
+      const option = document.createElement('option');
+      option.value = username;
+      option.textContent = username === userFilter && !data?.chart_users?.includes(username)
+        ? `${username} (no recent data)` : username;
+      select.append(option);
+    }
+    select.value = userFilter;
   }
 
   function render(data) {
     lastData = data;
+    renderUserFilter(data);
     const visible = visibleData(data);
     const totals = totalsFor(visible?.by_day);
     const failed = (visible?.errors || []).reduce((sum, row) => sum + (row.requests || 0), 0);
@@ -605,6 +658,9 @@
     if (!active) { loadSeq += 1; return; }
     days = readDaysFromHash();
     includeInternal = readInternalFromHash();
+    const chartFilters = readChartFiltersFromHash();
+    userFilter = chartFilters.user;
+    platformFilter = chartFilters.platform;
     const internalToggle = $('#usageInternalToggle');
     if (internalToggle) {
       internalToggle.textContent = includeInternal ? 'Hide system scans' : 'Show system scans';
@@ -612,6 +668,10 @@
     }
     const select = $('#usageDays');
     if (select) select.value = String(days);
+    const userSelect = $('#usageUser');
+    if (userSelect) userSelect.value = userFilter;
+    const platformSelect = $('#usagePlatform');
+    if (platformSelect) platformSelect.value = platformFilter;
     void load();
   }
 
@@ -620,6 +680,18 @@
     const hash = usageHash();
     if (location.hash !== hash) history.replaceState({}, '', hash);
     void load();
+  });
+  $('#usageUser')?.addEventListener('change', event => {
+    userFilter = event.target.value || '';
+    const hash = usageHash();
+    if (location.hash !== hash) history.replaceState({}, '', hash);
+    renderCharts();
+  });
+  $('#usagePlatform')?.addEventListener('change', event => {
+    platformFilter = event.target.value || '';
+    const hash = usageHash();
+    if (location.hash !== hash) history.replaceState({}, '', hash);
+    renderCharts();
   });
   $('#usageInternalToggle')?.addEventListener('click', event => {
     includeInternal = !includeInternal;
