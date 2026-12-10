@@ -15,7 +15,12 @@ ATTEMPT_SOURCE = "stashdb_performer_duration_v1"
 SOURCE = "stashdb:performer_duration_v1"
 DURATION_TOLERANCE_SECONDS = 10
 PAGE_SIZE = 100
-MAX_PAGES = 3
+# 10 pages (1000 scenes) covers the filmographies of prolific performers while
+# keeping each lookup bounded. Wider windows do not loosen the acceptance: a
+# match is still only claimed when the runtime agrees and exactly one scene
+# survives, and a filmography that is not exhausted within the bound is left
+# unmatched rather than guessed.
+MAX_PAGES = 10
 STASHDB_ID_PREFIX = "stashdb:"
 
 

@@ -70,9 +70,18 @@ class PerformerDurationLookupTests(unittest.TestCase):
         candidate = _scene("possible-match", 720, ["abc"])
         full_page = [_scene(f"other-{i}", 600 + i, ["abc"])
                      for i in range(matches.PAGE_SIZE)]
-        pages = [[candidate, *full_page[1:]], full_page, full_page]
+        pages = [[candidate, *full_page[1:]], *([full_page] * (matches.MAX_PAGES - 1))]
         result = self._search(pages, ["abc"], 720)
         self.assertIsNone(result)
+
+    def test_match_on_a_later_page_inside_the_bound_is_accepted(self):
+        target = _scene("late-match", 721, ["abc"])
+        full_page = [_scene(f"other-{i}", 600 + i, ["abc"])
+                     for i in range(matches.PAGE_SIZE)]
+        pages = [full_page, full_page, full_page, [target], [_scene("tail", 611, ["abc"])]]
+        result = self._search(pages, ["abc"], 720)
+        self.assertIsNotNone(result)
+        self.assertEqual(result.external_id, "late-match")
 
     def test_requires_token_ids_and_duration(self):
         self.assertIsNone(matches.search_stashdb_scene_by_performers_and_duration(
