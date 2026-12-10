@@ -560,6 +560,24 @@ CREATE TABLE public.resolver_usage_events (
     start_ms integer
 );
 
+CREATE TABLE public.resolver_playback_quality_events (
+    ts timestamp with time zone DEFAULT now() NOT NULL,
+    session_id text NOT NULL,
+    device_id text DEFAULT ''::text NOT NULL,
+    client_ip text,
+    user_agent text,
+    started boolean DEFAULT false NOT NULL,
+    first_frame_ms integer,
+    rebuffer_count integer DEFAULT 0 NOT NULL,
+    rebuffer_duration_ms bigint DEFAULT 0 NOT NULL,
+    seek_resume_count integer DEFAULT 0 NOT NULL,
+    seek_resume_avg_ms integer,
+    seek_instant_count integer DEFAULT 0 NOT NULL,
+    dropped_frames integer DEFAULT 0 NOT NULL,
+    retry_count integer DEFAULT 0 NOT NULL,
+    CONSTRAINT resolver_playback_quality_events_pkey PRIMARY KEY (device_id, session_id)
+);
+
 CREATE TABLE public.telegram_accounts (
     account_id text NOT NULL,
     label text DEFAULT ''::text NOT NULL,
@@ -1563,3 +1581,4 @@ CREATE TRIGGER video_metadata_overrides_refresh_title_sort
 CREATE INDEX resolver_usage_events_ts_idx ON public.resolver_usage_events USING btree (ts);
 
 CREATE INDEX resolver_usage_events_kind_ts_idx ON public.resolver_usage_events USING btree (kind, ts);
+CREATE INDEX resolver_playback_quality_events_ts_idx ON public.resolver_playback_quality_events USING btree (ts);

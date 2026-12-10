@@ -865,6 +865,7 @@ h2 { margin-bottom: 0; font-size: 17px; letter-spacing: -.4px; }
 .usage-updated { color: var(--subtle); font-size: 12px; }
 .usage-range { display: flex; align-items: center; gap: 8px; color: var(--muted); font-size: 13px; }
 .usage-range select { min-width: 96px; }
+.usage-control-row > button { white-space: nowrap; }
 .usage-retention { color: var(--subtle); font-size: 11px; }
 @media (max-width: 860px) {
   .usage-panel > .usage-heading { flex-direction: column; gap: 10px; }
@@ -914,9 +915,12 @@ h2 { margin-bottom: 0; font-size: 17px; letter-spacing: -.4px; }
 .usage-section-title { margin: 0 0 8px; color: var(--text); font-size: 13px; font-weight: 700; letter-spacing: .04em; text-transform: uppercase; }
 .usage-empty { margin: 0; color: var(--subtle); font-size: 13px; }
 .usage-clients-table td, .usage-videos-table td, .usage-errors-table td { white-space: nowrap; }
+.usage-quality-table td { white-space: nowrap; }
 .usage-clients-table td:first-child, .usage-videos-table td:first-child { white-space: normal; }
+.usage-quality-table td:first-child { white-space: normal; min-width: 170px; }
 .usage-clients-table th.numeric, .usage-videos-table th.numeric, .usage-errors-table th.numeric,
-.usage-clients-table td.numeric, .usage-videos-table td.numeric, .usage-errors-table td.numeric { text-align: right; font-variant-numeric: tabular-nums; }
+.usage-clients-table td.numeric, .usage-videos-table td.numeric, .usage-errors-table td.numeric,
+.usage-quality-table th.numeric, .usage-quality-table td.numeric { text-align: right; font-variant-numeric: tabular-nums; }
 .usage-clients-table td:first-child { min-width: 130px; }
 .usage-video-title { max-width: 460px; overflow-wrap: anywhere; }
 .usage-error-reason { max-width: 380px; overflow-wrap: anywhere; color: var(--subtle); }

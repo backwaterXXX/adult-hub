@@ -26,8 +26,38 @@ KIND_SCAN = "scan"
 USAGE_EVENT_RETENTION_DAYS = 14
 USAGE_MAX_RANGE_DAYS = 3650
 _PRUNE_EVERY_EVENTS = 512
+PLAYBACK_QUALITY_RETENTION_DAYS = 14
 
 _events_since_prune = 0
+_quality_events_since_prune = 0
+
+
+def record_playback_quality_event(conn, *, session_id, device_id, client_ip, user_agent,
+                                  started, first_frame_ms, rebuffer_count,
+                                  rebuffer_duration_ms, seek_resume_count,
+                                  seek_resume_avg_ms, seek_instant_count,
+                                  dropped_frames, retry_count) -> None:
+    """Store one bounded client quality summary; duplicate reports are idempotent."""
+    global _quality_events_since_prune
+    conn.execute(
+        "INSERT INTO resolver_playback_quality_events "
+        "(session_id, device_id, client_ip, user_agent, started, first_frame_ms, "
+        "rebuffer_count, rebuffer_duration_ms, seek_resume_count, seek_resume_avg_ms, "
+        "seek_instant_count, dropped_frames, retry_count) "
+        "VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s) "
+        "ON CONFLICT (device_id, session_id) DO NOTHING",
+        (session_id, device_id or "", client_ip, user_agent, bool(started),
+         first_frame_ms, rebuffer_count, rebuffer_duration_ms, seek_resume_count,
+         seek_resume_avg_ms, seek_instant_count, dropped_frames, retry_count),
+    )
+    _quality_events_since_prune += 1
+    if _quality_events_since_prune >= _PRUNE_EVERY_EVENTS:
+        _quality_events_since_prune = 0
+        conn.execute(
+            "DELETE FROM resolver_playback_quality_events "
+            "WHERE ts < NOW() - (%s || ' days')::interval",
+            (str(PLAYBACK_QUALITY_RETENTION_DAYS),),
+        )
 
 
 def _insert_event(kind, video_id, status, *, client_ip=None, user_agent=None,
@@ -228,6 +258,62 @@ def _usage_source() -> str:
     )
 
 
+def _playback_quality(conn) -> tuple[dict, list[dict]]:
+    days = str(PLAYBACK_QUALITY_RETENTION_DAYS)
+    where = "WHERE ts >= NOW() - (%s || ' days')::interval"
+    summary = conn.execute(
+        "SELECT COUNT(*), COUNT(*) FILTER (WHERE started), "
+        "percentile_cont(0.5) WITHIN GROUP (ORDER BY first_frame_ms) "
+        "FILTER (WHERE first_frame_ms IS NOT NULL), "
+        "percentile_cont(0.95) WITHIN GROUP (ORDER BY first_frame_ms) "
+        "FILTER (WHERE first_frame_ms IS NOT NULL), "
+        "COALESCE(SUM(rebuffer_count), 0), COALESCE(SUM(rebuffer_duration_ms), 0), "
+        "COALESCE(SUM(seek_resume_count), 0), "
+        "SUM(seek_resume_avg_ms::numeric * seek_resume_count) "
+        "/ NULLIF(SUM(seek_resume_count), 0), "
+        "COALESCE(SUM(seek_instant_count), 0), COALESCE(SUM(dropped_frames), 0), "
+        "COALESCE(SUM(retry_count), 0) "
+        "FROM resolver_playback_quality_events " + where,
+        (days,),
+    ).fetchone()
+    devices = conn.execute(
+        "SELECT COALESCE(NULLIF(user_agent, ''), NULLIF(device_id, ''), 'Unknown device'), "
+        "COUNT(*), COUNT(*) FILTER (WHERE started), "
+        "percentile_cont(0.5) WITHIN GROUP (ORDER BY first_frame_ms) "
+        "FILTER (WHERE first_frame_ms IS NOT NULL), "
+        "percentile_cont(0.95) WITHIN GROUP (ORDER BY first_frame_ms) "
+        "FILTER (WHERE first_frame_ms IS NOT NULL), "
+        "COALESCE(SUM(rebuffer_count), 0), COALESCE(SUM(rebuffer_duration_ms), 0), "
+        "COALESCE(SUM(seek_resume_count), 0), "
+        "SUM(seek_resume_avg_ms::numeric * seek_resume_count) "
+        "/ NULLIF(SUM(seek_resume_count), 0), "
+        "COALESCE(SUM(seek_instant_count), 0), COALESCE(SUM(dropped_frames), 0), "
+        "COALESCE(SUM(retry_count), 0) "
+        "FROM resolver_playback_quality_events " + where +
+        " GROUP BY 1, device_id ORDER BY COUNT(*) DESC LIMIT 20",
+        (days,),
+    ).fetchall()
+
+    def values(row) -> dict:
+        return {
+            "sessions": int(row[0]),
+            "started_sessions": int(row[1]),
+            "first_frame_p50_ms": int(row[2]) if row[2] is not None else None,
+            "first_frame_p95_ms": int(row[3]) if row[3] is not None else None,
+            "rebuffer_count": int(row[4]),
+            "rebuffer_duration_ms": int(row[5]),
+            "seek_resume_count": int(row[6]),
+            "seek_resume_avg_ms": int(row[7]) if row[7] is not None else None,
+            "seek_instant_count": int(row[8]),
+            "dropped_frames": int(row[9]),
+            "retry_count": int(row[10]),
+        }
+
+    return values(summary), [
+        {"device": row[0], **values(row[1:])} for row in devices
+    ]
+
+
 def usage_summary(conn, *, days: int = 14) -> dict:
     """Aggregate the retained events by day, hour, kind, client, and video."""
     window = str(max(1, min(int(days), USAGE_MAX_RANGE_DAYS)))
@@ -281,8 +367,10 @@ def usage_summary(conn, *, days: int = 14) -> dict:
         "AND ts >= ((NOW() AT TIME ZONE 'UTC')::date - (%s::int - 1))::timestamp AT TIME ZONE 'UTC'",
         (KIND_PLAYBACK, str(min(int(window), USAGE_EVENT_RETENTION_DAYS))),
     ).fetchone()
+    quality_summary, quality_by_device = _playback_quality(conn)
     return {
         "days": int(window),
+        "quality_days": PLAYBACK_QUALITY_RETENTION_DAYS,
         "by_day": [
             {"day": row[0], "kind": row[1], "requests": int(row[2]), "bytes": int(row[3])}
             for row in by_day
@@ -314,6 +402,8 @@ def usage_summary(conn, *, days: int = 14) -> dict:
             "p95": int(start_time[1]) if start_time[1] is not None else None,
             "samples": int(start_time[2]),
         },
+        "quality_summary": quality_summary,
+        "quality_by_device": quality_by_device,
         "errors": [
             {"status": int(row[0]), "kind": row[1], "reason": row[2], "requests": int(row[3])}
             for row in errors

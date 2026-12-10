@@ -20,6 +20,7 @@
   let active = false;
   let loadSeq = 0;
   let days = DEFAULT_DAYS;
+  let includeInternal = false;
   let lastData = null;
   let resizeFrame = null;
 
@@ -58,10 +59,37 @@
   }
 
   function readDaysFromHash() {
-    const match = /[?&]days=(\d+)/.exec(location.hash);
-    if (!match) return DEFAULT_DAYS;
-    const value = Number(match[1]);
+    const params = new URLSearchParams(location.hash.split('?')[1] || '');
+    const value = Number(params.get('days'));
     return DAY_CHOICES.includes(value) ? value : DEFAULT_DAYS;
+  }
+
+  function readInternalFromHash() {
+    const params = new URLSearchParams(location.hash.split('?')[1] || '');
+    return params.get('internal') === '1';
+  }
+
+  function usageHash() {
+    const params = new URLSearchParams({ days: String(days) });
+    if (includeInternal) params.set('internal', '1');
+    return `#usage?${params}`;
+  }
+
+  function shownKinds() {
+    return includeInternal ? KIND_ORDER : KIND_ORDER.filter(kind => kind !== 'scan');
+  }
+
+  function visibleData(data) {
+    if (includeInternal || !data) return data;
+    const withoutScans = rows => (rows || []).filter(row => row.kind !== 'scan');
+    return {
+      ...data,
+      by_day: withoutScans(data.by_day),
+      by_kind: withoutScans(data.by_kind),
+      by_hour: withoutScans(data.by_hour),
+      hour_of_day: withoutScans(data.hour_of_day),
+      errors: withoutScans(data.errors),
+    };
   }
 
   function totalsFor(byDay) {
@@ -76,7 +104,7 @@
     return totals;
   }
 
-  function renderCards(totals, failed, startTime) {
+  function renderCards(totals, failed, startTime, quality) {
     const wrap = $('#usageCards');
     if (!wrap) return;
     wrap.replaceChildren();
@@ -84,13 +112,20 @@
     const clientBytes = totals.kinds.playback.bytes + totals.kinds.prewarm.bytes;
     const cards = [
       { kicker: 'Client traffic', value: humanBytes(clientBytes), sub: `${clientRequests.toLocaleString()} requests` },
-      { kicker: 'Internal scans', value: humanBytes(totals.kinds.scan.bytes), sub: `${totals.kinds.scan.requests.toLocaleString()} requests` },
+      ...(includeInternal ? [{ kicker: 'Internal scans', value: humanBytes(totals.kinds.scan.bytes), sub: `${totals.kinds.scan.requests.toLocaleString()} requests` }] : []),
       {
         kicker: 'Stream start',
         value: startTime?.p50 != null ? humanDuration(startTime.p50) : '—',
         sub: startTime?.p95 != null
           ? `p95 ${humanDuration(startTime.p95)} · ${(startTime.samples || 0).toLocaleString()} starts`
           : 'no timed playback starts yet',
+      },
+      {
+        kicker: 'First frame',
+        value: quality?.first_frame_p50_ms != null ? humanDuration(quality.first_frame_p50_ms) : '—',
+        sub: quality?.first_frame_p95_ms != null
+          ? `p95 ${humanDuration(quality.first_frame_p95_ms)} · ${(quality.started_sessions || 0).toLocaleString()} started`
+          : 'no player reports yet',
       },
       { kicker: 'Failed', value: failed.toLocaleString(), sub: 'status 4xx/5xx', warning: failed > 0 },
     ];
@@ -110,7 +145,7 @@
     const wrap = $('#usageKinds');
     if (!wrap) return;
     wrap.replaceChildren();
-    for (const kind of KIND_ORDER) {
+    for (const kind of shownKinds()) {
       const meta = KIND_META[kind];
       const stats = totals.kinds[kind];
       const item = create('span', 'usage-kind-item');
@@ -132,7 +167,7 @@
   function renderLegends() {
     for (const legend of document.querySelectorAll('[data-usage-legend]')) {
       legend.replaceChildren();
-      for (const kind of KIND_ORDER) {
+      for (const kind of shownKinds()) {
         const item = create('span', 'usage-legend-item');
         const chip = create('span', 'usage-chip');
         chip.style.setProperty('background', KIND_META[kind].color);
@@ -173,7 +208,7 @@
     svg.setAttribute('viewBox', `0 0 ${width} ${height}`);
 
     const maxValue = Math.max(1, ...slots.map(slot =>
-      KIND_ORDER.reduce((sum, kind) => sum + (slot.kinds[kind]?.bytes || 0), 0)));
+      shownKinds().reduce((sum, kind) => sum + (slot.kinds[kind]?.bytes || 0), 0)));
     const scale = value => (value / maxValue) * plotHeight;
     const slotWidth = plotWidth / Math.max(1, slots.length);
     const barWidth = Math.max(0.5, slotWidth * 0.62);
@@ -211,7 +246,7 @@
     slots.forEach((slot, index) => {
       const xCenter = margin.left + slotWidth * (index + 0.5);
       let stacked = 0;
-      for (const kind of KIND_ORDER) {
+      for (const kind of shownKinds()) {
         const entry = slot.kinds[kind];
         if (!entry || !entry.bytes) continue;
         const barHeight = scale(entry.bytes);
@@ -431,6 +466,44 @@
     }
   }
 
+  function renderQuality(rows) {
+    const wrap = $('#usageQualityWrap');
+    const empty = $('#usageQualityEmpty');
+    const body = $('#usageQuality');
+    if (!wrap || !body || !empty) return;
+    const data = rows || [];
+    body.replaceChildren();
+    wrap.hidden = data.length === 0;
+    empty.hidden = data.length !== 0;
+    for (const row of data) {
+      const tr = document.createElement('tr');
+      const device = document.createElement('td');
+      device.textContent = row.device || 'Unknown device';
+      device.title = device.textContent;
+      const sessions = document.createElement('td');
+      sessions.className = 'numeric';
+      sessions.textContent = `${(row.started_sessions || 0).toLocaleString()} / ${(row.sessions || 0).toLocaleString()}`;
+      const firstFrame = document.createElement('td');
+      firstFrame.className = 'numeric';
+      firstFrame.textContent = row.first_frame_p50_ms == null
+        ? '—' : `${humanDuration(row.first_frame_p50_ms)} / ${humanDuration(row.first_frame_p95_ms)}`;
+      const rebuffers = document.createElement('td');
+      rebuffers.className = 'numeric';
+      rebuffers.textContent = `${(row.rebuffer_count || 0).toLocaleString()} · ${humanDuration(row.rebuffer_duration_ms)}`;
+      const seek = document.createElement('td');
+      seek.className = 'numeric';
+      seek.textContent = `${(row.seek_resume_count || 0).toLocaleString()} · ${row.seek_resume_avg_ms == null ? '—' : humanDuration(row.seek_resume_avg_ms)}`;
+      const instant = document.createElement('td');
+      instant.className = 'numeric';
+      instant.textContent = (row.seek_instant_count || 0).toLocaleString();
+      const dropped = document.createElement('td');
+      dropped.className = 'numeric';
+      dropped.textContent = (row.dropped_frames || 0).toLocaleString();
+      tr.append(device, sessions, firstFrame, rebuffers, seek, instant, dropped);
+      body.append(tr);
+    }
+  }
+
   const stale = Symbol('stale');
 
   async function fetchWithRetry(current, attempt = 0) {
@@ -450,30 +523,33 @@
 
   function renderCharts() {
     if (!lastData) return;
-    const windowDays = Number(lastData.days) || days;
+    const data = visibleData(lastData);
+    const windowDays = Number(data.days) || days;
     const chartTitle = $('#usageDailyTitle');
     const note = chartTitle?.querySelector('.usage-chart-note');
     if (note) note.textContent = windowDays > 365 ? 'Bytes per month.' : windowDays > 90 ? 'Bytes per week.' : 'Bytes per day.';
-    renderStackedChart($('#usageChart'), dailySlots(lastData.by_day, windowDays),
+    renderStackedChart($('#usageChart'), dailySlots(data.by_day, windowDays),
       slot => windowDays > 365 ? slot.label : slot.label.slice(5), { height: 260 });
-    renderStackedChart($('#usageHourlyChart'), hourlySlots(lastData.by_hour),
+    renderStackedChart($('#usageHourlyChart'), hourlySlots(data.by_hour),
       slot => slot.label, { height: 200 });
-    renderStackedChart($('#usageHourOfDayChart'), hourOfDaySlots(lastData.hour_of_day),
+    renderStackedChart($('#usageHourOfDayChart'), hourOfDaySlots(data.hour_of_day),
       slot => slot.label, { height: 200 });
   }
 
   function render(data) {
     lastData = data;
-    const totals = totalsFor(data?.by_day);
-    const failed = (data?.errors || []).reduce((sum, row) => sum + (row.requests || 0), 0);
-    renderCards(totals, failed, data?.start_time);
+    const visible = visibleData(data);
+    const totals = totalsFor(visible?.by_day);
+    const failed = (visible?.errors || []).reduce((sum, row) => sum + (row.requests || 0), 0);
+    renderCards(totals, failed, visible?.start_time, visible?.quality_summary);
     renderKindStrip(totals);
     renderLegends();
     renderCharts();
-    renderClients(data?.by_client);
-    renderVideos(data?.by_video);
-    renderChannels(data?.by_channel);
-    renderErrors(data?.errors);
+    renderClients(visible?.by_client);
+    renderVideos(visible?.by_video);
+    renderChannels(visible?.by_channel);
+    renderErrors(visible?.errors);
+    renderQuality(visible?.quality_by_device);
   }
 
   async function load({ silent } = {}) {
@@ -516,6 +592,12 @@
     active = route === 'usage';
     if (!active) { loadSeq += 1; return; }
     days = readDaysFromHash();
+    includeInternal = readInternalFromHash();
+    const internalToggle = $('#usageInternalToggle');
+    if (internalToggle) {
+      internalToggle.textContent = includeInternal ? 'Hide system scans' : 'Show system scans';
+      internalToggle.setAttribute('aria-pressed', String(includeInternal));
+    }
     const select = $('#usageDays');
     if (select) select.value = String(days);
     void load();
@@ -523,9 +605,17 @@
 
   $('#usageDays')?.addEventListener('change', event => {
     days = Number(event.target.value) || DEFAULT_DAYS;
-    const hash = `#usage?days=${days}`;
+    const hash = usageHash();
     if (location.hash !== hash) history.replaceState({}, '', hash);
     void load();
+  });
+  $('#usageInternalToggle')?.addEventListener('click', event => {
+    includeInternal = !includeInternal;
+    event.currentTarget.textContent = includeInternal ? 'Hide system scans' : 'Show system scans';
+    event.currentTarget.setAttribute('aria-pressed', String(includeInternal));
+    const hash = usageHash();
+    if (location.hash !== hash) history.replaceState({}, '', hash);
+    if (lastData) render(lastData);
   });
   $('#usageRefresh')?.addEventListener('click', () => void load());
   document.addEventListener('adminv2:navigate', event => sync(event.detail?.route));

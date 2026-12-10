@@ -61,6 +61,7 @@ from resolver.usage_stats import (
     KIND_PLAYBACK,
     KIND_PREWARM,
     client_from_request,
+    record_playback_quality_event,
     record_stream_usage,
     record_usage_event,
 )
@@ -1650,6 +1651,88 @@ async def get_generic_artwork(
 # ---------------------------------------------------------------------------
 # Direct Play Playback Discovery and Streaming Endpoints
 # ---------------------------------------------------------------------------
+
+
+@router.post("/api/v1/usage/playback-quality")
+async def post_playback_quality(request: Request) -> JSONResponse:
+    """Store one authenticated player's quality summary for an ended session."""
+    try:
+        token = _extract_bearer_token(request)
+    except AuthenticationFailed as exc:
+        return _auth_validation_error_response(exc)
+
+    payload, body_error = await _parse_json_object(request)
+    if body_error is not None:
+        return body_error
+    assert payload is not None
+
+    def bounded_int(name: str, maximum: int, *, nullable: bool = False) -> int | None:
+        value = payload.get(name, None if nullable else 0)
+        if nullable and value is None:
+            return None
+        if type(value) is not int or value < 0 or value > maximum:
+            raise BoundedValidationError(f"{name} must be an integer between 0 and {maximum}")
+        return value
+
+    try:
+        session_id = _require_typed_str(payload.get("session_id"), "session_id").strip()
+        if not re.fullmatch(r"[A-Fa-f0-9-]{16,64}", session_id):
+            raise BoundedValidationError("session_id must be a UUID-like identifier")
+        started = payload.get("started", False)
+        if type(started) is not bool:
+            raise BoundedValidationError("started must be a boolean")
+        first_frame_ms = bounded_int("first_frame_ms", 3_600_000, nullable=True)
+        rebuffer_count = bounded_int("rebuffer_count", 100_000)
+        rebuffer_duration_ms = bounded_int("rebuffer_duration_ms", 43_200_000)
+        seek_resume_count = bounded_int("seek_resume_count", 100_000)
+        seek_resume_avg_ms = bounded_int("seek_resume_avg_ms", 3_600_000, nullable=True)
+        seek_instant_count = bounded_int("seek_instant_count", 100_000)
+        dropped_frames = bounded_int("dropped_frames", 100_000_000)
+        retry_count = bounded_int("retry_count", 1_000)
+    except BoundedValidationError as exc:
+        return _auth_validation_error_response(exc)
+
+    def _save() -> None:
+        conn = _db_connection(request)
+        try:
+            session = _verify_client_session(conn, token)
+            request.state.usage_device_name = session.get("device_name") or None
+            device_id = session.get("device_id")
+            if not device_id or device_id == "default-device":
+                session_db_id = session.get("session_id")
+                device_id = (
+                    f"session:{hashlib.sha256(session_db_id.encode()).hexdigest()}"
+                    if session_db_id else ""
+                )
+            client_ip, user_agent = client_from_request(request)
+            record_playback_quality_event(
+                conn,
+                session_id=session_id,
+                device_id=device_id,
+                client_ip=client_ip,
+                user_agent=user_agent,
+                started=started,
+                first_frame_ms=first_frame_ms,
+                rebuffer_count=rebuffer_count,
+                rebuffer_duration_ms=rebuffer_duration_ms,
+                seek_resume_count=seek_resume_count,
+                seek_resume_avg_ms=seek_resume_avg_ms,
+                seek_instant_count=seek_instant_count,
+                dropped_frames=dropped_frames,
+                retry_count=retry_count,
+            )
+            conn.commit()
+        finally:
+            conn.close()
+
+    try:
+        await _run_in_thread(_save)
+        return _api_response({"ok": True})
+    except AuthenticationFailed as exc:
+        return _auth_validation_error_response(exc)
+    except Exception:
+        logger.exception("Error storing playback quality summary")
+        return _api_response({"error": "Failed to store playback quality summary"}, status_code=500)
 
 
 @router.get("/api/v1/playback/capabilities")

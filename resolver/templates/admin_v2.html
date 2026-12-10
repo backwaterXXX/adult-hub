@@ -306,6 +306,7 @@
                   <div class="usage-control-row">
                     <span class="usage-updated" id="usageUpdated"></span>
                     <label class="usage-range" for="usageDays">Range<select id="usageDays"><option value="7">7 days</option><option value="14">14 days</option><option value="30">30 days</option><option value="90">90 days</option><option value="365">1 year</option><option value="3650">10 years</option></select></label>
+                    <button class="button button-quiet" type="button" id="usageInternalToggle" aria-pressed="false">Show system scans</button>
                     <button class="button button-quiet" type="button" id="usageRefresh">Refresh</button>
                   </div>
                   <small class="usage-retention">Detailed events are kept for 14 days; daily totals are retained.</small>
@@ -331,6 +332,17 @@
                   </section>
                 </div>
               </div>
+              <section class="usage-table-block" aria-labelledby="usageQualityTitle">
+                <h3 class="usage-section-title" id="usageQualityTitle">Playback quality</h3>
+                <p class="usage-chart-note">Player reports from authenticated Android clients, limited to the last 14 days.</p>
+                <div id="usageQualityWrap" class="table-wrap" hidden>
+                  <table class="video-table usage-quality-table">
+                    <thead><tr><th>Device</th><th class="numeric">Sessions</th><th class="numeric">First frame p50 / p95</th><th class="numeric">Rebuffers · time</th><th class="numeric">Seek resumes · avg</th><th class="numeric">Instant seeks</th><th class="numeric">Dropped frames</th></tr></thead>
+                    <tbody id="usageQuality"></tbody>
+                  </table>
+                </div>
+                <p class="usage-empty" id="usageQualityEmpty" hidden>No playback quality reports in the last 14 days.</p>
+              </section>
               <section class="usage-table-block" aria-labelledby="usageClientsTitle">
                 <h3 class="usage-section-title" id="usageClientsTitle">Clients</h3>
                 <div id="usageClientsWrap" class="table-wrap" hidden>

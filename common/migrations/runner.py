@@ -50,6 +50,7 @@ from common.migrations.m0030_usage_device_id import migration as usage_device_id
 from common.migrations.m0031_usage_start_ms import migration as usage_start_ms
 from common.migrations.m0032_flatten_duplicate_alias_chains import migration as flatten_duplicate_alias_chains
 from common.migrations.m0033_phash_job_priority import migration as phash_job_priority
+from common.migrations.m0034_playback_quality_events import migration as playback_quality_events
 
 logger = logging.getLogger(__name__)
 
@@ -89,6 +90,7 @@ MIGRATIONS: tuple[Migration, ...] = (
     usage_start_ms,
     flatten_duplicate_alias_chains,
     phash_job_priority,
+    playback_quality_events,
 )
 
 
@@ -180,6 +182,7 @@ APPLICATION_TABLES: tuple[str, ...] = (
     "metadata_review_proposals",
     "resolver_usage_events",
     "resolver_usage_daily",
+    "resolver_playback_quality_events",
     *USER_STATE_TABLES,
     *AUTH_TABLES,
 )
