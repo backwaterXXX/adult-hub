@@ -1653,6 +1653,35 @@ async def get_generic_artwork(
 # ---------------------------------------------------------------------------
 
 
+def _validate_playback_quality_payload(payload: dict[str, Any]) -> tuple[str, dict[str, Any]]:
+    def bounded_int(name: str, maximum: int, *, nullable: bool = False) -> int | None:
+        value = payload.get(name, None if nullable else 0)
+        if nullable and value is None:
+            return None
+        if type(value) is not int or value < 0 or value > maximum:
+            raise BoundedValidationError(f"{name} must be an integer between 0 and {maximum}")
+        return value
+
+    session_id = _require_typed_str(payload.get("session_id"), "session_id").strip()
+    if not re.fullmatch(r"[A-Fa-f0-9-]{16,64}", session_id):
+        raise BoundedValidationError("session_id must be a UUID-like identifier")
+    started = payload.get("started", False)
+    if type(started) is not bool:
+        raise BoundedValidationError("started must be a boolean")
+
+    return session_id, {
+        "started": started,
+        "first_frame_ms": bounded_int("first_frame_ms", 3_600_000, nullable=True),
+        "rebuffer_count": bounded_int("rebuffer_count", 100_000),
+        "rebuffer_duration_ms": bounded_int("rebuffer_duration_ms", 43_200_000),
+        "seek_resume_count": bounded_int("seek_resume_count", 100_000),
+        "seek_resume_avg_ms": bounded_int("seek_resume_avg_ms", 3_600_000, nullable=True),
+        "seek_instant_count": bounded_int("seek_instant_count", 100_000),
+        "dropped_frames": bounded_int("dropped_frames", 100_000_000),
+        "retry_count": bounded_int("retry_count", 1_000),
+    }
+
+
 @router.post("/api/v1/usage/playback-quality")
 async def post_playback_quality(request: Request) -> JSONResponse:
     """Store one authenticated player's quality summary for an ended session."""
@@ -1666,29 +1695,8 @@ async def post_playback_quality(request: Request) -> JSONResponse:
         return body_error
     assert payload is not None
 
-    def bounded_int(name: str, maximum: int, *, nullable: bool = False) -> int | None:
-        value = payload.get(name, None if nullable else 0)
-        if nullable and value is None:
-            return None
-        if type(value) is not int or value < 0 or value > maximum:
-            raise BoundedValidationError(f"{name} must be an integer between 0 and {maximum}")
-        return value
-
     try:
-        session_id = _require_typed_str(payload.get("session_id"), "session_id").strip()
-        if not re.fullmatch(r"[A-Fa-f0-9-]{16,64}", session_id):
-            raise BoundedValidationError("session_id must be a UUID-like identifier")
-        started = payload.get("started", False)
-        if type(started) is not bool:
-            raise BoundedValidationError("started must be a boolean")
-        first_frame_ms = bounded_int("first_frame_ms", 3_600_000, nullable=True)
-        rebuffer_count = bounded_int("rebuffer_count", 100_000)
-        rebuffer_duration_ms = bounded_int("rebuffer_duration_ms", 43_200_000)
-        seek_resume_count = bounded_int("seek_resume_count", 100_000)
-        seek_resume_avg_ms = bounded_int("seek_resume_avg_ms", 3_600_000, nullable=True)
-        seek_instant_count = bounded_int("seek_instant_count", 100_000)
-        dropped_frames = bounded_int("dropped_frames", 100_000_000)
-        retry_count = bounded_int("retry_count", 1_000)
+        session_id, metrics = _validate_playback_quality_payload(payload)
     except BoundedValidationError as exc:
         return _auth_validation_error_response(exc)
 
@@ -1711,15 +1719,7 @@ async def post_playback_quality(request: Request) -> JSONResponse:
                 device_id=device_id,
                 client_ip=client_ip,
                 user_agent=user_agent,
-                started=started,
-                first_frame_ms=first_frame_ms,
-                rebuffer_count=rebuffer_count,
-                rebuffer_duration_ms=rebuffer_duration_ms,
-                seek_resume_count=seek_resume_count,
-                seek_resume_avg_ms=seek_resume_avg_ms,
-                seek_instant_count=seek_instant_count,
-                dropped_frames=dropped_frames,
-                retry_count=retry_count,
+                **metrics,
             )
             conn.commit()
         finally:
