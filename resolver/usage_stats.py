@@ -194,8 +194,10 @@ def _client_breakdown(conn, window: str) -> list:
     rows = conn.execute(
         "SELECT COALESCE(client_ip, 'unknown'), COALESCE(user_agent, ''), kind, "
         "SUM(requests), COALESCE(SUM(bytes_sent), 0), MAX(last_seen)::text, device_id "
-        + _usage_source() + " WHERE kind IN (%s, %s) GROUP BY 1, 2, 3, 7",
-        (window, window, KIND_PLAYBACK, KIND_PREWARM),
+        # This table describes real clients only; internal scans have no
+        # meaningful client identity and stay out even when charts show them.
+        + _usage_source() + " GROUP BY 1, 2, 3, 7",
+        (window, window),
     ).fetchall()
     clients = {}
     for client_ip, user_agent, kind, requests, bytes_sent, last_seen, device_id in rows:
@@ -350,15 +352,22 @@ def _hour_of_day_rows(weekday_hour_rows) -> list[tuple]:
     ]
 
 
-def _usage_source() -> str:
+def _usage_source(*, include_internal: bool = False) -> str:
+    # System scans are the overwhelming majority of events in production.
+    # Keep them out of the default summary at the SQL boundary so every
+    # aggregate can use the existing (kind, ts) index instead of scanning the
+    # whole 14-day event table and discarding scans in the browser.
+    kind_filter = "" if include_internal else " AND kind IN ('playback', 'prewarm')"
     return (
         "FROM (SELECT ts, kind, video_id, client_ip, user_agent, status, bytes_sent, "
         "1::bigint AS requests, ts AS last_seen, device_id, detail FROM resolver_usage_events "
-        "WHERE ts >= ((NOW() AT TIME ZONE 'UTC')::date - (%s::int - 1))::timestamp AT TIME ZONE 'UTC' "
+        "WHERE ts >= ((NOW() AT TIME ZONE 'UTC')::date - (%s::int - 1))::timestamp AT TIME ZONE 'UTC'"
+        + kind_filter + " "
         "UNION ALL SELECT day::timestamp AT TIME ZONE 'UTC', kind, video_id, NULLIF(client_ip, ''), "
         "NULLIF(user_agent, ''), status, bytes_sent, requests, last_seen, device_id, "
         "NULL::text AS detail FROM resolver_usage_daily "
-        "WHERE day >= (NOW() AT TIME ZONE 'UTC')::date - (%s::int - 1)) usage"
+        "WHERE day >= (NOW() AT TIME ZONE 'UTC')::date - (%s::int - 1)"
+        + kind_filter + ") usage"
     )
 
 
@@ -418,7 +427,7 @@ def _playback_quality(conn) -> tuple[dict, list[dict]]:
     ]
 
 
-def usage_summary(conn, *, days: int = 14) -> dict:
+def usage_summary(conn, *, days: int = 14, include_internal: bool = True) -> dict:
     """Aggregate the retained events by day, hour, kind, client, and video."""
     window = str(max(1, min(int(days), USAGE_MAX_RANGE_DAYS)))
     chart_by_day = conn.execute(
@@ -426,13 +435,13 @@ def usage_summary(conn, *, days: int = 14) -> dict:
         "COALESCE(NULLIF(v.channel_name, ''), 'unknown') AS channel, "
         "COALESCE(usage.user_agent, ''), COALESCE(usage.device_id, ''), "
         "SUM(usage.requests) AS requests, COALESCE(SUM(usage.bytes_sent), 0) AS bytes "
-        + _usage_source() + " LEFT JOIN videos v ON v.id = usage.video_id "
+        + _usage_source(include_internal=include_internal) + " LEFT JOIN videos v ON v.id = usage.video_id "
         "GROUP BY 1, 2, 3, 4, 5 ORDER BY 1, 2, 3, 4, 5",
         (window, window),
     ).fetchall()
     by_kind = conn.execute(
         "SELECT kind, SUM(requests) AS requests, COALESCE(SUM(bytes_sent), 0) AS bytes "
-        + _usage_source() + " GROUP BY 1 ORDER BY bytes DESC",
+        + _usage_source(include_internal=include_internal) + " GROUP BY 1 ORDER BY bytes DESC",
         (window, window),
     ).fetchall()
     by_hour = conn.execute(
@@ -442,7 +451,8 @@ def usage_summary(conn, *, days: int = 14) -> dict:
         "COUNT(*) AS requests, COALESCE(SUM(usage.bytes_sent), 0) AS bytes "
         "FROM resolver_usage_events usage LEFT JOIN videos v ON v.id = usage.video_id "
         "WHERE usage.ts >= NOW() - interval '48 hours' "
-        "GROUP BY 1, 2, 3, 4, 5 ORDER BY 1, 2, 3, 4, 5",
+        + ("" if include_internal else "AND usage.kind IN ('playback', 'prewarm') ")
+        + "GROUP BY 1, 2, 3, 4, 5 ORDER BY 1, 2, 3, 4, 5",
     ).fetchall()
     heatmap_days = min(int(window), USAGE_EVENT_RETENTION_DAYS)
     weekday_hour = conn.execute(
@@ -453,26 +463,28 @@ def usage_summary(conn, *, days: int = 14) -> dict:
         "COUNT(*) AS requests, COALESCE(SUM(usage.bytes_sent), 0) AS bytes "
         "FROM resolver_usage_events usage LEFT JOIN videos v ON v.id = usage.video_id "
         "WHERE usage.ts >= NOW() - (%s || ' days')::interval "
-        "GROUP BY 1, 2, 3, 4, 5, 6 ORDER BY 1, 2, 3, 4, 5, 6",
+        + ("" if include_internal else "AND usage.kind IN ('playback', 'prewarm') ")
+        + "GROUP BY 1, 2, 3, 4, 5, 6 ORDER BY 1, 2, 3, 4, 5, 6",
         (str(heatmap_days),),
     ).fetchall()
     hour_of_day = _hour_of_day_rows(weekday_hour)
     by_video = conn.execute(
         "SELECT usage.video_id, COALESCE(v.title, '') AS title, SUM(usage.requests) AS requests, "
         "COALESCE(SUM(usage.bytes_sent), 0) AS bytes, MAX(usage.last_seen)::text AS last_seen "
-        + _usage_source() + " LEFT JOIN videos v ON v.id = usage.video_id "
+        + _usage_source(include_internal=include_internal) + " LEFT JOIN videos v ON v.id = usage.video_id "
         "WHERE usage.kind = %s GROUP BY 1, 2 ORDER BY bytes DESC, requests DESC LIMIT 10",
         (window, window, KIND_PLAYBACK),
     ).fetchall()
     errors = conn.execute(
         "SELECT status, kind, COALESCE(NULLIF(detail, ''), 'unknown') AS reason, SUM(requests) AS requests "
-        + _usage_source() + " WHERE status >= 400 GROUP BY 1, 2, 3 ORDER BY requests DESC LIMIT 12",
+        + _usage_source(include_internal=include_internal) + " WHERE status >= 400 "
+        "GROUP BY 1, 2, 3 ORDER BY requests DESC LIMIT 12",
         (window, window),
     ).fetchall()
     by_channel = conn.execute(
         "SELECT COALESCE(NULLIF(v.channel_name, ''), 'unknown') AS channel, "
         "SUM(usage.requests) AS requests, COALESCE(SUM(usage.bytes_sent), 0) AS bytes "
-        + _usage_source() + " LEFT JOIN videos v ON v.id = usage.video_id "
+        + _usage_source(include_internal=include_internal) + " LEFT JOIN videos v ON v.id = usage.video_id "
         "WHERE usage.kind = %s GROUP BY 1 ORDER BY bytes DESC, requests DESC LIMIT 10",
         (window, window, KIND_PLAYBACK),
     ).fetchall()

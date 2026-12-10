@@ -461,14 +461,18 @@ async def health_readiness():
 
 
 @api.get("/usage/summary")
-async def admin_usage_summary(request: Request, days: int = Query(14, ge=1, le=3650)):
+async def admin_usage_summary(
+    request: Request,
+    days: int = Query(14, ge=1, le=3650),
+    include_internal: bool = Query(False, alias="internal"),
+):
     """Persisted usage statistics: playback, prewarms, and internal scan traffic."""
     if admin_module._admin_blocked(request):
         return Response(status_code=404)
     def _summary():
         conn = db.connect(admin_module.HUB_DB_URL)
         try:
-            return usage_summary(conn, days=days)
+            return usage_summary(conn, days=days, include_internal=include_internal)
         finally:
             conn.close()
     try:

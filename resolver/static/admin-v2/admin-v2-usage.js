@@ -29,6 +29,85 @@
   let hiddenChartKinds = new Set();
   let lastData = null;
   let resizeFrame = null;
+  const tableSorts = {
+    clients: { key: 'total', direction: 'desc' },
+    videos: { key: 'bytes', direction: 'desc' },
+    channels: { key: 'bytes', direction: 'desc' },
+    errors: { key: 'requests', direction: 'desc' },
+    quality: { key: 'sessions', direction: 'desc' },
+  };
+  const sortDefaults = {
+    client: 'asc', playback: 'desc', prewarm: 'desc', total: 'desc', lastSeen: 'desc',
+    video: 'asc', requests: 'desc', bytes: 'desc', channel: 'asc',
+    status: 'asc', kind: 'asc', reason: 'asc',
+    device: 'asc', sessions: 'desc', firstFrame: 'asc', rebuffer: 'desc',
+    seek: 'desc', instant: 'desc', dropped: 'desc',
+  };
+
+  function timestampSortValue(value) {
+    if (!value) return null;
+    const text = String(value).replace(' ', 'T').replace(/([+-]\d{2})$/, '$1:00');
+    const parsed = Date.parse(text);
+    return Number.isNaN(parsed) ? text : parsed;
+  }
+
+  function usageSortValue(table, row, key) {
+    if (table === 'clients') {
+      if (key === 'client') return [row.username, row.user_agent, row.client_ip].filter(Boolean).join(' ');
+      if (key === 'playback') return row.kinds?.playback?.bytes || 0;
+      if (key === 'prewarm') return row.kinds?.prewarm?.requests || 0;
+      if (key === 'total') return row.bytes || 0;
+      if (key === 'lastSeen') return timestampSortValue(row.last_seen);
+    }
+    if (table === 'videos') {
+      if (key === 'video') return row.title || row.video_id || '';
+      if (key === 'lastSeen') return timestampSortValue(row.last_seen);
+    }
+    if (table === 'channels' && key === 'channel') return row.channel || '';
+    if (table === 'errors') {
+      if (key === 'kind') return KIND_META[row.kind]?.label || row.kind || '';
+      if (key === 'reason') return row.reason || '';
+    }
+    if (table === 'quality') {
+      if (key === 'device') return row.device || '';
+      if (key === 'sessions') return row.sessions || 0;
+      if (key === 'firstFrame') return row.first_frame_p50_ms;
+      if (key === 'rebuffer') return row.rebuffer_count || 0;
+      if (key === 'seek') return row.seek_resume_count || 0;
+      if (key === 'instant') return row.seek_instant_count || 0;
+      if (key === 'dropped') return row.dropped_frames || 0;
+    }
+    return row[key];
+  }
+
+  function sortUsageRows(table, rows) {
+    const state = tableSorts[table];
+    const direction = state.direction === 'asc' ? 1 : -1;
+    return [...(rows || [])].sort((left, right) => {
+      const a = usageSortValue(table, left, state.key);
+      const b = usageSortValue(table, right, state.key);
+      if (a == null || a === '') return b == null || b === '' ? 0 : 1;
+      if (b == null || b === '') return -1;
+      const result = typeof a === 'number' && typeof b === 'number'
+        ? a - b
+        : String(a).localeCompare(String(b), undefined, { numeric: true, sensitivity: 'base' });
+      return result * direction;
+    });
+  }
+
+  function updateTableSortHeaders() {
+    for (const button of document.querySelectorAll('[data-usage-sort]')) {
+      const [table, key] = button.dataset.usageSort.split(':');
+      const state = tableSorts[table];
+      const activeSort = state?.key === key;
+      const header = button.closest('th');
+      if (header) header.setAttribute('aria-sort', activeSort
+        ? (state.direction === 'asc' ? 'ascending' : 'descending') : 'none');
+      const indicator = button.querySelector('.table-sort-indicator');
+      if (indicator) indicator.textContent = activeSort
+        ? (state.direction === 'asc' ? '↑' : '↓') : '↕';
+    }
+  }
 
   function humanBytes(value) {
     const n = Number(value) || 0;
@@ -420,7 +499,7 @@
     const empty = $('#usageClientsEmpty');
     const body = $('#usageClients');
     if (!wrap || !body || !empty) return;
-    const rows = byClient || [];
+    const rows = sortUsageRows('clients', byClient);
     body.replaceChildren();
     wrap.hidden = rows.length === 0;
     empty.hidden = rows.length !== 0;
@@ -456,7 +535,7 @@
     const empty = $('#usageVideosEmpty');
     const body = $('#usageVideos');
     if (!wrap || !body || !empty) return;
-    const rows = byVideo || [];
+    const rows = sortUsageRows('videos', byVideo);
     body.replaceChildren();
     wrap.hidden = rows.length === 0;
     empty.hidden = rows.length !== 0;
@@ -486,7 +565,7 @@
     const empty = $('#usageChannelsEmpty');
     const body = $('#usageChannels');
     if (!wrap || !body || !empty) return;
-    const rows = byChannel || [];
+    const rows = sortUsageRows('channels', byChannel);
     body.replaceChildren();
     wrap.hidden = rows.length === 0;
     empty.hidden = rows.length !== 0;
@@ -512,7 +591,7 @@
     const empty = $('#usageErrorsEmpty');
     const body = $('#usageErrors');
     if (!wrap || !body || !empty) return;
-    const rows = errors || [];
+    const rows = sortUsageRows('errors', errors);
     body.replaceChildren();
     wrap.hidden = rows.length === 0;
     empty.hidden = rows.length !== 0;
@@ -539,7 +618,7 @@
     const empty = $('#usageQualityEmpty');
     const body = $('#usageQuality');
     if (!wrap || !body || !empty) return;
-    const data = rows || [];
+    const data = sortUsageRows('quality', rows);
     body.replaceChildren();
     wrap.hidden = data.length === 0;
     empty.hidden = data.length !== 0;
@@ -575,7 +654,7 @@
   const stale = Symbol('stale');
 
   async function fetchWithRetry(current, attempt = 0) {
-    const url = `/admin/usage/summary?days=${days}`;
+    const url = `/admin/usage/summary?days=${days}${includeInternal ? '&internal=1' : ''}`;
     try {
       return await getJson(url);
     } catch (error) {
@@ -745,7 +824,30 @@
     renderChannels(visible?.by_channel);
     renderErrors(visible?.errors);
     renderQuality(visible?.quality_by_device);
+    updateTableSortHeaders();
   }
+
+  $('#usageView')?.addEventListener('click', event => {
+    const button = event.target.closest?.('[data-usage-sort]');
+    if (!button) return;
+    const [table, key] = button.dataset.usageSort.split(':');
+    const state = tableSorts[table];
+    if (!state || !sortDefaults[key]) return;
+    if (state.key === key) {
+      state.direction = state.direction === 'asc' ? 'desc' : 'asc';
+    } else {
+      state.key = key;
+      state.direction = sortDefaults[key];
+    }
+    if (!lastData) return;
+    const visible = visibleData(lastData);
+    if (table === 'clients') renderClients(visible?.by_client);
+    else if (table === 'videos') renderVideos(visible?.by_video);
+    else if (table === 'channels') renderChannels(visible?.by_channel);
+    else if (table === 'errors') renderErrors(visible?.errors);
+    else if (table === 'quality') renderQuality(visible?.quality_by_device);
+    updateTableSortHeaders();
+  });
 
   async function load({ silent } = {}) {
     const current = ++loadSeq;
@@ -848,7 +950,7 @@
     event.currentTarget.setAttribute('aria-pressed', String(includeInternal));
     const hash = usageHash();
     if (location.hash !== hash) history.replaceState({}, '', hash);
-    if (lastData) render(lastData);
+    void load();
   });
   $('#usageRefresh')?.addEventListener('click', () => void load());
   document.addEventListener('adminv2:navigate', event => sync(event.detail?.route));

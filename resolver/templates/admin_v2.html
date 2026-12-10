@@ -346,7 +346,15 @@
                 <p class="usage-chart-note">Player reports from authenticated Android clients, limited to the last 14 days.</p>
                 <div id="usageQualityWrap" class="table-wrap" hidden>
                   <table class="video-table usage-quality-table">
-                    <thead><tr><th>Device</th><th class="numeric">Sessions</th><th class="numeric">First frame p50 / p95</th><th class="numeric">Rebuffers · time</th><th class="numeric">Seek resumes · avg</th><th class="numeric">Instant seeks</th><th class="numeric">Dropped frames</th></tr></thead>
+                    <thead><tr>
+                      <th><button class="table-sort-button" type="button" data-usage-sort="quality:device">Device <span class="table-sort-indicator" aria-hidden="true">↕</span></button></th>
+                      <th class="numeric" aria-sort="descending"><button class="table-sort-button" type="button" data-usage-sort="quality:sessions">Sessions <span class="table-sort-indicator" aria-hidden="true">↓</span></button></th>
+                      <th class="numeric"><button class="table-sort-button" type="button" data-usage-sort="quality:firstFrame">First frame p50 / p95 <span class="table-sort-indicator" aria-hidden="true">↕</span></button></th>
+                      <th class="numeric"><button class="table-sort-button" type="button" data-usage-sort="quality:rebuffer">Rebuffers · time <span class="table-sort-indicator" aria-hidden="true">↕</span></button></th>
+                      <th class="numeric"><button class="table-sort-button" type="button" data-usage-sort="quality:seek">Seek resumes · avg <span class="table-sort-indicator" aria-hidden="true">↕</span></button></th>
+                      <th class="numeric"><button class="table-sort-button" type="button" data-usage-sort="quality:instant">Instant seeks <span class="table-sort-indicator" aria-hidden="true">↕</span></button></th>
+                      <th class="numeric"><button class="table-sort-button" type="button" data-usage-sort="quality:dropped">Dropped frames <span class="table-sort-indicator" aria-hidden="true">↕</span></button></th>
+                    </tr></thead>
                     <tbody id="usageQuality"></tbody>
                   </table>
                 </div>
@@ -356,7 +364,13 @@
                 <h3 class="usage-section-title" id="usageClientsTitle">Clients</h3>
                 <div id="usageClientsWrap" class="table-wrap" hidden>
                   <table class="video-table usage-clients-table">
-                    <thead><tr><th id="usageClientNameCol">Client</th><th class="numeric">Playback</th><th class="numeric">Prewarm</th><th class="numeric">Total</th><th>Last seen</th></tr></thead>
+                    <thead><tr>
+                      <th id="usageClientNameCol"><button class="table-sort-button" type="button" data-usage-sort="clients:client">Client <span class="table-sort-indicator" aria-hidden="true">↕</span></button></th>
+                      <th class="numeric"><button class="table-sort-button" type="button" data-usage-sort="clients:playback">Playback · traffic <span class="table-sort-indicator" aria-hidden="true">↕</span></button></th>
+                      <th class="numeric"><button class="table-sort-button" type="button" data-usage-sort="clients:prewarm">Prewarm · requests <span class="table-sort-indicator" aria-hidden="true">↕</span></button></th>
+                      <th class="numeric" aria-sort="descending"><button class="table-sort-button" type="button" data-usage-sort="clients:total">Total · traffic <span class="table-sort-indicator" aria-hidden="true">↓</span></button></th>
+                      <th><button class="table-sort-button" type="button" data-usage-sort="clients:lastSeen">Last seen <span class="table-sort-indicator" aria-hidden="true">↕</span></button></th>
+                    </tr></thead>
                     <tbody id="usageClients"></tbody>
                   </table>
                 </div>
@@ -366,7 +380,12 @@
                 <h3 class="usage-section-title" id="usageVideosTitle">Playback traffic</h3>
                 <div id="usageVideosWrap" class="table-wrap" hidden>
                   <table class="video-table usage-videos-table">
-                    <thead><tr><th>Video</th><th class="numeric">Requests</th><th class="numeric">Traffic</th><th>Last played</th></tr></thead>
+                    <thead><tr>
+                      <th><button class="table-sort-button" type="button" data-usage-sort="videos:video">Video <span class="table-sort-indicator" aria-hidden="true">↕</span></button></th>
+                      <th class="numeric"><button class="table-sort-button" type="button" data-usage-sort="videos:requests">Requests <span class="table-sort-indicator" aria-hidden="true">↕</span></button></th>
+                      <th class="numeric" aria-sort="descending"><button class="table-sort-button" type="button" data-usage-sort="videos:bytes">Traffic <span class="table-sort-indicator" aria-hidden="true">↓</span></button></th>
+                      <th><button class="table-sort-button" type="button" data-usage-sort="videos:lastSeen">Last played <span class="table-sort-indicator" aria-hidden="true">↕</span></button></th>
+                    </tr></thead>
                     <tbody id="usageVideos"></tbody>
                   </table>
                 </div>
@@ -376,7 +395,11 @@
                 <h3 class="usage-section-title" id="usageChannelsTitle">Top channels</h3>
                 <div id="usageChannelsWrap" class="table-wrap" hidden>
                   <table class="video-table usage-channels-table">
-                    <thead><tr><th>Channel</th><th class="numeric">Requests</th><th class="numeric">Traffic</th></tr></thead>
+                    <thead><tr>
+                      <th><button class="table-sort-button" type="button" data-usage-sort="channels:channel">Channel <span class="table-sort-indicator" aria-hidden="true">↕</span></button></th>
+                      <th class="numeric"><button class="table-sort-button" type="button" data-usage-sort="channels:requests">Requests <span class="table-sort-indicator" aria-hidden="true">↕</span></button></th>
+                      <th class="numeric" aria-sort="descending"><button class="table-sort-button" type="button" data-usage-sort="channels:bytes">Traffic <span class="table-sort-indicator" aria-hidden="true">↓</span></button></th>
+                    </tr></thead>
                     <tbody id="usageChannels"></tbody>
                   </table>
                 </div>
@@ -386,7 +409,12 @@
                 <h3 class="usage-section-title" id="usageErrorsTitle">Failed requests</h3>
                 <div id="usageErrorsWrap" class="table-wrap" hidden>
                   <table class="video-table usage-errors-table">
-                    <thead><tr><th>Status</th><th>Kind</th><th>Reason</th><th class="numeric">Requests</th></tr></thead>
+                    <thead><tr>
+                      <th><button class="table-sort-button" type="button" data-usage-sort="errors:status">Status <span class="table-sort-indicator" aria-hidden="true">↕</span></button></th>
+                      <th><button class="table-sort-button" type="button" data-usage-sort="errors:kind">Kind <span class="table-sort-indicator" aria-hidden="true">↕</span></button></th>
+                      <th><button class="table-sort-button" type="button" data-usage-sort="errors:reason">Reason <span class="table-sort-indicator" aria-hidden="true">↕</span></button></th>
+                      <th class="numeric" aria-sort="descending"><button class="table-sort-button" type="button" data-usage-sort="errors:requests">Requests <span class="table-sort-indicator" aria-hidden="true">↓</span></button></th>
+                    </tr></thead>
                     <tbody id="usageErrors"></tbody>
                   </table>
                 </div>
