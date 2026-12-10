@@ -242,7 +242,7 @@ def _apply_matched_scene(conn: Any, media_dir: Path, video_id: str, matched: Scr
     }
     trusted_text = normalized_source in {
         f"{provider}:{method}" for provider in ("stashdb", "fansdb", "theporndb")
-        for method in ("title_exact", "linked_id", "split_title_duration_v1")
+        for method in ("title_exact", "linked_id", "split_title_duration_v1", "performer_duration_v1")
     }
     current_source = str(current.get("scene_match_source") or "").casefold()
     if trusted_text and any(token in current_source for token in ("phash", "oshash", "fingerprint")):

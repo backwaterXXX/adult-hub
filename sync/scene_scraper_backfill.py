@@ -112,7 +112,8 @@ def apply_pending_fingerprint_proposals(conn: Any, media_dir: Path, *, limit: in
                                         http_client: Optional[Any] = None) -> Tuple[int, int]:
     """Apply existing trusted candidates, newest first, in resumable batches."""
     sources = [f"{provider}:{method}" for provider in ("stashdb", "theporndb")
-               for method in ("phash", "oshash", "title_exact", "linked_id", "split_title_duration_v1")]
+               for method in ("phash", "oshash", "title_exact", "linked_id", "split_title_duration_v1",
+                              "performer_duration_v1")]
     rows = conn.execute(
         "SELECT id FROM metadata_review_proposals WHERE status='pending' "
         "AND next_attempt_at<=CURRENT_TIMESTAMP AND lower(source)=ANY(%s) "

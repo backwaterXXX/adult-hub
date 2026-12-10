@@ -89,6 +89,29 @@ class TestBackfillScenes(PgTestCase):
         rows = self.conn.execute("SELECT v.plot,p.status FROM videos v JOIN metadata_review_proposals p ON p.video_id=v.id ORDER BY v.id").fetchall()
         self.assertEqual([tuple(row) for row in rows], [('New plot', 'accepted'), ('Old plot', 'rejected')])
 
+    def test_performer_duration_proposals_auto_apply_below_hash_matches(self):
+        from common.metadata_review import store_metadata_review_proposal
+        from sync.scene_scraper_backfill import apply_pending_fingerprint_proposals
+        # The performer+duration strategy is trusted for its own scene identity...
+        first = 'telegram:-1001:105:999'
+        self.conn.execute(
+            "INSERT INTO videos (id,provider,title,plot,first_seen,last_seen,scene_match_source,scene_match_external_id) "
+            "VALUES (%s,'telegram','Old','Old plot',1,1,'stashdb:performer_duration_v1','scene-3')", (first,))
+        self.conn.execute("INSERT INTO synced_files (file_path,video_id) VALUES ('first.jpg',%s)", (first,))
+        store_metadata_review_proposal(self.conn, first, {'plot': 'New plot'}, source='stashdb:performer_duration_v1', external_id='scene-3', source_url='', confidence=0.9)
+        # ...but never outranks a hash-based match on the same video.
+        second = 'telegram:-1001:106:999'
+        self.conn.execute(
+            "INSERT INTO videos (id,provider,title,plot,first_seen,last_seen,scene_match_source,scene_match_external_id) "
+            "VALUES (%s,'telegram','Old','Old plot',1,1,'stashdb:phash','scene-3')", (second,))
+        self.conn.execute("INSERT INTO synced_files (file_path,video_id) VALUES ('second.jpg',%s)", (second,))
+        store_metadata_review_proposal(self.conn, second, {'plot': 'New plot'}, source='stashdb:performer_duration_v1', external_id='scene-3', source_url='', confidence=0.9)
+        self.conn.commit()
+        with patch('sync.scene_scrapers._update_media_files'):
+            self.assertEqual(apply_pending_fingerprint_proposals(self.conn, self.media_dir), (2, 1))
+        rows = self.conn.execute("SELECT v.plot,p.status FROM videos v JOIN metadata_review_proposals p ON p.video_id=v.id ORDER BY v.id").fetchall()
+        self.assertEqual([tuple(row) for row in rows], [('New plot', 'accepted'), ('Old plot', 'rejected')])
+
     def test_pending_proposal_without_registered_media_is_deferred(self):
         from common.metadata_review import store_metadata_review_proposal
         from sync.scene_scraper_backfill import apply_pending_fingerprint_proposals
