@@ -284,7 +284,7 @@ class ClientPhashAuthorizationTests(ClientPhashStatusTests):
         def close(self):
             return None
 
-    def test_allow_listed_client_user_id_is_authorized(self):
+    def test_authenticated_client_user_is_authorized(self):
         response = self._status(
             self._client_session("usr_" + "a" * 32),
             {**self.ENV, "PHASH_ALLOWED_USER_IDS": " usr_" + "A" * 32 + " , other"},
@@ -294,24 +294,23 @@ class ClientPhashAuthorizationTests(ClientPhashStatusTests):
         self.assertEqual(response, {"enabled": True, "already_computed": False,
                                     "accepted_profile": "approved-profile-v1"})
 
-    def test_client_user_id_outside_the_allow_list_is_rejected(self):
+    def test_authenticated_client_user_outside_the_old_allow_list_is_authorized(self):
         response = self._status(
             self._client_session("usr_" + "b" * 32),
+            {**self.ENV, "PHASH_ALLOWED_USER_IDS": "usr_" + "a" * 32},
+            connection=self._Catalog(),
+        )
+
+        self.assertEqual(response, {"enabled": True, "already_computed": False,
+                                    "accepted_profile": "approved-profile-v1"})
+
+    def test_missing_session_is_rejected_even_when_user_id_is_allow_listed(self):
+        response = self._status(
+            None,
             {**self.ENV, "PHASH_ALLOWED_USER_IDS": "usr_" + "a" * 32},
         )
 
         self.assertEqual(response.status_code, 401)
-
-    def test_media_server_style_user_id_never_authorizes_anyone(self):
-        phash_api._warned_user_ids.clear()
-        with self.assertLogs(phash_api.logger, level="WARNING") as logged:
-            response = self._status(
-                self._client_session("0123456789abcdef0123456789abcdef"),
-                {**self.ENV, "PHASH_ALLOWED_USER_IDS": "0123456789abcdef0123456789abcdef"},
-            )
-
-        self.assertEqual(response.status_code, 401)
-        self.assertTrue(any("not a client user ID" in line for line in logged.output))
 
     def test_missing_bearer_token_is_rejected_without_a_session_lookup(self):
         request = Request({

@@ -121,7 +121,7 @@
       "path": "/admin/api/v1/video-phash/frames",
       "source": "resolver/admin_v1_phash.py",
       "consumer": "Adult Hub TV client (external repository)",
-      "purpose": "Optional authenticated intake of validated client-extracted pHash frames; keep disabled unless the compatible client and allowlisted decoder profile are configured.",
+      "purpose": "Optional intake of validated client-extracted pHash frames; any active AdultHub account may use it when the compatible client and decoder profile are configured.",
       "classification_test": "tests/test_admin_v1_v2_route_inventory.py"
     },
     {

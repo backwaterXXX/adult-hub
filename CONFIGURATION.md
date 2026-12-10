@@ -111,7 +111,6 @@ Configure these opt-in variables only when enabling server-side or worker-upload
 | `PHASH_SERVER_BYTES_PER_SECOND` | `2097152` | Download rate limit during active stream extraction (2 MB/s). |
 | `PHASH_SERVER_IDLE_BYTES_PER_SECOND` | `10000000` | Download rate limit during idle extraction (10 MB/s). |
 | `PHASH_ACCEPTED_DECODER_PROFILES` | `""` | Comma-separated list of allowed decoder profile identifiers. |
-| `PHASH_ALLOWED_USER_IDS` | `""` | Comma-separated client user IDs allowed to submit fingerprints even when they are not admins. |
 
 ---
 
