@@ -909,6 +909,14 @@ h2 { margin-bottom: 0; font-size: 17px; letter-spacing: -.4px; }
 .usage-chart-title { margin: 0 0 8px; color: var(--text); font-size: 13px; font-weight: 700; letter-spacing: .04em; text-transform: uppercase; }
 .usage-chart-note { display: block; margin-top: 2px; color: var(--subtle); font-size: 11px; font-weight: 500; letter-spacing: 0; text-transform: none; }
 .usage-chart { width: 100%; height: auto; display: block; }
+.usage-heatmap-scroll { overflow-x: auto; padding-bottom: 4px; }
+.usage-heatmap { display: grid; grid-template-columns: 58px repeat(24, minmax(22px, 1fr)); gap: 3px; min-width: 760px; }
+.usage-heatmap > [role="row"] { display: contents; }
+.usage-heatmap-axis { display: flex; align-items: center; justify-content: center; color: var(--subtle); font-size: 9px; font-variant-numeric: tabular-nums; }
+.usage-heatmap-weekday { justify-content: flex-start; padding-left: 4px; font-size: 10px; }
+.usage-heat-cell { display: block; min-width: 0; height: 18px; border: 1px solid var(--border); border-radius: 3px; background: color-mix(in srgb, var(--usage-playback) var(--heat-level, 0%), var(--surface)); }
+.usage-heatmap-key { display: flex; align-items: center; justify-content: flex-end; gap: 5px; margin-top: 7px; color: var(--subtle); font-size: 10px; }
+.usage-heat-cell-key { width: 18px; height: 12px; }
 .usage-gridline { stroke: var(--border); stroke-width: 1; }
 .usage-zero { stroke: var(--border-strong); stroke-width: 1.5; }
 .usage-axis-label { fill: var(--subtle); font-size: 11px; }

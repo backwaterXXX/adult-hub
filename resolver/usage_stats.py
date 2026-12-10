@@ -308,6 +308,48 @@ def _usage_series_rows(rows, time_key: str) -> list[dict]:
     ]
 
 
+def _weekday_hour_chart_rows(conn, rows) -> list[dict]:
+    device_ids = {
+        row[5] for row in rows
+        if row[5] and row[5] != "default-device"
+    }
+    usernames = _client_usernames(conn, device_ids)
+    totals = {}
+    for weekday, hour, kind, channel, user_agent, device_id, requests, bytes_sent in rows:
+        username = usernames.get(device_id)
+        platform = _usage_platform(user_agent)
+        key = (int(weekday), int(hour), kind, username, platform, channel)
+        entry = totals.setdefault(key, {"requests": 0, "bytes": 0})
+        entry["requests"] += int(requests)
+        entry["bytes"] += int(bytes_sent)
+    return [
+        {"weekday": weekday, "hour": hour, "kind": kind, "username": username,
+         "platform": platform, "channel": channel, **values}
+        for (weekday, hour, kind, username, platform, channel), values in sorted(
+            totals.items(),
+            key=lambda item: (
+                item[0][0], item[0][1], item[0][2], item[0][3] or "",
+                item[0][4], item[0][5].casefold(),
+            ),
+        )
+    ]
+
+
+def _hour_of_day_rows(weekday_hour_rows) -> list[tuple]:
+    totals = {}
+    for _weekday, hour, kind, channel, user_agent, device_id, requests, bytes_sent in weekday_hour_rows:
+        key = (int(hour), kind, channel, user_agent, device_id)
+        entry = totals.setdefault(key, {"requests": 0, "bytes": 0})
+        entry["requests"] += int(requests)
+        entry["bytes"] += int(bytes_sent)
+    return [
+        (*key, values["requests"], values["bytes"])
+        for key, values in sorted(totals.items(), key=lambda item: (
+            item[0][0], item[0][1], item[0][2].casefold(), item[0][3], item[0][4],
+        ))
+    ]
+
+
 def _usage_source() -> str:
     return (
         "FROM (SELECT ts, kind, video_id, client_ip, user_agent, status, bytes_sent, "
@@ -402,16 +444,19 @@ def usage_summary(conn, *, days: int = 14) -> dict:
         "WHERE usage.ts >= NOW() - interval '48 hours' "
         "GROUP BY 1, 2, 3, 4, 5 ORDER BY 1, 2, 3, 4, 5",
     ).fetchall()
-    hour_of_day = conn.execute(
-        "SELECT EXTRACT(hour FROM usage.ts)::int AS hour, usage.kind, "
+    heatmap_days = min(int(window), USAGE_EVENT_RETENTION_DAYS)
+    weekday_hour = conn.execute(
+        "SELECT EXTRACT(ISODOW FROM (usage.ts AT TIME ZONE 'UTC'))::int AS weekday, "
+        "EXTRACT(hour FROM (usage.ts AT TIME ZONE 'UTC'))::int AS hour, usage.kind, "
         "COALESCE(NULLIF(v.channel_name, ''), 'unknown') AS channel, "
         "COALESCE(usage.user_agent, ''), COALESCE(usage.device_id, ''), "
         "COUNT(*) AS requests, COALESCE(SUM(usage.bytes_sent), 0) AS bytes "
         "FROM resolver_usage_events usage LEFT JOIN videos v ON v.id = usage.video_id "
         "WHERE usage.ts >= NOW() - (%s || ' days')::interval "
-        "GROUP BY 1, 2, 3, 4, 5 ORDER BY 1, 2, 3, 4, 5",
-        (str(min(int(window), USAGE_EVENT_RETENTION_DAYS)),)
+        "GROUP BY 1, 2, 3, 4, 5, 6 ORDER BY 1, 2, 3, 4, 5, 6",
+        (str(heatmap_days),),
     ).fetchall()
+    hour_of_day = _hour_of_day_rows(weekday_hour)
     by_video = conn.execute(
         "SELECT usage.video_id, COALESCE(v.title, '') AS title, SUM(usage.requests) AS requests, "
         "COALESCE(SUM(usage.bytes_sent), 0) AS bytes, MAX(usage.last_seen)::text AS last_seen "
@@ -442,6 +487,7 @@ def usage_summary(conn, *, days: int = 14) -> dict:
     chart_day_rows = _chart_rows(conn, chart_by_day, "day")
     chart_hour_rows = _chart_rows(conn, by_hour, "hour")
     chart_hour_of_day_rows = _chart_rows(conn, hour_of_day, "hour")
+    heatmap_rows = _weekday_hour_chart_rows(conn, weekday_hour)
     usage_day_rows = _usage_series_rows(chart_by_day, "day")
     usage_hour_rows = _usage_series_rows(by_hour, "hour")
     usage_hour_of_day_rows = _usage_series_rows(hour_of_day, "hour")
@@ -452,7 +498,9 @@ def usage_summary(conn, *, days: int = 14) -> dict:
             "by_day": chart_day_rows,
             "by_hour": chart_hour_rows,
             "hour_of_day": chart_hour_of_day_rows,
+            "weekday_hour": heatmap_rows,
         },
+        "heatmap_days": heatmap_days,
         "chart_users": sorted({
             row["username"] for row in chart_day_rows
             if row["username"] and row["kind"] != KIND_SCAN

@@ -1,8 +1,8 @@
 (() => {
   'use strict';
   // Usage section: main traffic indicators, a compact per-kind strip, three
-  // pixel-true stacked charts (daily, last 48 hours, hour of day) and the
-  // client, video and failure tables. All fed by /admin/usage/summary.
+  // stacked charts, an activity heatmap and the client, video and failure
+  // tables. All fed by /admin/usage/summary.
   const AV = window.AdminV2;
   const { $, create, getJson, setText } = AV;
 
@@ -16,6 +16,7 @@
   };
   const DAY_CHOICES = [7, 14, 30, 90, 365, 3650];
   const DEFAULT_DAYS = 14;
+  const WEEKDAY_LABELS = ['Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat', 'Sun'];
 
   let active = false;
   let loadSeq = 0;
@@ -588,6 +589,71 @@
     }
   }
 
+  function renderWeekdayHourHeatmap(rows, retainedDays, scope) {
+    const grid = $('#usageHeatmap');
+    if (!grid) return;
+    const totals = new Map();
+    const metricKey = metric === 'requests' ? 'requests' : 'bytes';
+    const kinds = new Set(chartKinds());
+    for (const row of rows || []) {
+      if (!kinds.has(row.kind)) continue;
+      const key = `${row.weekday}:${row.hour}`;
+      const total = totals.get(key) || { requests: 0, bytes: 0 };
+      total.requests += row.requests || 0;
+      total.bytes += row.bytes || 0;
+      totals.set(key, total);
+    }
+    const maxValue = Math.max(0, ...[...totals.values()].map(item => item[metricKey]));
+    grid.replaceChildren();
+
+    const header = document.createElement('div');
+    header.setAttribute('role', 'row');
+    const utc = document.createElement('div');
+    utc.className = 'usage-heatmap-axis usage-heatmap-weekday';
+    utc.setAttribute('role', 'columnheader');
+    utc.textContent = 'UTC';
+    header.append(utc);
+    for (let hour = 0; hour < 24; hour += 1) {
+      const label = document.createElement('div');
+      label.className = 'usage-heatmap-axis';
+      label.setAttribute('role', 'columnheader');
+      label.textContent = String(hour).padStart(2, '0');
+      header.append(label);
+    }
+    grid.append(header);
+
+    for (let weekday = 1; weekday <= 7; weekday += 1) {
+      const row = document.createElement('div');
+      row.setAttribute('role', 'row');
+      const label = document.createElement('div');
+      label.className = 'usage-heatmap-axis usage-heatmap-weekday';
+      label.setAttribute('role', 'rowheader');
+      label.textContent = WEEKDAY_LABELS[weekday - 1];
+      row.append(label);
+      for (let hour = 0; hour < 24; hour += 1) {
+        const total = totals.get(`${weekday}:${hour}`) || { requests: 0, bytes: 0 };
+        const value = total[metricKey];
+        const level = maxValue > 0 && value > 0
+          ? Math.max(7, Math.round(Math.sqrt(value / maxValue) * 100)) : 0;
+        const cell = document.createElement('div');
+        cell.className = 'usage-heat-cell';
+        cell.setAttribute('role', 'gridcell');
+        cell.style.setProperty('--heat-level', `${level}%`);
+        const description = `${WEEKDAY_LABELS[weekday - 1]} ${String(hour).padStart(2, '0')}:00–${String((hour + 1) % 24).padStart(2, '0')}:00 UTC · ${total.requests.toLocaleString()} requests · ${humanBytes(total.bytes)}`;
+        cell.setAttribute('aria-label', description);
+        cell.title = description;
+        row.append(cell);
+      }
+      grid.append(row);
+    }
+
+    const note = $('#usageHeatmapNote');
+    if (note) {
+      const period = retainedDays === 1 ? 'last day' : `last ${retainedDays} days`;
+      note.textContent = `Recent events from the ${period}; intensity shows ${metric === 'requests' ? 'requests' : 'transfer'} in UTC.${scope}`;
+    }
+  }
+
   function renderCharts() {
     if (!lastData) return;
     const data = lastData;
@@ -615,6 +681,8 @@
     if (hourlyNote) hourlyNote.textContent = `${metric === 'requests' ? 'Requests' : 'Bytes'} in a fixed rolling window of 48 hours.${scope}`;
     const hourOfDayNote = $('#usageHourOfDayTitle')?.querySelector('.usage-chart-note');
     if (hourOfDayNote) hourOfDayNote.textContent = `${metric === 'requests' ? 'Requests' : 'Bytes'} from retained days in the selected range, by hour of day, UTC.${scope}`;
+    renderWeekdayHourHeatmap(filteredRows(chartData.weekday_hour),
+      Number(data.heatmap_days) || Math.min(windowDays, 14), scope);
     renderStackedChart($('#usageChart'), dailySlots(filteredRows(chartData.by_day), windowDays),
       slot => windowDays > 365 ? slot.label : slot.label.slice(5), { height: 260 });
     renderStackedChart($('#usageHourlyChart'), hourlySlots(filteredRows(chartData.by_hour)),
