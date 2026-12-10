@@ -30,11 +30,11 @@
   let lastData = null;
   let resizeFrame = null;
   const tableSorts = {
-    clients: { key: 'total', direction: 'desc' },
-    videos: { key: 'bytes', direction: 'desc' },
-    channels: { key: 'bytes', direction: 'desc' },
-    errors: { key: 'requests', direction: 'desc' },
-    quality: { key: 'sessions', direction: 'desc' },
+    clients: { key: 'total', direction: 'desc', applied: false },
+    videos: { key: 'bytes', direction: 'desc', applied: false },
+    channels: { key: 'bytes', direction: 'desc', applied: false },
+    errors: { key: 'requests', direction: 'desc', applied: false },
+    quality: { key: 'sessions', direction: 'desc', applied: false },
   };
   const sortDefaults = {
     client: 'asc', playback: 'desc', prewarm: 'desc', total: 'desc', lastSeen: 'desc',
@@ -82,6 +82,7 @@
 
   function sortUsageRows(table, rows) {
     const state = tableSorts[table];
+    if (!state.applied) return [...(rows || [])];
     const direction = state.direction === 'asc' ? 1 : -1;
     return [...(rows || [])].sort((left, right) => {
       const a = usageSortValue(table, left, state.key);
@@ -839,6 +840,7 @@
       state.key = key;
       state.direction = sortDefaults[key];
     }
+    state.applied = true;
     if (!lastData) return;
     const visible = visibleData(lastData);
     if (table === 'clients') renderClients(visible?.by_client);
