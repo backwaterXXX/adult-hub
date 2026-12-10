@@ -274,28 +274,31 @@ def _usage_platform(user_agent: str) -> str:
 
 def _chart_rows(conn, rows, time_key: str) -> list[dict]:
     device_ids = {
-        row[3] for row in rows
-        if row[3] and row[3] != "default-device"
+        row[4] for row in rows
+        if row[4] and row[4] != "default-device"
     }
     usernames = _client_usernames(conn, device_ids)
     totals = {}
-    for period, kind, user_agent, device_id, requests, bytes_sent in rows:
+    for period, kind, channel, user_agent, device_id, requests, bytes_sent in rows:
         username = usernames.get(device_id)
         platform = _usage_platform(user_agent)
-        key = (period, kind, username, platform)
+        key = (period, kind, username, platform, channel)
         entry = totals.setdefault(key, {"requests": 0, "bytes": 0})
         entry["requests"] += int(requests)
         entry["bytes"] += int(bytes_sent)
-    ordered = sorted(totals.items(), key=lambda item: (item[0][0], item[0][1], item[0][2] or "", item[0][3]))
+    ordered = sorted(totals.items(), key=lambda item: (
+        item[0][0], item[0][1], item[0][2] or "", item[0][3], item[0][4].casefold(),
+    ))
     return [
-        {time_key: period, "kind": kind, "username": username, "platform": platform, **values}
-        for (period, kind, username, platform), values in ordered
+        {time_key: period, "kind": kind, "username": username, "platform": platform,
+         "channel": channel, **values}
+        for (period, kind, username, platform, channel), values in ordered
     ]
 
 
 def _usage_series_rows(rows, time_key: str) -> list[dict]:
     totals = {}
-    for period, kind, _user_agent, _device_id, requests, bytes_sent in rows:
+    for period, kind, _channel, _user_agent, _device_id, requests, bytes_sent in rows:
         entry = totals.setdefault((period, kind), {"requests": 0, "bytes": 0})
         entry["requests"] += int(requests)
         entry["bytes"] += int(bytes_sent)
@@ -377,10 +380,12 @@ def usage_summary(conn, *, days: int = 14) -> dict:
     """Aggregate the retained events by day, hour, kind, client, and video."""
     window = str(max(1, min(int(days), USAGE_MAX_RANGE_DAYS)))
     chart_by_day = conn.execute(
-        "SELECT to_char(ts AT TIME ZONE 'UTC', 'YYYY-MM-DD') AS day, kind, "
-        "COALESCE(user_agent, ''), COALESCE(device_id, ''), "
-        "SUM(requests) AS requests, COALESCE(SUM(bytes_sent), 0) AS bytes "
-        + _usage_source() + " GROUP BY 1, 2, 3, 4 ORDER BY 1, 2, 3, 4",
+        "SELECT to_char(usage.ts AT TIME ZONE 'UTC', 'YYYY-MM-DD') AS day, usage.kind, "
+        "COALESCE(NULLIF(v.channel_name, ''), 'unknown') AS channel, "
+        "COALESCE(usage.user_agent, ''), COALESCE(usage.device_id, ''), "
+        "SUM(usage.requests) AS requests, COALESCE(SUM(usage.bytes_sent), 0) AS bytes "
+        + _usage_source() + " LEFT JOIN videos v ON v.id = usage.video_id "
+        "GROUP BY 1, 2, 3, 4, 5 ORDER BY 1, 2, 3, 4, 5",
         (window, window),
     ).fetchall()
     by_kind = conn.execute(
@@ -389,18 +394,22 @@ def usage_summary(conn, *, days: int = 14) -> dict:
         (window, window),
     ).fetchall()
     by_hour = conn.execute(
-        "SELECT to_char(date_trunc('hour', ts), 'YYYY-MM-DD\"T\"HH24') AS hour, kind, "
-        "COALESCE(user_agent, ''), COALESCE(device_id, ''), "
-        "COUNT(*) AS requests, COALESCE(SUM(bytes_sent), 0) AS bytes "
-        "FROM resolver_usage_events WHERE ts >= NOW() - interval '48 hours' "
-        "GROUP BY 1, 2, 3, 4 ORDER BY 1, 2, 3, 4",
+        "SELECT to_char(date_trunc('hour', usage.ts), 'YYYY-MM-DD\"T\"HH24') AS hour, usage.kind, "
+        "COALESCE(NULLIF(v.channel_name, ''), 'unknown') AS channel, "
+        "COALESCE(usage.user_agent, ''), COALESCE(usage.device_id, ''), "
+        "COUNT(*) AS requests, COALESCE(SUM(usage.bytes_sent), 0) AS bytes "
+        "FROM resolver_usage_events usage LEFT JOIN videos v ON v.id = usage.video_id "
+        "WHERE usage.ts >= NOW() - interval '48 hours' "
+        "GROUP BY 1, 2, 3, 4, 5 ORDER BY 1, 2, 3, 4, 5",
     ).fetchall()
     hour_of_day = conn.execute(
-        "SELECT EXTRACT(hour FROM ts)::int AS hour, kind, COALESCE(user_agent, ''), "
-        "COALESCE(device_id, ''), COUNT(*) AS requests, "
-        "COALESCE(SUM(bytes_sent), 0) AS bytes "
-        "FROM resolver_usage_events WHERE ts >= NOW() - (%s || ' days')::interval "
-        "GROUP BY 1, 2, 3, 4 ORDER BY 1, 2, 3, 4",
+        "SELECT EXTRACT(hour FROM usage.ts)::int AS hour, usage.kind, "
+        "COALESCE(NULLIF(v.channel_name, ''), 'unknown') AS channel, "
+        "COALESCE(usage.user_agent, ''), COALESCE(usage.device_id, ''), "
+        "COUNT(*) AS requests, COALESCE(SUM(usage.bytes_sent), 0) AS bytes "
+        "FROM resolver_usage_events usage LEFT JOIN videos v ON v.id = usage.video_id "
+        "WHERE usage.ts >= NOW() - (%s || ' days')::interval "
+        "GROUP BY 1, 2, 3, 4, 5 ORDER BY 1, 2, 3, 4, 5",
         (str(min(int(window), USAGE_EVENT_RETENTION_DAYS)),)
     ).fetchall()
     by_video = conn.execute(
@@ -447,6 +456,9 @@ def usage_summary(conn, *, days: int = 14) -> dict:
         "chart_users": sorted({
             row["username"] for row in chart_day_rows
             if row["username"] and row["kind"] != KIND_SCAN
+        }, key=str.casefold),
+        "chart_channels": sorted({
+            row["channel"] for row in chart_day_rows if row["kind"] != KIND_SCAN
         }, key=str.casefold),
         "by_day": usage_day_rows,
         "by_kind": [

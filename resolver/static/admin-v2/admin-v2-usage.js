@@ -23,6 +23,9 @@
   let includeInternal = false;
   let userFilter = '';
   let platformFilter = '';
+  let channelFilter = '';
+  let metric = 'bytes';
+  let hiddenChartKinds = new Set();
   let lastData = null;
   let resizeFrame = null;
 
@@ -77,6 +80,9 @@
       user: params.get('user') || '',
       platform: ['tv', 'mobile', 'web', 'desktop', 'other'].includes(params.get('platform'))
         ? params.get('platform') : '',
+      channel: params.get('channel') || '',
+      metric: params.get('metric') === 'requests' ? 'requests' : 'bytes',
+      hiddenKinds: (params.get('hide') || '').split(',').filter(kind => KIND_ORDER.includes(kind)),
     };
   }
 
@@ -85,11 +91,19 @@
     if (includeInternal) params.set('internal', '1');
     if (userFilter) params.set('user', userFilter);
     if (platformFilter) params.set('platform', platformFilter);
+    if (channelFilter) params.set('channel', channelFilter);
+    if (metric === 'requests') params.set('metric', metric);
+    const hidden = KIND_ORDER.filter(kind => hiddenChartKinds.has(kind));
+    if (hidden.length) params.set('hide', hidden.join(','));
     return `#usage?${params}`;
   }
 
   function shownKinds() {
     return includeInternal ? KIND_ORDER : KIND_ORDER.filter(kind => kind !== 'scan');
+  }
+
+  function chartKinds() {
+    return shownKinds().filter(kind => !hiddenChartKinds.has(kind));
   }
 
   function visibleData(data) {
@@ -193,14 +207,34 @@
     for (const legend of document.querySelectorAll('[data-usage-legend]')) {
       legend.replaceChildren();
       for (const kind of shownKinds()) {
-        const item = create('span', 'usage-legend-item');
+        const item = create('button', 'usage-legend-item');
+        item.type = 'button';
+        item.setAttribute('aria-pressed', String(!hiddenChartKinds.has(kind)));
+        item.setAttribute('aria-label', `${KIND_META[kind].label} chart series`);
         const chip = create('span', 'usage-chip');
         chip.style.setProperty('background', KIND_META[kind].color);
         chip.setAttribute('aria-hidden', 'true');
         item.append(chip, create('span', null, KIND_META[kind].label));
+        item.addEventListener('click', () => {
+          if (hiddenChartKinds.has(kind)) hiddenChartKinds.delete(kind);
+          else hiddenChartKinds.add(kind);
+          const hash = usageHash();
+          if (location.hash !== hash) history.replaceState({}, '', hash);
+          renderLegends();
+          renderCharts();
+        });
         legend.append(item);
       }
     }
+  }
+
+  function metricValue(value) {
+    if (metric === 'requests') {
+      return Number(value || 0).toLocaleString(undefined, {
+        notation: 'compact', maximumFractionDigits: 1,
+      });
+    }
+    return humanBytes(value);
   }
 
   function chartWidth(svg, fallback = 820) {
@@ -232,8 +266,9 @@
     svg.replaceChildren();
     svg.setAttribute('viewBox', `0 0 ${width} ${height}`);
 
+    const metricKey = metric === 'requests' ? 'requests' : 'bytes';
     const maxValue = Math.max(1, ...slots.map(slot =>
-      shownKinds().reduce((sum, kind) => sum + (slot.kinds[kind]?.bytes || 0), 0)));
+      chartKinds().reduce((sum, kind) => sum + (slot.kinds[kind]?.[metricKey] || 0), 0)));
     const scale = value => (value / maxValue) * plotHeight;
     const slotWidth = plotWidth / Math.max(1, slots.length);
     const barWidth = Math.max(0.5, slotWidth * 0.62);
@@ -252,7 +287,7 @@
       label.setAttribute('y', y + 4);
       label.setAttribute('class', 'usage-axis-label');
       label.setAttribute('text-anchor', 'end');
-      label.textContent = humanBytes((maxValue * i) / 4);
+      label.textContent = metricValue((maxValue * i) / 4);
       svg.append(label);
     }
 
@@ -271,10 +306,11 @@
     slots.forEach((slot, index) => {
       const xCenter = margin.left + slotWidth * (index + 0.5);
       let stacked = 0;
-      for (const kind of shownKinds()) {
+      for (const kind of chartKinds()) {
         const entry = slot.kinds[kind];
-        if (!entry || !entry.bytes) continue;
-        const barHeight = scale(entry.bytes);
+        const value = entry?.[metricKey] || 0;
+        if (!value) continue;
+        const barHeight = scale(value);
         const rect = document.createElementNS(ns, 'rect');
         rect.setAttribute('x', xCenter - barWidth / 2);
         rect.setAttribute('y', margin.top + plotHeight - stacked - barHeight);
@@ -559,20 +595,26 @@
     const filteredRows = rows => (rows || []).filter(row =>
       (includeInternal || row.kind !== 'scan')
       && (!userFilter || (row.username || '') === userFilter)
-      && (!platformFilter || row.platform === platformFilter));
+      && (!platformFilter || row.platform === platformFilter)
+      && (!channelFilter || row.channel === channelFilter));
     const windowDays = Number(data.days) || days;
-    const filters = [userFilter, platformFilter && $('#usagePlatform option:checked')?.textContent]
+    const filters = [
+      userFilter,
+      platformFilter && $('#usagePlatform option:checked')?.textContent,
+      channelFilter && $('#usageChannel option:checked')?.textContent,
+    ]
       .filter(Boolean);
     const scope = filters.length ? ` · ${filters.join(' · ')}` : '';
     const chartTitle = $('#usageDailyTitle');
     const note = chartTitle?.querySelector('.usage-chart-note');
     if (note) {
-      note.textContent = `${windowDays > 365 ? 'Bytes per month.' : windowDays > 90 ? 'Bytes per week.' : 'Bytes per day.'}${scope}`;
+      const step = windowDays > 365 ? 'per month' : windowDays > 90 ? 'per week' : 'per day';
+      note.textContent = `${metric === 'requests' ? 'Requests' : 'Bytes'} ${step}.${scope}`;
     }
     const hourlyNote = $('#usageHourlyTitle')?.querySelector('.usage-chart-note');
-    if (hourlyNote) hourlyNote.textContent = `Fixed rolling window in hourly steps, independent of the range.${scope}`;
+    if (hourlyNote) hourlyNote.textContent = `${metric === 'requests' ? 'Requests' : 'Bytes'} in a fixed rolling window of 48 hours.${scope}`;
     const hourOfDayNote = $('#usageHourOfDayTitle')?.querySelector('.usage-chart-note');
-    if (hourOfDayNote) hourOfDayNote.textContent = `Events from retained days in the selected range, by hour of day, UTC.${scope}`;
+    if (hourOfDayNote) hourOfDayNote.textContent = `${metric === 'requests' ? 'Requests' : 'Bytes'} from retained days in the selected range, by hour of day, UTC.${scope}`;
     renderStackedChart($('#usageChart'), dailySlots(filteredRows(chartData.by_day), windowDays),
       slot => windowDays > 365 ? slot.label : slot.label.slice(5), { height: 260 });
     renderStackedChart($('#usageHourlyChart'), hourlySlots(filteredRows(chartData.by_hour)),
@@ -600,9 +642,29 @@
     select.value = userFilter;
   }
 
+  function renderChannelFilter(data) {
+    const select = $('#usageChannel');
+    if (!select) return;
+    const channels = [...new Set(data?.chart_channels || [])].sort((a, b) => a.localeCompare(b));
+    if (channelFilter && !channels.includes(channelFilter)) channels.push(channelFilter);
+    const allChannels = document.createElement('option');
+    allChannels.value = '';
+    allChannels.textContent = 'All channels';
+    select.replaceChildren(allChannels);
+    for (const channel of channels) {
+      const option = document.createElement('option');
+      option.value = channel;
+      option.textContent = channel === channelFilter && !data?.chart_channels?.includes(channel)
+        ? `${channel} (no recent data)` : channel;
+      select.append(option);
+    }
+    select.value = channelFilter;
+  }
+
   function render(data) {
     lastData = data;
     renderUserFilter(data);
+    renderChannelFilter(data);
     const visible = visibleData(data);
     const totals = totalsFor(visible?.by_day);
     const failed = (visible?.errors || []).reduce((sum, row) => sum + (row.requests || 0), 0);
@@ -661,6 +723,9 @@
     const chartFilters = readChartFiltersFromHash();
     userFilter = chartFilters.user;
     platformFilter = chartFilters.platform;
+    channelFilter = chartFilters.channel;
+    metric = chartFilters.metric;
+    hiddenChartKinds = new Set(chartFilters.hiddenKinds);
     const internalToggle = $('#usageInternalToggle');
     if (internalToggle) {
       internalToggle.textContent = includeInternal ? 'Hide system scans' : 'Show system scans';
@@ -672,6 +737,10 @@
     if (userSelect) userSelect.value = userFilter;
     const platformSelect = $('#usagePlatform');
     if (platformSelect) platformSelect.value = platformFilter;
+    const channelSelect = $('#usageChannel');
+    if (channelSelect) channelSelect.value = channelFilter;
+    const metricSelect = $('#usageMetric');
+    if (metricSelect) metricSelect.value = metric;
     void load();
   }
 
@@ -689,6 +758,18 @@
   });
   $('#usagePlatform')?.addEventListener('change', event => {
     platformFilter = event.target.value || '';
+    const hash = usageHash();
+    if (location.hash !== hash) history.replaceState({}, '', hash);
+    renderCharts();
+  });
+  $('#usageChannel')?.addEventListener('change', event => {
+    channelFilter = event.target.value || '';
+    const hash = usageHash();
+    if (location.hash !== hash) history.replaceState({}, '', hash);
+    renderCharts();
+  });
+  $('#usageMetric')?.addEventListener('change', event => {
+    metric = event.target.value === 'requests' ? 'requests' : 'bytes';
     const hash = usageHash();
     if (location.hash !== hash) history.replaceState({}, '', hash);
     renderCharts();
