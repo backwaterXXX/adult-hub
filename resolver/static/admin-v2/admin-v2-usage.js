@@ -82,12 +82,24 @@
   function visibleData(data) {
     if (includeInternal || !data) return data;
     const withoutScans = rows => (rows || []).filter(row => row.kind !== 'scan');
+    const clientsWithoutScans = (data.by_client || []).map(row => {
+      const scan = row.kinds?.scan;
+      const kinds = { ...row.kinds };
+      delete kinds.scan;
+      return {
+        ...row,
+        kinds,
+        requests: Math.max(0, (row.requests || 0) - (scan?.requests || 0)),
+        bytes: Math.max(0, (row.bytes || 0) - (scan?.bytes || 0)),
+      };
+    }).filter(row => row.requests > 0 || row.bytes > 0);
     return {
       ...data,
       by_day: withoutScans(data.by_day),
       by_kind: withoutScans(data.by_kind),
       by_hour: withoutScans(data.by_hour),
       hour_of_day: withoutScans(data.hour_of_day),
+      by_client: clientsWithoutScans,
       errors: withoutScans(data.errors),
     };
   }

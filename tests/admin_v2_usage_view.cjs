@@ -240,39 +240,36 @@ async function main() {
   // Main indicators from the same API response.
   const cards = wide.byId.usageCards.children;
   assert.equal(cards.length, 4, 'the four main indicators');
-  const [requestsCard, trafficCard, startCard, failedCard] = cards;
-  assert.equal(requestsCard.children[1].textContent, humanBytes((5 * 29 + 80) * GIB));
-  assert.equal(requestsCard.children[0].textContent, 'Client traffic');
-  assert.equal(trafficCard.children[1].textContent, humanBytes(10 * GIB));
-  assert.equal(trafficCard.children[0].textContent, 'Internal scans');
+  const [clientCard, startCard, firstFrameCard, failedCard] = cards;
+  assert.equal(clientCard.children[1].textContent, humanBytes((5 * 29 + 80) * GIB));
+  assert.equal(clientCard.children[0].textContent, 'Client traffic');
   assert.equal(startCard.children[0].textContent, 'Stream start');
   assert.equal(startCard.children[1].textContent, humanDuration(420));
   assert.equal(startCard.children[2].textContent, `p95 ${humanDuration(2100)} · ${(18).toLocaleString()} starts`);
+  assert.equal(firstFrameCard.children[0].textContent, 'First frame');
+  assert.equal(firstFrameCard.children[1].textContent, '—');
   assert.equal(failedCard.children[1].textContent, '8');
   assert.ok(failedCard.classList.contains('is-warning'), 'a non-zero Failed uses the warning look');
-  assert.ok(!requestsCard.classList.contains('is-warning'));
+  assert.ok(!clientCard.classList.contains('is-warning'));
 
   // Kind strip mirrors the chart names, colors and numbers.
   const kinds = wide.byId.usageKinds.children;
-  assert.equal(kinds.length, 3);
+  assert.equal(kinds.length, 2, 'system scans stay hidden by default');
   assert.equal(kinds[0].children[1].textContent, 'Playback');
   assert.equal(kinds[0].children[2].textContent,
     `${(3 * 29 + 900).toLocaleString()} req · ${humanBytes((5 * 29 + 80) * GIB)}`);
   assert.equal(kinds[1].children[1].textContent, 'Prewarm');
   assert.equal(kinds[1].children[2].textContent,
     `${(0).toLocaleString()} req`, 'prewarm counts requests only; its bytes stay zero');
-  assert.equal(kinds[2].children[1].textContent, 'Scan');
-  assert.equal(kinds[2].children[2].textContent,
-    `${(120).toLocaleString()} req · ${humanBytes(10 * GIB)}`);
 
   // One legend shared by all charts.
-  assert.equal(wide.legend.children.length, 3, 'one legend with the three kinds');
+  assert.equal(wide.legend.children.length, 2, 'the default legend omits system scans');
 
   // Charts: pixel-true viewBox, every daily bar, non-overlapping date labels.
   const daily = wide.byId.usageChart;
   assert.equal(daily.getAttribute('viewBox'), `0 0 820 260`, 'the viewBox follows the host width');
   const dailyBars = daily.children.filter(child => child.tagName === 'rect');
-  assert.equal(dailyBars.length, 31, 'every day keeps its bars (30 playback + 1 scan)');
+  assert.equal(dailyBars.length, 30, 'every playback day stays visible without scan bars');
   const xLabels = daily.children.filter(child =>
     child.tagName === 'text' && child.getAttribute('class') === 'usage-axis-label'
     && child.getAttribute('text-anchor') === 'middle');
@@ -287,7 +284,7 @@ async function main() {
   // Last 48 hours: fixed window aligned to UTC hour keys, spikes visible.
   const hourly = wide.byId.usageHourlyChart;
   const hourlyBars = hourly.children.filter(child => child.tagName === 'rect');
-  assert.equal(hourlyBars.length, 2, 'fixture hours render, gaps stay empty');
+  assert.equal(hourlyBars.length, 1, 'system scan hours stay hidden');
   assert.equal(hourly.getAttribute('viewBox'), '0 0 820 200');
   const hourOfDay = wide.byId.usageHourOfDayChart;
   assert.equal(hourOfDay.children.filter(child => child.tagName === 'rect').length, 1);
@@ -309,7 +306,8 @@ async function main() {
     `${(4).toLocaleString()}`, 'the prewarm-only client still counts its requests');
   assert.equal(clientRows[2].children[2].textContent, '—', 'a missing kind prints a dash');
   assert.equal(clientRows[0].children[3].textContent,
-    `${(225).toLocaleString()} · ${humanBytes(60 * GIB)}`);
+    `${(105).toLocaleString()} · ${humanBytes(59 * GIB)}`,
+    'client totals exclude internal scans by default');
   assert.equal(clientRows[0].children[4].textContent, '2026-12-09 14:23');
   assert.ok(clientRows[0].children[1].classList.contains('numeric'));
   const videoRows = wide.byId.usageVideos.children;
@@ -346,7 +344,7 @@ async function main() {
   assert.equal(narrowDaily.getAttribute('viewBox'), '0 0 390 260',
     'the chart re-geometries to the 390 px host');
   const narrowBars = narrowDaily.children.filter(child => child.tagName === 'rect');
-  assert.equal(narrowBars.length, 91, '90 days of playback plus the scan bar all stay visible');
+  assert.equal(narrowBars.length, 90, '90 days of playback stay visible without scan bars');
   const narrowLabels = narrowDaily.children.filter(child =>
     child.tagName === 'text' && child.getAttribute('class') === 'usage-axis-label'
     && child.getAttribute('text-anchor') === 'middle');
@@ -421,9 +419,10 @@ async function main() {
   boot(emptyRun);
   await flush(); await flush();
   assert.equal(emptyRun.byId.usageCards.children[0].children[1].textContent, '0 B');
-  assert.equal(emptyRun.byId.usageCards.children[1].children[1].textContent, '0 B');
-  assert.equal(emptyRun.byId.usageCards.children[2].children[1].textContent, '—',
+  assert.equal(emptyRun.byId.usageCards.children[1].children[1].textContent, '—',
     'an empty range has no timed playback starts');
+  assert.equal(emptyRun.byId.usageCards.children[2].children[1].textContent, '—',
+    'an empty range has no player reports');
   assert.equal(emptyRun.byId.usageCards.children[3].children[1].textContent, '0');
   assert.ok(!emptyRun.byId.usageCards.children[3].classList.contains('is-warning'),
     'zero failures do not use the warning look');
