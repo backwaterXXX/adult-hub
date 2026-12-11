@@ -535,6 +535,38 @@ def _fetch_phash_candidate_rows(conn: Any, video_ids: Optional[List[str]], batch
     ).fetchall()
 
 
+_UNREACHABLE_EXCEPTIONS = frozenset({"ConnectError", "ConnectTimeout", "ConnectionError",
+                                     "ConnectionRefusedError", "NewConnectionError"})
+
+
+def _resolver_unreachable(exc: BaseException) -> bool:
+    """Whether this failure is our own resolver being away, not the video.
+
+    A deploy restarts the resolver for a few seconds. Recording that as a
+    per-file error would park a whole batch in retry backoff and leave the
+    rounds afterwards with nothing to do, so the batch waits instead.
+    """
+    seen: set = set()
+    current: Optional[BaseException] = exc
+    while current is not None and id(current) not in seen:
+        seen.add(id(current))
+        if isinstance(current, ConnectionError) or type(current).__name__ in _UNREACHABLE_EXCEPTIONS:
+            return True
+        text = str(current).lower()
+        if "connection refused" in text or "errno 111" in text:
+            return True
+        current = current.__cause__ or current.__context__
+    return False
+
+
+def _resolver_retry_seconds() -> float:
+    raw = _core.os.environ.get("PHASH_RESOLVER_RETRY_SECONDS", "30")
+    try:
+        return max(0.0, float(raw))
+    except (TypeError, ValueError):
+        return 30.0
+
+
 def _generate_one_telegram_phash(
     conn: Any,
     video_id: Any,
@@ -543,49 +575,71 @@ def _generate_one_telegram_phash(
     timeout: int,
     rate: int,
 ) -> Tuple[bool, bool]:
-    """Generate and store one pHash. Returns (success, paused_due_to_budget)."""
+    """Generate and store one pHash. Returns (success, stop_the_batch)."""
+    attempts = 2
+    for attempt in range(attempts):
+        try:
+            _store_one_telegram_phash(conn, video_id, duration, budget, timeout, rate)
+            return True, False
+        except (DailyTelegramTransferBudgetExceeded, DailyTelegramTransferBudgetUnavailable) as exc:
+            _record_error_attempt(conn, video_id, "telegram_phash_gen", exc,
+                                  "Could not save daily Telegram transfer cap state for %s")
+            _core.logger.info("pHash generation paused because the shared transfer budget is exhausted or unavailable (%s)", video_id)
+            return False, True
+        except Exception as exc:
+            if _resolver_unreachable(exc) and attempt + 1 < attempts:
+                _core.logger.info("pHash generation waits for the resolver to come back (%s)", video_id)
+                _core.time.sleep(_resolver_retry_seconds())
+                continue
+            if _resolver_unreachable(exc):
+                _core.logger.warning("pHash batch stopped because the resolver is unreachable (%s)", video_id)
+                return False, True
+            _record_error_attempt(conn, video_id, "telegram_phash_gen", exc,
+                                  "Could not save pHash generation retry state for %s")
+            _core.logger.warning("pHash generation failed for %s (%s)", video_id, type(exc).__name__)
+            return False, False
+    return False, True
+
+
+def _store_one_telegram_phash(
+    conn: Any,
+    video_id: Any,
+    duration: Any,
+    budget: int,
+    timeout: int,
+    rate: int,
+) -> None:
+    """Compute one pHash and persist it; raises whatever the generator raises."""
     from sync.video_fingerprints import telegram_phash
 
-    try:
-        phash, _phash_bytes = telegram_phash(
-            video_id, int(duration or 0), byte_budget=budget,
-            timeout_seconds=timeout, max_bytes_per_second=rate,
-            size_sink=_phash_size_sink(conn, str(video_id)),
-        )
-        with conn:
-            _core._store_video_fingerprint(conn, video_id, "PHASH", phash)
-            # Provenance is optional metadata. A savepoint keeps its failure from
-            # aborting the transaction that holds the freshly computed pHash.
-            conn.execute("SAVEPOINT phash_provenance")
-            try:
-                conn.execute(
-                    """INSERT INTO video_phash_provenance
-                       (video_id, fingerprint, generator_version, decoder_profile, submitted_by_user_id)
-                       VALUES (%s, %s, %s, %s, %s)
-                       ON CONFLICT (video_id) DO UPDATE SET
-                       fingerprint=EXCLUDED.fingerprint, generator_version=EXCLUDED.generator_version,
-                       submitted_at=CURRENT_TIMESTAMP""",
-                    (str(video_id), phash,
-                     "stash-phash-689a6b400625d6da2afb58a7f908c88bcdb6f8ab-v2:resolver-ffmpeg-stash-v2",
-                     "resolver-ffmpeg-stash-v2", "phash-generator"),
-                )
-                conn.execute("RELEASE SAVEPOINT phash_provenance")
-            except Exception:
-                conn.execute("ROLLBACK TO SAVEPOINT phash_provenance")
-                _core.logger.debug("Could not record pHash provenance for %s", video_id, exc_info=True)
-        if _core.record_attempt:
-            _core.record_attempt(conn, "video", video_id, "telegram_phash_gen", "found")
-        return True, False
-    except (DailyTelegramTransferBudgetExceeded, DailyTelegramTransferBudgetUnavailable) as exc:
-        _record_error_attempt(conn, video_id, "telegram_phash_gen", exc,
-                              "Could not save daily Telegram transfer cap state for %s")
-        _core.logger.info("pHash generation paused because the shared transfer budget is exhausted or unavailable (%s)", video_id)
-        return False, True
-    except Exception as exc:
-        _record_error_attempt(conn, video_id, "telegram_phash_gen", exc,
-                              "Could not save pHash generation retry state for %s")
-        _core.logger.warning("pHash generation failed for %s (%s)", video_id, type(exc).__name__)
-        return False, False
+    phash, _phash_bytes = telegram_phash(
+        video_id, int(duration or 0), byte_budget=budget,
+        timeout_seconds=timeout, max_bytes_per_second=rate,
+        size_sink=_phash_size_sink(conn, str(video_id)),
+    )
+    with conn:
+        _core._store_video_fingerprint(conn, video_id, "PHASH", phash)
+        # Provenance is optional metadata. A savepoint keeps its failure from
+        # aborting the transaction that holds the freshly computed pHash.
+        conn.execute("SAVEPOINT phash_provenance")
+        try:
+            conn.execute(
+                """INSERT INTO video_phash_provenance
+                   (video_id, fingerprint, generator_version, decoder_profile, submitted_by_user_id)
+                   VALUES (%s, %s, %s, %s, %s)
+                   ON CONFLICT (video_id) DO UPDATE SET
+                   fingerprint=EXCLUDED.fingerprint, generator_version=EXCLUDED.generator_version,
+                   submitted_at=CURRENT_TIMESTAMP""",
+                (str(video_id), phash,
+                 "stash-phash-689a6b400625d6da2afb58a7f908c88bcdb6f8ab-v2:resolver-ffmpeg-stash-v2",
+                 "resolver-ffmpeg-stash-v2", "phash-generator"),
+            )
+            conn.execute("RELEASE SAVEPOINT phash_provenance")
+        except Exception:
+            conn.execute("ROLLBACK TO SAVEPOINT phash_provenance")
+            _core.logger.debug("Could not record pHash provenance for %s", video_id, exc_info=True)
+    if _core.record_attempt:
+        _core.record_attempt(conn, "video", video_id, "telegram_phash_gen", "found")
 
 
 def generate_telegram_phashes(

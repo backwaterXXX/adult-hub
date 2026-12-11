@@ -525,3 +525,58 @@ class TestBackfillScenes(PgTestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class TestResolverOutageIsNotAFileError(unittest.TestCase):
+    """A deploy restarts the resolver; that must not park a batch in backoff."""
+
+    def test_connection_refused_marks_the_batch_stopped_not_the_file(self):
+        from sync.scene_scraper_fingerprint_backfill import _generate_one_telegram_phash
+
+        recorded = []
+        sleeps = []
+        with patch("sync.video_fingerprints.telegram_phash",
+                   side_effect=ConnectionRefusedError(111, "Connection refused")), \
+             patch("sync.scene_scraper_fingerprint_backfill._record_error_attempt",
+                   lambda *args, **kwargs: recorded.append(args)), \
+             patch("sync.scene_scraper_fingerprint_backfill._core.time.sleep", sleeps.append):
+            success, stop = _generate_one_telegram_phash(object(), "telegram:1:2:3", 600, 1 << 20, 60, 1000)
+
+        self.assertFalse(success)
+        self.assertTrue(stop, "the batch must stop so the round is retried later")
+        self.assertEqual(recorded, [], "an outage must not write a per-file retry state")
+        self.assertEqual(len(sleeps), 1, "the resolver gets one more chance before the batch stops")
+
+    def test_a_real_failure_still_records_the_file(self):
+        from sync.scene_scraper_fingerprint_backfill import _generate_one_telegram_phash
+
+        recorded = []
+        with patch("sync.video_fingerprints.telegram_phash", side_effect=ValueError("unreadable media")), \
+             patch("sync.scene_scraper_fingerprint_backfill._record_error_attempt",
+                   lambda *args, **kwargs: recorded.append(args)):
+            success, stop = _generate_one_telegram_phash(object(), "telegram:1:2:4", 600, 1 << 20, 60, 1000)
+
+        self.assertFalse(success)
+        self.assertFalse(stop)
+        self.assertEqual(len(recorded), 1)
+
+    def test_the_unreachable_detector_reads_wrapped_errors(self):
+        from sync.scene_scraper_fingerprint_backfill import _resolver_unreachable
+
+        class ConnectError(Exception):
+            pass
+
+        try:
+            try:
+                raise ConnectionRefusedError(111, "Connection refused")
+            except OSError as inner:
+                raise ConnectError("All connection attempts failed") from inner
+        except ConnectError as wrapped:
+            self.assertTrue(_resolver_unreachable(wrapped))
+        self.assertTrue(_resolver_unreachable(ConnectError("boom")))
+        self.assertFalse(_resolver_unreachable(ValueError("duration missing")))
+        self.assertFalse(_resolver_unreachable(RuntimeError("ffmpeg exited with 1")))
+
+
+if __name__ == "__main__":
+    unittest.main()
