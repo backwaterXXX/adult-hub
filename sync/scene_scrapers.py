@@ -160,22 +160,24 @@ def _search_fansdb_scene_by_oshash(
 def _search_stashdb_scene_by_fingerprint(
     fingerprint: str, algorithm: str, *, http_client: Optional[Any] = None,
     max_distance: int = 0, duration: Optional[int] = None,
-    duration_tolerance: int = 2,
+    duration_tolerance: int = 2, observation: Optional[dict] = None,
 ) -> Optional[ScrapedScene]:
     return _fingerprint_source_module().search_stashdb_scene_by_fingerprint(
         fingerprint, algorithm, http_client=http_client, max_distance=max_distance,
         duration=duration, duration_tolerance=duration_tolerance,
+        observation=observation,
     )
 
 
 def _search_fansdb_scene_by_fingerprint(
     fingerprint: str, algorithm: str, *, http_client: Optional[Any] = None,
     max_distance: int = 0, duration: Optional[int] = None,
-    duration_tolerance: int = 2,
+    duration_tolerance: int = 2, observation: Optional[dict] = None,
 ) -> Optional[ScrapedScene]:
     return _fingerprint_source_module().search_fansdb_scene_by_fingerprint(
         fingerprint, algorithm, http_client=http_client, max_distance=max_distance,
         duration=duration, duration_tolerance=duration_tolerance,
+        observation=observation,
     )
 
 def search_scene_by_oshash(

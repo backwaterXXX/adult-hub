@@ -554,6 +554,30 @@ class TestPhashMissTelemetry(unittest.TestCase):
         self.assertEqual(observation["duration_rejected"], 1)
         self.assertNotIn("closest_distance", observation)
 
+    def test_the_scrapers_facade_forwards_the_observation(self):
+        """Every proxy between the backfill and the catalogue has to relay it.
+
+        Missing one turned the whole phash lookup into a TypeError in production,
+        so the facade is checked end to end rather than at the leaves.
+        """
+        import sync.scene_scrapers as scrapers
+
+        seen = {}
+
+        def fake_source(fingerprint, algorithm, **kwargs):
+            seen.update(kwargs)
+            return None
+
+        observation = {}
+        with patch.object(scrapers._fingerprint_source_module(), "search_stashdb_scene_by_fingerprint", fake_source):
+            with patch.object(scrapers, "request_with_host_limit", lambda *a, **k: None, create=True):
+                try:
+                    scrapers.search_scene_by_phash("0000000000000000", duration=600, observation=observation)
+                except TypeError as exc:
+                    self.fail(f"the phash lookup raised instead of reporting a miss: {exc}")
+
+        self.assertIs(seen.get("observation"), observation)
+
     def test_the_note_names_the_threshold_and_the_catalogue_state(self):
         from sync.scene_scraper_fingerprint_backfill import _observation_note
 
