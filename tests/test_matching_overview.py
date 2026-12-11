@@ -56,6 +56,8 @@ class TestMatchingOverview(PgTestCase):
             _attempt(self.conn, "tg-2", "telegram_fingerprint", "found")
             _attempt(self.conn, "tg-3", "telegram_fingerprint", "no_match", next_attempt_offset="30 days")
             _attempt(self.conn, "tg-4", "telegram_caption_title_exact_v1", "error")
+            _attempt(self.conn, "tg-2", "telegram_codec", "found")
+            _attempt(self.conn, "tg-3", "telegram_phash_gen", "found")
             _attempt(self.conn, "other-1", "telegram_fingerprint", "found")
 
     def test_totals_ignore_other_providers_and_count_the_funnel(self):
@@ -76,6 +78,12 @@ class TestMatchingOverview(PgTestCase):
         self.assertEqual(fingerprint["in_backoff"], 1)
         self.assertEqual(strategies["telegram_caption_title_exact_v1"]["hit_rate"], None)
         self.assertEqual(strategies["telegram_caption_title_exact_v1"]["errors"], 1)
+
+    def test_media_inspection_is_not_reported_as_a_matching_strategy(self):
+        self._seed()
+        sources = {row["source"] for row in matching_overview(self.db_url)["attempts"]}
+        self.assertNotIn("telegram_codec", sources)
+        self.assertNotIn("telegram_phash_gen", sources)
 
     def test_matched_films_are_grouped_by_recorded_source(self):
         self._seed()

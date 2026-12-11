@@ -15,6 +15,15 @@ from common import db
 
 _UNMATCHED = "v.provider='telegram' AND v.scene_match_external_id IS NULL"
 
+# Media inspection and hash generation record attempts too, but they never
+# identify a scene; listing them would crowd out the strategies that do.
+_NOT_A_MATCHING_STRATEGY = (
+    "telegram_codec",
+    "telegram_oshash",
+    "telegram_phash_gen",
+    "telegram_linked_scene_artwork_by_id_v1",
+)
+
 
 def _has_fingerprint(alias: str, algorithm: str) -> str:
     return (
@@ -80,11 +89,12 @@ def matching_overview(db_url: str, *, channels: int = 8, strategies: int = 12) -
             FROM external_metadata_attempts a
             WHERE a.entity_type='video'
               AND EXISTS (SELECT 1 FROM videos v WHERE v.id=a.entity_key AND v.provider='telegram')
+              AND a.source <> ALL(%s)
             GROUP BY a.source
             ORDER BY found DESC, attempts DESC
             LIMIT %s
             """,
-            (max(1, int(strategies)),),
+            (list(_NOT_A_MATCHING_STRATEGY), max(1, int(strategies))),
         ).fetchall()
 
         channel_rows = conn.execute(
