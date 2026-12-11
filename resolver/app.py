@@ -33,6 +33,9 @@ from resolver.pairing_routes import admin_pairing_router
 from common.app_version import __version__ as APP_VERSION
 from resolver.metrics import resolver_metrics
 from resolver.playback_attempts import record_playback_attempt
+from resolver import play_signing
+from resolver import client_api_access
+from common.client_auth.service import verify_access_token
 from resolver.usage_stats import (
     KIND_SCAN,
     KIND_PLAYBACK,
@@ -97,6 +100,40 @@ async def prevent_admin_v2_api_caching(request: Request, call_next):
         elif response.status_code >= 400 or "no-store" in response.headers.get("Cache-Control", ""):
             response.headers["Cache-Control"] = "private, no-store"
     return response
+
+
+@app.middleware("http")
+async def require_client_session_for_legacy_api(request: Request, call_next):
+    """Require a paired session on the legacy client endpoints once configured.
+
+    Private peers (loopback, LAN, tailnet) keep working exactly as today under the
+    default policy, so nothing changes for home clients; a public peer must
+    present a Bearer token before it can browse the catalog or start a stream.
+    """
+    if client_api_access.requires_session(request.url.path, request.client.host if request.client else None):
+        token = ""
+        scheme, _, credential = request.headers.get("authorization", "").partition(" ")
+        if scheme.lower() == "bearer":
+            token = credential.strip()
+        authorized = False
+        if token:
+            def _verify() -> bool:
+                conn = db.connect(admin_module.HUB_DB_URL)
+                try:
+                    return verify_access_token(conn, token) is not None
+                finally:
+                    conn.close()
+            try:
+                authorized = await asyncio.to_thread(_verify)
+            except Exception:
+                logger.warning("Client session check failed", exc_info=True)
+        if not authorized:
+            return JSONResponse(
+                {"error": "Pair this device to use the catalog.", "code": "client_session_required"},
+                status_code=401,
+                headers={"WWW-Authenticate": 'Bearer realm="Adult Hub"', "Cache-Control": "no-store"},
+            )
+    return await call_next(request)
 
 
 @app.middleware("http")
@@ -860,6 +897,20 @@ async def _resolve_fresh_stream(provider_name: str, raw_id: str, cache_key: str,
     return cand_stream
 
 
+def _playback_signature_error(request: Request, video_id: str, variant: Optional[str], mode: str):
+    """Reject an unsigned playback URL once signatures are enforced."""
+    if not play_signing.signature_required():
+        return None
+    reason = play_signing.rejection_reason(
+        video_id, exp=request.query_params.get("exp"), sig=request.query_params.get("sig"),
+        variant=variant, mode=mode,
+    )
+    if reason is None:
+        return None
+    return JSONResponse({"error": reason, "code": "playback_link_invalid"}, status_code=403,
+                        headers={"Cache-Control": "no-store"})
+
+
 @api.api_route("/play/{video_id:path}/stream", methods=["GET", "HEAD"])
 async def play_stream(
     request: Request,
@@ -876,6 +927,9 @@ async def play_stream(
     Supports variant selection for alternative video qualities.
     """
     chosen_variant = (variant or variant_id or "").strip() or None
+    signature_error = _playback_signature_error(request, video_id, chosen_variant, mode)
+    if signature_error is not None:
+        return signature_error
     request.state.usage_start = time.monotonic()
     usage_kind = KIND_PLAYBACK if usage == "playback" else KIND_SCAN
     try:
