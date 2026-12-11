@@ -35,6 +35,7 @@ from resolver.metrics import resolver_metrics
 from resolver.playback_attempts import record_playback_attempt
 from resolver import play_signing
 from resolver import client_api_access
+from resolver import client_rate_limit
 from common.client_auth.service import verify_access_token
 from resolver.usage_stats import (
     KIND_SCAN,
@@ -110,7 +111,7 @@ async def require_client_session_for_legacy_api(request: Request, call_next):
     default policy, so nothing changes for home clients; a public peer must
     present a Bearer token before it can browse the catalog or start a stream.
     """
-    if client_api_access.requires_session(request.url.path, request.client.host if request.client else None):
+    if client_api_access.requires_session(request.url.path, client_api_access.client_ip(request)):
         token = ""
         scheme, _, credential = request.headers.get("authorization", "").partition(" ")
         if scheme.lower() == "bearer":
@@ -133,6 +134,47 @@ async def require_client_session_for_legacy_api(request: Request, call_next):
                 status_code=401,
                 headers={"WWW-Authenticate": 'Bearer realm="Adult Hub"', "Cache-Control": "no-store"},
             )
+    return await call_next(request)
+
+
+@app.middleware("http")
+async def limit_client_requests(request: Request, call_next):
+    """Cap how much playback one public client can start per minute.
+
+    Every uncached stream start costs a Telegram reference resolution and the
+    account's flood guard is shared with the sync pipeline, so a public client
+    spends a budget instead of an unlimited allowance. Private peers are exempt:
+    the household must not be throttled mid-film.
+    """
+    kind = client_rate_limit.request_class(request.url.path)
+    if kind is None or client_rate_limit.budget(kind) == 0:
+        return await call_next(request)
+    host = client_api_access.client_ip(request) or ""
+    if not host or client_rate_limit.is_exempt(host):
+        return await call_next(request)
+
+    def _count() -> bool:
+        conn = db.connect(admin_module.HUB_DB_URL)
+        try:
+            return client_rate_limit.allows(conn, kind, host)
+        finally:
+            conn.close()
+
+    try:
+        allowed = await asyncio.to_thread(_count)
+    except Exception:
+        # A limiter outage must not stop playback: let the request through.
+        logger.warning("Client rate limit check failed", exc_info=True)
+        return await call_next(request)
+
+    if not allowed:
+        logger.warning("Client rate limit exceeded: %s on %s", host, kind)
+        return JSONResponse(
+            {"error": "Too many requests.", "code": "rate_limited"},
+            status_code=429,
+            headers={"Retry-After": str(client_rate_limit.WINDOW_SECONDS),
+                     "Cache-Control": "no-store"},
+        )
     return await call_next(request)
 
 

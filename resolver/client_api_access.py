@@ -63,6 +63,22 @@ def is_private_client(host: Optional[str]) -> bool:
     return any(address in network for network in _PRIVATE_NETWORKS)
 
 
+def client_ip(request) -> Optional[str]:
+    """The address the policy should judge, not necessarily the socket peer.
+
+    Behind the reverse proxy every request arrives from a private address, so
+    judging the socket peer would call an internet visitor "LAN" and open the
+    panel to them. When the peer is private it is one of our own proxies, and
+    the rightmost ``X-Forwarded-For`` entry is the address that proxy saw.
+    """
+    peer = request.client.host if request.client else None
+    if not is_private_client(peer):
+        return peer
+    forwarded = request.headers.get("x-forwarded-for", "")
+    candidate = forwarded.rsplit(",", 1)[-1].strip() if forwarded else ""
+    return candidate or peer
+
+
 def requires_session(path: str, host: Optional[str], *, policy: Optional[str] = None) -> bool:
     """Whether this request must present a paired client session to proceed."""
     current = policy or mode()
