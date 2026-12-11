@@ -97,6 +97,8 @@ const payload = {
   assert.ok(template.includes('src="/admin/assets-v2/matching.js"'), 'the panel script must be loaded');
   assert.ok(template.includes('id="libraryMatchingTab"'), 'the panel owns a bookmarkable Library tab');
   assert.ok(template.includes('id="libraryMatchingPane"'), 'the panel owns its tab panel');
+  assert.ok(template.indexOf('assets-v2/matching.js') < template.indexOf('assets-v2/admin-v2-main.js'),
+    'matching.js must load before admin-v2-main.js freezes the AdminV2 namespace');
 
   const core = fs.readFileSync('resolver/static/admin-v2/admin-v2-core.js', 'utf8');
   assert.ok(core.includes("matching: '#libraryMatchingPane'"), 'the router must toggle the matching pane');
