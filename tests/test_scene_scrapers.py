@@ -523,6 +523,48 @@ class TestBackfillScenes(PgTestCase):
             self.assertIn((2, 2), progress)
 
 
+class TestPhashMissTelemetry(unittest.TestCase):
+    """A miss has to say how close the catalogue came, or the threshold is a guess."""
+
+    def test_a_near_miss_records_its_distance(self):
+        from sync.scene_scraper_fingerprint_sources import _stashdb_candidates
+
+        scene = {
+            "title": "Somebody",
+            "duration": 1200,
+            "fingerprints": [{"algorithm": "PHASH", "hash": "0000000000003fff"}],
+        }
+        observation = {}
+        candidates = _stashdb_candidates(
+            [scene], "0000000000000000", "PHASH", max_distance=10,
+            duration=1200, duration_tolerance=2, observation=observation,
+        )
+        self.assertEqual(candidates, [], "fourteen bits away is outside the threshold")
+        self.assertEqual(observation["closest_distance"], 14)
+        self.assertEqual(observation["considered"], 1)
+
+    def test_a_duration_mismatch_is_counted_separately(self):
+        from sync.scene_scraper_fingerprint_sources import _stashdb_candidates
+
+        scene = {"title": "Too short", "duration": 60,
+                 "fingerprints": [{"algorithm": "PHASH", "hash": "0000000000000000"}]}
+        observation = {}
+        _stashdb_candidates([scene], "0000000000000000", "PHASH", max_distance=10,
+                            duration=1200, duration_tolerance=2, observation=observation)
+        self.assertEqual(observation["duration_rejected"], 1)
+        self.assertNotIn("closest_distance", observation)
+
+    def test_the_note_names_the_threshold_and_the_catalogue_state(self):
+        from sync.scene_scraper_fingerprint_backfill import _observation_note
+
+        note = _observation_note({"closest_distance": 13, "theporndb": "no_entry",
+                                  "duration_rejected": 2})
+        self.assertIn("closest phash distance 13 (limit 10)", note)
+        self.assertIn("theporndb no_entry", note)
+        self.assertIn("2 rejected on duration", note)
+        self.assertEqual(_observation_note({}), "")
+
+
 if __name__ == "__main__":
     unittest.main()
 

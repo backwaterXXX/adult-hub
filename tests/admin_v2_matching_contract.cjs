@@ -56,6 +56,7 @@ const payload = {
     { source: 'telegram_caption_title_exact_v1', attempts: 3968, found: 0, no_match: 3968, errors: 76, in_backoff: 3600, hit_rate: 0 },
     { source: 'stashdb_performer_duration_v1', attempts: 2952, found: 572, no_match: 2380, errors: 0, in_backoff: 2377, hit_rate: null },
   ],
+  throughput: { phash_last_hour: 93, phash_last_day: 1420, matches_last_hour: 12, matches_last_day: 210 },
   channels: [{ channel: 'studioarchivez', unmatched: 4210, with_phash: 1100, with_caption: 900, quarantined: 79 }],
 };
 
@@ -65,12 +66,17 @@ const payload = {
 
   assert.deepEqual(requests, ['/admin/api/v2/matching/overview']);
   const summary = hosts.get('#matchingSummary').children;
-  assert.equal(summary.length, 5, 'the funnel renders one metric card per stage');
+  assert.equal(summary.length, 7, 'the funnel renders one metric card per stage, plus the two rates');
   assert.equal(summary[0].className, 'metric-card');
   assert.match(summary[0].textContent, /Matched/);
   assert.match(summary[0].textContent, /7,471/);
   assert.match(summary[1].textContent, /21,179/);
   assert.match(summary[4].textContent, /344/);
+  assert.match(summary[5].textContent, /pHash\/h/, 'the generation rate is on the panel');
+  assert.match(summary[5].textContent, /93/);
+  assert.match(summary[5].textContent, /1,420/, 'the generation rate also shows the day');
+  assert.match(summary[6].textContent, /Matches\/h/);
+  assert.match(hosts.get('#matchingFeedback').feedback.message, /93 pHash and 12 matches/);
 
   const attempts = hosts.get('#matchingAttemptRows').children[0].children[0].children[1].children;
   assert.equal(attempts.length, 3, 'every strategy with recorded attempts is listed');
@@ -90,6 +96,7 @@ const payload = {
     unmatched: { with_phash: 0, with_oshash: 0, quarantined: 0 },
     matches: [], attempts: [], channels: [],
   };
+  // A payload from an older resolver carries no throughput block at all.
   await window.AdminV2.loadMatchingOverview();
   assert.match(hosts.get('#matchingMatchedRows').children[0].textContent, /No film has been matched yet/);
   assert.match(hosts.get('#matchingAttemptRows').children[0].textContent, /No matching attempt was recorded yet/);

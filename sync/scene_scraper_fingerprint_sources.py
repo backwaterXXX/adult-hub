@@ -199,18 +199,62 @@ def _stashdb_match_distance(scene: dict, fingerprint: str, algorithm: str, max_d
 
 
 def _stashdb_candidates(scenes: list, fingerprint: str, algorithm: str, *, max_distance: int,
-                        duration: Optional[int], duration_tolerance: int) -> list:
+                        duration: Optional[int], duration_tolerance: int,
+                        observation: Optional[dict] = None) -> list:
+    """Duration-compatible scenes within ``max_distance``.
+
+    ``observation`` receives how close the catalogue came even when nothing
+    qualifies: without that number nobody can tell whether the threshold is what
+    rejects a film or whether the catalogue simply has no entry for it.
+    """
     candidates = []
     for scene in scenes:
         if not isinstance(scene, dict) or not scene.get("title"):
             continue
         if not _duration_matches(duration, scene.get("duration"), duration_tolerance):
+            if observation is not None:
+                observation["duration_rejected"] = observation.get("duration_rejected", 0) + 1
             continue
         distance = _stashdb_match_distance(scene, fingerprint, algorithm, max_distance)
         if distance is None:
+            if observation is not None:
+                _note_closest(observation, _closest_distance(scene, fingerprint, algorithm))
             continue
         candidates.append((scene, distance))
+    if observation is not None:
+        observation["considered"] = observation.get("considered", 0) + len(scenes)
+        for _scene, distance in candidates:
+            _note_closest(observation, distance)
     return candidates
+
+
+def _closest_distance(scene: dict, fingerprint: str, algorithm: str) -> Optional[int]:
+    """Hamming distance ignoring the threshold, so a near miss stays visible."""
+    if algorithm != "PHASH":
+        return None
+    stored = scene.get("fingerprints") if isinstance(scene.get("fingerprints"), list) else []
+    distances = [
+        (int(str(fp.get("hash") or ""), 16) ^ int(fingerprint, 16)).bit_count()
+        for fp in stored
+        if isinstance(fp, dict)
+        and str(fp.get("algorithm") or "").upper() == "PHASH"
+        and _core.re.fullmatch(r"[0-9a-fA-F]{16}", str(fp.get("hash") or ""))
+    ]
+    return min(distances) if distances else None
+
+
+def _note_theporndb(observation: Optional[dict], scene: Optional[_core.ScrapedScene]) -> None:
+    """ThePornDB answers by exact hash, so its verdict is only "present or not"."""
+    if observation is not None:
+        observation["theporndb"] = "hit" if scene is not None else "no_entry"
+
+
+def _note_closest(observation: dict, distance: Optional[int]) -> None:
+    if distance is None:
+        return
+    current = observation.get("closest_distance")
+    if current is None or distance < current:
+        observation["closest_distance"] = int(distance)
 
 
 def _scraped_scene_from_stashbox(
@@ -258,6 +302,7 @@ def search_stashdb_scene_by_fingerprint(
     max_distance: int = 0,
     duration: Optional[int] = None,
     duration_tolerance: int = 2,
+    observation: Optional[dict] = None,
 ) -> Optional[_core.ScrapedScene]:
     """Query StashDB by fingerprint and reject ambiguous or distant results."""
     token = (_core.os.environ.get("STASHDB_API_KEY", "").strip()
@@ -269,8 +314,11 @@ def search_stashdb_scene_by_fingerprint(
     if not isinstance(groups, list) or not groups or not isinstance(groups[0], list):
         return None
     candidates = _stashdb_candidates(groups[0], fingerprint, algorithm, max_distance=max_distance,
-                                     duration=duration, duration_tolerance=duration_tolerance)
+                                     duration=duration, duration_tolerance=duration_tolerance,
+                                     observation=observation)
     if len(candidates) != 1:
+        if observation is not None:
+            observation["ambiguous"] = len(candidates)
         return None
     item, distance = candidates[0]
     return _scraped_scene_from_stashdb(item, algorithm, distance)
@@ -284,6 +332,7 @@ def search_fansdb_scene_by_fingerprint(
     max_distance: int = 0,
     duration: Optional[int] = None,
     duration_tolerance: int = 2,
+    observation: Optional[dict] = None,
 ) -> Optional[_core.ScrapedScene]:
     """Query FansDB by fingerprint and reject ambiguous or distant results."""
     token = _core.os.environ.get("FANSDB_API_KEY", "").strip()
@@ -299,7 +348,8 @@ def search_fansdb_scene_by_fingerprint(
         _core.record_fansdb_scene_attempt("no_match")
         return None
     candidates = _stashdb_candidates(groups[0], fingerprint, algorithm, max_distance=max_distance,
-                                     duration=duration, duration_tolerance=duration_tolerance)
+                                     duration=duration, duration_tolerance=duration_tolerance,
+                                     observation=observation)
     if len(candidates) != 1:
         _core.record_fansdb_scene_attempt("no_match")
         return None
@@ -359,6 +409,7 @@ def search_scene_by_phash(
     fingerprint: str, *, http_client: Optional[Any] = None,
     duration: Optional[int] = None, max_distance: int = 10,
     duration_tolerance: int = 2,
+    observation: Optional[dict] = None,
 ) -> Optional[_core.ScrapedScene]:
     """Find a duration-compatible pHash match; StashDB and FansDB may return near hashes."""
     if not _core.re.fullmatch(r"[0-9a-fA-F]{16}", str(fingerprint or "")):
@@ -370,6 +421,7 @@ def search_scene_by_phash(
         stashdb_scene = _core._search_stashdb_scene_by_fingerprint(
             fingerprint, "PHASH", http_client=client, max_distance=max_distance,
             duration=duration, duration_tolerance=duration_tolerance,
+            observation=observation,
         )
     except Exception as exc:
         errors.append(exc)
@@ -382,6 +434,7 @@ def search_scene_by_phash(
         fansdb_scene = _core._search_fansdb_scene_by_fingerprint(
             fingerprint, "PHASH", http_client=client, max_distance=max_distance,
             duration=duration, duration_tolerance=duration_tolerance,
+            observation=observation,
         )
     except Exception as exc:
         errors.append(exc)
@@ -395,6 +448,7 @@ def search_scene_by_phash(
     if token and client is not None:
         try:
             scene = _theporndb_phash_scene(fingerprint, client, token, duration, duration_tolerance)
+            _note_theporndb(observation, scene)
             if scene is not None:
                 return scene
         except Exception as exc:

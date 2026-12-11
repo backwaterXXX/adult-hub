@@ -191,14 +191,19 @@ def _phash_size_sink(conn: Any, video_id: str) -> Callable[[int], None]:
 
 
 def _phash_match_for_video(conn: Any, video_id: Any, duration: Any, started: float, bytes_read: int,
-                           http_client: Optional[Any]) -> Tuple[Any, int]:
-    """Return (matched scene or None, bytes read for the pHash)."""
+                           http_client: Optional[Any],
+                           observation: Optional[dict] = None) -> Tuple[Any, int]:
+    """Return (matched scene or None, bytes read for the pHash).
+
+    ``observation`` collects how close the catalogues came, so a miss can say
+    whether the distance threshold rejected the film or nobody has it.
+    """
     phash = _core._cached_video_fingerprint(conn, video_id, "PHASH")
     if phash:
         _core.logger.info("Using cached Telegram pHash for %s", video_id)
         matched = _core.search_scene_by_phash(
             phash, http_client=http_client, duration=int(duration or 0),
-            max_distance=10, duration_tolerance=2,
+            max_distance=10, duration_tolerance=2, observation=observation,
         )
         return matched, 0
 
@@ -218,14 +223,19 @@ def _phash_match_for_video(conn: Any, video_id: Any, duration: Any, started: flo
     _core._store_video_fingerprint(conn, video_id, "PHASH", phash)
     matched = _core.search_scene_by_phash(
         phash, http_client=http_client, duration=int(duration or 0),
-        max_distance=10, duration_tolerance=2,
+        max_distance=10, duration_tolerance=2, observation=observation,
     )
     return matched, phash_bytes
 
 
 def _find_telegram_match(conn: Any, video_id: Any, duration: Any,
-                         http_client: Optional[Any]) -> Tuple[Any, str, int]:
-    """Return (matched scene or None, method name, total bytes read) for one Telegram video."""
+                         http_client: Optional[Any],
+                         observation: Optional[dict] = None) -> Tuple[Any, str, int]:
+    """Return (matched scene or None, method name, total bytes read) for one Telegram video.
+
+    ``observation`` is filled in even when nothing matches; the caller records it
+    with the attempt so the funnel explains its misses.
+    """
     started = _core.time.monotonic()
     fingerprint, bytes_read = _oshash_for_video(conn, video_id, http_client)
     # OSHASH is a useful lookup/candidate signal, not cryptographic proof
@@ -241,19 +251,38 @@ def _find_telegram_match(conn: Any, video_id: Any, duration: Any,
     total_bytes = bytes_read
     if (matched is None and _core._fingerprint_feature_enabled(
             "TELEGRAM_PHASH_ENABLED", "LUKAYAN_PHASH_ENABLED", default=True)):
-        matched, phash_bytes = _phash_match_for_video(conn, video_id, duration, started, bytes_read, http_client)
+        matched, phash_bytes = _phash_match_for_video(
+            conn, video_id, duration, started, bytes_read, http_client, observation,
+        )
         total_bytes += phash_bytes
         if matched is not None:
             method = "phash"
     return matched, method, total_bytes
 
 
+def _observation_note(observation: Optional[dict]) -> str:
+    """One short line explaining a miss, stored with the attempt."""
+    if not observation:
+        return ""
+    parts = []
+    if "closest_distance" in observation:
+        parts.append(f"closest phash distance {observation['closest_distance']} (limit 10)")
+    if observation.get("ambiguous"):
+        parts.append(f"{observation['ambiguous']} candidates")
+    if observation.get("duration_rejected"):
+        parts.append(f"{observation['duration_rejected']} rejected on duration")
+    if observation.get("theporndb"):
+        parts.append(f"theporndb {observation['theporndb']}")
+    return ", ".join(parts)
+
+
 def _backfill_telegram_video(conn: Any, media_dir: Path, video_id: Any, duration: Any,
                              http_client: Optional[Any], attempt_source: str) -> Tuple[int, bool]:
     """Enrich one Telegram video. Returns (scenes applied, True when the transfer budget paused the pass)."""
     updated = 0
+    observation: dict = {}
     try:
-        matched, method, total_bytes = _find_telegram_match(conn, video_id, duration, http_client)
+        matched, method, total_bytes = _find_telegram_match(conn, video_id, duration, http_client, observation)
         if matched:
             with conn:
                 updated += int(_core._apply_matched_scene(
@@ -265,7 +294,8 @@ def _backfill_telegram_video(conn: Any, media_dir: Path, video_id: Any, duration
             outcome = "no_match"
             _core.logger.info("%s fingerprints found no catalogue entry for %s (%d bytes read)", _TELEGRAM_CHANNEL_LABEL, video_id, total_bytes)
         if _core.record_attempt:
-            _core.record_attempt(conn, "video", video_id, attempt_source, outcome)
+            _core.record_attempt(conn, "video", video_id, attempt_source, outcome,
+                                 detail=_observation_note(observation))
     except (DailyTelegramTransferBudgetExceeded, DailyTelegramTransferBudgetUnavailable) as exc:
         _record_error_attempt(conn, video_id, attempt_source, exc,
                               "Could not save daily Telegram transfer cap state for %s")
@@ -309,7 +339,8 @@ def _network_lookup_candidate(
     oshash: Optional[str],
     phash: Optional[str],
     http_client: Optional[Any],
-) -> Tuple[str, Any, str, int, Optional[Exception]]:
+) -> Tuple[str, Any, str, int, Optional[Exception], dict]:
+    observation: dict = {}
     try:
         matched = None
         method = "oshash"
@@ -323,13 +354,13 @@ def _network_lookup_candidate(
         ):
             matched = _core.search_scene_by_phash(
                 phash, http_client=http_client, duration=int(duration or 0),
-                max_distance=10, duration_tolerance=2,
+                max_distance=10, duration_tolerance=2, observation=observation,
             )
             if matched is not None:
                 method = "phash"
-        return video_id, matched, method, 0, None
+        return video_id, matched, method, 0, None, observation
     except Exception as exc:
-        return video_id, None, "error", 0, exc
+        return video_id, None, "error", 0, exc, observation
 
 
 def _apply_fingerprint_match(
@@ -370,7 +401,7 @@ def _handle_parallel_candidate_result(
     attempt_source: str,
     http_client: Optional[Any],
 ) -> int:
-    vid, matched, method, total_bytes, exc = result
+    vid, matched, method, total_bytes, exc, observation = result
     if exc is not None:
         _record_error_attempt(
             conn, vid, attempt_source, exc, "Could not save OSHASH retry state for %s"
@@ -390,7 +421,8 @@ def _handle_parallel_candidate_result(
         _TELEGRAM_CHANNEL_LABEL, vid, total_bytes,
     )
     if _core.record_attempt:
-        _core.record_attempt(conn, "video", vid, attempt_source, outcome)
+        _core.record_attempt(conn, "video", vid, attempt_source, outcome,
+                             detail=_observation_note(observation))
     return 0
 
 

@@ -97,6 +97,27 @@ def matching_overview(db_url: str, *, channels: int = 8, strategies: int = 12) -
             (list(_NOT_A_MATCHING_STRATEGY), max(1, int(strategies))),
         ).fetchall()
 
+        throughput = conn.execute(
+            """
+            SELECT
+                (SELECT COUNT(*) FROM video_fingerprints f
+                  WHERE f.algorithm='PHASH'
+                    AND f.computed_at > CURRENT_TIMESTAMP - interval '1 hour') AS phash_last_hour,
+                (SELECT COUNT(*) FROM video_fingerprints f
+                  WHERE f.algorithm='PHASH'
+                    AND f.computed_at > CURRENT_TIMESTAMP - interval '24 hours') AS phash_last_day,
+                (SELECT COUNT(*) FROM videos v
+                  WHERE v.provider='telegram'
+                    AND v.scene_matched_at > CURRENT_TIMESTAMP - interval '1 hour') AS matches_last_hour,
+                (SELECT COUNT(*) FROM videos v
+                  WHERE v.provider='telegram'
+                    AND v.scene_matched_at > CURRENT_TIMESTAMP - interval '24 hours') AS matches_last_day,
+                (SELECT COUNT(*) FROM external_metadata_attempts a
+                  WHERE a.entity_type='video' AND a.source='telegram_fingerprint'
+                    AND a.last_attempt_at > CURRENT_TIMESTAMP - interval '1 hour') AS lookups_last_hour
+            """
+        ).fetchone()
+
         channel_rows = conn.execute(
             f"""
             SELECT COALESCE(NULLIF(v.channel_name, ''), 'unknown') AS channel,
@@ -116,6 +137,9 @@ def matching_overview(db_url: str, *, channels: int = 8, strategies: int = 12) -
         conn.close()
 
     total, matched, with_phash, with_oshash, quarantined = (int(value or 0) for value in totals)
+    phash_last_hour, phash_last_day, matches_last_hour, matches_last_day, lookups_last_hour = (
+        throughput or (0, 0, 0, 0, 0)
+    )
     return {
         "available": True,
         "videos": {"total": total, "matched": matched, "unmatched": total - matched},
@@ -139,6 +163,13 @@ def matching_overview(db_url: str, *, channels: int = 8, strategies: int = 12) -
             }
             for source, count, found, no_match, errors, in_backoff in attempts
         ],
+        "throughput": {
+            "phash_last_hour": int(phash_last_hour or 0),
+            "phash_last_day": int(phash_last_day or 0),
+            "matches_last_hour": int(matches_last_hour or 0),
+            "matches_last_day": int(matches_last_day or 0),
+            "lookups_last_hour": int(lookups_last_hour or 0),
+        },
         "channels": [
             {
                 "channel": str(channel),

@@ -52,6 +52,7 @@
   }
 
   function render(data) {
+    const throughput = data.throughput || {};
     const summary = $('#matchingSummary');
     if (summary) {
       summary.replaceChildren(
@@ -60,6 +61,8 @@
         metricCard('Has pHash', count(data.unmatched.with_phash), 'fuzzy comparison ready'),
         metricCard('Has oshash', count(data.unmatched.with_oshash), 'exact byte comparison ready'),
         metricCard('Quarantined', count(data.unmatched.quarantined), 'source withdrew the file'),
+        metricCard('pHash/h', count(throughput.phash_last_hour), `${count(throughput.phash_last_day)} in 24 h`),
+        metricCard('Matches/h', count(throughput.matches_last_hour), `${count(throughput.matches_last_day)} in 24 h`),
       );
     }
 
@@ -119,7 +122,9 @@
       window.AdminV2.setFeedback(
         feedback,
         `${count(data.videos.unmatched)} unmatched films, `
-        + `${(data.attempts || []).length} strategies with recorded attempts.`,
+        + `${(data.attempts || []).length} strategies with recorded attempts, `
+        + `${count((data.throughput || {}).phash_last_hour)} pHash and `
+        + `${count((data.throughput || {}).matches_last_hour)} matches in the last hour.`,
       );
     } catch (error) {
       if (seq !== requestSeq) return;

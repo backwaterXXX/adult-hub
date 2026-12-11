@@ -79,6 +79,15 @@ class TestMatchingOverview(PgTestCase):
         self.assertEqual(strategies["telegram_caption_title_exact_v1"]["hit_rate"], None)
         self.assertEqual(strategies["telegram_caption_title_exact_v1"]["errors"], 1)
 
+    def test_throughput_reports_what_the_funnel_did_lately(self):
+        self._seed()
+        throughput = matching_overview(self.db_url)["throughput"]
+        self.assertEqual(set(throughput),
+                         {"phash_last_hour", "phash_last_day", "matches_last_hour",
+                          "matches_last_day", "lookups_last_hour"})
+        self.assertGreaterEqual(throughput["phash_last_day"], throughput["phash_last_hour"])
+        self.assertGreaterEqual(throughput["matches_last_day"], throughput["matches_last_hour"])
+
     def test_media_inspection_is_not_reported_as_a_matching_strategy(self):
         self._seed()
         sources = {row["source"] for row in matching_overview(self.db_url)["attempts"]}

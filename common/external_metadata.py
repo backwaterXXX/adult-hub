@@ -43,8 +43,17 @@ def _safe_error_detail(error: Exception | None) -> str:
     return detail[:ERROR_DETAIL_MAX_LENGTH]
 
 
+def _safe_error_detail_text(detail: str | None) -> str:
+    """Sanitize a caller-supplied note the same way exception text is sanitized."""
+    if not detail:
+        return ""
+    cleaned = re.sub(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]", " ", str(detail))
+    return " ".join(cleaned.split())[:ERROR_DETAIL_MAX_LENGTH]
+
+
 def record_attempt(conn, entity_type: str, entity_key: str, source: str,
                    outcome: str, *, error: Exception | None = None,
+                   detail: str | None = None,
                    now: int | None = None) -> None:
     """Persist an outcome and a short sanitized exception message.
 
@@ -74,7 +83,7 @@ def record_attempt(conn, entity_type: str, entity_key: str, source: str,
     else:
         delay = min(ERROR_RETRY_BASE_SECONDS * (2 ** min(error_streak - 1, 16)), ERROR_RETRY_MAX_SECONDS)
     error_code = type(error).__name__[:80] if error is not None else ""
-    error_detail = _safe_error_detail(error)
+    error_detail = _safe_error_detail(error) if error is not None else _safe_error_detail_text(detail)
     with conn:
         conn.execute(
             """INSERT INTO external_metadata_attempts

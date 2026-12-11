@@ -212,11 +212,13 @@ def search_scene_by_phash(
     fingerprint: str, *, http_client: Optional[Any] = None,
     duration: Optional[int] = None, max_distance: int = 10,
     duration_tolerance: int = 2,
+    observation: Optional[dict] = None,
 ) -> Optional[ScrapedScene]:
     """Compatibility facade for the fingerprint catalogue lookup module."""
     return _fingerprint_source_module().search_scene_by_phash(
         fingerprint, http_client=http_client, duration=duration,
         max_distance=max_distance, duration_tolerance=duration_tolerance,
+        observation=observation,
     )
 
 def _scene_match_provenance(scene: ScrapedScene) -> Tuple[str, str, str, float]:
