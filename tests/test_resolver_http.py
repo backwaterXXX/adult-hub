@@ -24,7 +24,7 @@ ROOT = Path(__file__).resolve().parents[1]
 RESOLVER_DIR = ROOT / "resolver"
 
 from fastapi.exceptions import RequestValidationError
-from fastapi.testclient import TestClient
+from tests.helpers.private_client import TestClient
 
 from common.config_loader import ConfigError
 

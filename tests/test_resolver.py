@@ -190,7 +190,7 @@ class TestResolver(PgTestCase):
     def test_play_stream_uses_backup_source_after_primary_timeout(self):
         """A transient Telegram timeout must fall through to the next active source."""
         import os
-        from fastapi.testclient import TestClient
+        from tests.helpers.private_client import TestClient
 
         with self.conn:
             self.conn.execute(

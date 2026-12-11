@@ -34,7 +34,7 @@ from resolver.providers.telegram_variants import (
 )
 from resolver.providers.telegram import TelegramProvider
 import resolver.app as resolver_app
-from fastapi.testclient import TestClient
+from tests.helpers.private_client import TestClient
 
 
 class MockDocument:
