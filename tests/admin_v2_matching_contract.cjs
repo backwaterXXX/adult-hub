@@ -11,10 +11,13 @@ class Element {
     this.tagName = tag;
     this.children = [];
     this.className = '';
+    this.attributes = {};
     this._text = '';
   }
   append(...nodes) { this.children.push(...nodes); }
   addEventListener() {}
+  setAttribute(name, value) { this.attributes[name] = String(value); }
+  getAttribute(name) { return this.attributes[name]; }
   replaceChildren(...nodes) { this.children = nodes; }
   set textContent(value) { this._text = String(value); }
   get textContent() { return this._text + this.children.map(child => child.textContent).join(' '); }
@@ -78,6 +81,8 @@ const payload = {
   const channels = hosts.get('#matchingChannelRows').children[0].children[0].children[1].children;
   assert.match(channels[0].textContent, /studioarchivez/);
   assert.match(channels[0].textContent, /4,210/);
+  assert.equal(channels[0].children[1].getAttribute('data-label'), 'Unmatched',
+    'numeric cells carry a column label for the stacked mobile layout');
 
   nextPayload = {
     available: true,

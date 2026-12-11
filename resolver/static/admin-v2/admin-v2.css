@@ -353,6 +353,17 @@ h2 { margin-bottom: 0; font-size: 17px; letter-spacing: -.4px; }
   .video-title { font-size: 10px; }
   .video-meta { font-size: 9px; }
   .video-table { min-width: 660px; }
+  .organize-panel .video-table th, .organize-panel .video-table td { padding: 8px 9px; }
+  /* The matching funnel is a reading surface, not a sortable list: stack each row
+     so no column sits outside the viewport on a phone. */
+  #libraryMatchingPane .video-table { min-width: 0; }
+  #libraryMatchingPane .video-table thead { display: none; }
+  #libraryMatchingPane .video-table, #libraryMatchingPane .video-table tbody { display: block; }
+  #libraryMatchingPane .video-table tr { display: flex; flex-wrap: wrap; gap: 4px 12px;
+    padding: 9px 10px; border-top: 1px solid var(--border); }
+  #libraryMatchingPane .video-table td { border: 0; padding: 0; font-size: 11px; }
+  #libraryMatchingPane .video-table td:first-child { flex: 1 0 100%; font-weight: 700; color: var(--text); }
+  #libraryMatchingPane .video-table td[data-label]::before { content: attr(data-label) " "; color: var(--subtle); }
   .detail-fields { grid-template-columns: 1fr 1fr; }
   .app-footer { font-size: 9px; }
 }
@@ -648,7 +659,7 @@ h2 { margin-bottom: 0; font-size: 17px; letter-spacing: -.4px; }
 .oshash-link-evidence { margin: .4rem 0 .8rem; color: var(--muted); font-size: .85rem; overflow-wrap: anywhere; }
 .oshash-link-evidence code { color: var(--accent-strong); font-size: .8rem; }
 .organize-panel { padding: clamp(.85rem, 2vw, 1.25rem); }
-.library-pane { display: grid; gap: 14px; }
+.library-pane { display: grid; gap: 14px; grid-template-columns: minmax(0, 1fr); }
 .section-tabs { display: flex; align-items: center; flex-wrap: wrap; gap: 6px; margin: 0 0 16px; padding-bottom: 10px; border-bottom: 1px solid var(--border); }
 .section-tabs a { display: inline-flex; align-items: center; min-height: 34px; padding: 0 11px; border: 1px solid transparent; border-radius: 8px; color: var(--muted); font-size: 12px; font-weight: 650; }
 .section-tabs a:hover { color: var(--text); background: var(--surface-raised); }

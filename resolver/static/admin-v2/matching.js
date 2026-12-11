@@ -45,8 +45,10 @@
     return wrapper;
   }
 
-  function cell(value, numeric) {
-    return el('td', numeric ? 'numeric' : undefined, value);
+  function cell(value, numeric, label) {
+    const node = el('td', numeric ? 'numeric' : undefined, value);
+    if (label) node.setAttribute('data-label', label);
+    return node;
   }
 
   function render(data) {
@@ -63,7 +65,7 @@
 
     const matches = (data.matches || []).map(item => {
       const row = el('tr');
-      row.append(cell(item.source), cell(count(item.matched), true));
+      row.append(cell(item.source), cell(count(item.matched), true, 'Matched'));
       return row;
     });
     $('#matchingMatchedRows')?.replaceChildren(
@@ -73,12 +75,12 @@
       const row = el('tr');
       row.append(
         cell(strategyName(item.source)),
-        cell(count(item.attempts), true),
-        cell(count(item.found), true),
-        cell(count(item.no_match), true),
-        cell(count(item.errors), true),
-        cell(percent(item.hit_rate), true),
-        cell(count(item.in_backoff), true),
+        cell(count(item.attempts), true, 'Attempts'),
+        cell(count(item.found), true, 'Found'),
+        cell(count(item.no_match), true, 'No match'),
+        cell(count(item.errors), true, 'Errors'),
+        cell(percent(item.hit_rate), true, 'Hit rate'),
+        cell(count(item.in_backoff), true, 'Backoff'),
       );
       return row;
     });
@@ -91,10 +93,10 @@
       const row = el('tr');
       row.append(
         cell(item.channel),
-        cell(count(item.unmatched), true),
-        cell(count(item.with_phash), true),
-        cell(count(item.with_caption), true),
-        cell(count(item.quarantined), true),
+        cell(count(item.unmatched), true, 'Unmatched'),
+        cell(count(item.with_phash), true, 'pHash'),
+        cell(count(item.with_caption), true, 'Caption'),
+        cell(count(item.quarantined), true, 'Quarantined'),
       );
       return row;
     });
