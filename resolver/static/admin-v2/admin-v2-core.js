@@ -9,6 +9,7 @@
   const loadIssues = (...args) => AV.loadIssues(...args);
   const loadPeople = (...args) => AV.loadPeople(...args);
   const loadQuarantine = (...args) => AV.loadQuarantine(...args);
+  const loadMatchingOverview = (...args) => AV.loadMatchingOverview(...args);
   const loadStatus = (...args) => AV.loadStatus(...args);
   const loadSystemStatus = (...args) => AV.loadSystemStatus(...args);
   const loadVideos = (...args) => AV.loadVideos(...args);
@@ -54,7 +55,7 @@
     usage: { title: 'Usage', intro: 'Playback, prewarm and internal scan traffic served by the resolver.' },
     system: { title: 'System', intro: 'Service status, backups and maintenance.' }
   };
-  const LIBRARY_TABS = ['videos', 'duplicates', 'suggestions', 'quarantine'];
+  const LIBRARY_TABS = ['videos', 'duplicates', 'suggestions', 'quarantine', 'matching'];
   const PERFORMER_TABS = ['directory', 'review', 'name-variants'];
   const DUPLICATE_MATCHES = ['catalog', 'visual'];
   const navOwner = route => route;
@@ -210,7 +211,8 @@
   }
   const SECTION_TAB_PANES = {
     libraryTabList: { videos: '#libraryVideosPane', duplicates: '#libraryDuplicatesPane',
-      suggestions: '#librarySuggestionsPane', quarantine: '#libraryQuarantinePane' },
+      suggestions: '#librarySuggestionsPane', quarantine: '#libraryQuarantinePane',
+      matching: '#libraryMatchingPane' },
     performersTabList: { directory: '#performerDirectoryPane', review: '#performerReviewPane', 'name-variants': '#performerNameVariantsPane' }
   };
   // Each tab anchor keeps its panel id in sync, following the <name>Tab / <name>Pane convention.
@@ -384,6 +386,7 @@
       return;
     }
     if (tab === 'quarantine') loadQuarantine();
+    if (tab === 'matching') loadMatchingOverview();
   }
   function showPerformersTab(tab) {
     if (tab === 'directory') loadPeople();

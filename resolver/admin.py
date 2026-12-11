@@ -250,6 +250,7 @@ from resolver import admin_v2_performers  # noqa: E402
 from resolver import admin_v2_maintenance  # noqa: E402
 from resolver import admin_v2_status  # noqa: E402
 from resolver import admin_v2_quality  # noqa: E402
+from resolver import admin_v2_matching  # noqa: E402
 from resolver import admin_v2_phash  # noqa: E402
 from resolver import admin_v2_phash_jobs  # noqa: E402
 from resolver import admin_v2_tasks  # noqa: E402
@@ -271,6 +272,7 @@ router.include_router(admin_v2_performers.build_router(_self))
 router.include_router(admin_v2_maintenance.build_router(_self))
 router.include_router(admin_v2_status.build_router(_self))
 router.include_router(admin_v2_quality.build_router(_self))
+router.include_router(admin_v2_matching.build_router(_self))
 router.include_router(admin_v2_phash.build_router(_self))
 router.include_router(admin_v2_phash_jobs.build_router(_self))
 router.include_router(admin_v2_tasks.build_router(_self))

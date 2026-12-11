@@ -31,6 +31,7 @@
   <script defer src="/admin/assets-v2/quarantine.js"></script>
   <script defer src="/admin/assets-v2/schedules.js"></script>
   <script defer src="/admin/assets-v2/admin-v2-usage.js"></script>
+  <script defer src="/admin/assets-v2/matching.js"></script>
 </head>
 <body>
   <a class="skip-link" href="#main-content">Skip to main content</a>
@@ -101,6 +102,7 @@
             <a href="#library?tab=duplicates" id="libraryDuplicatesTab" role="tab" aria-selected="false" aria-controls="libraryDuplicatesPane">Duplicates</a>
             <a href="#library?tab=suggestions" id="librarySuggestionsTab" role="tab" aria-selected="false" aria-controls="librarySuggestionsPane">Metadata suggestions</a>
             <a href="#library?tab=quarantine" id="libraryQuarantineTab" role="tab" aria-selected="false" aria-controls="libraryQuarantinePane">Quarantine</a>
+            <a href="#library?tab=matching" id="libraryMatchingTab" role="tab" aria-selected="false" aria-controls="libraryMatchingPane">Catalog matching</a>
           </nav>
           <div class="library-pane" id="libraryVideosPane" role="tabpanel" aria-labelledby="libraryVideosTab">
           <section class="panel library-panel">
@@ -170,6 +172,19 @@
               <div class="panel-heading"><div><p class="eyebrow">ORPHAN FILES</p><h3>Quarantined library files</h3><p class="page-intro">Files remain here until restored. Paths are relative to the media library.</p></div></div>
               <div id="orphanQuarantineFeedback" class="catalog-feedback" role="status">Loading file quarantine…</div>
               <div id="orphanQuarantineRows" class="quarantine-review-list"></div>
+            </section>
+          </div>
+          <div class="library-pane" id="libraryMatchingPane" role="tabpanel" aria-labelledby="libraryMatchingTab" hidden>
+            <section class="panel organize-panel" aria-labelledby="libraryMatchingTitle">
+              <div class="panel-heading"><div><p class="eyebrow">IDENTIFICATION FUNNEL</p><h2 id="libraryMatchingTitle">Catalog matching</h2><p class="page-intro">Where the unidentified films are and how each strategy performs. Read-only overview; no matching runs from this screen.</p></div><div class="jobs-filter-actions"><button class="button button-quiet" id="matchingRefresh" type="button">Refresh</button></div></div>
+              <div id="matchingFeedback" class="catalog-feedback" role="status">Ready to load the matching funnel.</div>
+              <div id="matchingSummary" class="status-grid"></div>
+              <div class="panel-heading"><div><p class="eyebrow">BY STRATEGY</p><h3>Films matched per strategy</h3><p class="page-intro">The strategy recorded as the source of each accepted scene match.</p></div></div>
+              <div id="matchingMatchedRows"></div>
+              <div class="panel-heading"><div><p class="eyebrow">ATTEMPTS</p><h3>Lookup efficiency</h3><p class="page-intro">Hit rate counts found against found plus no-match, so retried errors do not flatter it.</p></div></div>
+              <div id="matchingAttemptRows"></div>
+              <div class="panel-heading"><div><p class="eyebrow">BY CHANNEL</p><h3>Largest backlogs</h3><p class="page-intro">Unmatched films per channel with the material available to identify them.</p></div></div>
+              <div id="matchingChannelRows"></div>
             </section>
           </div>
           <dialog class="operation-dialog" id="metadataDialog" aria-labelledby="metadataDialogTitle"><section class="operation-dialog-panel"><button class="drawer-close" type="button" aria-label="Close metadata editor" data-close-dialog="metadataDialog">×</button><div id="metadataDialogContent"></div><div class="operation-dialog-actions" id="metadataDialogActions"></div></section></dialog>

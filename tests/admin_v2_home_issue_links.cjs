@@ -94,13 +94,14 @@ assert.doesNotMatch(startView, /catalogHealthCards|Database size|db_size/,
 // Stage 3 promotes the catalog tools that used to hide behind "More tools" to real Library tabs.
 assert.doesNotMatch(html, /id="libraryMoreTools"/, 'Library must not keep the temporary tool list');
 for (const id of ['libraryTabList', 'libraryVideosTab', 'libraryDuplicatesTab', 'librarySuggestionsTab', 'libraryQuarantineTab',
-  'libraryVideosPane', 'libraryDuplicatesPane', 'librarySuggestionsPane', 'libraryQuarantinePane']) {
+  'libraryMatchingTab', 'libraryVideosPane', 'libraryDuplicatesPane', 'librarySuggestionsPane', 'libraryQuarantinePane',
+  'libraryMatchingPane']) {
   assert.ok(html.includes(`id="${id}"`), `Library must expose ${id}`);
 }
 assert.match(html, /<nav class="section-tabs library-section-tabs" id="libraryTabList" role="tablist"/,
   'the Library tab strip is an ARIA tablist');
 assert.deepEqual([...html.matchAll(/<a href="#library[^"]*" id="library(\w+)Tab" role="tab" aria-selected="(true|false)" aria-controls="library\1Pane"/g)]
-  .map(([, tab]) => tab), ['Videos', 'Duplicates', 'Suggestions', 'Quarantine'],
+  .map(([, tab]) => tab), ['Videos', 'Duplicates', 'Suggestions', 'Quarantine', 'Matching'],
   'every Library tab keeps its own bookmarkable address and pane pairing');
 const videosPane = html.slice(html.indexOf('id="libraryVideosPane"'), html.indexOf('id="libraryDuplicatesPane"'));
 assert.match(videosPane, /<div class="library-advanced-filters">[\s\S]*id="filterStudio"[\s\S]*id="filterPerformer"[\s\S]*id="filterTag"[\s\S]*id="filterMissing"[\s\S]*id="filterSort"[\s\S]*id="clearFilters"/,
