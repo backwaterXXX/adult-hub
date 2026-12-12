@@ -40,8 +40,10 @@ DEFAULT_BYTE_BUDGET = 256 * 1024 * 1024
 DEFAULT_TIMEOUT_SECONDS = 1200
 # Telegram charges a full round trip per range request, so a film read end to end
 # costs one request per block: 128 KiB meant ~160 requests and a minute for a
-# 20 MB file. A few MiB per request cuts that to a handful.
-PREFETCH_BYTES = 4 * 1024 * 1024
+# 20 MB file. A block also covers every seek, and a pHash seeks 25 times, so the
+# block cannot be large: at 4 MiB the discarded prefixes alone exhausted the
+# per-film byte allowance. One MiB is the compromise.
+PREFETCH_BYTES = 1024 * 1024
 MIN_PREFETCH_BYTES = 64 * 1024
 MAX_PREFETCH_BYTES = 16 * 1024 * 1024
 

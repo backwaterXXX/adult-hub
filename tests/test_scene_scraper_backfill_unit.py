@@ -118,6 +118,17 @@ class TestCaptionTitleBackfill(unittest.TestCase):
             self.assertEqual(retry, fingerprint_backfill.UNDECODABLE_RETRY_SECONDS)
             self.assertGreaterEqual(retry, 7 * 86400)
 
+        # A film larger than the per-film allowance can never be read inside it.
+        from sync.video_fingerprints import FingerprintBudgetExceeded
+
+        with patch.object(backfill._core, "record_attempt") as record_attempt:
+            fingerprint_backfill._record_error_attempt(
+                _FakeConn(), "telegram:channel:6:file", "telegram_phash_gen",
+                FingerprintBudgetExceeded("Video fingerprint byte budget exhausted"), "debug",
+            )
+            self.assertEqual(record_attempt.call_args.kwargs["retry_seconds"],
+                             fingerprint_backfill.UNDECODABLE_RETRY_SECONDS)
+
         with patch.object(backfill._core, "record_attempt") as record_attempt:
             fingerprint_backfill._record_error_attempt(
                 _FakeConn(), "telegram:channel:5:file", "telegram_phash_gen",

@@ -32,11 +32,16 @@ UNDECODABLE_RETRY_SECONDS = 7 * 86400
 
 
 def _is_undecodable(exc: BaseException) -> bool:
-    """A frame FFmpeg cannot decode will not appear on the next attempt either.
+    """A failure that the next attempt cannot pass either, because it costs a whole film.
 
-    Retrying it costs a whole film's transfer, because FFmpeg reads the media
-    before it gives up, so such films wait a week instead of an hour.
+    FFmpeg reads the media before it gives up on a frame, and a film larger than
+    the per-film byte allowance can never be read inside it, so both retries buy
+    the same wasted transfer. They wait a week instead of an hour.
     """
+    from sync.video_fingerprints import FingerprintBudgetExceeded
+
+    if isinstance(exc, FingerprintBudgetExceeded):
+        return True
     return isinstance(exc, RuntimeError) and "could not extract pHash frame" in str(exc)
 
 
