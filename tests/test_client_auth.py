@@ -43,6 +43,7 @@ from common.client_auth.rate_limit import check_and_increment_rate_limit
 from common.client_auth.schema import ensure_auth_schema
 from common.client_auth.service import (
     AuthenticationFailed,
+    BoundedValidationError,
     PairingAlreadyExchanged,
     PairingNotFoundOrExpired,
     RateLimitExceeded,
@@ -50,9 +51,12 @@ from common.client_auth.service import (
     authenticate_by_password,
     bootstrap_owner,
     initiate_pairing,
+    list_client_sessions,
+    list_pending_pairings,
     poll_pairing_status,
     prune_retired_auth_data,
     refresh_session_token,
+    revoke_client_session,
     revoke_session_token,
 )
 from common.client_auth_cli import run_bootstrap_owner
@@ -913,6 +917,106 @@ class TestClientAuthLive(PgTestCase):
         with patch("common.client_auth.service.generate_pairing_code", return_value=code1):
             init2 = initiate_pairing(self.conn, "TV3", "tv-id-3", "127.0.0.1")
             self.assertEqual(init2["pairing_code"], code1)
+
+
+    def test_pending_pairings_never_leak_secrets_and_expire(self):
+        """The operator list shows the code a television displays, and nothing a device keeps."""
+        initiate_pairing(self.conn, "Bedroom TV", "tv-br-1", "192.168.1.51")
+        pending = list_pending_pairings(self.conn)
+
+        self.assertEqual(len(pending), 1)
+        self.assertEqual(set(pending[0]),
+                         {"id", "pairing_code", "device_name", "device_id", "client_ip",
+                          "status", "created_at", "expires_at"})
+        self.assertNotIn("secret", pending[0], "the device secret must never reach the panel")
+        self.assertNotIn("secret_hash", pending[0])
+        self.assertEqual(pending[0]["device_name"], "Bedroom TV")
+
+        self.conn.execute(
+            "UPDATE client_pairing_sessions SET expires_at = CURRENT_TIMESTAMP - INTERVAL '1 minute'"
+        )
+        self.conn.commit()
+        self.assertEqual(list_pending_pairings(self.conn), [],
+                         "a code past its five minutes must drop out of the list")
+
+    def test_approved_pairing_leaves_the_list_and_becomes_a_session(self):
+        """Approving a code clears it from the panel and the exchange shows up as a device."""
+        owner = bootstrap_owner(self.conn, "device_owner", "DevicePassword123!")
+        init = initiate_pairing(self.conn, "Living Room TV", "tv-lr-1", "192.168.1.50")
+
+        approve_pairing(self.conn, init["pairing_code"], approver_user_id=owner["id"])
+        self.assertEqual(list_pending_pairings(self.conn), [])
+
+        poll_pairing_status(self.conn, init["secret"], client_ip="192.168.1.50")
+        sessions = list_client_sessions(self.conn)
+        self.assertEqual(len(sessions), 1)
+        self.assertEqual(sessions[0]["device_name"], "Living Room TV")
+        self.assertIsNone(sessions[0]["revoked_at"])
+
+    def test_paired_device_revocation_cuts_the_refresh_token_off(self):
+        """Revoking from the panel stops the device without waiting for the token to expire."""
+        owner = bootstrap_owner(self.conn, "cut_owner", "CutPassword12345!")
+        init = initiate_pairing(self.conn, "Hallway Phone", "phone-hall-1", "192.168.1.52")
+        approve_pairing(self.conn, init["pairing_code"], approver_user_id=owner["id"])
+        exchanged = poll_pairing_status(self.conn, init["secret"], client_ip="192.168.1.52")
+
+        session_id = list_client_sessions(self.conn)[0]["id"]
+        self.assertTrue(revoke_client_session(self.conn, session_id))
+        self.assertFalse(revoke_client_session(self.conn, session_id),
+                         "a second revoke changes nothing and reports it")
+        self.assertIsNotNone(list_client_sessions(self.conn)[0]["revoked_at"])
+
+        with self.assertRaises(AuthenticationFailed):
+            refresh_session_token(self.conn, exchanged["refresh_token"])
+
+        with self.assertRaises(BoundedValidationError):
+            revoke_client_session(self.conn, "")
+
+    def test_http_pairing_inventory_and_revocation_routes(self):
+        """The panel routes answer over HTTP and stay behind the admin guard."""
+        bootstrap_owner(self.conn, "http_owner", "HttpPassword12345!")
+        client = TestClient(auth_test_app)
+
+        init_res = client.post("/api/v1/auth/pair/init",
+                               json={"device_name": "Sony Bravia", "device_id": "sony-panel-1"})
+        self.assertEqual(init_res.status_code, 200)
+        init_data = init_res.json()
+
+        pending_res = client.get("/admin/api/v2/pairing/pending")
+        self.assertEqual(pending_res.status_code, 200)
+        self.assertEqual(pending_res.json()["pending"][0]["pairing_code"], init_data["pairing_code"])
+        self.assertEqual(pending_res.headers["cache-control"], "private, no-store")
+
+        approve_res = client.post("/admin/api/v2/pairing/approve",
+                                  json={"pairing_code": init_data["pairing_code"]},
+                                  headers={"Origin": "http://testserver"})
+        self.assertEqual(approve_res.status_code, 200)
+        client.post("/api/v1/auth/pair/status", json={"secret": init_data["secret"]})
+
+        sessions_res = client.get("/admin/api/v2/pairing/sessions")
+        self.assertEqual(sessions_res.status_code, 200)
+        sessions = sessions_res.json()["sessions"]
+        self.assertEqual(len(sessions), 1)
+        self.assertEqual(sessions[0]["device_name"], "Sony Bravia")
+
+        session_id = sessions[0]["id"]
+        # A revoke without a matching Origin is refused, like every other panel write.
+        denied = client.post(f"/admin/api/v2/pairing/sessions/{session_id}/revoke",
+                             headers={"Origin": "http://evil.com"})
+        self.assertEqual(denied.status_code, 403)
+        self.assertIsNone(client.get("/admin/api/v2/pairing/sessions").json()["sessions"][0]["revoked_at"])
+
+        revoked = client.post(f"/admin/api/v2/pairing/sessions/{session_id}/revoke",
+                              headers={"Origin": "http://testserver"})
+        self.assertEqual(revoked.status_code, 200)
+        self.assertTrue(revoked.json()["revoked"])
+
+        replay = client.post(f"/admin/api/v2/pairing/sessions/{session_id}/revoke",
+                             headers={"Origin": "http://testserver"})
+        self.assertEqual(replay.status_code, 404)
+
+        # The read routes are GET-only; a write-shaped request is rejected by the router.
+        self.assertEqual(client.put("/admin/api/v2/pairing/pending").status_code, 405)
 
     def test_pairing_polling_rate_limiting_regression(self):
         """Rapid polling exceeding rate limit (max 2 per second) raises RateLimitExceeded."""

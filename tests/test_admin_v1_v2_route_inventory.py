@@ -21,13 +21,15 @@ def declared_routes(paths, *, v2):
             for decorator in node.decorator_list:
                 if (not isinstance(decorator, ast.Call) or not isinstance(decorator.func, ast.Attribute)
                         or not isinstance(decorator.func.value, ast.Name)
-                        or decorator.func.value.id != "router" or not decorator.args):
+                        or not decorator.func.value.id.endswith("router") or not decorator.args):
                     continue
                 route_arg = decorator.args[0]
                 if not isinstance(route_arg, ast.Constant) or not isinstance(route_arg.value, str):
                     continue
                 route = route_arg.value
-                if not route.startswith("/api/") or route.startswith("/api/v2/") is not v2:
+                # Client API routes live in pairing_routes.py under the /admin prefix.
+                mounted = route.removeprefix("/admin")
+                if not mounted.startswith("/api/") or mounted.startswith("/api/v2/") is not v2:
                     continue
                 method = decorator.func.attr.lower()
                 if method == "api_route":
@@ -164,8 +166,9 @@ class TestAdminV1V2RouteInventory(unittest.TestCase):
         self.assertEqual(offenders, [])
 
     def test_literal_v2_browser_paths_resolve_to_registered_routes(self):
-        registered = {route.split(" ", 1)[1] for route in declared_routes(
-            sorted((ROOT / "resolver").glob("admin*.py")), v2=True)}
+        registered = {route.split(" ", 1)[1].removeprefix("/admin") for route in declared_routes(
+            [*sorted((ROOT / "resolver").glob("admin*.py")),
+             ROOT / "resolver/pairing_routes.py"], v2=True)}
         offenders = []
         for path in sorted((ROOT / "resolver/static/admin-v2").glob("*.js")):
             source = path.read_text(encoding="utf-8")

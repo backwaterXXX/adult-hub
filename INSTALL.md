@@ -598,7 +598,7 @@ Playback and browsing happen through the Adult Hub APIs served by the resolver:
 - **Client API v1** at `/api/v1/*` for the Android and desktop companions, enabled with `ADULT_HUB_ENABLE_DESKTOP_API=true` and authenticated with a client Bearer token (see [Adult Hub Client API v1](#adult-hub-client-api-v1)).
 - **Stream endpoints** at `/admin/play/*` and artwork at `/admin/api/thumb*`, reachable from client devices.
 
-Pair a companion player with `/api/v1/auth/*` (login, refresh, or TV pairing) to obtain an access token. See [CONFIGURATION.md](CONFIGURATION.md) for the related environment variables.
+Pair a companion player with `/api/v1/auth/*` (login, refresh, or TV pairing) to obtain an access token. A paired television displays a code; approve it in the panel under **System → Devices**, where the same tab lists paired devices and revokes one immediately. See [CONFIGURATION.md](CONFIGURATION.md) for the related environment variables.
 
 ---
 

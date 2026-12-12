@@ -969,7 +969,7 @@ const context = {
     'System status includes the verified write restriction');
 
   const tabs = systemTabLinks.map(link => link.dataset.systemTab);
-  assert.deepEqual(tabs, ['status', 'backups', 'maintenance']);
+  assert.deepEqual(tabs, ['status', 'backups', 'maintenance', 'devices']);
   const backupUrl = new URL(location.href); backupUrl.hash = '#system?tab=backups';
   history.pushState({}, '', backupUrl); windowListeners.get('popstate')?.();
   assert.equal(elements.get('systemBackupView').hidden, false, 'the Backups pane has a stable route');
@@ -978,6 +978,10 @@ const context = {
   history.pushState({}, '', maintenanceUrl); windowListeners.get('popstate')?.();
   assert.equal(elements.get('systemMaintenanceView').hidden, false, 'the Maintenance pane has a stable route');
   assert.equal(elements.get('systemBackupView').hidden, true);
+  const devicesUrl = new URL(location.href); devicesUrl.hash = '#system?tab=devices';
+  history.pushState({}, '', devicesUrl); windowListeners.get('popstate')?.(); await flush(6);
+  assert.equal(elements.get('systemDevicesView').hidden, false, 'the Devices pane has a stable route');
+  assert.equal(elements.get('systemMaintenanceView').hidden, true);
   const legacyLinkcheck = new URL(location.href); legacyLinkcheck.hash = '#system?tab=linkcheck';
   history.pushState({}, '', legacyLinkcheck); windowListeners.get('popstate')?.();
   assert.equal(location.hash, '#system', 'the old Link-check address redirects to System Status');

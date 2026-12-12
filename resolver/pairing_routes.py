@@ -34,6 +34,9 @@ from common.client_auth.service import (
     PairingAlreadyExchanged,
     PairingNotFoundOrExpired,
     RateLimitExceeded,
+    list_client_sessions,
+    list_pending_pairings,
+    revoke_client_session,
     _safe_hash_token,
     _validate_bounds,
     _validate_optional_string,
@@ -389,3 +392,78 @@ async def _handle_admin_pairing_approval(request: Request) -> JSONResponse:
 async def post_admin_pairing_approve(request: Request) -> JSONResponse:
     """Approve TV pairing session out-of-band under the correct Admin V2 route prefix."""
     return await _handle_admin_pairing_approval(request)
+
+
+@admin_pairing_router.get("/admin/api/v2/pairing/pending")
+async def get_admin_pairing_pending(request: Request) -> JSONResponse:
+    """Pairing requests an operator still has to decide on."""
+    if admin_module._admin_blocked(request):
+        return _auth_response({"error": "Admin is only available locally."},
+                              status_code=status.HTTP_403_FORBIDDEN)
+
+    def _execute():
+        conn = _db_connection(request)
+        try:
+            return list_pending_pairings(conn)
+        finally:
+            conn.close()
+
+    try:
+        pending = await _run_in_thread(_execute)
+        return _auth_response({"pending": pending, "count": len(pending)}, status_code=status.HTTP_200_OK)
+    except Exception as exc:
+        logger.exception("Unexpected error while listing pending pairings: %s", exc)
+        return _auth_response({"error": "Could not list pending pairings"},
+                              status_code=status.HTTP_500_INTERNAL_SERVER_ERROR)
+
+
+@admin_pairing_router.get("/admin/api/v2/pairing/sessions")
+async def get_admin_pairing_sessions(request: Request) -> JSONResponse:
+    """Paired devices, so one can be cut off without waiting for a token to expire."""
+    if admin_module._admin_blocked(request):
+        return _auth_response({"error": "Admin is only available locally."},
+                              status_code=status.HTTP_403_FORBIDDEN)
+
+    def _execute():
+        conn = _db_connection(request)
+        try:
+            return list_client_sessions(conn)
+        finally:
+            conn.close()
+
+    try:
+        sessions = await _run_in_thread(_execute)
+        return _auth_response({"sessions": sessions, "count": len(sessions)},
+                              status_code=status.HTTP_200_OK)
+    except Exception as exc:
+        logger.exception("Unexpected error while listing paired devices: %s", exc)
+        return _auth_response({"error": "Could not list paired devices"},
+                              status_code=status.HTTP_500_INTERNAL_SERVER_ERROR)
+
+
+@admin_pairing_router.post("/admin/api/v2/pairing/sessions/{session_id}/revoke")
+async def post_admin_pairing_session_revoke(request: Request, session_id: str) -> JSONResponse:
+    """Revoke one paired device by id."""
+    denied = _admin_write_guard(request)
+    if denied is not None:
+        return denied
+
+    def _execute():
+        conn = _db_connection(request)
+        try:
+            return revoke_client_session(conn, session_id)
+        finally:
+            conn.close()
+
+    try:
+        revoked = await _run_in_thread(_execute)
+    except (ValueError, BoundedValidationError) as exc:
+        return _auth_response({"error": str(exc)}, status_code=status.HTTP_400_BAD_REQUEST)
+    except Exception as exc:
+        logger.exception("Unexpected error while revoking a paired device: %s", exc)
+        return _auth_response({"error": "Could not revoke the device"},
+                              status_code=status.HTTP_500_INTERNAL_SERVER_ERROR)
+    if not revoked:
+        return _auth_response({"error": "Unknown or already revoked session"},
+                              status_code=status.HTTP_404_NOT_FOUND)
+    return _auth_response({"revoked": True}, status_code=status.HTTP_200_OK)

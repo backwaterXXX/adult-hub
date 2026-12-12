@@ -15,6 +15,7 @@
   <script defer src="/admin/assets-v2/admin-v2-people.js"></script>
   <script defer src="/admin/assets-v2/admin-v2-review.js"></script>
   <script defer src="/admin/assets-v2/matching.js"></script>
+  <script defer src="/admin/assets-v2/devices.js"></script>
   <script defer src="/admin/assets-v2/admin-v2-main.js"></script>
   <script defer src="/admin/assets-v2/section-tabs.js"></script>
   <script defer src="/admin/assets-v2/jobs.js"></script>
@@ -243,6 +244,7 @@
             <a href="#system" data-system-tab="status">Status</a>
             <a href="#system?tab=backups" data-system-tab="backups">Backups</a>
             <a href="#system?tab=maintenance" data-system-tab="maintenance">Maintenance</a>
+            <a href="#system?tab=devices" data-system-tab="devices">Devices</a>
           </nav>
           <section id="systemStatusView" class="panel operation-history-panel" hidden aria-labelledby="systemStatusTitle">
             <div class="panel-heading"><div><h2 id="systemStatusTitle">Service status</h2><p class="page-intro">Current checks for the database, the resolver and the workers.</p></div></div>
@@ -263,6 +265,22 @@
               <button class="button button-quiet" type="button" id="clearResolverCache">Clear resolver cache</button>
             </div>
             <div id="maintenanceFeedback" class="catalog-feedback" role="status" aria-live="polite">Choose an action to continue.</div>
+          </section>
+          <section id="systemDevicesView" class="panel operation-history-panel" hidden aria-labelledby="devicesTitle">
+            <div class="panel-heading"><div><h2 class="sr-only" id="devicesTitle">Devices</h2><p class="page-intro">A television or phone shows a pairing code; approving it here gives that device a session. Revoking a device cuts it off immediately.</p></div><div><button class="button button-quiet" type="button" id="devicesRefresh">Refresh</button></div></div>
+            <div id="devicesFeedback" class="catalog-feedback" role="status" aria-live="polite">Loading devices…</div>
+            <div id="devicesPendingWrap" class="table-wrap">
+              <table class="video-table devices-table">
+                <thead><tr><th>Code</th><th>Device</th><th>Address</th><th>Expires</th><th><span class="sr-only">Actions</span></th></tr></thead>
+                <tbody id="devicesPendingRows"></tbody>
+              </table>
+            </div>
+            <div id="devicesSessionWrap" class="table-wrap">
+              <table class="video-table devices-table">
+                <thead><tr><th>Device</th><th>Paired</th><th>Refresh expires</th><th>State</th><th><span class="sr-only">Actions</span></th></tr></thead>
+                <tbody id="devicesSessionRows"></tbody>
+              </table>
+            </div>
           </section>
           <div id="jobsView" hidden>
             <div id="jobsNotice" class="state-banner jobs-notice" hidden role="status"></div>

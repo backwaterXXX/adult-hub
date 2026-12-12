@@ -159,7 +159,7 @@
       return { route: 'sources', primaryRoute: 'sources', sourcesTab: 'history', detailId: null };
     }
     if (route === 'system') {
-      return { route, primaryRoute: route, systemTab: ['backups', 'maintenance'].includes(tab) ? tab : 'status', detailId: null };
+      return { route, primaryRoute: route, systemTab: ['backups', 'maintenance', 'devices'].includes(tab) ? tab : 'status', detailId: null };
     }
     if (route === 'library') {
       const libraryTab = LIBRARY_TABS.includes(tab) ? tab : 'videos';
@@ -402,6 +402,8 @@
     $('#systemStatusView').hidden = route !== 'system' || systemTab !== 'status';
     $('#systemBackupView').hidden = route !== 'system' || systemTab !== 'backups';
     $('#systemMaintenanceView').hidden = route !== 'system' || systemTab !== 'maintenance';
+    $('#systemDevicesView').hidden = route !== 'system' || systemTab !== 'devices';
+    if (route === 'system' && systemTab === 'devices') window.AdminV2.loadDevices?.();
   }
   let channelFilterLoaded = false;
   async function loadChannelFilterOptions() {

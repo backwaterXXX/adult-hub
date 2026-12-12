@@ -879,3 +879,78 @@ def prune_retired_auth_data(conn) -> dict[str, int]:
         "pruned_pairing_sessions": pruned_pairs,
         "pruned_sessions": pruned_sessions,
     }
+
+
+def list_pending_pairings(conn, limit: int = 20) -> list[dict[str, Any]]:
+    """Pairing requests waiting for an operator decision, newest first.
+
+    The secret never leaves the device: an operator only needs the code and the
+    device name to decide, so nothing else is selected.
+    """
+    conn.execute(
+        "UPDATE client_pairing_sessions SET status = 'expired' "
+        "WHERE status IN ('pending', 'approved') AND expires_at <= CURRENT_TIMESTAMP"
+    )
+    conn.commit()
+    rows = conn.execute(
+        "SELECT id, pairing_code, device_name, device_id, client_ip, status, "
+        "       created_at, expires_at "
+        "FROM client_pairing_sessions "
+        "WHERE status = 'pending' AND expires_at > CURRENT_TIMESTAMP "
+        "ORDER BY created_at DESC LIMIT %s",
+        (max(1, min(100, int(limit))),),
+    ).fetchall()
+    return [
+        {
+            "id": str(row[0]),
+            "pairing_code": str(row[1]),
+            "device_name": str(row[2] or ""),
+            "device_id": str(row[3] or ""),
+            "client_ip": str(row[4] or ""),
+            "status": str(row[5]),
+            "created_at": row[6].isoformat() if hasattr(row[6], "isoformat") else str(row[6]),
+            "expires_at": row[7].isoformat() if hasattr(row[7], "isoformat") else str(row[7]),
+        }
+        for row in rows
+    ]
+
+
+def list_client_sessions(conn, limit: int = 50) -> list[dict[str, Any]]:
+    """Paired devices with their token lifetimes, so a device can be cut off."""
+    rows = conn.execute(
+        "SELECT id, device_name, device_id, created_at, access_expires_at, "
+        "       refresh_expires_at, revoked_at "
+        "FROM client_sessions "
+        "ORDER BY created_at DESC LIMIT %s",
+        (max(1, min(200, int(limit))),),
+    ).fetchall()
+
+    def _stamp(value: Any) -> str | None:
+        if value is None:
+            return None
+        return value.isoformat() if hasattr(value, "isoformat") else str(value)
+
+    return [
+        {
+            "id": str(row[0]),
+            "device_name": str(row[1] or ""),
+            "device_id": str(row[2] or ""),
+            "created_at": _stamp(row[3]),
+            "access_expires_at": _stamp(row[4]),
+            "refresh_expires_at": _stamp(row[5]),
+            "revoked_at": _stamp(row[6]),
+        }
+        for row in rows
+    ]
+
+
+def revoke_client_session(conn, session_id: str) -> bool:
+    """Cut a paired device off; an already revoked or unknown id changes nothing."""
+    _validate_bounds(str(session_id or ""), "session_id", 1, 64)
+    cursor = conn.execute(
+        "UPDATE client_sessions SET revoked_at = CURRENT_TIMESTAMP, updated_at = CURRENT_TIMESTAMP "
+        "WHERE id = %s AND revoked_at IS NULL",
+        (str(session_id),),
+    )
+    conn.commit()
+    return bool(cursor.rowcount)
