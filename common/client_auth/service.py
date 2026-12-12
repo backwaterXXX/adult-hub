@@ -5,7 +5,10 @@ from __future__ import annotations
 import re
 import secrets
 import time
+from datetime import datetime, timezone
 from typing import Any, NoReturn
+
+from common.admin_job_health import timestamp_seconds
 
 from common.client_auth.crypto import (
     TokenValidationError,
@@ -881,6 +884,14 @@ def prune_retired_auth_data(conn) -> dict[str, int]:
     }
 
 
+def _iso_utc(value: Any) -> str | None:
+    """Render a persisted timestamp as ISO-8601 UTC, whichever form the driver returns."""
+    stamp = timestamp_seconds(value)
+    if stamp is None:
+        return None
+    return datetime.fromtimestamp(stamp, timezone.utc).isoformat().replace("+00:00", "Z")
+
+
 def list_pending_pairings(conn, limit: int = 20) -> list[dict[str, Any]]:
     """Pairing requests waiting for an operator decision, newest first.
 
@@ -908,8 +919,8 @@ def list_pending_pairings(conn, limit: int = 20) -> list[dict[str, Any]]:
             "device_id": str(row[3] or ""),
             "client_ip": str(row[4] or ""),
             "status": str(row[5]),
-            "created_at": row[6].isoformat() if hasattr(row[6], "isoformat") else str(row[6]),
-            "expires_at": row[7].isoformat() if hasattr(row[7], "isoformat") else str(row[7]),
+            "created_at": _iso_utc(row[6]),
+            "expires_at": _iso_utc(row[7]),
         }
         for row in rows
     ]
@@ -925,20 +936,15 @@ def list_client_sessions(conn, limit: int = 50) -> list[dict[str, Any]]:
         (max(1, min(200, int(limit))),),
     ).fetchall()
 
-    def _stamp(value: Any) -> str | None:
-        if value is None:
-            return None
-        return value.isoformat() if hasattr(value, "isoformat") else str(value)
-
     return [
         {
             "id": str(row[0]),
             "device_name": str(row[1] or ""),
             "device_id": str(row[2] or ""),
-            "created_at": _stamp(row[3]),
-            "access_expires_at": _stamp(row[4]),
-            "refresh_expires_at": _stamp(row[5]),
-            "revoked_at": _stamp(row[6]),
+            "created_at": _iso_utc(row[3]),
+            "access_expires_at": _iso_utc(row[4]),
+            "refresh_expires_at": _iso_utc(row[5]),
+            "revoked_at": _iso_utc(row[6]),
         }
         for row in rows
     ]

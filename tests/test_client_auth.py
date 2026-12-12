@@ -931,6 +931,8 @@ class TestClientAuthLive(PgTestCase):
         self.assertNotIn("secret", pending[0], "the device secret must never reach the panel")
         self.assertNotIn("secret_hash", pending[0])
         self.assertEqual(pending[0]["device_name"], "Bedroom TV")
+        self.assertTrue(pending[0]["expires_at"].endswith("Z"),
+                        "timestamps reach the panel as ISO-8601 UTC, not raw epoch seconds")
 
         self.conn.execute(
             "UPDATE client_pairing_sessions SET expires_at = CURRENT_TIMESTAMP - INTERVAL '1 minute'"
@@ -952,6 +954,8 @@ class TestClientAuthLive(PgTestCase):
         self.assertEqual(len(sessions), 1)
         self.assertEqual(sessions[0]["device_name"], "Living Room TV")
         self.assertIsNone(sessions[0]["revoked_at"])
+        for field in ("created_at", "access_expires_at", "refresh_expires_at"):
+            self.assertTrue(sessions[0][field].endswith("Z"), field)
 
     def test_paired_device_revocation_cuts_the_refresh_token_off(self):
         """Revoking from the panel stops the device without waiting for the token to expire."""
