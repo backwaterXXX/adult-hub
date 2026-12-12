@@ -10,6 +10,7 @@ FOUND_REFRESH_SECONDS = 180 * 86400
 NO_MATCH_REFRESH_SECONDS = 30 * 86400
 ERROR_RETRY_BASE_SECONDS = 3600
 ERROR_RETRY_MAX_SECONDS = 7 * 86400
+UNDECODABLE_RETRY_SECONDS = 7 * 86400
 ERROR_DETAIL_MAX_LENGTH = 800
 
 
@@ -54,12 +55,15 @@ def _safe_error_detail_text(detail: str | None) -> str:
 def record_attempt(conn, entity_type: str, entity_key: str, source: str,
                    outcome: str, *, error: Exception | None = None,
                    detail: str | None = None,
-                   now: int | None = None) -> None:
+                   now: int | None = None,
+                   retry_seconds: int | None = None) -> None:
     """Persist an outcome and a short sanitized exception message.
 
     Empty results are retried monthly because source catalogues change. Errors
-    use bounded exponential backoff; successful records are refreshed twice a
-    year. Error details are sanitized and length-limited; upstream response
+    use bounded exponential backoff; a caller that knows the failure cannot pass
+    on its own (a film that will not decode) sets `retry_seconds` instead of
+    paying for the same download again tomorrow. Successful records are refreshed
+    twice a year. Error details are sanitized and length-limited; upstream response
     bodies are never stored. The sync runner is single-writer, while the
     primary key also makes this safe to call repeatedly after a crash/retry.
     """
@@ -80,6 +84,8 @@ def record_attempt(conn, entity_type: str, entity_key: str, source: str,
         delay = FOUND_REFRESH_SECONDS
     elif outcome == "no_match":
         delay = NO_MATCH_REFRESH_SECONDS
+    elif retry_seconds is not None and error is not None:
+        delay = max(0, min(ERROR_RETRY_MAX_SECONDS, int(retry_seconds)))
     else:
         delay = min(ERROR_RETRY_BASE_SECONDS * (2 ** min(error_streak - 1, 16)), ERROR_RETRY_MAX_SECONDS)
     error_code = type(error).__name__[:80] if error is not None else ""

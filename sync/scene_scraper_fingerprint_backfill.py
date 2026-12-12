@@ -28,11 +28,26 @@ def _telegram_fingerprint_batch_limit() -> int:
 _TELEGRAM_CHANNEL_LABEL = "Telegram"
 
 
-def _record_error_attempt(conn: Any, record_id: Any, source: str, exc: BaseException, debug_message: str) -> None:
+UNDECODABLE_RETRY_SECONDS = 7 * 86400
+
+
+def _is_undecodable(exc: BaseException) -> bool:
+    """A frame FFmpeg cannot decode will not appear on the next attempt either.
+
+    Retrying it costs a whole film's transfer, because FFmpeg reads the media
+    before it gives up, so such films wait a week instead of an hour.
+    """
+    return isinstance(exc, RuntimeError) and "could not extract pHash frame" in str(exc)
+
+
+def _record_error_attempt(conn: Any, record_id: Any, source: str, exc: BaseException,
+                          debug_message: str) -> None:
     """Store a failed attempt; a failure to store it is only logged at debug level."""
     if _core.record_attempt:
+        retry_seconds = UNDECODABLE_RETRY_SECONDS if _is_undecodable(exc) else None
         try:
-            _core.record_attempt(conn, "video", record_id, source, "error", error=exc)
+            _core.record_attempt(conn, "video", record_id, source, "error", error=exc,
+                                 retry_seconds=retry_seconds)
         except Exception:
             _core.logger.debug(debug_message, record_id)
 

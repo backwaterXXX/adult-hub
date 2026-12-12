@@ -38,7 +38,24 @@ _top_level_layout = _fingerprint_mp4._top_level_layout
 
 DEFAULT_BYTE_BUDGET = 256 * 1024 * 1024
 DEFAULT_TIMEOUT_SECONDS = 1200
-PREFETCH_BYTES = 128 * 1024
+# Telegram charges a full round trip per range request, so a film read end to end
+# costs one request per block: 128 KiB meant ~160 requests and a minute for a
+# 20 MB file. A few MiB per request cuts that to a handful.
+PREFETCH_BYTES = 4 * 1024 * 1024
+MIN_PREFETCH_BYTES = 64 * 1024
+MAX_PREFETCH_BYTES = 16 * 1024 * 1024
+
+
+def prefetch_bytes() -> int:
+    """Upstream block size for one range request, tuned with PHASH_PREFETCH_BYTES."""
+    raw = os.environ.get("PHASH_PREFETCH_BYTES")
+    if raw is None:
+        return PREFETCH_BYTES
+    try:
+        value = int(raw)
+    except (TypeError, ValueError):
+        return PREFETCH_BYTES
+    return max(MIN_PREFETCH_BYTES, min(MAX_PREFETCH_BYTES, value))
 
 
 class FingerprintBudgetExceeded(RuntimeError):
@@ -74,6 +91,7 @@ class FingerprintBudget:
         self.total_size: Optional[int] = None
         self.lock = threading.Lock()
         self.cache_segments: list[tuple[int, bytes]] = []
+        self.prefetch_bytes = prefetch_bytes()
         self.http_client = httpx
         self.max_bytes_per_second = max_bytes_per_second
         self.allow_rate_above_configured = bool(allow_rate_above_configured)
@@ -204,9 +222,9 @@ class FingerprintBudget:
                 data.extend(cached_data[cursor - cached_start:cursor - cached_start + take])
                 return take, 0, 0
             # Fetch a bounded block and serve FFmpeg's smaller reads from cache.
-            fetch_start = cursor // PREFETCH_BYTES * PREFETCH_BYTES
+            fetch_start = cursor // self.prefetch_bytes * self.prefetch_bytes
             fetch_end = min(
-                fetch_start + PREFETCH_BYTES - 1,
+                fetch_start + self.prefetch_bytes - 1,
                 self.total_size - 1,
             )
             return 0, fetch_start, fetch_end - fetch_start + 1

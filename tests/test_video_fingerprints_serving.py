@@ -21,8 +21,10 @@ from PIL import Image
 MODULE_PATH = Path(__file__).resolve().parents[1] / "sync" / "video_fingerprints.py"
 SYNC_DIR = MODULE_PATH.parent
 
-PREFETCH = 128 * 1024
-SIZE = 300_000
+# The harness must agree with the gateway about the block size, or every range
+# assertion below would drift from production.
+from sync.video_fingerprints import PREFETCH_BYTES as PREFETCH
+SIZE = 3 * PREFETCH
 FTYP = (20).to_bytes(4, "big") + b"ftyp" + b"isom\x00\x00\x02\x00isom"
 FRONT_MOOV = (1000).to_bytes(4, "big") + b"moov" + bytes(992)
 SOURCE = (FTYP + FRONT_MOOV).ljust(SIZE, b"\x00")

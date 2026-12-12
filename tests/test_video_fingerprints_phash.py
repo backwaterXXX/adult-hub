@@ -94,8 +94,8 @@ class TestPhashFrames(FingerprintHarness):
         self.subprocess.frames = [Completed(returncode=2, stderr=b"")]
 
         with self.assertRaisesRegex(RuntimeError,
-                                    r"exhausted its 131072-byte transfer budget "
-                                    r"after reserving 131072 bytes"):
+                                    rf"exhausted its {PREFETCH}-byte transfer budget "
+                                    rf"after reserving {PREFETCH} bytes"):
             self.phash(byte_budget=PREFETCH)
 
     def test_a_blocked_transfer_ledger_is_forwarded_to_the_caller(self):
@@ -126,8 +126,8 @@ class TestPhashFrames(FingerprintHarness):
         self.subprocess.frames = [subprocess.TimeoutExpired(cmd="ffmpeg", timeout=120)]
 
         with self.assertRaisesRegex(TimeoutError,
-                                    r"timed out extracting pHash frame at 121\.6s "
-                                    r"after reading 131072 bytes"):
+                                    rf"timed out extracting pHash frame at 121\.6s "
+                                    rf"after reading {PREFETCH} bytes"):
             self.phash()
 
     def test_the_whole_attempt_stops_at_its_deadline(self):

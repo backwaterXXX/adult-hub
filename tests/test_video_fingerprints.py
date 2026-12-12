@@ -6,7 +6,15 @@ from unittest import mock
 
 from PIL import Image
 
-from sync.video_fingerprints import FingerprintBudget, PREFETCH_BYTES, _stash_phash, _stash_sample_times
+from sync.video_fingerprints import (
+    MAX_PREFETCH_BYTES,
+    MIN_PREFETCH_BYTES,
+    PREFETCH_BYTES,
+    FingerprintBudget,
+    _stash_phash,
+    _stash_sample_times,
+    prefetch_bytes,
+)
 from sync.fingerprint_mp4 import _FaststartMP4, _top_level_layout
 
 
@@ -97,6 +105,59 @@ class TestVideoFingerprints(unittest.TestCase):
         }):
             self.assertEqual(_stash_phash(image), "1234567890abcdef")
         implementation.perception_hash.assert_called_once_with(image)
+
+
+    def test_prefetch_block_batches_a_playback_read_into_one_request(self):
+        """A block of a few MiB turns ~160 Telegram round trips for a film into a handful."""
+        self.assertGreaterEqual(PREFETCH_BYTES, 1024 * 1024)
+
+        class Response:
+            status_code = 206
+
+            def __init__(self, start, end, total):
+                self.headers = {"content-range": f"bytes {start}-{end}/{total}"}
+                self.data = b"\0" * (end - start + 1)
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *_exc):
+                return False
+
+            def iter_bytes(self):
+                yield self.data
+
+        class Client:
+            def __init__(self):
+                self.ranges = []
+
+            def stream(self, _method, _url, *, headers, timeout):
+                start, end = map(int, headers["Range"].removeprefix("bytes=").split("-"))
+                self.ranges.append((start, end))
+                return Response(start, end, PREFETCH_BYTES * 2)
+
+        budget = FingerprintBudget("telegram:-1001234567890:42:999", budget=PREFETCH_BYTES * 2)
+        budget.total_size = PREFETCH_BYTES * 2
+        client = Client()
+        budget.http_client = client
+
+        # One playback-sized read must not become a request per 64 KiB.
+        budget.fetch(0, 1024 * 1024 - 1)
+        self.assertEqual(client.ranges, [(0, PREFETCH_BYTES - 1)])
+
+    def test_prefetch_block_is_tunable_and_clamped(self):
+        with mock.patch.dict("os.environ", {"PHASH_PREFETCH_BYTES": "2097152"}):
+            self.assertEqual(prefetch_bytes(), 2097152)
+        with mock.patch.dict("os.environ", {"PHASH_PREFETCH_BYTES": "1024"}):
+            self.assertEqual(prefetch_bytes(), MIN_PREFETCH_BYTES)
+        with mock.patch.dict("os.environ", {"PHASH_PREFETCH_BYTES": "999999999"}):
+            self.assertEqual(prefetch_bytes(), MAX_PREFETCH_BYTES)
+        with mock.patch.dict("os.environ", {"PHASH_PREFETCH_BYTES": "not-a-number"}):
+            self.assertEqual(prefetch_bytes(), PREFETCH_BYTES)
+        with mock.patch.dict("os.environ", {}, clear=False):
+            import os as _os
+            _os.environ.pop("PHASH_PREFETCH_BYTES", None)
+            self.assertEqual(prefetch_bytes(), PREFETCH_BYTES)
 
     def test_gateway_never_exceeds_remaining_budget(self):
         class Response:

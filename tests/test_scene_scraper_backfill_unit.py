@@ -5,7 +5,10 @@ from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[1]
 
+import httpx
+
 import sync.scene_scraper_backfill as backfill
+import sync.scene_scraper_fingerprint_backfill as fingerprint_backfill
 from common.scene_titles import SceneLookupUnavailable
 from sync.scene_scrapers import ScrapedScene
 import sync.scene_scraper_text_sources as scene_scraper_text_sources
@@ -103,6 +106,25 @@ class TestCaptionTitleBackfill(unittest.TestCase):
         self.assertEqual((checked, updated), (1, 0))
         self.assertEqual(record_attempt.call_args.args[4], "error")
         self.assertIsInstance(record_attempt.call_args.kwargs["error"], SceneLookupUnavailable)
+
+    def test_an_undecodable_film_waits_a_week_instead_of_hourly(self):
+        """FFmpeg reads the whole film before giving up, so a retry is not cheap."""
+        with patch.object(backfill._core, "record_attempt") as record_attempt:
+            fingerprint_backfill._record_error_attempt(
+                _FakeConn(), "telegram:channel:4:file", "telegram_phash_gen",
+                RuntimeError("ffmpeg could not extract pHash frame (0): "), "debug",
+            )
+            retry = record_attempt.call_args.kwargs["retry_seconds"]
+            self.assertEqual(retry, fingerprint_backfill.UNDECODABLE_RETRY_SECONDS)
+            self.assertGreaterEqual(retry, 7 * 86400)
+
+        with patch.object(backfill._core, "record_attempt") as record_attempt:
+            fingerprint_backfill._record_error_attempt(
+                _FakeConn(), "telegram:channel:5:file", "telegram_phash_gen",
+                httpx.HTTPStatusError("502 Bad Gateway", request=httpx.Request("GET", "http://resolver:8090/x"), response=httpx.Response(502)), "debug",
+            )
+            self.assertIsNone(record_attempt.call_args.kwargs["retry_seconds"],
+                              "an unreachable channel is cheap to retry and may come back")
 
 
 if __name__ == "__main__":

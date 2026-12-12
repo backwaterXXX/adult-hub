@@ -6,8 +6,10 @@ from pg_helper import PgTestCase
 
 from common.external_metadata import (
     ERROR_RETRY_BASE_SECONDS,
+    ERROR_RETRY_MAX_SECONDS,
     FOUND_REFRESH_SECONDS,
     NO_MATCH_REFRESH_SECONDS,
+    UNDECODABLE_RETRY_SECONDS,
     record_attempt,
 )
 
@@ -48,6 +50,28 @@ class TestExternalMetadataAttempts(PgTestCase):
             "WHERE entity_type='video'"
         ).fetchone()
         self.assertEqual(float(row[0]), now + FOUND_REFRESH_SECONDS)
+
+    def test_a_failure_that_cannot_pass_sets_its_own_long_retry(self):
+        """An undecodable film waits a week instead of an hour: the retry costs a whole download."""
+        now = 1_800_000_000
+        record_attempt(self.conn, "video", "telegram:1:2", "telegram_phash_gen", "error",
+                       error=RuntimeError("ffmpeg could not extract pHash frame (0)"),
+                       retry_seconds=UNDECODABLE_RETRY_SECONDS, now=now)
+        row = self.conn.execute(
+            "SELECT error_streak,EXTRACT(EPOCH FROM next_attempt_at) FROM external_metadata_attempts "
+            "WHERE entity_key='telegram:1:2'"
+        ).fetchone()
+        self.assertEqual(row[0], 1)
+        self.assertEqual(float(row[1]), now + UNDECODABLE_RETRY_SECONDS)
+
+        # A later plain error must not stretch past the ceiling either.
+        record_attempt(self.conn, "video", "telegram:1:2", "telegram_phash_gen", "error",
+                       error=RuntimeError("again"), retry_seconds=10 ** 9, now=now + 60)
+        row = self.conn.execute(
+            "SELECT EXTRACT(EPOCH FROM next_attempt_at) FROM external_metadata_attempts "
+            "WHERE entity_key='telegram:1:2'"
+        ).fetchone()
+        self.assertEqual(float(row[0]), now + 60 + ERROR_RETRY_MAX_SECONDS)
 
 
 if __name__ == "__main__":
