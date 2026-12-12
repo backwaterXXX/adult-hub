@@ -4,15 +4,20 @@ import email.message
 import struct
 import types
 import unittest
+from unittest import mock
 
 
 from sync.fingerprint_mp4 import (
+    MAX_RANGE_WINDOW_BYTES,
+    MIN_RANGE_WINDOW_BYTES,
+    RANGE_WINDOW_BYTES,
     TELEGRAM_BLOCK_BYTES,
     _FaststartMP4,
     _RangeHandler,
     _box_header,
     _relocated_moov,
     _top_level_layout,
+    range_window_bytes,
 )
 
 
@@ -692,6 +697,39 @@ class TestRangeRequests(RangeHandlerHarness):
 
         self.assertEqual(self.header(handler, "Content-Range"), f"bytes {start}-{len(self.image) - 1}/{len(self.image)}")
         self.assertEqual(handler.wfile.body, self.image[start:])
+
+    def test_an_open_ended_request_is_answered_with_one_bounded_window(self):
+        """A film read from an offset to the end must not cost the whole film."""
+        self.serve(self.image * 4)
+        total = len(self.image) * 4
+
+        with mock.patch("sync.fingerprint_mp4.range_window_bytes", return_value=100):
+            handler = self.get("bytes=16-")
+
+        self.assertEqual(self.header(handler, "Content-Range"), f"bytes 16-115/{total}")
+        self.assertEqual(self.header(handler, "Content-Length"), "100")
+        self.assertEqual(len(handler.wfile.body), 100)
+        self.assertEqual(self.server.request_ranges, [(16, total - 1)],
+                         "the request FFmpeg made is still reported as it was")
+
+    def test_a_window_is_tunable_and_clamped(self):
+        with mock.patch.dict("os.environ", {"PHASH_RANGE_WINDOW_BYTES": "2097152"}):
+            self.assertEqual(range_window_bytes(), 2097152)
+        with mock.patch.dict("os.environ", {"PHASH_RANGE_WINDOW_BYTES": "1"}):
+            self.assertEqual(range_window_bytes(), MIN_RANGE_WINDOW_BYTES)
+        with mock.patch.dict("os.environ", {"PHASH_RANGE_WINDOW_BYTES": str(1 << 40)}):
+            self.assertEqual(range_window_bytes(), MAX_RANGE_WINDOW_BYTES)
+        with mock.patch.dict("os.environ", {"PHASH_RANGE_WINDOW_BYTES": "nonsense"}):
+            self.assertEqual(range_window_bytes(), RANGE_WINDOW_BYTES)
+
+    def test_a_request_shorter_than_a_window_is_served_in_full(self):
+        self.serve(self.image)
+
+        handler = self.get(f"bytes=0-{len(self.image) - 1}")
+
+        self.assertEqual(self.header(handler, "Content-Range"),
+                         f"bytes 0-{len(self.image) - 1}/{len(self.image)}")
+        self.assertEqual(handler.wfile.body, self.image)
 
     def test_a_hung_up_client_ends_the_transfer_without_an_error(self):
         self.serve(self.image)

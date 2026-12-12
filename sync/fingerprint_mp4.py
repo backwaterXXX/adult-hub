@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import http.server
+import os
 import re
 from typing import TYPE_CHECKING, Optional
 
@@ -11,6 +12,26 @@ if TYPE_CHECKING:
 
 
 TELEGRAM_BLOCK_BYTES = 64 * 1024
+
+# FFmpeg asks for a range that runs to the end of the file and keeps reading
+# until it has what it needs, so serving the whole request means a single probe
+# of a 1 GB film costs a gigabyte of Telegram transfer. Answer with one bounded
+# window and let FFmpeg ask again for whatever more it wants.
+RANGE_WINDOW_BYTES = 8 * 1024 * 1024
+MIN_RANGE_WINDOW_BYTES = 1 * 1024 * 1024
+MAX_RANGE_WINDOW_BYTES = 64 * 1024 * 1024
+
+
+def range_window_bytes() -> int:
+    """Bytes one range response may carry, tuned with PHASH_RANGE_WINDOW_BYTES."""
+    raw = os.environ.get("PHASH_RANGE_WINDOW_BYTES")
+    if raw is None:
+        return RANGE_WINDOW_BYTES
+    try:
+        value = int(raw)
+    except (TypeError, ValueError):
+        return RANGE_WINDOW_BYTES
+    return max(MIN_RANGE_WINDOW_BYTES, min(MAX_RANGE_WINDOW_BYTES, value))
 
 
 class _RangeHandler(http.server.BaseHTTPRequestHandler):
@@ -53,9 +74,10 @@ class _RangeHandler(http.server.BaseHTTPRequestHandler):
         # the selected frame before FFmpeg can parse the MP4 index and seek.
         # Send bounded chunks as they arrive instead; FFmpeg closes the socket
         # once it has decoded a frame, so unused media is never fetched.
+        served_end = min(requested_end, start + range_window_bytes() - 1)
         self.send_response(206)
-        self.send_header("Content-Range", f"bytes {start}-{requested_end}/{total_size}")
-        self.send_header("Content-Length", str(requested_end - start + 1))
+        self.send_header("Content-Range", f"bytes {start}-{served_end}/{total_size}")
+        self.send_header("Content-Length", str(served_end - start + 1))
         self.send_header("Accept-Ranges", "bytes")
         self.send_header("Content-Type", "video/mp4")
         self.send_header("Connection", "close")
@@ -64,8 +86,8 @@ class _RangeHandler(http.server.BaseHTTPRequestHandler):
 
         cursor = start
         try:
-            while cursor <= requested_end:
-                chunk_end = min(requested_end, cursor + TELEGRAM_BLOCK_BYTES - 1)
+            while cursor <= served_end:
+                chunk_end = min(served_end, cursor + TELEGRAM_BLOCK_BYTES - 1)
                 actual_end, data = self.server.virtual_mp4.fetch(cursor, chunk_end)  # type: ignore[attr-defined]
                 if not data:
                     budget = self.server.fingerprint_budget  # type: ignore[attr-defined]
