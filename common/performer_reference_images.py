@@ -217,6 +217,7 @@ def exact_stashdb_performer_id(conn, name: str) -> str | None:
 def rank_performer_reference_candidates(
     conn, *, minimum_library_videos: int = 10, limit: int = 100,
     image_count_mode: str = "single_face", pending_model_version: str | None = None,
+    order: str = "images",
 ) -> list[PerformerReferenceCandidate]:
     """Rank profiles by usable unique images (or raw source refs), then appearances.
 
@@ -226,13 +227,23 @@ def rank_performer_reference_candidates(
     ``image_count_mode='source'`` is for selecting an initial extraction queue;
     the default counts content hashes from exactly-one-face images. When
     ``pending_model_version`` is set, only stale or incomplete galleries are
-    returned.
+    returned. ``order='library'`` leads with the performers already credited in
+    the most library videos and uses the image count only as a tie-break, which
+    is what a popularity-ordered rollout needs.
     """
     minimum_library_videos = max(1, int(minimum_library_videos))
     limit = max(0, min(int(limit), 10_000))
     image_count_mode = str(image_count_mode or "").strip().casefold()
     if image_count_mode not in {"source", "single_face"}:
         raise ValueError("image_count_mode must be 'source' or 'single_face'")
+    order = str(order or "").strip().casefold()
+    if order not in {"images", "library"}:
+        raise ValueError("order must be 'images' or 'library'")
+    order_by = (
+        "a.video_count DESC,COALESCE(i.image_count,0) DESC,lower(c.name),c.id"
+        if order == "library" else
+        "COALESCE(i.image_count,0) DESC,a.video_count DESC,lower(c.name),c.id"
+    )
     image_count = (
         "CAST(count(DISTINCT source_image_key) FILTER (WHERE active=TRUE) AS integer)"
         if image_count_mode == "source" else
@@ -300,7 +311,7 @@ def rank_performer_reference_candidates(
         """ + pending_join + """
         LEFT JOIN image_counts i ON i.performer_id=c.id
         WHERE a.video_count >= %s
-        ORDER BY COALESCE(i.image_count,0) DESC,a.video_count DESC,lower(c.name),c.id
+        ORDER BY """ + order_by + """
         LIMIT %s
     """, (*params, minimum_library_videos, limit)).fetchall()
     return [PerformerReferenceCandidate(

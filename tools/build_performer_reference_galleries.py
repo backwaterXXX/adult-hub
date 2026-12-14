@@ -4,6 +4,11 @@
 Usage:
     python3 tools/build_performer_reference_galleries.py --limit 3
     python3 tools/build_performer_reference_galleries.py --limit 3 --apply
+    python3 tools/build_performer_reference_galleries.py --limit 50 --order library --apply
+
+--order library leads with the performers credited in the most library videos
+and uses the image count only as a tie-break, so a rollout can start with the
+best-known casts instead of the best-documented profiles.
 
 Without ``--apply`` the tool downloads and analyzes images but writes nothing to
 PostgreSQL. Image bytes stay in memory; logs and JSON output contain no URLs or
@@ -58,6 +63,10 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--refresh", action="store_true", help="Rebuild galleries even when current")
     parser.add_argument("--apply", action="store_true", help="Persist hashes, embeddings, and galleries")
     parser.add_argument("--pause-seconds", type=float, default=0.25)
+    parser.add_argument(
+        "--order", choices=("images", "library"), default="images",
+        help="Queue order: most usable images first, or most library videos first",
+    )
     args = parser.parse_args(argv)
 
     _load_local_environment()
@@ -91,6 +100,7 @@ def main(argv: list[str] | None = None) -> int:
                 limit=10_000 if args.performer_id else limit,
                 image_count_mode="source",
                 pending_model_version=pending_model,
+                order=args.order,
             )
             conn.commit()
             if args.performer_id:

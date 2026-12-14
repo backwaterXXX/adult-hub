@@ -348,6 +348,55 @@ class RankReferenceCandidatesTests(PgTestCase):
         self.assertEqual([item.reference_image_count for item in candidates], [2, 1, 1])
         self.assertEqual(candidates[0].library_video_count, 5)
 
+    def test_library_order_leads_with_the_most_credited_performers(self):
+        with self.conn:
+            _catalog(self.conn, "stashdb:documented", "Well Documented")
+            _catalog(self.conn, "stashdb:popular", "Library Regular")
+            _appearance(self.conn, "Well Documented", 4)
+            _appearance(self.conn, "Library Regular", 12)
+            replace_reference_images_for_source_people(self.conn, "stashdb", [
+                ("stashdb:documented", "documented",
+                 ["https://stashdb.org/a.jpg", "https://stashdb.org/b.jpg",
+                  "https://stashdb.org/c.jpg"]),
+                ("stashdb:popular", "popular", ["https://stashdb.org/d.jpg"]),
+            ])
+
+        by_images = rank_performer_reference_candidates(
+            self.conn, minimum_library_videos=4, limit=10, image_count_mode="source")
+        by_library = rank_performer_reference_candidates(
+            self.conn, minimum_library_videos=4, limit=10, image_count_mode="source",
+            order="library")
+
+        self.assertEqual([item.performer_id for item in by_images],
+                         ["stashdb:documented", "stashdb:popular"])
+        self.assertEqual([item.performer_id for item in by_library],
+                         ["stashdb:popular", "stashdb:documented"])
+        self.assertEqual(by_library[0].library_video_count, 12)
+
+    def test_library_order_limits_the_popular_segment_first(self):
+        with self.conn:
+            for index, videos in enumerate((3, 8, 20)):
+                performer_id = f"stashdb:p{index}"
+                name = f"Performer {index}"
+                _catalog(self.conn, performer_id, name)
+                _appearance(self.conn, name, videos)
+                replace_reference_images_for_source_people(self.conn, "stashdb", [
+                    (performer_id, f"p{index}", [f"https://stashdb.org/{index}.jpg"]),
+                ])
+
+        top_two = rank_performer_reference_candidates(
+            self.conn, minimum_library_videos=1, limit=2, image_count_mode="source",
+            order="library")
+
+        self.assertEqual([item.performer_id for item in top_two],
+                         ["stashdb:p2", "stashdb:p1"])
+
+    def test_rejects_an_unknown_queue_order(self):
+        with self.assertRaises(ValueError):
+            rank_performer_reference_candidates(
+                self.conn, minimum_library_videos=1, limit=1, image_count_mode="source",
+                order="popularity")
+
     def test_ambiguous_credit_label_is_never_ranked(self):
         with self.conn:
             _catalog(self.conn, "stashdb:one", "Shared Name")
