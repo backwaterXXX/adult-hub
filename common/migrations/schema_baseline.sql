@@ -509,6 +509,50 @@ CREATE TABLE public.performer_photos (
     updated_at timestamp with time zone
 );
 
+CREATE TABLE public.video_cast_proposals (
+    proposal_id text NOT NULL,
+    video_id text NOT NULL,
+    performer_id text,
+    performer_name text NOT NULL,
+    source text NOT NULL,
+    status text DEFAULT 'pending'::text NOT NULL,
+    confidence real,
+    evidence jsonb DEFAULT '{}'::jsonb NOT NULL,
+    note text,
+    created_at timestamp with time zone DEFAULT CURRENT_TIMESTAMP NOT NULL,
+    updated_at timestamp with time zone DEFAULT CURRENT_TIMESTAMP NOT NULL,
+    decided_at timestamp with time zone,
+    decided_by text,
+    CONSTRAINT video_cast_proposals_confidence_ck CHECK (((confidence IS NULL) OR ((confidence >= (0)::double precision) AND (confidence <= (1)::double precision)))),
+    CONSTRAINT video_cast_proposals_decided_ck CHECK (((status = ANY (ARRAY['pending'::text, 'withdrawn'::text])) OR (decided_at IS NOT NULL))),
+    CONSTRAINT video_cast_proposals_evidence_ck CHECK ((jsonb_typeof(evidence) = 'object'::text)),
+    CONSTRAINT video_cast_proposals_name_ck CHECK ((btrim(performer_name) <> ''::text)),
+    CONSTRAINT video_cast_proposals_source_ck CHECK ((source = ANY (ARRAY['ocr'::text, 'phash'::text, 'stashdb'::text, 'duplicate'::text, 'title'::text, 'experiment'::text, 'manual'::text]))),
+    CONSTRAINT video_cast_proposals_status_ck CHECK ((status = ANY (ARRAY['pending'::text, 'approved'::text, 'rejected'::text, 'withdrawn'::text])))
+);
+
+CREATE TABLE public.video_cast_proposal_events (
+    event_id bigint NOT NULL,
+    proposal_id text NOT NULL,
+    action text NOT NULL,
+    from_status text,
+    to_status text NOT NULL,
+    actor text,
+    note text,
+    created_at timestamp with time zone DEFAULT CURRENT_TIMESTAMP NOT NULL,
+    CONSTRAINT video_cast_proposal_events_action_ck CHECK ((action = ANY (ARRAY['created'::text, 'approved'::text, 'rejected'::text, 'reverted'::text, 'withdrawn'::text]))),
+    CONSTRAINT video_cast_proposal_events_to_status_ck CHECK ((to_status = ANY (ARRAY['pending'::text, 'approved'::text, 'rejected'::text, 'withdrawn'::text])))
+);
+
+CREATE SEQUENCE public.video_cast_proposal_events_event_id_seq
+    START WITH 1
+    INCREMENT BY 1
+    NO MINVALUE
+    NO MAXVALUE
+    CACHE 1;
+
+ALTER SEQUENCE public.video_cast_proposal_events_event_id_seq OWNED BY public.video_cast_proposal_events.event_id;
+
 CREATE TABLE public.video_face_decisions (
     job_id text NOT NULL,
     video_id text NOT NULL,
@@ -1140,6 +1184,8 @@ ALTER TABLE ONLY public.metadata_review_proposals ALTER COLUMN id SET DEFAULT ne
 
 ALTER TABLE ONLY public.performer_catalog_aliases ALTER COLUMN id SET DEFAULT nextval('public.performer_catalog_aliases_id_seq'::regclass);
 
+ALTER TABLE ONLY public.video_cast_proposal_events ALTER COLUMN event_id SET DEFAULT nextval('public.video_cast_proposal_events_event_id_seq'::regclass);
+
 ALTER TABLE ONLY public.resolver_usage_events ALTER COLUMN id SET DEFAULT nextval('public.resolver_usage_events_id_seq'::regclass);
 
 ALTER TABLE ONLY public.telegram_performer_proposals ALTER COLUMN id SET DEFAULT nextval('public.telegram_performer_proposals_id_seq'::regclass);
@@ -1148,6 +1194,16 @@ ALTER TABLE ONLY public.video_visual_history ALTER COLUMN id SET DEFAULT nextval
 
 ALTER TABLE ONLY public.admin_action_events
     ADD CONSTRAINT admin_action_events_pkey PRIMARY KEY (id);
+
+ALTER TABLE ONLY public.video_cast_proposal_events
+    ADD CONSTRAINT video_cast_proposal_events_pkey PRIMARY KEY (event_id);
+
+ALTER TABLE ONLY public.video_cast_proposals
+    ADD CONSTRAINT video_cast_proposals_pkey PRIMARY KEY (proposal_id);
+
+ALTER TABLE ONLY public.video_cast_proposal_events
+    ADD CONSTRAINT video_cast_proposal_events_proposal_fkey FOREIGN KEY (proposal_id)
+    REFERENCES public.video_cast_proposals(proposal_id) ON DELETE CASCADE;
 
 ALTER TABLE ONLY public.admin_audit_events
     ADD CONSTRAINT admin_audit_events_event_key_key UNIQUE (event_key);
@@ -1726,6 +1782,14 @@ CREATE INDEX resolver_usage_events_ts_idx ON public.resolver_usage_events USING 
 
 CREATE INDEX resolver_usage_events_kind_ts_idx ON public.resolver_usage_events USING btree (kind, ts);
 CREATE INDEX resolver_playback_quality_events_ts_idx ON public.resolver_playback_quality_events USING btree (ts);
+CREATE UNIQUE INDEX uq_video_cast_proposals_evidence ON public.video_cast_proposals USING btree (video_id, source, COALESCE(performer_id, ''::text), lower(performer_name));
+
+CREATE INDEX idx_video_cast_proposals_source ON public.video_cast_proposals USING btree (source, status, created_at DESC);
+
+CREATE INDEX idx_video_cast_proposals_video ON public.video_cast_proposals USING btree (video_id, status);
+
+CREATE INDEX idx_video_cast_proposal_events_proposal ON public.video_cast_proposal_events USING btree (proposal_id, created_at DESC);
+
 CREATE INDEX idx_video_face_decisions_level ON public.video_face_decisions USING btree (level, created_at DESC);
 CREATE INDEX idx_video_face_decisions_performer ON public.video_face_decisions USING btree (performer_id, created_at DESC) WHERE (performer_id IS NOT NULL);
 CREATE INDEX idx_video_face_decisions_video ON public.video_face_decisions USING btree (video_id, created_at DESC);

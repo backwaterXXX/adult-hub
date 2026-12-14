@@ -54,6 +54,7 @@ from common.migrations.m0034_playback_quality_events import migration as playbac
 from common.migrations.m0035_performer_reference_images import migration as performer_reference_images
 from common.migrations.m0036_video_face_decisions import migration as video_face_decisions
 from common.migrations.m0037_performer_lookalike_exclusions import migration as performer_lookalike_exclusions
+from common.migrations.m0038_video_cast_proposals import migration as video_cast_proposals
 
 logger = logging.getLogger(__name__)
 
@@ -97,6 +98,7 @@ MIGRATIONS: tuple[Migration, ...] = (
     performer_reference_images,
     video_face_decisions,
     performer_lookalike_exclusions,
+    video_cast_proposals,
 )
 
 
@@ -144,6 +146,8 @@ APPLICATION_TABLES: tuple[str, ...] = (
     "video_phash_provenance",
     "video_phash_thumbnails",
     "video_phash_jobs",
+    "video_cast_proposal_events",
+    "video_cast_proposals",
     "video_face_decisions",
     "video_visual_signatures",
     "video_visual_comparisons",
