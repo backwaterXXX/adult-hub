@@ -207,3 +207,38 @@ class TestFaceShadowEndToEnd(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+class TestGalleryInputsCache(unittest.TestCase):
+    def setUp(self) -> None:
+        face_shadow._GALLERY_CACHE["inputs"] = None
+        face_shadow._GALLERY_CACHE["loaded_at"] = 0.0
+        self.loads = 0
+
+    def _loader(self, _conn):
+        self.loads += 1
+        return {"alice": (1.0, 0.0)}, set()
+
+    def test_reuses_inputs_within_the_window(self):
+        with patch.object(face_shadow.db, "connect", return_value=_FakeConn()):
+            first = face_shadow.gallery_inputs_cached(None, gallery_loader=self._loader, now=100.0)
+            second = face_shadow.gallery_inputs_cached(None, gallery_loader=self._loader, now=200.0)
+        self.assertEqual(self.loads, 1)
+        self.assertIs(first, second)
+
+    def test_reloads_after_the_window(self):
+        with patch.object(face_shadow.db, "connect", return_value=_FakeConn()):
+            face_shadow.gallery_inputs_cached(None, gallery_loader=self._loader, now=100.0)
+            face_shadow.gallery_inputs_cached(
+                None, gallery_loader=self._loader, now=100.0 + face_shadow.GALLERY_CACHE_SECONDS)
+        self.assertEqual(self.loads, 2)
+
+    def test_closes_the_connection(self):
+        conn = _FakeConn()
+        with patch.object(face_shadow.db, "connect", return_value=conn):
+            face_shadow.gallery_inputs_cached(None, gallery_loader=self._loader, now=1.0)
+        self.assertTrue(conn.closed)
+        self.assertTrue(conn.rolled_back)
+
+
+if __name__ == "__main__":
+    unittest.main()

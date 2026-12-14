@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import logging
 import os
+import time
 from typing import Any, Callable
 
 from common import db
@@ -20,9 +21,15 @@ from common.performer_gallery_matching import (
     MatchSettings,
     decide,
 )
+from common.performer_gallery_index import decision_inputs
 from common.video_face_observations import FrameInput, observe_frames, read_frame
 
 LOGGER = logging.getLogger("resolver.face_shadow")
+
+# Gallery inputs cost a full lookalike pass (~1-2 s on 500 galleries), so reuse
+# them across jobs for a short while instead of paying it per pHash job.
+GALLERY_CACHE_SECONDS = 600.0
+_GALLERY_CACHE: dict[str, Any] = {"inputs": None, "loaded_at": 0.0}
 
 
 def face_shadow_enabled() -> bool:
@@ -89,22 +96,31 @@ def make_shadow_callback(
 
 
 def _load_gallery_inputs(conn: Any) -> tuple[dict[str, tuple[float, ...]], set[str]]:
-    from tools.benchmark_gallery_decision_layer import (
-        load_galleries,
-        load_photos,
-        lookalike_exclusions,
-    )
-    import numpy as np
+    names, galleries, excluded = decision_inputs(conn)
+    del names
+    return galleries, excluded
 
-    galleries = load_galleries(conn)
-    if not galleries:
-        return {}, set()
-    performer_ids = [row[0] for row in galleries]
-    centroids = np.asarray([row[2] for row in galleries], dtype=np.float32)
-    photos = load_photos(conn, performer_ids)
-    excluded = lookalike_exclusions(performer_ids, centroids, photos)
-    plain = {row[0]: tuple(float(value) for value in row[2]) for row in galleries}
-    return plain, excluded
+
+def gallery_inputs_cached(
+    db_url: str | None,
+    *,
+    gallery_loader: Callable[[Any], tuple[dict[str, tuple[float, ...]], set[str]]] | None = None,
+    now: float | None = None,
+) -> tuple[dict[str, tuple[float, ...]], set[str]]:
+    """Gallery inputs, reloaded at most once per ``GALLERY_CACHE_SECONDS``."""
+    stamp = time.monotonic() if now is None else now
+    cached = _GALLERY_CACHE["inputs"]
+    if cached is not None and stamp - float(_GALLERY_CACHE["loaded_at"]) < GALLERY_CACHE_SECONDS:
+        return cached
+    conn = db.connect(db_url)
+    try:
+        inputs = (gallery_loader or _load_gallery_inputs)(conn)
+        conn.rollback()
+    finally:
+        conn.close()
+    _GALLERY_CACHE["inputs"] = inputs
+    _GALLERY_CACHE["loaded_at"] = stamp
+    return inputs
 
 
 def _reconstruct_observations(raw_observations: list[dict[str, Any]]) -> list[FrameObservation]:
@@ -151,13 +167,7 @@ def evaluate_face_shadow(
     if not observations:
         decision = {"level": NO_RESULT, "reason": "no_usable_face", "score": None, "margin": None, "support": 0}
     else:
-        conn = db.connect(db_url)
-        try:
-            loader = gallery_loader or _load_gallery_inputs
-            galleries, excluded = loader(conn)
-            conn.rollback()
-        finally:
-            conn.close()
+        galleries, excluded = gallery_inputs_cached(db_url, gallery_loader=gallery_loader)
         if not galleries:
             decision = {"level": NO_RESULT, "reason": "no_galleries", "score": None, "margin": None, "support": 0}
         else:
