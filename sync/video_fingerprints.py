@@ -49,6 +49,12 @@ DEFAULT_TIMEOUT_SECONDS = 1200
 PREFETCH_BYTES = 1024 * 1024
 MIN_PREFETCH_BYTES = 64 * 1024
 MAX_PREFETCH_BYTES = 16 * 1024 * 1024
+# A range response ends where the adaptive window ends, and FFmpeg reports
+# "Stream ends prematurely" instead of asking for the rest. One frame may
+# therefore be read again with a wider window before the film fails: the blocks
+# already fetched stay in the gateway cache, so a retry only costs what it adds.
+# The last scale lifts the window entirely, which is what a stuck frame needs.
+FRAME_WINDOW_SCALES: tuple[Optional[float], ...] = (1.0, 2.0, 4.0, 8.0, None)
 DEFAULT_ML_FRAME_WIDTH = 960
 MIN_ML_FRAME_WIDTH = 320
 MAX_ML_FRAME_WIDTH = 1920
@@ -473,13 +479,17 @@ def _emit_phash_size(size_sink: Optional[Callable[[int], None]], chosen_variant:
             logger.debug("Ignored exception in telegram_phash", exc_info=True)
 
 
-def _start_range_server(budget: FingerprintBudget):
+def _start_range_server(budget: FingerprintBudget, duration: Optional[float] = None):
+    """Serve one film to FFmpeg, sizing responses to the media around each seek."""
     virtual_mp4 = _FaststartMP4(budget)
     server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _RangeHandler)
     server.fingerprint_budget = budget
     server.virtual_mp4 = virtual_mp4
     server.request_ranges = []
     server.transfer_error = None
+    server.video_duration = duration
+    server.range_window_scale = 1.0
+    server.truncated_responses = 0
     thread = threading.Thread(target=server.serve_forever, daemon=True)
     thread.start()
     return server, thread
@@ -521,6 +531,30 @@ class _MlExtractionState:
         self.frames: list[dict[str, Any]] = []
 
 
+# FFmpeg reports a response that ended before its frame did in these words, and
+# silently produces no frame at all when the range ends exactly on a packet.
+_TRUNCATED_RANGE_MARKERS = (b"ends prematurely", b"Invalid data found",
+                            b"Could not find codec parameters", b"partial file")
+
+
+def _apply_window_scale(server, scale: Optional[float]) -> None:
+    """Widen (or lift) the range window for the next FFmpeg attempt."""
+    server.range_window_scale = scale
+
+
+def _window_truncated(server, seen_before: int) -> bool:
+    """True when one of the responses FFmpeg read ended at its window."""
+    return getattr(server, "truncated_responses", 0) > seen_before
+
+
+def _wider_window_may_help(result) -> bool:
+    """True when FFmpeg stopped at the end of a range response, not on a real error."""
+    stderr = getattr(result, "stderr", b"") or b""
+    if not stderr.strip():
+        return True
+    return any(marker in stderr for marker in _TRUNCATED_RANGE_MARKERS)
+
+
 def _unlink_quietly(path: Optional[str]) -> None:
     if not path:
         return
@@ -532,19 +566,28 @@ def _unlink_quietly(path: Optional[str]) -> None:
 
 def _extract_sample_frame(ffmpeg: str, video_url: str, timestamp: float, deadline: float,
                           budget: FingerprintBudget, server, image_module):
-    timeout = max(1.0, min(120.0, deadline - time.monotonic()))
-    try:
-        result = subprocess.run(
-            [ffmpeg, "-nostdin", "-hide_banner", "-loglevel", "error", "-ss",
-             str(timestamp), "-seekable", "1", "-i", video_url, "-frames:v", "1", "-vf", "scale=160:-2",
-             "-f", "image2pipe", "-vcodec", "bmp", "pipe:1"],
-            stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=timeout, check=False,
-        )
-    except subprocess.TimeoutExpired as exc:
-        raise TimeoutError(
-            f"ffmpeg timed out extracting pHash frame at {timestamp:.1f}s "
-            f"after reading {budget.bytes_read} bytes"
-        ) from exc
+    for scale in FRAME_WINDOW_SCALES:
+        _apply_window_scale(server, scale)
+        truncated_before = getattr(server, "truncated_responses", 0)
+        timeout = max(1.0, min(120.0, deadline - time.monotonic()))
+        try:
+            result = subprocess.run(
+                [ffmpeg, "-nostdin", "-hide_banner", "-loglevel", "error", "-ss",
+                 str(timestamp), "-seekable", "1", "-i", video_url, "-frames:v", "1", "-vf", "scale=160:-2",
+                 "-f", "image2pipe", "-vcodec", "bmp", "pipe:1"],
+                stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=timeout, check=False,
+            )
+        except subprocess.TimeoutExpired as exc:
+            raise TimeoutError(
+                f"ffmpeg timed out extracting pHash frame at {timestamp:.1f}s "
+                f"after reading {budget.bytes_read} bytes"
+            ) from exc
+        if result.returncode == 0 and result.stdout:
+            break
+        if getattr(server, "transfer_error", None):
+            break
+        if not (_window_truncated(server, truncated_before) and _wider_window_may_help(result)):
+            break
     if result.returncode != 0 or not result.stdout:
         _raise_frame_failure(server, budget, result)
     image = image_module.open(BytesIO(result.stdout)).convert("RGBA")
@@ -589,6 +632,7 @@ def _extract_sample_frame_dual(ffmpeg: str, video_url: str, timestamp: float, de
                                index: int, ml_state: _MlExtractionState):
     """Extract 160px pHash BMP and optional scaled ML JPEG from a single decode."""
     ml_temp_path = os.path.join(ml_state.dir, f"frame_{index:02d}.jpg")
+    _apply_window_scale(server, 1.0)
     timeout = max(1.0, min(120.0, deadline - time.monotonic()))
     filter_graph = (
         f"[0:v]split=2[v_phash][v_ml];"
@@ -687,6 +731,7 @@ def _collect_sample_frames(ffmpeg: str, video_url: str, server, budget: Fingerpr
             visual_samples.append(_visual_sample(image, timestamp, deps.compute_dhash))
         if include_thumbnail:
             _note_thumbnail_candidate(image, index, thumbnail_candidates, deps)
+    _apply_window_scale(server, 1.0)
 
 
 def _render_thumbnail_candidate(ffmpeg: str, video_url: str, timestamp: float,
@@ -875,7 +920,7 @@ def telegram_phash(video_id: str, duration: int, *, byte_budget: int = DEFAULT_B
             signal.signal(signal.SIGTERM, _handle_ml_sigterm)
             installed_sigterm = True
 
-    server, thread = _start_range_server(budget)
+    server, thread = _start_range_server(budget, duration)
     deadline = time.monotonic() + max(1, int(timeout_seconds))
     frames = []
     visual_samples = []
@@ -907,6 +952,26 @@ def telegram_phash(video_id: str, duration: int, *, byte_budget: int = DEFAULT_B
         thread.join(timeout=2)
 
 
+def _extract_verification_frame(ffmpeg: str, video_url: str, timestamp: float,
+                                timeout: float, server):
+    """One grayscale 160x90 frame, widening the range window if a response ended early."""
+    for scale in FRAME_WINDOW_SCALES:
+        _apply_window_scale(server, scale)
+        truncated_before = getattr(server, "truncated_responses", 0)
+        result = subprocess.run(
+            [ffmpeg, "-nostdin", "-hide_banner", "-loglevel", "error", "-ss",
+             f"{float(timestamp):.3f}", "-seekable", "1", "-i", video_url,
+             "-frames:v", "1", "-vf", "scale=160:90,format=gray", "-pix_fmt", "gray",
+             "-f", "rawvideo", "pipe:1"],
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=timeout, check=False,
+        )
+        if len(result.stdout) == 160 * 90 or getattr(server, "transfer_error", None):
+            return result
+        if not (_window_truncated(server, truncated_before) and _wider_window_may_help(result)):
+            return result
+    return result
+
+
 def telegram_frame_samples(video_id: str, timestamps: list[float], *,
                           byte_budget: int = DEFAULT_BYTE_BUDGET,
                           timeout_seconds: int = DEFAULT_TIMEOUT_SECONDS,
@@ -923,14 +988,7 @@ def telegram_frame_samples(video_id: str, timestamps: list[float], *,
     budget = FingerprintBudget(video_id, budget=byte_budget, resolver_url=resolver_url,
                                cache_dir=cache_dir, cache_id=cache_id, variant=None)
     budget.load_size()
-    virtual_mp4 = _FaststartMP4(budget)
-    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _RangeHandler)
-    server.fingerprint_budget = budget
-    server.virtual_mp4 = virtual_mp4
-    server.request_ranges = []
-    server.transfer_error = None
-    thread = threading.Thread(target=server.serve_forever, daemon=True)
-    thread.start()
+    server, thread = _start_range_server(budget, max(timestamps) if timestamps else None)
     deadline = time.monotonic() + max(1, int(timeout_seconds))
     output = []
     try:
@@ -939,13 +997,7 @@ def telegram_frame_samples(video_id: str, timestamps: list[float], *,
             if time.monotonic() >= deadline:
                 raise TimeoutError("Visual verification exceeded its time limit")
             remaining = max(1.0, min(90.0, deadline - time.monotonic()))
-            result = subprocess.run(
-                [ffmpeg, "-nostdin", "-hide_banner", "-loglevel", "error", "-ss",
-                 f"{float(timestamp):.3f}", "-seekable", "1", "-i", video_url,
-                 "-frames:v", "1", "-vf", "scale=160:90,format=gray", "-pix_fmt", "gray",
-                 "-f", "rawvideo", "pipe:1"],
-                stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=remaining, check=False,
-            )
+            result = _extract_verification_frame(ffmpeg, video_url, timestamp, remaining, server)
             if result.returncode or len(result.stdout) != 160 * 90:
                 detail = str(getattr(server, "transfer_error", "") or "")
                 if "budget exhausted" in detail.lower():
