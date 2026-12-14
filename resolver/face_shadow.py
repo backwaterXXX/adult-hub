@@ -337,6 +337,11 @@ def store_decision(db_url: str | None, job_id: str, shadow_payload: dict[str, An
 # a reviewer approves or rejects it. Nothing here writes cast: the proposal is a
 # claim, and approving it is a separate, human step.
 PROPOSAL_LEVELS = ("auto", "candidate")
+# A reviewer is asked to confirm a claim, so a claim made from one frame - a face
+# seen once, at a filterable score - is not worth their time: every proposal that
+# looked wrong on the pilot batch came from a single moment. Two distinct moments,
+# the same floor the matcher uses for an automatic assignment.
+MINIMUM_PROPOSAL_SUPPORT = 2
 
 
 def _performer_name(conn: Any, performer_id: str) -> str | None:
@@ -352,6 +357,9 @@ def record_decision_proposal(db_url: str | None, job_id: str, shadow_payload: di
     log = logger or LOGGER
     performer_id = summary.get("performer_id")
     if summary.get("level") not in PROPOSAL_LEVELS or not performer_id:
+        return False
+    if int(summary.get("support") or 0) < MINIMUM_PROPOSAL_SUPPORT:
+        log.info("Face shadow job %s proposal skipped (single moment of support)", job_id)
         return False
     video_id = str(shadow_payload.get("video_id") or "").strip()
     if not video_id:

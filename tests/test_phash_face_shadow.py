@@ -409,6 +409,18 @@ class TestDecisionProposal(unittest.TestCase):
         self.assertFalse(stored)
         upsert.assert_not_called()
 
+    def test_a_single_moment_of_support_is_not_offered_to_a_reviewer(self):
+        # One frame is a hint, not a claim worth a reviewer's time: the decision is
+        # still stored and counted, but no proposal is created.
+        with patch.object(face_shadow, "upsert_proposal") as upsert:
+            stored = face_shadow.record_decision_proposal(
+                "postgresql://unused", "job-5", {"video_id": "telegram:-1:2:7"},
+                self._summary(level="candidate", reason="single_moment_support",
+                              support=1, score=0.62, margin=0.21))
+
+        self.assertFalse(stored)
+        upsert.assert_not_called()
+
     def test_unknown_performer_is_reported_not_written(self):
         conn = _FakeConn(performer_name=None)
         with patch.object(face_shadow.db, "connect", return_value=conn), \
