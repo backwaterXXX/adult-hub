@@ -15,6 +15,7 @@ is transitive, so a chain of overlapping pairs becomes one group.
 from __future__ import annotations
 
 from collections import defaultdict
+from typing import Iterable
 
 import numpy as np
 
@@ -48,10 +49,14 @@ def pair_reasons(pair: dict, centroid_threshold: float = DEFAULT_CENTROID_THRESH
     return reasons
 
 
-def build_groups(members: list[str], pairs: list[dict], *,
+def build_groups(members: list[str], pairs: Iterable[dict], *,
                  centroid_threshold: float = DEFAULT_CENTROID_THRESHOLD,
                  individual_threshold: float = DEFAULT_INDIVIDUAL_THRESHOLD) -> list[dict]:
-    """Union performer pairs that either signal marks as indistinguishable."""
+    """Union performer pairs that either signal marks as indistinguishable.
+
+    ``pairs`` may be any iterable: a catalog-wide comparison is quadratic, so the
+    caller streams the pairs and only the flagged ones are kept here.
+    """
     parent = {member: member for member in members}
 
     def find(item: str) -> str:

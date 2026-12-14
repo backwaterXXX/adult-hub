@@ -318,3 +318,25 @@ def rank_performer_reference_candidates(
         performer_id=str(row[0]), name=str(row[1]),
         reference_image_count=int(row[2]), library_video_count=int(row[3]),
     ) for row in rows]
+
+
+def purge_reference_data(conn, performer_ids: list[str]) -> dict[str, int]:
+    """Delete every stored trace of the given performers' reference data.
+
+    Reference images never leave a copy on disk (``local_path`` stays NULL) and the
+    embeddings and galleries live only in PostgreSQL, so this is the whole
+    withdrawal: rows in ``performer_reference_images``, the photo-level vectors in
+    ``performer_reference_embeddings`` and the gallery centroid. Used when a
+    performer asks for their biometric reference data to be removed.
+    """
+    ids = sorted({str(performer_id).strip() for performer_id in performer_ids
+                  if str(performer_id).strip()})
+    if not ids:
+        return {"performers": 0, "images": 0, "embeddings": 0, "galleries": 0}
+    counts = {"performers": len(ids)}
+    for name, table in (("images", "performer_reference_images"),
+                        ("embeddings", "performer_reference_embeddings"),
+                        ("galleries", "performer_reference_galleries")):
+        cursor = conn.execute(f"DELETE FROM {table} WHERE performer_id = ANY(%s)", (ids,))
+        counts[name] = int(getattr(cursor, "rowcount", 0) or 0)
+    return counts

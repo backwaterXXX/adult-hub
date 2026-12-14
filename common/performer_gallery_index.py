@@ -70,13 +70,15 @@ def load_gallery_photos(conn, performer_ids: list[str]) -> dict[str, np.ndarray]
             for performer_id, vectors in photos.items()}
 
 
-def lookalike_exclusions(performer_ids: list[str], centroids: np.ndarray,
-                         photos: dict[str, np.ndarray]) -> set[str]:
-    """Performers whose galleries overlap enough that an automatic match must abstain."""
-    if len(performer_ids) < 2:
-        return set()
+def _pairs(performer_ids: list[str], centroids: np.ndarray,
+           photos: dict[str, np.ndarray]):
+    """Yield one scored pair at a time.
+
+    A catalog-wide comparison builds n(n-1)/2 pairs; materialising them costs
+    ~170 MiB at 1 172 galleries and grows quadratically (about 1.2 GiB at 5 000),
+    so the pairs are streamed and only the flagged ones are kept by the grouping.
+    """
     similarity = centroids @ centroids.T
-    pairs = []
     for left, left_id in enumerate(performer_ids):
         left_matrix = photos.get(left_id)
         for right in range(left + 1, len(performer_ids)):
@@ -84,13 +86,20 @@ def lookalike_exclusions(performer_ids: list[str], centroids: np.ndarray,
             individual = None
             if left_matrix is not None and right_matrix is not None:
                 individual = float(np.median(left_matrix @ right_matrix.T))
-            pairs.append({
+            yield {
                 "a": left_id,
                 "b": performer_ids[right],
                 "centroid_cosine": float(similarity[left, right]),
                 "individual_median": individual,
-            })
-    groups = build_groups(performer_ids, pairs)
+            }
+
+
+def lookalike_exclusions(performer_ids: list[str], centroids: np.ndarray,
+                         photos: dict[str, np.ndarray]) -> set[str]:
+    """Performers whose galleries overlap enough that an automatic match must abstain."""
+    if len(performer_ids) < 2:
+        return set()
+    groups = build_groups(performer_ids, _pairs(performer_ids, centroids, photos))
     return {member for group in groups for member in group["members"]}
 
 

@@ -89,22 +89,28 @@ def main(argv: list[str] | None = None) -> int:
         matrices = {performer_id: gallery_matrix(photos[performer_id]) for performer_id in ids}
 
         centroid_similarity = centroids @ centroids.T
-        pairs = []
-        for left in range(len(ids)):
-            left_matrix = matrices[ids[left]]
-            for right in range(left + 1, len(ids)):
-                right_matrix = matrices[ids[right]]
-                individual = None
-                if len(left_matrix) and len(right_matrix):
-                    individual = float(np.median(left_matrix @ right_matrix.T))
-                pairs.append({
-                    "a": ids[left],
-                    "b": ids[right],
-                    "centroid_cosine": float(centroid_similarity[left, right]),
-                    "individual_median": individual,
-                })
+        compared = 0
 
-        groups = build_groups(ids, pairs,
+        def scored_pairs():
+            # Stream the quadratic comparison: only flagged pairs are kept by the
+            # grouping, so memory stays flat instead of holding millions of dicts.
+            nonlocal compared
+            for left in range(len(ids)):
+                left_matrix = matrices[ids[left]]
+                for right in range(left + 1, len(ids)):
+                    right_matrix = matrices[ids[right]]
+                    individual = None
+                    if len(left_matrix) and len(right_matrix):
+                        individual = float(np.median(left_matrix @ right_matrix.T))
+                    compared += 1
+                    yield {
+                        "a": ids[left],
+                        "b": ids[right],
+                        "centroid_cosine": float(centroid_similarity[left, right]),
+                        "individual_median": individual,
+                    }
+
+        groups = build_groups(ids, scored_pairs(),
                               centroid_threshold=args.centroid_threshold,
                               individual_threshold=args.individual_threshold)
         excluded = sorted({member for group in groups for member in group["members"]})
@@ -121,7 +127,7 @@ def main(argv: list[str] | None = None) -> int:
             "mode": "apply" if args.apply else "dry_run",
             "stored_members": stored,
             "galleries": len(rows),
-            "pairs_compared": len(pairs),
+            "pairs_compared": compared,
             "centroid_threshold": args.centroid_threshold,
             "individual_threshold": args.individual_threshold,
             "groups_total": len(groups),
