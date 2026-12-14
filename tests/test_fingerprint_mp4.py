@@ -712,6 +712,28 @@ class TestRangeRequests(RangeHandlerHarness):
         self.assertEqual(self.server.request_ranges, [(16, total - 1)],
                          "the request FFmpeg made is still reported as it was")
 
+    def test_the_default_window_covers_a_long_gop_seek(self):
+        """FFmpeg treats a 206 that ends before EOF as a premature stream end.
+
+        The failing production jobs needed more than 8 MiB in one open-ended read
+        (a long GOP at high bitrate), so the default must stay comfortably above
+        that; the response is still streamed lazily, so unused bytes are never
+        fetched from the source.
+        """
+        window = range_window_bytes()
+        self.assertGreaterEqual(window, 16 * 1024 * 1024,
+                                "a shorter window brings back the premature stream end")
+
+        self.serve(self.image * 4)
+        total = len(self.image) * 4
+        served_end = min(total, window) - 1
+
+        handler = self.get("bytes=0-")
+
+        self.assertEqual(self.header(handler, "Content-Length"), str(served_end + 1))
+        self.assertEqual(self.header(handler, "Content-Range"),
+                         f"bytes 0-{served_end}/{total}")
+
     def test_a_window_is_tunable_and_clamped(self):
         with mock.patch.dict("os.environ", {"PHASH_RANGE_WINDOW_BYTES": "2097152"}):
             self.assertEqual(range_window_bytes(), 2097152)
