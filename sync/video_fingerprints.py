@@ -114,6 +114,14 @@ def block_attempts() -> int:
     return max(1, min(MAX_BLOCK_ATTEMPTS, value))
 
 
+class RangeBlockError(RuntimeError):
+    """A range block could not be fetched and retrying will not help."""
+
+
+class RetryableRangeBlockError(RangeBlockError):
+    """A range block failed in a way that another attempt can survive."""
+
+
 class FingerprintBudgetExceeded(RuntimeError):
     """The cumulative upstream transfer allowance for this job is exhausted."""
 
@@ -329,8 +337,8 @@ class FingerprintBudget:
         for attempt in range(1, attempts + 1):
             try:
                 return self._stream_block(fetch_start, end, length)
-            except (httpx.TimeoutException, httpx.TransportError,
-                    TimeoutError, ConnectionError) as exc:
+            except (httpx.TimeoutException, httpx.TransportError, TimeoutError,
+                    ConnectionError, RetryableRangeBlockError) as exc:
                 last_error = exc
                 logger.warning(
                     "pHash range block %s-%s attempt %d/%d failed (%s)",
@@ -350,19 +358,29 @@ class FingerprintBudget:
                      "X-Adult-Hub-Transfer": "phash"},
             timeout=block_timeout_seconds(),
         ) as response:
-            if response.status_code != 206:
-                raise ValueError("Resolver did not honor a bounded byte range")
+            status = int(getattr(response, "status_code", 0) or 0)
+            if status != 206:
+                message = f"Resolver answered {status} for bytes {fetch_start}-{end}"
+                if status in (408, 429) or status >= 500:
+                    raise RetryableRangeBlockError(message)
+                raise RangeBlockError(message)
             content_range = str(response.headers.get("content-range") or "")
             match = re.fullmatch(r"bytes (\d+)-(\d+)/(\d+)", content_range)
             if not match or tuple(map(int, match.groups())) != (fetch_start, end, self.total_size):
-                raise ValueError("Resolver returned an unexpected byte range")
+                raise RangeBlockError(
+                    f"Resolver returned an unexpected byte range for {fetch_start}-{end}: "
+                    f"{content_range or 'no content-range'}"
+                )
             chunk_data = bytearray()
             for chunk in response.iter_bytes():
                 if len(chunk_data) + len(chunk) > length:
-                    raise ValueError("Resolver exceeded the requested range")
+                    raise RangeBlockError("Resolver exceeded the requested range")
                 chunk_data.extend(chunk)
             if len(chunk_data) != length:
-                raise ValueError("Resolver returned an incomplete byte range")
+                raise RetryableRangeBlockError(
+                    f"Resolver returned {len(chunk_data)} of {length} bytes for "
+                    f"{fetch_start}-{end}"
+                )
         return bytes(chunk_data)
 
     def fetch(self, start: int, requested_end: int) -> tuple[int, bytes]:

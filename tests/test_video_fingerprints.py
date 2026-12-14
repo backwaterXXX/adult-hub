@@ -16,6 +16,7 @@ from sync.video_fingerprints import (
     MIN_PREFETCH_BYTES,
     PREFETCH_BYTES,
     FingerprintBudget,
+    RangeBlockError,
     _stash_phash,
     _stash_sample_times,
     block_attempts,
@@ -309,27 +310,33 @@ if __name__ == "__main__":
 
 
 class _StallingClient:
-    """A range gateway that stalls a few times before it answers, or never does."""
+    """A range gateway whose first attempts fail in a chosen way."""
 
-    def __init__(self, stall_attempts, *, total, content_range=None):
-        self.stall_attempts = stall_attempts
+    def __init__(self, failures, *, total, mode="timeout", status=503, content_range=None):
+        self.failures = failures
         self.total = total
+        self.mode = mode
+        self.status = status
         self.content_range = content_range
         self.calls = 0
 
     def stream(self, _method, _url, *, headers, timeout):
         self.calls += 1
         start, end = map(int, headers["Range"].removeprefix("bytes=").split("-"))
-        if self.calls <= self.stall_attempts:
-            raise httpx.ReadTimeout("timed out")
         content_range = self.content_range or f"bytes {start}-{end}/{self.total}"
-        return _Response(content_range, b"y" * (end - start + 1))
+        data = b"y" * (end - start + 1)
+        if self.calls <= self.failures:
+            if self.mode == "timeout":
+                raise httpx.ReadTimeout("timed out")
+            if self.mode == "status":
+                return _Response(content_range, b"", status=self.status)
+            return _Response(content_range, data[:-1])
+        return _Response(content_range, data)
 
 
 class _Response:
-    status_code = 206
-
-    def __init__(self, content_range, data):
+    def __init__(self, content_range, data, *, status=206):
+        self.status_code = status
         self.headers = {"content-range": content_range}
         self.data = data
 
@@ -375,13 +382,44 @@ class TestBlockRetry(unittest.TestCase):
         self.assertIn("ReadTimeout", message)
         self.assertEqual(client.calls, block_attempts())
 
+    def test_an_upstream_error_status_is_retried(self):
+        client = _StallingClient(1, total=1024 * 1024, mode="status", status=503)
+        budget = self._budget(client)
+
+        with mock.patch("sync.video_fingerprints.time.sleep"):
+            start, data = budget.fetch(0, 100)
+
+        self.assertEqual(len(data), 101)
+        self.assertEqual(client.calls, 2)
+
+    def test_a_short_body_is_retried(self):
+        client = _StallingClient(1, total=1024 * 1024, mode="short")
+        budget = self._budget(client)
+
+        with mock.patch("sync.video_fingerprints.time.sleep"):
+            start, data = budget.fetch(0, 100)
+
+        self.assertEqual(len(data), 101)
+        self.assertEqual(client.calls, 2)
+
+    def test_an_ignored_range_is_not_retried(self):
+        client = _StallingClient(99, total=1024 * 1024, mode="status", status=200)
+        budget = self._budget(client)
+
+        with mock.patch("sync.video_fingerprints.time.sleep"):
+            with self.assertRaises(RangeBlockError) as caught:
+                budget.fetch(0, 100)
+
+        self.assertIn("answered 200", str(caught.exception))
+        self.assertEqual(client.calls, 1)
+
     def test_a_wrong_range_is_not_retried(self):
         client = _StallingClient(0, total=1024 * 1024,
                                  content_range="bytes 0-100/999999")
         budget = self._budget(client)
 
         with mock.patch("sync.video_fingerprints.time.sleep"):
-            with self.assertRaises(ValueError):
+            with self.assertRaises(RangeBlockError):
                 budget.fetch(0, 100)
 
         self.assertEqual(client.calls, 1)
