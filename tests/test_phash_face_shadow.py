@@ -547,7 +547,7 @@ class TestFaceMatchEvidence(unittest.TestCase):
         crop = base64.b64decode(observation["crop_base64"])
         self.assertTrue(crop.startswith(b"\xff\xd8"))
 
-    def test_a_named_decision_keeps_the_largest_face(self):
+    def test_the_decision_moment_picks_the_picture_not_the_largest_face(self):
         conn = _RecordingConn()
         payload = {"video_id": "telegram:1", "model_version": "m1", "status": "ok",
                    "frames": {"frames_in": 2},
@@ -558,7 +558,8 @@ class TestFaceMatchEvidence(unittest.TestCase):
                         "crop_base64": base64.b64encode(b"large").decode()},
                    ]}
         summary = {"level": "auto", "reason": "unambiguous", "performer_id": "stashdb:x",
-                   "score": 0.9, "margin": 0.4, "support": 2, "frames": {"frames_in": 2}}
+                   "score": 0.9, "margin": 0.4, "support": 2, "timestamp": 9.0,
+                   "frames": {"frames_in": 2}}
 
         with patch.object(face_shadow.db, "connect", return_value=conn):
             stored = face_shadow.store_evidence("unused", "p-job", payload, summary)
@@ -575,6 +576,41 @@ class TestFaceMatchEvidence(unittest.TestCase):
         self.assertEqual(params[4], 0.9)
         self.assertEqual(params[5], b"large")
         self.assertEqual(params[7], "m1")
+
+    def test_a_bigger_face_does_not_win_over_the_moment_the_score_came_from(self):
+        """A scene holds several people; only one of them produced the number."""
+        conn = _RecordingConn()
+        payload = {"video_id": "telegram:1", "observations": [
+            {"timestamp": 5.0, "box_min_side": 400,
+             "crop_base64": base64.b64encode(b"bystander").decode()},
+            {"timestamp": 9.0, "box_min_side": 90,
+             "crop_base64": base64.b64encode(b"matched").decode()},
+        ]}
+        summary = {"level": "auto", "performer_id": "stashdb:x", "timestamp": 9.0}
+
+        with patch.object(face_shadow.db, "connect", return_value=conn):
+            face_shadow.store_evidence("unused", "p-job", payload, summary)
+
+        insert = [call for call in conn.calls if "INSERT INTO video_face_evidence" in call[0]]
+        self.assertEqual(insert[0][1][5], b"matched")
+        self.assertEqual(insert[0][1][2], 9.0)
+
+    def test_without_a_moment_the_closest_gallery_match_is_shown(self):
+        conn = _RecordingConn()
+        payload = {"video_id": "telegram:1", "observations": [
+            {"timestamp": 5.0, "box_min_side": 400, "embedding": [0.0, 1.0],
+             "crop_base64": base64.b64encode(b"bystander").decode()},
+            {"timestamp": 9.0, "box_min_side": 90, "embedding": [1.0, 0.0],
+             "crop_base64": base64.b64encode(b"matched").decode()},
+        ]}
+        summary = {"level": "candidate", "performer_id": "stashdb:x"}
+
+        with patch.object(face_shadow.db, "connect", return_value=conn):
+            face_shadow.store_evidence("unused", "p-job", payload, summary,
+                                       galleries={"stashdb:x": (1.0, 0.0)})
+
+        insert = [call for call in conn.calls if "INSERT INTO video_face_evidence" in call[0]]
+        self.assertEqual(insert[0][1][5], b"matched")
 
     def test_a_decision_that_names_nobody_keeps_no_face(self):
         conn = _RecordingConn()

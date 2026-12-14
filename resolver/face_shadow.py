@@ -164,30 +164,48 @@ def make_shadow_callback(
     return _callback, state
 
 
-def _supporting_observation(shadow_payload: dict[str, Any]) -> dict[str, Any] | None:
-    """The observation whose face best explains the decision, or None.
+def _supporting_observation(shadow_payload: dict[str, Any],
+                            summary: dict[str, Any],
+                            galleries: dict[str, tuple[float, ...]] | None = None
+                            ) -> dict[str, Any] | None:
+    """The observation behind the score, or None.
 
-    The decision names a performer; the frame behind it is the largest usable face
-    that was compared, which is the one the detector was most sure it could see.
-    A crop that was never kept is not reconstructed from the numbers.
+    The decision already chose the moment it was made on, so that timestamp picks
+    the picture. A video usually holds several people and the largest face in a
+    frame is often not the performer being claimed: showing it produced evidence
+    portraits that had nothing to do with the match. When the timestamp is absent,
+    the observation that scores highest against the claimed performer is used, and
+    only then the largest face.
     """
-    best = None
-    for item in shadow_payload.get("observations") or []:
-        if not isinstance(item, dict) or not item.get("crop_base64"):
-            continue
-        if best is None or int(item.get("box_min_side") or 0) > int(best.get("box_min_side") or 0):
-            best = item
-    return best
+    candidates = [item for item in shadow_payload.get("observations") or []
+                  if isinstance(item, dict) and item.get("crop_base64")]
+    if not candidates:
+        return None
+    moment = summary.get("timestamp")
+    if moment is not None:
+        nearest = min(candidates,
+                      key=lambda item: abs(float(item.get("timestamp") or 0.0) - float(moment)))
+        if abs(float(nearest.get("timestamp") or 0.0) - float(moment)) <= 0.5:
+            return nearest
+    performer_id = summary.get("performer_id")
+    gallery = None if galleries is None or not performer_id else galleries.get(str(performer_id))
+    if gallery:
+        def closeness(item: dict[str, Any]) -> float:
+            embedding = item.get("embedding") or []
+            return sum(float(a) * float(b) for a, b in zip(embedding, gallery))
+        return max(candidates, key=closeness)
+    return max(candidates, key=lambda item: int(item.get("box_min_side") or 0))
 
 
 def store_evidence(db_url: str | None, job_id: str, shadow_payload: dict[str, Any],
-                   summary: dict[str, Any], *, logger: logging.Logger | None = None) -> bool:
+                   summary: dict[str, Any], *, galleries: dict[str, tuple[float, ...]] | None = None,
+                   logger: logging.Logger | None = None) -> bool:
     """Keep the face behind a named decision; a failure never fails the pHash job."""
     log = logger or LOGGER
     performer_id = summary.get("performer_id")
     if summary.get("level") not in PROPOSAL_LEVELS or not performer_id:
         return False
-    observation = _supporting_observation(shadow_payload)
+    observation = _supporting_observation(shadow_payload, summary, galleries)
     if observation is None:
         return False
     try:
@@ -403,6 +421,7 @@ def evaluate_face_shadow(
         return {"level": "skipped", "reason": reason, "frames": frames_summary}
 
     observations = _reconstruct_observations(shadow_payload.get("observations") or [])
+    galleries: dict[str, tuple[float, ...]] = {}
     if not observations:
         decision = {"level": NO_RESULT, "reason": "no_usable_face", "score": None, "margin": None, "support": 0}
     else:
@@ -430,6 +449,8 @@ def evaluate_face_shadow(
         "score": decision.get("score"),
         "margin": decision.get("margin"),
         "support": int(decision.get("support", 0) or 0),
+        # The moment the score came from, so the reviewer is shown that frame.
+        "timestamp": decision.get("timestamp"),
         "frames": frames_summary,
     }
     log.info(
@@ -443,6 +464,6 @@ def evaluate_face_shadow(
         _format_frames_summary(frames_summary),
     )
     store_decision(db_url, job_id, shadow_payload, summary, settings=settings, logger=log)
-    store_evidence(db_url, job_id, shadow_payload, summary, logger=log)
+    store_evidence(db_url, job_id, shadow_payload, summary, galleries=galleries, logger=log)
     record_decision_proposal(db_url, job_id, shadow_payload, summary, logger=log)
     return summary

@@ -56,6 +56,7 @@ class ProposalPanelWiringTest(unittest.TestCase):
         self.assertIn("/evidence`", self.panel)
         self.assertIn("reference", self.panel)
         self.assertIn("matched at ", self.panel)
+        self.assertIn("is-large", self.panel)
         self.assertIn(".face-pair", (REPO_ROOT / "resolver" / "static" / "admin-v2"
                                      / "admin-v2.css").read_text(encoding="utf-8"))
 

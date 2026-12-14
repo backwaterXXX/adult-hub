@@ -170,6 +170,9 @@ def decide(frames: list[FrameObservation], galleries: dict[str, tuple[float, ...
         "support": support,
         "score": round(best_frame["score"], 4),
         "margin": round(best_frame["margin"], 4),
+        # The moment the score came from: the reviewer must see this frame, not
+        # whichever face in the video happened to be the largest.
+        "timestamp": round(float(best_frame["timestamp"]), 3),
         "frames_considered": len(scored),
         "runner_up_performer_id": best_frame["runner_up_performer_id"],
     }

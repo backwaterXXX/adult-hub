@@ -91,6 +91,7 @@
     referenceImage.setAttribute('alt', '');
     referenceImage.setAttribute('loading', 'lazy');
     referenceImage.hidden = true;
+    referenceImage.addEventListener('click', () => referenceImage.classList.toggle('is-large'));
     const referenceCaption = el('figcaption', '', 'reference');
     reference.append(referenceImage, referenceCaption);
     const frame = el('figure');
@@ -98,6 +99,7 @@
     frameImage.setAttribute('alt', '');
     frameImage.setAttribute('loading', 'lazy');
     frameImage.hidden = true;
+    frameImage.addEventListener('click', () => frameImage.classList.toggle('is-large'));
     const frameCaption = el('figcaption', '', 'matched frame');
     frame.append(frameImage, frameCaption);
     wrapper.append(reference, frame);

@@ -263,15 +263,15 @@ def hamming_distance(h1: str, h2: str) -> int:
 
 
 def face_crop_jpeg(image_bytes: bytes, box: tuple[int, int, int, int], *,
-                   margin: float = 1.0, headroom: float = 0.45, max_side: int = 240,
+                   margin: float = 0.5, headroom: float = 0.2, max_side: int = 240,
                    quality: int = 84) -> Optional[bytes]:
     """Crop the face a decision compared, with context around it.
 
     A detector box is tight around the eyes, nose and mouth, so a crop of exactly
-    that box - or one squeezed into a square tile - cuts the chin and the hair and
-    makes people unrecognisable. The crop keeps the frame's proportions, adds a
-    wide margin on every side and extra room above the head; the reviewer compares
-    a face, not a fragment of one.
+    that box cuts the chin and the hair, while a wide one turns the face into a
+    speck in a still of the room. This keeps the frame's proportions, adds a
+    quarter of a box on each side and a little extra above the eyebrows: the face
+    fills the picture and stays whole.
 
     Returns None when the bytes or the box cannot produce a usable crop, because a
     missing preview must never break a decision that was already taken.
