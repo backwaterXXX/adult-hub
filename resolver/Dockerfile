@@ -42,6 +42,7 @@ COPY tools/backfill_telegram_file_sizes.py ./tools/backfill_telegram_file_sizes.
 COPY tools/build_performer_reference_galleries.py ./tools/build_performer_reference_galleries.py
 COPY tools/audit_reference_galleries.py ./tools/audit_reference_galleries.py
 COPY tools/benchmark_reference_gallery_identity.py ./tools/benchmark_reference_gallery_identity.py
+COPY tools/find_performer_lookalikes.py ./tools/find_performer_lookalikes.py
 
 EXPOSE 8090
 
