@@ -8,9 +8,10 @@ through and the numbers the panel shows before any historical batch runs.
 import base64
 import logging
 
-from fastapi import APIRouter, Body, Query, Request
+from fastapi import APIRouter, Query, Request
 
 from resolver.admin_v2_errors import V2ErrorRoute
+from resolver.admin_v2_source_bodies import MAX_REQUEST_BYTES
 
 logger = logging.getLogger(__name__)
 
@@ -85,13 +86,34 @@ def _route_queue(router, admin):
                                       status_code=503)
 
 
+async def _json_body(request: Request):
+    """The request's JSON object, read only after the caller authorized it.
+
+    A declared ``Body(...)`` makes FastAPI parse (and reject) the payload before the
+    handler runs, which would answer a malformed body before the origin check every
+    other admin mutation makes first. Reading it here keeps that order, and the size
+    limit is the one the rest of the panel applies.
+    """
+    length = request.headers.get("content-length")
+    try:
+        if length is not None and int(length) > MAX_REQUEST_BYTES:
+            return None
+        payload = await request.json()
+    except Exception:
+        return None
+    return payload if isinstance(payload, dict) else None
+
+
 def _route_decision(router, admin):
     @router.post("/api/v2/proposals/{proposal_id}/decision")
-    async def decide(proposal_id: str, request: Request,
-                     payload: dict = Body(...)):
-        if admin._admin_blocked(request):
-            return admin.JSONResponse({"ok": False, "error": "Admin is only available locally."},
-                                      status_code=403)
+    async def decide(proposal_id: str, request: Request):
+        denied = admin._write_denied(request)
+        if denied is not None:
+            return denied
+        payload = await _json_body(request)
+        if payload is None:
+            return admin.JSONResponse({"ok": False, "error": "A JSON body is required."},
+                                      status_code=400)
         status = str(payload.get("status") or "").strip().lower()
         if status not in ("approved", "rejected", "skipped", "pending"):
             return admin.JSONResponse(
@@ -229,10 +251,14 @@ def _route_evidence(router, admin):
 
 def _route_apply(router, admin):
     @router.post("/api/v2/proposals/apply")
-    async def apply_to_cast(request: Request, payload: dict = Body(...)):
-        if admin._admin_blocked(request):
-            return admin.JSONResponse({"ok": False, "error": "Admin is only available locally."},
-                                      status_code=403)
+    async def apply_to_cast(request: Request):
+        denied = admin._write_denied(request)
+        if denied is not None:
+            return denied
+        payload = await _json_body(request)
+        if payload is None:
+            return admin.JSONResponse({"ok": False, "error": "A JSON body is required."},
+                                      status_code=400)
         video_id = str(payload.get("video_id") or "").strip()
         if not video_id:
             return admin.JSONResponse({"ok": False, "error": "A video id is required."},

@@ -64,6 +64,8 @@ class BaseHttpApiTestCase(unittest.TestCase):
         ("POST", "/admin/api/v2/quality/proposals/{proposal_id}/refresh"),
         ("POST", "/admin/api/v2/maintenance/cache/clear"),
         ("POST", "/admin/api/v2/maintenance/sync"),
+        ("POST", "/admin/api/v2/proposals/{proposal_id}/decision"),
+        ("POST", "/admin/api/v2/proposals/apply"),
         ("POST", "/admin/api/v2/performers/proposals/{proposal_id}"),
         ("POST", "/admin/api/v2/performers/proposals/reconcile"),
         ("POST", "/admin/api/v2/performers/proposal-groups/{reason}/{key}"),

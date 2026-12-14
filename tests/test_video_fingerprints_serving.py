@@ -60,6 +60,11 @@ class FakeTime:
     def __init__(self, moments=(0.0,), clock=1_767_225_600.0):
         self.moments = [float(moment) for moment in moments]
         self.clock = clock
+        self.sleeps = []
+
+    def sleep(self, seconds):
+        """A retry backoff is recorded, not waited for: the tests must stay fast."""
+        self.sleeps.append(float(seconds))
 
     def monotonic(self):
         if len(self.moments) > 1:
@@ -92,6 +97,12 @@ class FakeResponse:
 
 class FakeResolver:
     """The resolver a fingerprint attempt talks to: one size, then bounded byte ranges."""
+
+    # This object stands in for the ``httpx`` module too, so the exceptions the
+    # gateway catches have to exist on it; a missing name would turn a refused fetch
+    # into an AttributeError instead of the refusal the test asserts.
+    TimeoutException = TimeoutError
+    TransportError = OSError
 
     def __init__(self, source=SOURCE):
         self.source = source
@@ -428,32 +439,38 @@ class TestRangeGateway(FingerprintHarness):
     def test_a_response_that_is_not_a_partial_content_is_refused(self):
         self.resolver.status_code = 200
 
-        with self.assertRaisesRegex(ValueError, "did not honor a bounded byte range"):
+        with self.assertRaisesRegex(self.module.RangeBlockError, "Resolver answered 200"):
             self.budget().fetch(0, 31)
 
     def test_a_response_without_a_byte_range_header_is_refused(self):
         self.resolver.content_range = None
 
-        with self.assertRaisesRegex(ValueError, "unexpected byte range"):
+        with self.assertRaisesRegex(self.module.RangeBlockError, "unexpected byte range"):
             self.budget().fetch(0, 31)
 
     def test_a_response_for_other_bytes_than_were_asked_is_refused(self):
         self.resolver.content_range = f"bytes 4096-8191/{SIZE}"
 
-        with self.assertRaisesRegex(ValueError, "unexpected byte range"):
+        with self.assertRaisesRegex(self.module.RangeBlockError, "unexpected byte range"):
             self.budget().fetch(0, 31)
 
     def test_a_response_that_streams_past_the_requested_range_is_refused(self):
         self.resolver.extra_bytes = 16
 
-        with self.assertRaisesRegex(ValueError, "exceeded the requested range"):
+        with self.assertRaisesRegex(self.module.RangeBlockError, "exceeded the requested range"):
             self.budget().fetch(0, 31)
 
-    def test_a_truncated_response_is_refused(self):
+    def test_a_truncated_response_is_retried_before_the_block_is_given_up(self):
+        # A short read is the one failure a second attempt can survive: the bytes
+        # were already reserved, so a retry costs only the block it replaces.
         self.resolver.drop_bytes = 16
 
-        with self.assertRaisesRegex(ValueError, "incomplete byte range"):
-            self.budget().fetch(0, 31)
+        with patch.dict(os.environ, {"PHASH_BLOCK_ATTEMPTS": "2"}):
+            with self.assertRaisesRegex(RuntimeError, "failed after 2 attempt"):
+                self.budget().fetch(0, 31)
+
+        self.assertEqual(len(self.resolver.requested_ranges()), 2, "the block is retried once")
+        self.assertEqual(self.time.sleeps, [1.0], "the retry waits a second, not the whole job")
 
     def test_a_response_split_into_pieces_is_still_one_block(self):
         self.resolver.chunks = 5
@@ -462,11 +479,12 @@ class TestRangeGateway(FingerprintHarness):
 
         self.assertEqual(len(data), 32)
 
-    def test_a_dead_resolver_surfaces_instead_of_retrying(self):
+    def test_a_dead_resolver_surfaces_instead_of_hiding_behind_retries(self):
         self.resolver.error = RuntimeError("connection reset by peer")
 
-        with self.assertRaisesRegex(RuntimeError, "connection reset"):
-            self.budget().fetch(0, 31)
+        with patch.dict(os.environ, {"PHASH_BLOCK_ATTEMPTS": "1"}):
+            with self.assertRaisesRegex(RuntimeError, "connection reset"):
+                self.budget().fetch(0, 31)
 
 
 class TestTransferCaps(FingerprintHarness):

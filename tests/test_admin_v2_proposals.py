@@ -117,6 +117,11 @@ class _Admin:
     def _admin_blocked(self, request) -> bool:
         return self.blocked
 
+    def _write_denied(self, request):
+        if self.blocked:
+            return JSONResponse({"error": "Matching Origin required."}, status_code=403)
+        return None
+
 
 def _client(conn: _Conn, *, blocked: bool = False) -> TestClient:
     app = FastAPI()
