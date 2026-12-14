@@ -87,6 +87,38 @@ class RecordDecisionTest(PgTestCase):
             (job_id,)).fetchone()
         self.assertEqual(tuple(row), ("auto", "unambiguous", 2))
 
+    def test_a_skipped_attempt_is_replaced_by_a_real_decision(self):
+        # The first attempt can lose the frames (no model, a restart); a later one
+        # that actually looked at the film must not stay hidden behind it.
+        job_id, video_id = "p-face-6", "telegram:-1:2:9"
+        self._job(self.conn, job_id, video_id)
+        self.assertTrue(record_decision(self.conn, self._record(
+            job_id, video_id, level="no_result", reason="skipped:no_frames_extracted",
+            performer_id=None, score=None, score_margin=None, support=0,
+            frames_in=0, faces_usable=0)))
+
+        self.assertTrue(record_decision(self.conn, self._record(job_id, video_id)))
+
+        row = self.conn.execute(
+            "SELECT level, reason, faces_usable FROM video_face_decisions WHERE job_id=%s",
+            (job_id,)).fetchone()
+        self.assertEqual(tuple(row), ("auto", "unambiguous", 13))
+
+    def test_a_real_decision_is_not_overwritten_by_a_later_attempt(self):
+        job_id, video_id = "p-face-7", "telegram:-1:2:10"
+        self._job(self.conn, job_id, video_id)
+        self.assertTrue(record_decision(self.conn, self._record(job_id, video_id)))
+
+        self.assertFalse(record_decision(self.conn, self._record(
+            job_id, video_id, level="no_result", reason="skipped:no_frames_extracted",
+            performer_id=None, score=None, score_margin=None, support=0,
+            frames_in=0, faces_usable=0)))
+
+        row = self.conn.execute(
+            "SELECT level, reason FROM video_face_decisions WHERE job_id=%s",
+            (job_id,)).fetchone()
+        self.assertEqual(tuple(row), ("auto", "unambiguous"))
+
     def test_rejects_an_unknown_level(self):
         job_id, video_id = "p-face-2", "telegram:-1:2:4"
         self._job(self.conn, job_id, video_id)

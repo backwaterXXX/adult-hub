@@ -66,8 +66,16 @@ def _optional_float(value: Any) -> float | None:
     return None if value is None else float(value)
 
 
+# A first attempt that never reached the frames says nothing about the film: the
+# detector may have been missing, the analysis may have timed out, or the process
+# may have been restarted. Keeping that row while a later attempt produced a real
+# verdict leaves the table disagreeing with the log, so a skipped row is replaced -
+# and only a skipped one. A real decision stays as it was.
+SKIPPED_REASON_PREFIX = "skipped"
+
+
 def record_decision(conn, record: FaceDecisionRecord) -> bool:
-    """Insert the decision once per job; a repeated attempt keeps the first row."""
+    """Insert the decision once per job, replacing only a skipped attempt."""
     if record.level not in ALLOWED_LEVELS:
         raise ValueError(f"Unsupported decision level: {record.level}")
     cursor = conn.execute(
@@ -77,13 +85,32 @@ def record_decision(conn, record: FaceDecisionRecord) -> bool:
              performer_id, score, score_margin, support, frames_in, frames_without_face,
              frames_multiple_faces, frames_small_face, frames_invalid, faces_usable)
         VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
-        ON CONFLICT (job_id) DO NOTHING
+        ON CONFLICT (job_id) DO UPDATE SET
+            model_version = EXCLUDED.model_version,
+            threshold = EXCLUDED.threshold,
+            required_margin = EXCLUDED.required_margin,
+            level = EXCLUDED.level,
+            reason = EXCLUDED.reason,
+            performer_id = EXCLUDED.performer_id,
+            score = EXCLUDED.score,
+            score_margin = EXCLUDED.score_margin,
+            support = EXCLUDED.support,
+            frames_in = EXCLUDED.frames_in,
+            frames_without_face = EXCLUDED.frames_without_face,
+            frames_multiple_faces = EXCLUDED.frames_multiple_faces,
+            frames_small_face = EXCLUDED.frames_small_face,
+            frames_invalid = EXCLUDED.frames_invalid,
+            faces_usable = EXCLUDED.faces_usable,
+            created_at = CURRENT_TIMESTAMP
+        WHERE video_face_decisions.reason LIKE %s
+          AND EXCLUDED.reason NOT LIKE %s
         """,
         (record.job_id, record.video_id, record.model_version, record.threshold,
          record.required_margin, record.level, record.reason, record.performer_id,
          record.score, record.score_margin, record.support, record.frames_in,
          record.frames_without_face, record.frames_multiple_faces, record.frames_small_face,
-         record.frames_invalid, record.faces_usable),
+         record.frames_invalid, record.faces_usable,
+         SKIPPED_REASON_PREFIX + ":%", SKIPPED_REASON_PREFIX + ":%"),
     )
     return bool(getattr(cursor, "rowcount", 0))
 
