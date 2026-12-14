@@ -278,6 +278,27 @@ class StashdbReferenceSyncTests(PgTestCase):
         self.assertIsNotNone(self.conn.execute(
             "SELECT 1 FROM performer_reference_galleries").fetchone())
 
+    def test_unchanged_provider_images_keep_the_derived_gallery(self):
+        profile = [{
+            "id": "abc",
+            "name": "Dato Foland",
+            "images": [{"url": "https://stashdb.org/one.jpg"},
+                       {"url": "https://stashdb.org/two.jpg"}],
+        }]
+        self._sync(profile)
+        with self.conn:
+            _gallery(self.conn, STASHDB_PREFIX + "abc", reference_image_count=2)
+            _embedding(self.conn, STASHDB_PREFIX + "abc", "d" * 64)
+
+        self._sync(profile)
+
+        self.assertEqual(self.conn.execute(
+            "SELECT status FROM performer_reference_galleries").fetchall(), [("no_vector",)])
+        self.assertEqual(self.conn.execute(
+            "SELECT count(*) FROM performer_reference_embeddings").fetchone()[0], 1)
+        self.assertEqual(self.conn.execute(
+            "SELECT count(*) FROM performer_reference_images WHERE active=TRUE").fetchone()[0], 2)
+
     def test_catalogue_sync_drops_references_of_a_deleted_performer(self):
         self._sync([{
             "id": "abc",
