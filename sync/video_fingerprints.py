@@ -524,7 +524,7 @@ class _MlExtractionState:
     """Bounded per-job state for optional dual-scale ML frame extraction."""
 
     def __init__(self, directory: str, width: int, max_bytes: int, max_frames: int,
-                 extra_samples: int = 0) -> None:
+                 extra_samples: int = 0, keep_frames: bool = False) -> None:
         self.dir = directory
         self.width = width
         self.max_bytes = max_bytes
@@ -532,6 +532,9 @@ class _MlExtractionState:
         # One more sighting between two pHash positions: the 25 positions are
         # Stash's montage and cannot move, but a face seen once is not support.
         self.extra_samples = max(0, int(extra_samples))
+        # Keeping the frames lets the analysis run in its own process after the
+        # fingerprint is safe, instead of holding the pHash job open.
+        self.keep_frames = bool(keep_frames)
         self.active = True
         self.bytes_used = 0
         self.skipped = 0
@@ -852,6 +855,7 @@ def _prepare_ml_state(
     ml_max_bytes: int,
     ml_max_frames: int,
     ml_extra_samples: int = 0,
+    ml_keep_frames: bool = False,
 ) -> Optional[_MlExtractionState]:
     if not ml_frames_dir:
         return None
@@ -865,7 +869,28 @@ def _prepare_ml_state(
         max_bytes=max(0, int(ml_max_bytes)),
         max_frames=max(0, min(MAX_ML_FRAMES, int(ml_max_frames))),
         extra_samples=max(0, min(MAX_ML_EXTRA_SAMPLES, int(ml_extra_samples))),
+        keep_frames=bool(ml_keep_frames),
     )
+
+
+def ml_frame_manifest_path(directory: str) -> str:
+    """Where a kept frame directory lists its frames for the process that reads them."""
+    return os.path.join(directory, "manifest.json")
+
+
+def _write_ml_manifest(ml_state: _MlExtractionState) -> None:
+    """List the kept frames so an analysis process can pick them up by path."""
+    manifest = {
+        "frames": [{"path": frame["path"], "timestamp": frame["timestamp"]}
+                   for frame in ml_state.frames if os.path.isfile(str(frame["path"]))],
+        "width": ml_state.width,
+        "skipped": ml_state.skipped,
+    }
+    try:
+        with open(ml_frame_manifest_path(ml_state.dir), "w", encoding="utf-8") as handle:
+            json.dump(manifest, handle)
+    except OSError:
+        logger.warning("Could not write the ML frame manifest")
 
 
 def _cleanup_ml_state(ml_state: Optional[_MlExtractionState]) -> None:
@@ -873,6 +898,9 @@ def _cleanup_ml_state(ml_state: Optional[_MlExtractionState]) -> None:
         return
     with _ACTIVE_ML_DIRS_LOCK:
         _ACTIVE_ML_DIRS.discard(ml_state.dir)
+    if ml_state.keep_frames:
+        _write_ml_manifest(ml_state)
+        return
     shutil.rmtree(ml_state.dir, ignore_errors=True)
 
 
@@ -978,6 +1006,7 @@ def telegram_phash(video_id: str, duration: int, *, byte_budget: int = DEFAULT_B
                    ml_max_bytes: int = DEFAULT_ML_MAX_BYTES,
                    ml_max_frames: int = DEFAULT_ML_MAX_FRAMES,
                    ml_extra_samples: int = 0,
+                   ml_keep_frames: bool = False,
                    ml_frame_callback: Optional[Callable[[list[dict[str, Any]]], Any]] = None,
                    ml_stats_sink: Optional[Callable[[dict[str, Any]], None]] = None):
     """Generate the Stash video pHash using a strict cumulative range budget.
@@ -1021,7 +1050,7 @@ def telegram_phash(video_id: str, duration: int, *, byte_budget: int = DEFAULT_B
     ml_state = (
         None if thumbnail_only
         else _prepare_ml_state(ml_frames_dir, ml_frame_width, ml_max_bytes, ml_max_frames,
-                               ml_extra_samples)
+                               ml_extra_samples, ml_keep_frames)
     )
     installed_sigterm = False
     previous_sigterm = None

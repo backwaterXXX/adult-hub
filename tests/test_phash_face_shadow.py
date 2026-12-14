@@ -5,6 +5,7 @@ from __future__ import annotations
 import base64
 import io
 import json
+import subprocess
 import logging
 import os
 import tempfile
@@ -305,6 +306,46 @@ class TestFaceShadowEndToEnd(unittest.TestCase):
         self.assertEqual(folded["status"], "skipped")
         self.assertEqual(folded["reason"], "MlTimeout")
         self.assertEqual(folded["frames"]["faces_usable"], 3)
+
+    def test_separate_analysis_keeps_frames_instead_of_detecting_in_the_child(self):
+        with tempfile.TemporaryDirectory() as ml_dir, \
+             patch.dict(os.environ, {
+                 "PHASH_FACE_SHADOW_ENABLED": "true",
+                 "PHASH_ML_FRAMES_ENABLED": "false",
+                 "PHASH_ML_FRAMES_DIR": ml_dir,
+                 "PHASH_FACE_ANALYSIS_SEPARATE": "true",
+             }):
+            settings, job_dir = phash_worker._ml_frames_settings("combined")
+            try:
+                self.assertTrue(settings["ml_keep_frames"])
+                self.assertNotIn("face_shadow", settings,
+                                 "the child no longer runs the detector")
+            finally:
+                if job_dir and Path(job_dir).exists():
+                    Path(job_dir).rmdir()
+
+    def test_a_hung_analysis_is_skipped_instead_of_failing_the_job(self):
+        with patch.object(phash_worker.subprocess, "Popen") as popen, \
+             patch.object(phash_worker.os, "killpg"):
+            popen.return_value.communicate.side_effect = [
+                subprocess.TimeoutExpired("analysis", 1), ("", ""),
+            ]
+            result = phash_worker._analyse_face_frames(
+                {"id": "p-1", "video_id": "telegram:-1:2:3"}, "/tmp/frames")
+
+        self.assertEqual(result["status"], "skipped")
+        self.assertEqual(result["reason"], "AnalysisTimeout")
+        self.assertEqual(result["video_id"], "telegram:-1:2:3")
+
+    def test_analysis_of_kept_frames_returns_its_payload(self):
+        payload = {"status": "ok", "frames": {"frames_in": 25}, "observations": []}
+        with patch.object(phash_worker.subprocess, "Popen") as popen:
+            popen.return_value.communicate.return_value = (json.dumps(payload), "")
+            popen.return_value.returncode = 0
+            result = phash_worker._analyse_face_frames(
+                {"id": "p-2", "video_id": "telegram:-1:2:4"}, "/tmp/frames")
+
+        self.assertEqual(result, payload)
 
     def test_worker_enabled_enables_ml_frames_and_shadow_flag(self):
         with tempfile.TemporaryDirectory() as ml_dir, \

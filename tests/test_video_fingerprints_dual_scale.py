@@ -192,6 +192,27 @@ class TestDualScaleHarness(FingerprintHarness):
         self.assertAlmostEqual(extra_seeks[0], (sample[0] + sample[1]) / 2.0, places=3)
         self.assertEqual(list(ml_root.iterdir()), [])
 
+    def test_kept_frames_left_a_manifest_for_the_analysis_process(self):
+        ml_root = self.root / "ml-keep"
+        ml_root.mkdir()
+
+        def fake_run(argv, **kwargs):
+            if "-filter_complex" in argv:
+                Path(argv[-1]).write_bytes(b"X" * 1000)
+                return Completed(stdout=frame_payload())
+            return Completed(stdout=frame_payload())
+
+        self.subprocess.run = fake_run
+        digest = self.phash(ml_frames_dir=str(ml_root), ml_keep_frames=True)
+
+        self.assertEqual(digest, ("1234567890abcdef", PREFETCH))
+        job_dirs = list(ml_root.iterdir())
+        self.assertEqual(len(job_dirs), 1, "the frames outlive the extraction process")
+        manifest = json.loads((job_dirs[0] / "manifest.json").read_text(encoding="utf-8"))
+        self.assertEqual(len(manifest["frames"]), 25)
+        self.assertTrue(all(Path(frame["path"]).is_file() for frame in manifest["frames"]))
+        shutil.rmtree(job_dirs[0], ignore_errors=True)
+
     def test_a_failed_extra_frame_never_fails_the_fingerprint(self):
         ml_root = self.root / "ml-extra-fail"
         ml_root.mkdir()

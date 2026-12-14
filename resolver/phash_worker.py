@@ -68,6 +68,20 @@ def _resolver_ready() -> bool:
         return False
 
 
+def face_analysis_separate() -> bool:
+    """Run the face analysis in its own process, after the fingerprint is safe."""
+    return os.getenv("PHASH_FACE_ANALYSIS_SEPARATE", "false").strip().lower() == "true"
+
+
+def face_analysis_timeout_seconds() -> float:
+    raw = os.getenv("PHASH_FACE_ANALYSIS_TIMEOUT_SECONDS")
+    try:
+        value = float(raw) if raw is not None else 120.0
+    except (TypeError, ValueError):
+        return 120.0
+    return max(5.0, min(value, 900.0))
+
+
 def _ml_frames_settings(job_kind: str) -> tuple[dict, str | None]:
     if job_kind == "thumbnail":
         return {}, None
@@ -94,7 +108,11 @@ def _ml_frames_settings(job_kind: str) -> tuple[dict, str | None]:
         "ml_max_frames": max_frames,
         "ml_extra_samples": extra_samples,
     }
-    if shadow_enabled:
+    if shadow_enabled and face_analysis_separate():
+        # Extraction only: the frames stay behind and the detector runs afterwards,
+        # in a process whose failure cannot reach the fingerprint.
+        settings["ml_keep_frames"] = True
+    elif shadow_enabled:
         settings["face_shadow"] = True
     return settings, job_ml_dir
 
@@ -137,6 +155,7 @@ def _compute(job: dict) -> dict:
         "job_kind": job_kind,
         **ml_payload,
     }
+    keep_frames = bool(ml_payload.get("ml_keep_frames")) and job_ml_dir is not None
     process = subprocess.Popen(
         [sys.executable, "-m", "resolver.phash_subprocess_entry"],
         stdin=subprocess.PIPE, stdout=subprocess.PIPE,
@@ -157,12 +176,55 @@ def _compute(job: dict) -> dict:
     finally:
         with _active_lock:
             _active_process = None
-        if job_ml_dir is not None:
+        if job_ml_dir is not None and not keep_frames:
             shutil.rmtree(job_ml_dir, ignore_errors=True)
     if process.returncode != 0:
         return {"ok": False, "error_code": "generation_failed", "retryable": True,
                 "error_detail": _safe_error_detail(stderr or f"Generator exited with status {process.returncode}")}
-    return _parse_worker_result(raw, job_kind)
+    result = _parse_worker_result(raw, job_kind)
+    if keep_frames:
+        try:
+            if result.get("ok"):
+                result["face_shadow"] = _analyse_face_frames(job, job_ml_dir)
+        finally:
+            shutil.rmtree(job_ml_dir, ignore_errors=True)
+    return result
+
+
+def _analyse_face_frames(job: dict, frames_dir: str) -> dict | None:
+    """Detect faces in the frames an extraction kept, in a separate process.
+
+    The parent already stored the fingerprint before calling this, so a timeout,
+    a crash or a missing model costs only the biometric analysis of this job.
+    """
+    payload = {"video_id": job.get("video_id", ""), "frames_dir": frames_dir}
+    process = subprocess.Popen(
+        [sys.executable, "-m", "resolver.face_analysis_entry"],
+        stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE, text=True, start_new_session=True,
+    )
+    try:
+        raw, _stderr = process.communicate(json.dumps(payload),
+                                          timeout=face_analysis_timeout_seconds())
+    except subprocess.TimeoutExpired:
+        try:
+            os.killpg(process.pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+        process.communicate()
+        LOGGER.warning("Face analysis for job %s timed out; keeping pHash", job.get("id"))
+        return {"status": "skipped", "reason": "AnalysisTimeout",
+                "video_id": str(job.get("video_id") or "")}
+    if process.returncode != 0:
+        LOGGER.warning("Face analysis for job %s failed; keeping pHash", job.get("id"))
+        return {"status": "skipped", "reason": "AnalysisFailed",
+                "video_id": str(job.get("video_id") or "")}
+    try:
+        result = json.loads(raw or "{}")
+    except ValueError:
+        return {"status": "skipped", "reason": "AnalysisUnreadable",
+                "video_id": str(job.get("video_id") or "")}
+    return result if isinstance(result, dict) else None
 
 
 def _safe_error_detail(value: str) -> str:
