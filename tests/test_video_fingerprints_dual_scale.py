@@ -1,0 +1,392 @@
+"""Tests for Stage 5 dual-scale pHash + ML frame extraction."""
+
+from __future__ import annotations
+
+import io
+import json
+import os
+import signal
+import subprocess
+import sys
+import tempfile
+import time
+import unittest
+from pathlib import Path
+from unittest.mock import patch
+
+from PIL import Image
+
+import resolver.phash_subprocess_entry as phash_subprocess_entry
+import resolver.phash_worker as phash_worker
+import sync.video_fingerprints as video_fingerprints
+
+try:
+    from tests.test_video_fingerprints_serving import (
+        PREFETCH,
+        Completed,
+        FingerprintHarness,
+        argument,
+        frame_payload,
+    )
+except ImportError:
+    from test_video_fingerprints_serving import (
+        PREFETCH,
+        Completed,
+        FingerprintHarness,
+        argument,
+        frame_payload,
+    )
+
+
+def _make_test_mp4(path: Path, width: int = 1280, height: int = 720, duration: int = 4) -> bytes:
+    subprocess.run(
+        [
+            "ffmpeg", "-y", "-hide_banner", "-loglevel", "error",
+            "-f", "lavfi", "-i", f"testsrc2=size={width}x{height}:rate=15",
+            "-t", str(duration), "-c:v", "libx264", "-pix_fmt", "yuv420p",
+            "-movflags", "+faststart", str(path),
+        ],
+        check=True,
+    )
+    return path.read_bytes()
+
+
+class _LocalMp4Resolver:
+    """In-memory range resolver backed by real MP4 bytes."""
+
+    def __init__(self, data: bytes) -> None:
+        self.data = data
+        self.requests: list[tuple[str, str | None]] = []
+
+    def stream(self, method: str, _url: str, *, headers: dict | None = None, timeout: float = 15.0):
+        _ = timeout
+        range_header = (headers or {}).get("Range")
+        self.requests.append((method, range_header))
+        if method == "HEAD":
+            return _BytesResponse(200, {"content-length": str(len(self.data))}, [])
+        assert range_header and range_header.startswith("bytes=")
+        start_s, end_s = range_header[6:].split("-", 1)
+        start, end = int(start_s), int(end_s)
+        chunk = self.data[start:end + 1]
+        return _BytesResponse(
+            206,
+            {"content-range": f"bytes {start}-{end}/{len(self.data)}"},
+            [chunk],
+        )
+
+
+class _BytesResponse:
+    def __init__(self, status_code: int, headers: dict[str, str], chunks: list[bytes]) -> None:
+        self.status_code = status_code
+        self.headers = headers
+        self._chunks = chunks
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *_exc):
+        return None
+
+    def raise_for_status(self) -> None:
+        if self.status_code >= 400:
+            raise RuntimeError(f"HTTP {self.status_code}")
+
+    def iter_bytes(self):
+        yield from self._chunks
+
+
+class TestDualScaleHarness(FingerprintHarness):
+    def test_disabled_mode_uses_exact_legacy_160px_ffmpeg_command(self):
+        digest = self.phash()
+
+        self.assertEqual(digest, ("1234567890abcdef", PREFETCH))
+        self.assertEqual(len(self.subprocess.calls), 25)
+        first_argv = self.subprocess.calls[0][0]
+        self.assertIn("-vf", first_argv)
+        self.assertEqual(argument(first_argv, "-vf"), "scale=160:-2")
+        self.assertNotIn("-filter_complex", first_argv)
+
+    def test_ml_buffer_limit_skips_extra_frames_without_blocking_phash(self):
+        ml_root = self.root / "ml-buffer"
+        ml_root.mkdir()
+        seen_frames: list[dict] = []
+        stats_seen: list[dict] = []
+
+        original_run = self.subprocess.run
+
+        def fake_dual_run(argv, **kwargs):
+            if "-filter_complex" in argv:
+                ml_path = Path(argv[-1])
+                ml_path.write_bytes(b"X" * 1000)
+                return Completed(stdout=frame_payload())
+            return original_run(argv, **kwargs)
+
+        self.subprocess.run = fake_dual_run
+        digest = self.phash(
+            ml_frames_dir=str(ml_root),
+            ml_frame_width=960,
+            ml_max_bytes=3500,
+            ml_max_frames=25,
+            ml_frame_callback=seen_frames.extend,
+            ml_stats_sink=stats_seen.append,
+        )
+
+        self.assertEqual(digest, ("1234567890abcdef", PREFETCH))
+        self.assertEqual(len(seen_frames), 3)
+        self.assertEqual(stats_seen[0]["frames"], 3)
+        self.assertEqual(stats_seen[0]["bytes"], 3000)
+        self.assertEqual(stats_seen[0]["skipped"], 22)
+        self.assertEqual(list(ml_root.iterdir()), [])
+
+    def test_ml_callback_exception_does_not_fail_phash_or_redownload(self):
+        ml_root = self.root / "ml-callback-err"
+        ml_root.mkdir()
+
+        def fake_dual_run(argv, **kwargs):
+            if "-filter_complex" in argv:
+                Path(argv[-1]).write_bytes(b"J" * 500)
+                return Completed(stdout=frame_payload())
+            return Completed(stdout=frame_payload())
+
+        def broken_ml(_frames):
+            raise RuntimeError("ML model crashed")
+
+        self.subprocess.run = fake_dual_run
+        stats_seen: list[dict] = []
+        digest = self.phash(
+            ml_frames_dir=str(ml_root),
+            ml_frame_callback=broken_ml,
+            ml_stats_sink=stats_seen.append,
+        )
+
+        self.assertEqual(digest, ("1234567890abcdef", PREFETCH))
+        self.assertEqual(stats_seen[0]["error"], "RuntimeError")
+        self.assertEqual(len(self.resolver.requests), 2)
+        self.assertEqual(list(ml_root.iterdir()), [])
+
+    def test_ffmpeg_split_failure_falls_back_to_160px_without_redownload(self):
+        ml_root = self.root / "ml-split-fail"
+        ml_root.mkdir()
+        call_modes: list[str] = []
+
+        def fake_run(argv, **kwargs):
+            if "-filter_complex" in argv:
+                call_modes.append("split")
+                Path(argv[-1]).write_bytes(b"partial")
+                return Completed(returncode=1, stderr=b"mjpeg write error")
+            call_modes.append("legacy")
+            return Completed(stdout=frame_payload())
+
+        self.subprocess.run = fake_run
+        stats_seen: list[dict] = []
+        digest = self.phash(ml_frames_dir=str(ml_root), ml_stats_sink=stats_seen.append)
+
+        self.assertEqual(digest, ("1234567890abcdef", PREFETCH))
+        self.assertEqual(call_modes[0], "split")
+        self.assertEqual(call_modes[1:], ["legacy"] * 25)
+        self.assertEqual(stats_seen[0]["error"], "ffmpeg_split_failed")
+        self.assertEqual(len(self.resolver.requests), 2)
+        self.assertEqual(list(ml_root.iterdir()), [])
+
+    def test_temp_dir_cleaned_up_when_budget_exhausted_or_error_raised(self):
+        ml_root = self.root / "ml-cleanup-err"
+        ml_root.mkdir()
+
+        def failing_run(argv, **kwargs):
+            if "-filter_complex" in argv:
+                Path(argv[-1]).write_bytes(b"temp")
+            return Completed(returncode=1, stderr=b"boom")
+
+        self.subprocess.run = failing_run
+        with self.assertRaises(RuntimeError):
+            self.phash(ml_frames_dir=str(ml_root))
+
+        self.assertEqual(list(ml_root.iterdir()), [])
+
+
+class TestDualScaleRealFfmpeg(unittest.TestCase):
+    """Real FFmpeg tests verifying pHash identity, widths 640/960, no upscaling, and SIGTERM cleanup."""
+
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory(prefix="dual_scale_real_")
+        self.addCleanup(self._tmp.cleanup)
+        self.root = Path(self._tmp.name)
+        self.ledger_path = self.root / "daily-usage.json"
+
+    def _run_real_phash(self, mp4_bytes: bytes, **kwargs):
+        resolver = _LocalMp4Resolver(mp4_bytes)
+        with patch.dict(os.environ, {
+            "TELEGRAM_FINGERPRINT_USAGE_PATH": str(self.ledger_path),
+            "TELEGRAM_FINGERPRINT_MAX_BYTES_PER_SECOND": "100000000",
+        }):
+            orig_init = video_fingerprints.FingerprintBudget.__init__
+
+            def patched_init(budget_self, *a, **kw):
+                orig_init(budget_self, *a, **kw)
+                budget_self.http_client = resolver
+
+            with patch.object(video_fingerprints.FingerprintBudget, "__init__", patched_init):
+                return video_fingerprints.telegram_phash(
+                    "telegram:-100:1:99",
+                    4,
+                    variant=None,
+                    **kwargs,
+                ), resolver
+
+    def test_phash_identical_across_disabled_640_and_960_and_no_upscaling(self):
+        hd_bytes = _make_test_mp4(self.root / "hd.mp4", width=1280, height=720, duration=4)
+        sd_bytes = _make_test_mp4(self.root / "sd.mp4", width=374, height=280, duration=4)
+
+        (base_fp, base_bytes), _ = self._run_real_phash(hd_bytes)
+
+        for width in (640, 960):
+            ml_dir = self.root / f"ml-{width}"
+            ml_dir.mkdir()
+            captured_sizes: list[tuple[int, int]] = []
+
+            def inspect_frames(frames, out=captured_sizes):
+                for frame in frames:
+                    with Image.open(frame["path"]) as im:
+                        out.append(im.size)
+
+            (split_fp, split_bytes), _ = self._run_real_phash(
+                hd_bytes,
+                ml_frames_dir=str(ml_dir),
+                ml_frame_width=width,
+                ml_frame_callback=inspect_frames,
+            )
+            self.assertEqual(split_fp, base_fp)
+            self.assertEqual(split_bytes, base_bytes)
+            self.assertEqual(len(captured_sizes), 25)
+            self.assertTrue(all(w == width for w, _ in captured_sizes))
+            self.assertEqual(list(ml_dir.iterdir()), [])
+
+        # SD clip (374px) must not be upscaled when width=960
+        sd_base, _ = self._run_real_phash(sd_bytes)
+        sd_ml_dir = self.root / "ml-sd"
+        sd_ml_dir.mkdir()
+        sd_sizes: list[tuple[int, int]] = []
+        def inspect_sd(frames):
+            for frame in frames:
+                with Image.open(frame["path"]) as im:
+                    sd_sizes.append(im.size)
+
+        sd_split, _ = self._run_real_phash(
+            sd_bytes,
+            ml_frames_dir=str(sd_ml_dir),
+            ml_frame_width=960,
+            ml_frame_callback=inspect_sd,
+        )
+        self.assertEqual(sd_split[0], sd_base[0])
+        self.assertEqual(len(sd_sizes), 25)
+        self.assertTrue(all(w == 374 for w, _ in sd_sizes))
+        self.assertEqual(list(sd_ml_dir.iterdir()), [])
+
+    def test_sigterm_cleans_up_temp_ml_directory(self):
+        ml_dir = self.root / "sigterm-ml"
+        ml_dir.mkdir()
+        marker = self.root / "ready.marker"
+        script = f"""
+import os, signal, time
+from pathlib import Path
+import sync.video_fingerprints as vf
+
+def _sigterm(_s, _f):
+    vf.cleanup_active_ml_dirs()
+    raise SystemExit(143)
+
+signal.signal(signal.SIGTERM, _sigterm)
+state = vf._prepare_ml_state({str(ml_dir)!r}, 960, 1024 * 1024, 25)
+Path(state.dir, "frame_00.jpg").write_bytes(b"abc")
+Path({str(marker)!r}).write_text(state.dir)
+time.sleep(30)
+"""
+        proc = subprocess.Popen([sys.executable, "-c", script])
+        try:
+            deadline = time.monotonic() + 5.0
+            while not marker.exists() and time.monotonic() < deadline:
+                time.sleep(0.05)
+            self.assertTrue(marker.exists())
+            job_dir = Path(marker.read_text())
+            self.assertTrue(job_dir.exists())
+            proc.send_signal(signal.SIGTERM)
+            rc = proc.wait(timeout=5)
+            self.assertEqual(rc, 143)
+            self.assertFalse(job_dir.exists())
+            self.assertEqual(list(ml_dir.iterdir()), [])
+        finally:
+            if proc.poll() is None:
+                proc.kill()
+                proc.wait()
+
+
+class TestDualScaleWorkerIntegration(unittest.TestCase):
+    def test_worker_disabled_by_default_and_cleans_up_when_enabled(self):
+        job = {
+            "id": "p-ml-1",
+            "video_id": "telegram:-100:1:7",
+            "duration_us": 120_000_000,
+            "algorithm_version": "v2",
+            "decoder_profile": "prof",
+            "job_kind": "combined",
+        }
+        with tempfile.TemporaryDirectory() as tmp_ml:
+            # Default: disabled
+            with patch.dict(os.environ, {"PHASH_ML_FRAMES_DIR": tmp_ml}, clear=False):
+                os.environ.pop("PHASH_ML_FRAMES_ENABLED", None)
+                ml_payload, job_dir = phash_worker._ml_frames_settings("combined")
+                self.assertEqual(ml_payload, {})
+                self.assertIsNone(job_dir)
+
+            # Enabled + timeout cleanup
+            with patch.dict(os.environ, {
+                "PHASH_ML_FRAMES_ENABLED": "true",
+                "PHASH_ML_FRAMES_DIR": tmp_ml,
+                "PHASH_ML_FRAME_WIDTH": "640",
+            }):
+                class _TimeoutProc:
+                    pid = 999999
+
+                    def communicate(self, *_a, **_kw):
+                        if getattr(self, "_called", False):
+                            return ("", "")
+                        self._called = True
+                        raise subprocess.TimeoutExpired(cmd="sub", timeout=1)
+
+                with patch("resolver.phash_worker.subprocess.Popen", return_value=_TimeoutProc()), \
+                     patch("resolver.phash_worker.os.killpg"):
+                    res = phash_worker._compute(job)
+                self.assertEqual(res, {"ok": False, "error_code": "timeout", "retryable": True})
+                self.assertEqual(os.listdir(tmp_ml), [])
+
+    def test_subprocess_entry_forwards_ml_kwargs_when_present(self):
+        payload = {
+            "video_id": "telegram:-100:1:7",
+            "duration_us": 120_000_000,
+            "byte_budget": 50_000_000,
+            "timeout_seconds": 30,
+            "cache_dir": "/tmp/cache",
+            "cache_id": "cache-123",
+            "job_kind": "combined",
+            "playback_bytes_per_second": 500_000,
+            "idle_bytes_per_second": 2_000_000,
+            "ml_frames_dir": "/tmp/ml-job",
+            "ml_frame_width": 640,
+            "ml_max_bytes": 10_000_000,
+            "ml_max_frames": 25,
+        }
+        with patch("sys.stdin", io.StringIO(json.dumps(payload))), \
+             patch("sys.stdout", new_callable=io.StringIO), \
+             patch("resolver.phash_subprocess_entry.telegram_phash") as mock_phash, \
+             patch("resolver.phash_subprocess_entry.signal.signal"):
+            mock_phash.return_value = ("fp", 123, b"thumb")
+            phash_subprocess_entry.main()
+            kw = mock_phash.call_args[1]
+            self.assertEqual(kw["ml_frames_dir"], "/tmp/ml-job")
+            self.assertEqual(kw["ml_frame_width"], 640)
+            self.assertEqual(kw["ml_max_bytes"], 10_000_000)
+            self.assertEqual(kw["ml_max_frames"], 25)
+
+
+if __name__ == "__main__":
+    unittest.main()

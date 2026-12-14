@@ -6,9 +6,11 @@ import base64
 import json
 import os
 import re
+import shutil
 import signal
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 import urllib.error
@@ -65,7 +67,51 @@ def _resolver_ready() -> bool:
         return False
 
 
+def _ml_frames_settings(job_kind: str) -> tuple[dict, str | None]:
+    if job_kind == "thumbnail":
+        return {}, None
+    if os.getenv("PHASH_ML_FRAMES_ENABLED", "false").lower() != "true":
+        return {}, None
+    ml_root = (os.getenv("PHASH_ML_FRAMES_DIR") or "/data/cache/phash-ml-frames").strip()
+    try:
+        os.makedirs(ml_root, mode=0o700, exist_ok=True)
+        job_ml_dir = tempfile.mkdtemp(prefix="ml-job-", dir=ml_root)
+    except OSError as exc:
+        LOGGER.warning("Could not prepare ML frames directory (%s); continuing without ML", type(exc).__name__)
+        return {}, None
+    width = max(320, min(1920, int(os.getenv("PHASH_ML_FRAME_WIDTH", "960"))))
+    max_bytes = max(0, min(512 * 1024 * 1024, int(os.getenv("PHASH_ML_MAX_BYTES", str(64 * 1024 * 1024)))))
+    max_frames = max(0, min(25, int(os.getenv("PHASH_ML_MAX_FRAMES", "25"))))
+    return {
+        "ml_frames_dir": job_ml_dir,
+        "ml_frame_width": width,
+        "ml_max_bytes": max_bytes,
+        "ml_max_frames": max_frames,
+    }, job_ml_dir
+
+
+def _parse_worker_result(raw: str, job_kind: str) -> dict:
+    try:
+        result = json.loads(raw)
+        if not isinstance(result, dict):
+            raise ValueError
+        if result.get("ok"):
+            if result.get("thumbnail"):
+                result["thumbnail"] = base64.b64decode(result["thumbnail"], validate=True)
+            elif job_kind != "phash":
+                raise ValueError("Missing thumbnail in worker result")
+        elif result.get("error_detail"):
+            result["error_detail"] = _safe_error_detail(result["error_detail"])
+        return result
+    except Exception as exc:
+        detail = f"Invalid worker result ({type(exc).__name__}: {exc}); output: {raw[:500]}"
+        return {"ok": False, "error_code": "generation_failed", "retryable": True,
+                "error_detail": _safe_error_detail(detail)}
+
+
 def _compute(job: dict) -> dict:
+    job_kind = job.get("job_kind", "combined")
+    ml_payload, job_ml_dir = _ml_frames_settings(job_kind)
     payload = {
         "video_id": job["video_id"], "duration_us": int(job["duration_us"]),
         "byte_budget": max(1, min(MAX_BYTE_BUDGET,
@@ -77,9 +123,10 @@ def _compute(job: dict) -> dict:
         "idle_bytes_per_second": max(64 * 1024, min(10_000_000,
             int(os.getenv("PHASH_SERVER_IDLE_BYTES_PER_SECOND", "10000000")))),
         "cache_dir": PHASH_RANGE_CACHE_DIR,
-        "cache_id": (job["id"] if job.get("job_kind", "combined") == "combined" else
+        "cache_id": (job["id"] if job_kind == "combined" else
                      f"split:{job['video_id']}:{job['algorithm_version']}:{job['decoder_profile']}"),
-        "job_kind": job.get("job_kind", "combined"),
+        "job_kind": job_kind,
+        **ml_payload,
     }
     process = subprocess.Popen(
         [sys.executable, "-m", "resolver.phash_subprocess_entry"],
@@ -101,25 +148,12 @@ def _compute(job: dict) -> dict:
     finally:
         with _active_lock:
             _active_process = None
+        if job_ml_dir is not None:
+            shutil.rmtree(job_ml_dir, ignore_errors=True)
     if process.returncode != 0:
         return {"ok": False, "error_code": "generation_failed", "retryable": True,
                 "error_detail": _safe_error_detail(stderr or f"Generator exited with status {process.returncode}")}
-    try:
-        result = json.loads(raw)
-        if not isinstance(result, dict):
-            raise ValueError
-        if result.get("ok"):
-            if result.get("thumbnail"):
-                result["thumbnail"] = base64.b64decode(result["thumbnail"], validate=True)
-            elif payload["job_kind"] != "phash":
-                raise ValueError("Missing thumbnail in worker result")
-        elif result.get("error_detail"):
-            result["error_detail"] = _safe_error_detail(result["error_detail"])
-        return result
-    except Exception as exc:
-        detail = f"Invalid worker result ({type(exc).__name__}: {exc}); output: {raw[:500]}"
-        return {"ok": False, "error_code": "generation_failed", "retryable": True,
-                "error_detail": _safe_error_detail(detail)}
+    return _parse_worker_result(raw, job_kind)
 
 
 def _safe_error_detail(value: str) -> str:

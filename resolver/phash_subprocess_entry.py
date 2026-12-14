@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import base64
 import json
+import signal
 import sys
 
 from common.telegram_transfer_budget import (
@@ -16,10 +17,30 @@ from common.telegram_transfer_budget import (
     DailyTelegramTransferBudgetUnavailable,
 )
 from common.telegram_playback_activity import has_active_playback
-from sync.video_fingerprints import FingerprintBudgetExceeded, telegram_phash
+from sync.video_fingerprints import (
+    FingerprintBudgetExceeded,
+    cleanup_active_ml_dirs,
+    telegram_phash,
+)
+
+
+def _handle_sigterm(_signum, _frame) -> None:
+    cleanup_active_ml_dirs()
+    raise SystemExit(128 + signal.SIGTERM)
+
+
+def _ml_kwargs(payload: dict, kind: str) -> dict:
+    if kind == "thumbnail" or not payload.get("ml_frames_dir"):
+        return {}
+    kwargs = {"ml_frames_dir": payload["ml_frames_dir"]}
+    for key in ("ml_frame_width", "ml_max_bytes", "ml_max_frames"):
+        if key in payload:
+            kwargs[key] = payload[key]
+    return kwargs
 
 
 def main() -> None:
+    signal.signal(signal.SIGTERM, _handle_sigterm)
     payload = json.load(sys.stdin)
 
     def phash_transfer_rate():
@@ -35,7 +56,8 @@ def main() -> None:
             max_bytes_per_second=phash_transfer_rate,
             allow_rate_above_configured=True,
             cache_dir=payload["cache_dir"], cache_id=payload["cache_id"],
-            include_thumbnail=(kind != "phash"), thumbnail_only=(kind == "thumbnail"))
+            include_thumbnail=(kind != "phash"), thumbnail_only=(kind == "thumbnail"),
+            **_ml_kwargs(payload, kind))
         fingerprint, bytes_read = output[:2]
         thumbnail = output[2] if kind != "phash" else None
         if kind != "phash" and not thumbnail:

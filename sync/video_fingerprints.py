@@ -2,11 +2,14 @@
 
 from __future__ import annotations
 
+import atexit
 import http.server
 import hashlib
 import json
 import os
 import re
+import shutil
+import signal
 import subprocess
 import tempfile
 import threading
@@ -46,6 +49,26 @@ DEFAULT_TIMEOUT_SECONDS = 1200
 PREFETCH_BYTES = 1024 * 1024
 MIN_PREFETCH_BYTES = 64 * 1024
 MAX_PREFETCH_BYTES = 16 * 1024 * 1024
+DEFAULT_ML_FRAME_WIDTH = 960
+MIN_ML_FRAME_WIDTH = 320
+MAX_ML_FRAME_WIDTH = 1920
+DEFAULT_ML_MAX_BYTES = 64 * 1024 * 1024
+DEFAULT_ML_MAX_FRAMES = 25
+
+_ACTIVE_ML_DIRS_LOCK = threading.Lock()
+_ACTIVE_ML_DIRS: set[str] = set()
+
+
+def cleanup_active_ml_dirs() -> None:
+    """Remove any temporary ML frame directories registered by this process."""
+    with _ACTIVE_ML_DIRS_LOCK:
+        dirs = list(_ACTIVE_ML_DIRS)
+        _ACTIVE_ML_DIRS.clear()
+    for path in dirs:
+        shutil.rmtree(path, ignore_errors=True)
+
+
+atexit.register(cleanup_active_ml_dirs)
 
 
 def prefetch_bytes() -> int:
@@ -404,6 +427,30 @@ def _raise_frame_failure(server, budget: FingerprintBudget, result) -> None:
     )
 
 
+class _MlExtractionState:
+    """Bounded per-job state for optional dual-scale ML frame extraction."""
+
+    def __init__(self, directory: str, width: int, max_bytes: int, max_frames: int) -> None:
+        self.dir = directory
+        self.width = width
+        self.max_bytes = max_bytes
+        self.max_frames = max_frames
+        self.active = True
+        self.bytes_used = 0
+        self.skipped = 0
+        self.error: Optional[str] = None
+        self.frames: list[dict[str, Any]] = []
+
+
+def _unlink_quietly(path: Optional[str]) -> None:
+    if not path:
+        return
+    try:
+        os.unlink(path)
+    except OSError:
+        pass
+
+
 def _extract_sample_frame(ffmpeg: str, video_url: str, timestamp: float, deadline: float,
                           budget: FingerprintBudget, server, image_module):
     timeout = max(1.0, min(120.0, deadline - time.monotonic()))
@@ -424,6 +471,83 @@ def _extract_sample_frame(ffmpeg: str, video_url: str, timestamp: float, deadlin
     image = image_module.open(BytesIO(result.stdout)).convert("RGBA")
     if image.width != 160:
         raise RuntimeError("ffmpeg returned an unexpected pHash frame size")
+    return image
+
+
+def _record_ml_frame(ml_state: _MlExtractionState, ml_temp_path: str,
+                     index: int, timestamp: float) -> None:
+    """Commit a temporary ML frame if within byte/frame budgets, or discard it."""
+    try:
+        if not os.path.isfile(ml_temp_path):
+            ml_state.skipped += 1
+            return
+        frame_bytes = os.path.getsize(ml_temp_path)
+        if frame_bytes <= 0:
+            _unlink_quietly(ml_temp_path)
+            ml_state.skipped += 1
+            return
+        if (ml_state.bytes_used + frame_bytes > ml_state.max_bytes
+                or len(ml_state.frames) >= ml_state.max_frames):
+            _unlink_quietly(ml_temp_path)
+            ml_state.skipped += 1
+            logger.debug("ML frame buffer full at frame %d; skipping optional ML frame", index)
+            return
+        ml_state.bytes_used += frame_bytes
+        ml_state.frames.append({
+            "index": index,
+            "timestamp": round(float(timestamp), 3),
+            "path": ml_temp_path,
+            "size_bytes": frame_bytes,
+        })
+    except Exception as exc:
+        _unlink_quietly(ml_temp_path)
+        ml_state.skipped += 1
+        ml_state.error = type(exc).__name__
+
+
+def _extract_sample_frame_dual(ffmpeg: str, video_url: str, timestamp: float, deadline: float,
+                               budget: FingerprintBudget, server, image_module,
+                               index: int, ml_state: _MlExtractionState):
+    """Extract 160px pHash BMP and optional scaled ML JPEG from a single decode."""
+    ml_temp_path = os.path.join(ml_state.dir, f"frame_{index:02d}.jpg")
+    timeout = max(1.0, min(120.0, deadline - time.monotonic()))
+    filter_graph = (
+        f"[0:v]split=2[v_phash][v_ml];"
+        f"[v_phash]scale=160:-2[out_phash];"
+        f"[v_ml]scale='min({ml_state.width},iw)':-2[out_ml]"
+    )
+    try:
+        result = subprocess.run(
+            [ffmpeg, "-nostdin", "-hide_banner", "-loglevel", "error", "-ss",
+             str(timestamp), "-seekable", "1", "-i", video_url,
+             "-filter_complex", filter_graph,
+             "-map", "[out_phash]", "-frames:v", "1", "-f", "image2pipe", "-vcodec", "bmp", "pipe:1",
+             "-map", "[out_ml]", "-frames:v", "1", "-f", "image2", "-vcodec", "mjpeg", "-q:v", "4",
+             "-y", ml_temp_path],
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=timeout, check=False,
+        )
+    except subprocess.TimeoutExpired as exc:
+        _unlink_quietly(ml_temp_path)
+        raise TimeoutError(
+            f"ffmpeg timed out extracting pHash frame at {timestamp:.1f}s "
+            f"after reading {budget.bytes_read} bytes"
+        ) from exc
+    if result.returncode != 0 or not result.stdout:
+        _unlink_quietly(ml_temp_path)
+        if getattr(server, "transfer_error", None):
+            _raise_frame_failure(server, budget, result)
+        ml_state.active = False
+        ml_state.error = "ffmpeg_split_failed"
+        logger.warning(
+            "Dual-scale ML extraction failed at frame %d; falling back to 160px pHash",
+            index,
+        )
+        return _extract_sample_frame(ffmpeg, video_url, timestamp, deadline, budget, server, image_module)
+    image = image_module.open(BytesIO(result.stdout)).convert("RGBA")
+    if image.width != 160:
+        _unlink_quietly(ml_temp_path)
+        raise RuntimeError("ffmpeg returned an unexpected pHash frame size")
+    _record_ml_frame(ml_state, ml_temp_path, index, timestamp)
     return image
 
 
@@ -458,13 +582,27 @@ def _note_thumbnail_candidate(image, index: int, candidates: list, deps: _PhashD
 def _collect_sample_frames(ffmpeg: str, video_url: str, server, budget: FingerprintBudget,
                            sample_times: list, deadline: float, deps: _PhashDeps,
                            include_visual_signature: bool, include_thumbnail: bool,
-                           frames: list, visual_samples: list, thumbnail_candidates: list) -> None:
+                           frames: list, visual_samples: list, thumbnail_candidates: list,
+                           ml_state: Optional[_MlExtractionState] = None) -> None:
     # Stash samples the central 90% at 25 evenly spaced positions.
     for index in range(25):
         if time.monotonic() >= deadline:
             raise TimeoutError("Video pHash exceeded its time limit")
         timestamp = sample_times[index]
-        image = _extract_sample_frame(ffmpeg, video_url, timestamp, deadline, budget, server, deps.Image)
+        use_dual = (
+            ml_state is not None
+            and ml_state.active
+            and len(ml_state.frames) < ml_state.max_frames
+            and ml_state.bytes_used < ml_state.max_bytes
+        )
+        if use_dual:
+            image = _extract_sample_frame_dual(
+                ffmpeg, video_url, timestamp, deadline, budget, server, deps.Image, index, ml_state,
+            )
+        else:
+            if ml_state is not None and ml_state.active:
+                ml_state.skipped += 1
+            image = _extract_sample_frame(ffmpeg, video_url, timestamp, deadline, budget, server, deps.Image)
         frames.append(image)
         if include_visual_signature:
             visual_samples.append(_visual_sample(image, timestamp, deps.compute_dhash))
@@ -528,6 +666,63 @@ def _phash_result(sprite, budget: FingerprintBudget, duration: int, visual_sampl
     return (*result, thumbnail_bytes) if include_thumbnail else result
 
 
+def _prepare_ml_state(
+    ml_frames_dir: Optional[str],
+    ml_frame_width: int,
+    ml_max_bytes: int,
+    ml_max_frames: int,
+) -> Optional[_MlExtractionState]:
+    if not ml_frames_dir:
+        return None
+    os.makedirs(ml_frames_dir, mode=0o700, exist_ok=True)
+    job_ml_dir = tempfile.mkdtemp(prefix="ml-frames-", dir=ml_frames_dir)
+    with _ACTIVE_ML_DIRS_LOCK:
+        _ACTIVE_ML_DIRS.add(job_ml_dir)
+    return _MlExtractionState(
+        directory=job_ml_dir,
+        width=max(MIN_ML_FRAME_WIDTH, min(MAX_ML_FRAME_WIDTH, int(ml_frame_width))),
+        max_bytes=max(0, int(ml_max_bytes)),
+        max_frames=max(0, min(25, int(ml_max_frames))),
+    )
+
+
+def _cleanup_ml_state(ml_state: Optional[_MlExtractionState]) -> None:
+    if ml_state is None:
+        return
+    with _ACTIVE_ML_DIRS_LOCK:
+        _ACTIVE_ML_DIRS.discard(ml_state.dir)
+    shutil.rmtree(ml_state.dir, ignore_errors=True)
+
+
+def _run_ml_hooks(
+    ml_state: Optional[_MlExtractionState],
+    ml_frame_callback: Optional[Callable[[list[dict[str, Any]]], Any]],
+    ml_stats_sink: Optional[Callable[[dict[str, Any]], None]],
+) -> None:
+    if ml_state is None:
+        return
+    if ml_frame_callback is not None and ml_state.frames:
+        try:
+            ml_frame_callback(list(ml_state.frames))
+        except Exception as exc:
+            ml_state.error = type(exc).__name__
+            logger.warning(
+                "Optional ML frame analysis failed (%s); continuing pHash",
+                type(exc).__name__,
+            )
+    if ml_stats_sink is not None:
+        try:
+            ml_stats_sink({
+                "frames": len(ml_state.frames),
+                "bytes": ml_state.bytes_used,
+                "skipped": ml_state.skipped,
+                "width": ml_state.width,
+                "error": ml_state.error,
+            })
+        except Exception:
+            logger.debug("Ignored exception in ml_stats_sink", exc_info=True)
+
+
 def telegram_phash(video_id: str, duration: int, *, byte_budget: int = DEFAULT_BYTE_BUDGET,
                    timeout_seconds: int = DEFAULT_TIMEOUT_SECONDS,
                    resolver_url: Optional[str] = None,
@@ -538,7 +733,13 @@ def telegram_phash(video_id: str, duration: int, *, byte_budget: int = DEFAULT_B
                    include_visual_signature: bool = False,
                    thumbnail_only: bool = False,
                    size_sink: Optional[Callable[[int], None]] = None,
-                   variant: Optional[str] = "auto"):
+                   variant: Optional[str] = "auto",
+                   ml_frames_dir: Optional[str] = None,
+                   ml_frame_width: int = DEFAULT_ML_FRAME_WIDTH,
+                   ml_max_bytes: int = DEFAULT_ML_MAX_BYTES,
+                   ml_max_frames: int = DEFAULT_ML_MAX_FRAMES,
+                   ml_frame_callback: Optional[Callable[[list[dict[str, Any]]], Any]] = None,
+                   ml_stats_sink: Optional[Callable[[dict[str, Any]], None]] = None):
     """Generate the Stash video pHash using a strict cumulative range budget.
 
     FFmpeg seeks separately to the 25 frames in Stash's 5x5 montage. Its HTTP
@@ -547,6 +748,10 @@ def telegram_phash(video_id: str, duration: int, *, byte_budget: int = DEFAULT_B
 
     ``size_sink`` receives the total file size learned from Content-Length; a
     sink failure must never abort hashing.
+    When ``ml_frames_dir`` is provided (and ``thumbnail_only`` is False),
+    each decoded frame is split before scaling to also write a bounded
+    JPEG for optional ML analysis into a temporary per-job directory that is
+    always cleaned up on completion, error, or termination.
     """
     if duration <= 0:
         raise ValueError("A known video duration is required for pHash")
@@ -573,6 +778,24 @@ def telegram_phash(video_id: str, duration: int, *, byte_budget: int = DEFAULT_B
     )
     budget.load_size()
     _emit_phash_size(size_sink, chosen_variant, original_size, budget.total_size)
+    ml_state = (
+        None if thumbnail_only
+        else _prepare_ml_state(ml_frames_dir, ml_frame_width, ml_max_bytes, ml_max_frames)
+    )
+    installed_sigterm = False
+    previous_sigterm = None
+    if ml_state is not None and threading.current_thread() is threading.main_thread():
+        current_handler = signal.getsignal(signal.SIGTERM)
+        if current_handler == signal.SIG_DFL:
+            previous_sigterm = current_handler
+
+            def _handle_ml_sigterm(_signum, _frame) -> None:
+                cleanup_active_ml_dirs()
+                raise SystemExit(128 + signal.SIGTERM)
+
+            signal.signal(signal.SIGTERM, _handle_ml_sigterm)
+            installed_sigterm = True
+
     server, thread = _start_range_server(budget)
     deadline = time.monotonic() + max(1, int(timeout_seconds))
     frames = []
@@ -583,7 +806,9 @@ def telegram_phash(video_id: str, duration: int, *, byte_budget: int = DEFAULT_B
         video_url = f"http://127.0.0.1:{server.server_address[1]}/video.mp4"
         _collect_sample_frames(ffmpeg, video_url, server, budget, sample_times, deadline, deps,
                                include_visual_signature, include_thumbnail,
-                               frames, visual_samples, thumbnail_candidates)
+                               frames, visual_samples, thumbnail_candidates,
+                               ml_state=ml_state)
+        _run_ml_hooks(ml_state, ml_frame_callback, ml_stats_sink)
         thumbnail_bytes = None
         if include_thumbnail:
             thumbnail_bytes = _select_thumbnail(ffmpeg, video_url, sample_times,
@@ -595,6 +820,9 @@ def telegram_phash(video_id: str, duration: int, *, byte_budget: int = DEFAULT_B
         return _phash_result(sprite, budget, duration, visual_samples, thumbnail_bytes,
                              include_thumbnail, include_visual_signature)
     finally:
+        _cleanup_ml_state(ml_state)
+        if installed_sigterm:
+            signal.signal(signal.SIGTERM, previous_sigterm)
         server.shutdown()
         server.server_close()
         thread.join(timeout=2)
