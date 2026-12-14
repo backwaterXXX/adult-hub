@@ -66,12 +66,22 @@ def _coherence(conn, galleries: list[tuple]) -> list[dict]:
     return report
 
 
-def _separation(conn, galleries: list[tuple], limit: int = 5) -> dict:
+def _separation(conn, galleries: list[tuple], limit: int = 5,
+                alias_threshold: float = 0.70) -> dict:
     """Strongest centroid similarity between two different performers."""
-    centroids = [(_vector(centroid, dimensions), name)
-                 for _performer_id, name, centroid, dimensions in galleries]
+    centroids = []
+    for _performer_id, name, centroid, dimensions in galleries:
+        vector = _vector(centroid, dimensions)
+        norm = float(np.linalg.norm(vector))
+        if not np.isfinite(norm) or norm <= 0.0:
+            continue
+        centroids.append((vector / norm, name))
     if len(centroids) < 2:
-        return {"pairs": [], "above_threshold": 0, "maximum": None}
+        return {"maximum": None, "top_pairs": [], "above_intra_gallery_threshold": 0,
+                "alias_threshold": alias_threshold, "above_alias_threshold": 0,
+                "alias_pairs": [], "pairs_by_threshold": {}}
+    # Centroids are stored as unit vectors; normalising here keeps the report a
+    # cosine even if a future build ever stores them otherwise.
     matrix = np.asarray([item[0] for item in centroids], dtype=np.float32)
     similarities = matrix @ matrix.T
     np.fill_diagonal(similarities, -1.0)
@@ -81,12 +91,24 @@ def _separation(conn, galleries: list[tuple], limit: int = 5) -> dict:
             pairs.append((float(similarities[left, right]),
                           centroids[left][1], centroids[right][1]))
     pairs.sort(reverse=True)
+    # Two performers whose centroids score like two photos of one face are either an
+    # alias of the same person or one profile carrying somebody else's pictures; both
+    # need a human. The 0.50 count is lookalike noise, not the same question, so the
+    # two thresholds are reported apart instead of as one number.
     return {
         "maximum": _round(pairs[0][0]),
         "top_pairs": [{"cosine": _round(score), "performers": [first, second]}
                       for score, first, second in pairs[:limit]],
         "above_intra_gallery_threshold": sum(1 for score, _first, _second in pairs
                                             if score >= 0.5),
+        "alias_threshold": alias_threshold,
+        "above_alias_threshold": sum(1 for score, _first, _second in pairs
+                                     if score >= alias_threshold),
+        "alias_pairs": [{"cosine": _round(score), "performers": [first, second]}
+                        for score, first, second in pairs if score >= alias_threshold],
+        "pairs_by_threshold": {str(step): sum(1 for score, _first, _second in pairs
+                                             if score >= step)
+                               for step in (0.5, 0.6, 0.7, 0.8)},
     }
 
 
@@ -129,6 +151,8 @@ def _abstentions(conn) -> list[dict]:
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--top-pairs", type=int, default=5)
+    parser.add_argument("--alias-threshold", type=float, default=0.70,
+                        help="Centroid cosine that suggests one person under two profiles")
     args = parser.parse_args(argv)
 
     db_url = (os.environ.get("DATABASE_URL") or os.environ.get("HUB_DB_URL")
@@ -160,7 +184,8 @@ def main(argv: list[str] | None = None) -> int:
             "model_versions": sorted(model_versions),
             "processed_images_by_face_count": {str(name): int(count) for name, count in faces},
             "weakest_galleries": _coherence(conn, ready)[:args.top_pairs],
-            "centroid_separation": _separation(conn, ready, args.top_pairs),
+            "centroid_separation": _separation(conn, ready, args.top_pairs,
+                                               args.alias_threshold),
             "accepted_references_by_source": _source_mix(conn),
             "abstentions": _abstentions(conn),
         }, sort_keys=True))
