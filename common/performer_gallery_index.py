@@ -11,13 +11,25 @@ from __future__ import annotations
 
 import numpy as np
 
-from common.performer_lookalikes import build_groups
+from common.performer_lookalikes import build_groups, load_exclusions
 
 READY_GALLERY_QUERY = """
     SELECT g.performer_id, c.name, g.centroid, g.embedding_dimensions
     FROM performer_reference_galleries AS g
     JOIN performer_catalog AS c ON c.id = g.performer_id
     WHERE g.status = 'ready'
+    ORDER BY g.performer_id
+"""
+
+# A gallery is only comparable with a face embedded by the same weights: an
+# identical dimension count does not make two models interchangeable. When the
+# caller knows the model it is using, the query keeps the galleries built by
+# exactly that model and abstains from the rest instead of scoring against them.
+READY_GALLERY_MODEL_QUERY = """
+    SELECT g.performer_id, c.name, g.centroid, g.embedding_dimensions
+    FROM performer_reference_galleries AS g
+    JOIN performer_catalog AS c ON c.id = g.performer_id
+    WHERE g.status = 'ready' AND g.model_version = %s
     ORDER BY g.performer_id
 """
 
@@ -36,9 +48,15 @@ def _embedding(blob: bytes, dimensions: int) -> np.ndarray:
     return _unit(np.frombuffer(blob, dtype="<f4").astype(np.float32).reshape(dimensions))
 
 
-def load_ready_galleries(conn) -> list[tuple[str, str, np.ndarray]]:
-    """(performer id, name, normalized centroid) for every gallery ready to match."""
-    rows = conn.execute(READY_GALLERY_QUERY).fetchall()
+def load_ready_galleries(conn, model_version: str | None = None) -> list[tuple[str, str, np.ndarray]]:
+    """(performer id, name, normalized centroid) for every gallery ready to match.
+
+    ``model_version`` restricts the result to galleries built by that model.
+    """
+    query, params = READY_GALLERY_QUERY, ()
+    if model_version:
+        query, params = READY_GALLERY_MODEL_QUERY, (str(model_version),)
+    rows = conn.execute(query, params).fetchall()
     return [(str(row[0]), str(row[1]), _embedding(row[2], row[3])) for row in rows]
 
 
@@ -76,15 +94,26 @@ def lookalike_exclusions(performer_ids: list[str], centroids: np.ndarray,
     return {member for group in groups for member in group["members"]}
 
 
-def decision_inputs(conn) -> tuple[dict[str, str], dict[str, tuple[float, ...]], set[str]]:
-    """Everything a decision needs: names, centroids per performer, exclusions."""
-    galleries = load_ready_galleries(conn)
+def decision_inputs(conn, *, model_version: str | None = None,
+                    exclusions: set[str] | None = None
+                    ) -> tuple[dict[str, str], dict[str, tuple[float, ...]], set[str]]:
+    """Everything a decision needs: names, centroids per performer, exclusions.
+
+    The exclusions come from the stored audit when one exists, because comparing
+    every gallery with every other one costs seconds per reload (16 s for 1 172
+    galleries). Without an audit the comparison runs here, so a fresh database
+    still decides correctly - only slower.
+    """
+    galleries = load_ready_galleries(conn, model_version)
     if not galleries:
         return {}, {}, set()
-    performer_ids = [row[0] for row in galleries]
-    centroids = np.asarray([row[2] for row in galleries], dtype=np.float32)
-    photos = load_gallery_photos(conn, performer_ids)
-    excluded = lookalike_exclusions(performer_ids, centroids, photos)
+    if exclusions is None:
+        exclusions, _meta = load_exclusions(conn)
+        if not exclusions:
+            performer_ids = [row[0] for row in galleries]
+            centroids = np.asarray([row[2] for row in galleries], dtype=np.float32)
+            photos = load_gallery_photos(conn, performer_ids)
+            exclusions = lookalike_exclusions(performer_ids, centroids, photos)
     names = {row[0]: row[1] for row in galleries}
     plain = {row[0]: tuple(float(value) for value in row[2]) for row in galleries}
-    return names, plain, excluded
+    return names, plain, set(exclusions)

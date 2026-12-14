@@ -32,6 +32,9 @@ class FakeCursor:
     def __iter__(self):
         return iter(self._rows)
 
+    def fetchone(self):
+        return self._rows[0] if self._rows else None
+
 
 class FakeConn:
     """Answers the three queries the tool makes, keyed by their target table."""

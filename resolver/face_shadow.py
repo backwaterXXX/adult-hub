@@ -4,7 +4,18 @@ Detection runs inside the isolated ``phash_subprocess_entry`` child process
 right after Stage 5 extracts ML frames, and only compact observations cross the
 process boundary via JSON.  The parent ``phash_worker`` loads reference
 galleries read-only, runs ``common.performer_gallery_matching.decide()``, and
-logs the sanitized decision without writing to the database or failing pHash.
+logs the sanitized decision.
+
+The phase is called "shadow" because it changes nothing about a film: no cast
+entry is created, edited or removed.  It does write one row per attempt to
+``video_face_decisions`` (migration 0036) - level, reason, the performer id the
+decision was about, score, margin, support, frame counters and the thresholds
+used, plus a ``skipped:<reason>`` row when the analysis never ran, so the table
+carries its own denominator.  Face embeddings, images and URLs are never
+stored; observations live only in the child process and in the JSON that
+crosses the boundary for the duration of one job.  Rows are kept until an
+operator deletes them and cascade away with their pHash job, and they never fail
+the job that produced them.
 """
 
 from __future__ import annotations
@@ -27,10 +38,11 @@ from common.video_face_observations import FrameInput, observe_frames, read_fram
 
 LOGGER = logging.getLogger("resolver.face_shadow")
 
-# Gallery inputs cost a full lookalike pass (~1-2 s on 500 galleries), so reuse
-# them across jobs for a short while instead of paying it per pHash job.
+# Gallery inputs are read once per window: the lookalike exclusions come from the
+# stored catalog audit (migration 0037), so a reload is a couple of queries rather
+# than a quadratic comparison between every pair of galleries.
 GALLERY_CACHE_SECONDS = 600.0
-_GALLERY_CACHE: dict[str, Any] = {"inputs": None, "loaded_at": 0.0}
+_GALLERY_CACHE: dict[str, Any] = {"inputs": None, "loaded_at": 0.0, "model_version": ""}
 
 
 def face_shadow_enabled() -> bool:
@@ -104,8 +116,19 @@ def make_shadow_callback(
     return _callback, state
 
 
-def _load_gallery_inputs(conn: Any) -> tuple[dict[str, tuple[float, ...]], set[str]]:
-    names, galleries, excluded = decision_inputs(conn)
+def _known_model_version(model_version: Any) -> str | None:
+    """The model string when it identifies weights, otherwise no filter."""
+    value = str(model_version or "").strip()
+    return None if value in {"", "unknown"} else value
+
+
+def _load_gallery_inputs(conn: Any, model_version: str | None = None
+                         ) -> tuple[dict[str, tuple[float, ...]], set[str]]:
+    # The model version travels with the observations, so the galleries scored
+    # here belong to the same weights; a stale gallery must not be compared with
+    # a new embedding even when the vector length matches.
+    names, galleries, excluded = decision_inputs(
+        conn, model_version=_known_model_version(model_version))
     del names
     return galleries, excluded
 
@@ -114,21 +137,27 @@ def gallery_inputs_cached(
     db_url: str | None,
     *,
     gallery_loader: Callable[[Any], tuple[dict[str, tuple[float, ...]], set[str]]] | None = None,
+    model_version: str | None = None,
     now: float | None = None,
 ) -> tuple[dict[str, tuple[float, ...]], set[str]]:
     """Gallery inputs, reloaded at most once per ``GALLERY_CACHE_SECONDS``."""
     stamp = time.monotonic() if now is None else now
     cached = _GALLERY_CACHE["inputs"]
-    if cached is not None and stamp - float(_GALLERY_CACHE["loaded_at"]) < GALLERY_CACHE_SECONDS:
+    if (cached is not None and stamp - float(_GALLERY_CACHE["loaded_at"]) < GALLERY_CACHE_SECONDS
+            and _GALLERY_CACHE.get("model_version") == (model_version or "")):
         return cached
     conn = db.connect(db_url)
     try:
-        inputs = (gallery_loader or _load_gallery_inputs)(conn)
+        if gallery_loader is None:
+            inputs = _load_gallery_inputs(conn, model_version)
+        else:
+            inputs = gallery_loader(conn)
         conn.rollback()
     finally:
         conn.close()
     _GALLERY_CACHE["inputs"] = inputs
     _GALLERY_CACHE["loaded_at"] = stamp
+    _GALLERY_CACHE["model_version"] = model_version or ""
     return inputs
 
 
@@ -201,13 +230,29 @@ def evaluate_face_shadow(
     if shadow_payload.get("status") != "ok":
         reason = str(shadow_payload.get("reason") or "unavailable")
         log.info("Face shadow job %s skipped (%s)", job_id, reason)
+        # Record the attempt as well: without it the stored table only holds the
+        # films that reached a decision, and no denominator exists for how many
+        # were attempted, skipped or failed on the way.
+        store_decision(db_url, job_id, shadow_payload, {
+            "level": NO_RESULT,
+            "reason": f"skipped:{reason}",
+            "performer_id": None,
+            "score": None,
+            "margin": None,
+            "support": 0,
+            "frames": frames_summary,
+        }, settings=settings, logger=log)
         return {"level": "skipped", "reason": reason, "frames": frames_summary}
 
     observations = _reconstruct_observations(shadow_payload.get("observations") or [])
     if not observations:
         decision = {"level": NO_RESULT, "reason": "no_usable_face", "score": None, "margin": None, "support": 0}
     else:
-        galleries, excluded = gallery_inputs_cached(db_url, gallery_loader=gallery_loader)
+        galleries, excluded = gallery_inputs_cached(
+            db_url,
+            gallery_loader=gallery_loader,
+            model_version=_known_model_version(shadow_payload.get("model_version")),
+        )
         if not galleries:
             decision = {"level": NO_RESULT, "reason": "no_galleries", "score": None, "margin": None, "support": 0}
         else:

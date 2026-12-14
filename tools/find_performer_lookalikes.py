@@ -40,7 +40,9 @@ sys.path.insert(0, str(REPO_ROOT))
 from common import db  # noqa: E402 - the checkout is added to sys.path above
 
 
-from common.performer_lookalikes import build_groups, gallery_matrix, unit  # noqa: E402
+from common.performer_lookalikes import (  # noqa: E402
+    build_groups, gallery_matrix, store_exclusions, unit,
+)
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -48,6 +50,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--centroid-threshold", type=float, default=0.60)
     parser.add_argument("--individual-threshold", type=float, default=0.45)
     parser.add_argument("--top", type=int, default=10, help="How many groups to print")
+    parser.add_argument("--apply", action="store_true",
+                        help="Store the groups so the film worker reads them instead of recomputing")
     args = parser.parse_args(argv)
 
     if not 0.0 < args.centroid_threshold <= 1.0:
@@ -104,8 +108,18 @@ def main(argv: list[str] | None = None) -> int:
                               centroid_threshold=args.centroid_threshold,
                               individual_threshold=args.individual_threshold)
         excluded = sorted({member for group in groups for member in group["members"]})
+        stored = None
+        if args.apply:
+            stored = store_exclusions(
+                conn, groups,
+                centroid_threshold=args.centroid_threshold,
+                individual_threshold=args.individual_threshold,
+                gallery_count=len(rows))
+            conn.commit()
         print(json.dumps({
             "ok": True,
+            "mode": "apply" if args.apply else "dry_run",
+            "stored_members": stored,
             "galleries": len(rows),
             "pairs_compared": len(pairs),
             "centroid_threshold": args.centroid_threshold,

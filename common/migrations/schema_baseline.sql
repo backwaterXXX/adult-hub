@@ -537,6 +537,27 @@ CREATE TABLE public.video_face_decisions (
     CONSTRAINT video_face_decisions_score_ck CHECK (((score IS NULL) OR (score >= ('-1'::integer)::double precision AND score <= (1)::double precision)))
 );
 
+CREATE TABLE public.performer_lookalike_audits (
+    audit_key text DEFAULT 'latest'::text NOT NULL,
+    computed_at timestamp with time zone DEFAULT CURRENT_TIMESTAMP NOT NULL,
+    gallery_count integer NOT NULL,
+    group_count integer NOT NULL,
+    member_count integer NOT NULL,
+    centroid_threshold real NOT NULL,
+    individual_threshold real NOT NULL,
+    CONSTRAINT performer_lookalike_audits_gallery_count_ck CHECK ((gallery_count >= 0)),
+    CONSTRAINT performer_lookalike_audits_group_count_ck CHECK ((group_count >= 0)),
+    CONSTRAINT performer_lookalike_audits_key_ck CHECK ((audit_key = 'latest'::text)),
+    CONSTRAINT performer_lookalike_audits_member_count_ck CHECK ((member_count >= 0))
+);
+
+CREATE TABLE public.performer_lookalike_exclusions (
+    performer_id text NOT NULL,
+    group_label text NOT NULL,
+    reasons text[] DEFAULT '{}'::text[] NOT NULL,
+    CONSTRAINT performer_lookalike_exclusions_group_ck CHECK ((btrim(group_label) <> ''::text))
+);
+
 CREATE TABLE public.performer_reference_images (
     performer_id text NOT NULL,
     source text NOT NULL,

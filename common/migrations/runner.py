@@ -53,6 +53,7 @@ from common.migrations.m0033_phash_job_priority import migration as phash_job_pr
 from common.migrations.m0034_playback_quality_events import migration as playback_quality_events
 from common.migrations.m0035_performer_reference_images import migration as performer_reference_images
 from common.migrations.m0036_video_face_decisions import migration as video_face_decisions
+from common.migrations.m0037_performer_lookalike_exclusions import migration as performer_lookalike_exclusions
 
 logger = logging.getLogger(__name__)
 
@@ -95,6 +96,7 @@ MIGRATIONS: tuple[Migration, ...] = (
     playback_quality_events,
     performer_reference_images,
     video_face_decisions,
+    performer_lookalike_exclusions,
 )
 
 
@@ -162,6 +164,8 @@ APPLICATION_TABLES: tuple[str, ...] = (
     "performer_bios",
     "performer_photos",
     "performer_reference_images",
+    "performer_lookalike_audits",
+    "performer_lookalike_exclusions",
     "performer_reference_galleries",
     "performer_reference_embeddings",
     "performer_catalog",

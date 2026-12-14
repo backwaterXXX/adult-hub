@@ -164,6 +164,24 @@ class TestFaceShadowEndToEnd(unittest.TestCase):
         self.assertNotIn("frame_00.jpg", log_text)
         self.assertNotIn("http://", log_text)
 
+    def test_skipped_attempt_is_recorded_so_the_denominator_exists(self):
+        payload = {
+            "status": "skipped", "reason": "BiometricDisabled",
+            "video_id": "telegram:-1:2:9", "model_version": "model-a",
+            "frames": {"frames_in": 0, "faces_usable": 0},
+        }
+        captured = {}
+        with patch.object(face_shadow, "store_decision",
+                          side_effect=lambda _db, _job, _payload, summary, **_kw:
+                          captured.setdefault("summary", summary)):
+            result = face_shadow.evaluate_face_shadow("postgresql://unused", "job-skip", payload)
+
+        self.assertEqual(result["level"], "skipped")
+        self.assertEqual(result["reason"], "BiometricDisabled")
+        self.assertEqual(captured["summary"]["level"], "no_result")
+        self.assertEqual(captured["summary"]["reason"], "skipped:BiometricDisabled")
+        self.assertIsNone(captured["summary"]["performer_id"])
+
     def test_parent_shadow_error_never_fails_phash_job(self):
         job = {
             "id": "p-shadow-err",
@@ -243,6 +261,14 @@ class TestGalleryInputsCache(unittest.TestCase):
             face_shadow.gallery_inputs_cached(None, gallery_loader=self._loader, now=1.0)
         self.assertTrue(conn.closed)
         self.assertTrue(conn.rolled_back)
+
+    def test_reloads_when_the_model_version_changes(self):
+        with patch.object(face_shadow.db, "connect", return_value=_FakeConn()):
+            face_shadow.gallery_inputs_cached(
+                None, gallery_loader=self._loader, model_version="model-a", now=100.0)
+            face_shadow.gallery_inputs_cached(
+                None, gallery_loader=self._loader, model_version="model-b", now=110.0)
+        self.assertEqual(self.loads, 2)
 
 
 class TestShadowDecisionStorage(unittest.TestCase):

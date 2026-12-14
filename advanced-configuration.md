@@ -96,6 +96,24 @@ Measured against a live Telegram stream behind the `256 KiB/s` fingerprinting li
 | `640` | identical | `+0.00%` to `-7.61%` | 226–440 KB | not worse than disabled |
 | `960` | identical | `+0.00%` to `-1.76%` | 226–743 KB | not worse than disabled |
 
+#### Reference-gallery lookalike audit
+
+An automatic face match must abstain when two performers' reference galleries are
+too similar to tell apart. Comparing every gallery with every other one is
+quadratic and costs seconds once the catalog grows (16 s for 1 172 galleries), so
+the audit is a catalog job, not part of a film run:
+
+```sh
+python3 tools/find_performer_lookalikes.py --top 5            # report only
+python3 tools/find_performer_lookalikes.py --top 5 --apply     # store the result
+```
+
+`--apply` writes `performer_lookalike_audits` (one row per run) and
+`performer_lookalike_exclusions` (one row per performer to abstain on, migration
+`0037`). The film worker reads those rows; when no audit exists it falls back to
+computing the groups itself, so a fresh database still decides correctly - only
+slower. Run it after a batch that changes reference galleries.
+
 ### 2.4 Duplicate Detection & Upkeep
 
 | Variable | Default | Description |

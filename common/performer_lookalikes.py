@@ -90,3 +90,72 @@ def build_groups(members: list[str], pairs: list[dict], *,
         })
     groups.sort(key=lambda group: (group["size"], group["max_centroid_cosine"]), reverse=True)
     return groups
+
+
+def store_exclusions(conn, groups: list[dict], *, centroid_threshold: float,
+                     individual_threshold: float, gallery_count: int) -> int:
+    """Replace the stored audit with ``groups``; returns the number of members kept.
+
+    The decision layer reads this table instead of comparing every gallery with
+    every other one on each reload, so one catalog job pays the quadratic cost and
+    the film worker only pays a primary-key scan. The audit row is written even
+    when no group was found, so "audited, nothing to exclude" never looks like
+    "never audited" and never falls back to the slow comparison.
+    """
+    members_written = 0
+    groups = list(groups or [])
+    conn.execute(
+        """
+        INSERT INTO performer_lookalike_audits
+            (audit_key, gallery_count, group_count, member_count,
+             centroid_threshold, individual_threshold)
+        VALUES ('latest', %s, %s, %s, %s, %s)
+        ON CONFLICT (audit_key) DO UPDATE SET
+            computed_at = CURRENT_TIMESTAMP,
+            gallery_count = EXCLUDED.gallery_count,
+            group_count = EXCLUDED.group_count,
+            member_count = EXCLUDED.member_count,
+            centroid_threshold = EXCLUDED.centroid_threshold,
+            individual_threshold = EXCLUDED.individual_threshold
+        """,
+        (int(gallery_count), len(groups),
+         sum(len(group.get("members") or []) for group in groups),
+         float(centroid_threshold), float(individual_threshold)),
+    )
+    conn.execute("DELETE FROM performer_lookalike_exclusions")
+    for index, group in enumerate(groups, start=1):
+        reasons = [str(reason) for reason in group.get("reasons") or []]
+        for member in group.get("members") or []:
+            conn.execute(
+                """
+                INSERT INTO performer_lookalike_exclusions (performer_id, group_label, reasons)
+                VALUES (%s, %s, %s)
+                """,
+                (str(member), f"group-{index}", reasons),
+            )
+            members_written += 1
+    return members_written
+
+
+def load_exclusions(conn) -> tuple[set[str], dict[str, object]]:
+    """Excluded performer ids plus the audit metadata; both empty when unaudited."""
+    audit = conn.execute(
+        """
+        SELECT computed_at, gallery_count, group_count, member_count,
+               centroid_threshold, individual_threshold
+        FROM performer_lookalike_audits WHERE audit_key = 'latest'
+        """
+    ).fetchone()
+    if audit is None:
+        return set(), {}
+    excluded = {str(row[0]) for row in conn.execute(
+        "SELECT performer_id FROM performer_lookalike_exclusions").fetchall()}
+    meta = {
+        "computed_at": audit[0],
+        "gallery_count": int(audit[1]),
+        "group_count": int(audit[2]),
+        "member_count": int(audit[3]),
+        "centroid_threshold": float(audit[4]),
+        "individual_threshold": float(audit[5]),
+    }
+    return excluded, meta
