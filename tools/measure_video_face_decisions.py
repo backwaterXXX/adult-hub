@@ -53,6 +53,33 @@ def video_durations(conn, video_ids: list[str]) -> dict[str, float]:
     return durations
 
 
+def select_videos(conn, limit: int, *, minimum_matched: int = 1) -> list[str]:
+    """Pick Telegram videos whose cast includes performers that have a ready gallery.
+
+    The cast is stored as a list of names, so the match is by catalog name. Videos
+    with more known performers come first: they are the ones where a hit is
+    possible at all, which is what a decision has to be measured on.
+    """
+    rows = conn.execute("""
+        WITH ready AS (
+            SELECT lower(c.name) AS name
+            FROM performer_reference_galleries AS g
+            JOIN performer_catalog AS c ON c.id = g.performer_id
+            WHERE g.status = 'ready'
+        )
+        SELECT v.id, count(DISTINCT lower(cast_member)) AS matched
+        FROM videos AS v
+        CROSS JOIN LATERAL jsonb_array_elements_text(v.performers) AS cast_member
+        JOIN ready ON ready.name = lower(cast_member)
+        WHERE v.provider = 'telegram' AND v.duration > 0
+        GROUP BY v.id
+        HAVING count(DISTINCT lower(cast_member)) >= %s
+        ORDER BY matched DESC, v.id
+        LIMIT %s
+    """, (max(1, minimum_matched), max(1, limit))).fetchall()
+    return [str(row[0]) for row in rows]
+
+
 def collect_observations(frames: list[dict], detector, settings: MatchSettings):
     """Run the detector on the frames Stage 5 hands over, before they are deleted."""
     inputs = []
@@ -107,8 +134,14 @@ def measure(conn, video_ids: list[str], *, fingerprint: Fingerprint, detector,
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--video-id", action="append", required=True,
+    parser.add_argument("--video-id", action="append", default=None,
                         help="Video id; repeat for several videos")
+    parser.add_argument("--sample", type=int, default=None,
+                        help="Instead of --video-id, measure this many videos whose cast has galleries")
+    parser.add_argument("--min-matched", type=int, default=1,
+                        help="With --sample, require this many cast members to have a gallery")
+    parser.add_argument("--select-only", action="store_true",
+                        help="With --sample, only print the chosen video ids")
     parser.add_argument("--limit-frames", type=int, default=25)
     parser.add_argument("--width", type=int, default=960)
     parser.add_argument("--max-bytes", type=int, default=64 * 1024 * 1024)
@@ -118,25 +151,38 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--csv", default=None, help="Also write one row per video to this file")
     args = parser.parse_args(argv)
 
+    if bool(args.video_id) == bool(args.sample):
+        parser.error("pass either --video-id or --sample")
+
     settings = MatchSettings(threshold=args.threshold, margin=args.margin)
-    from resolver.biometric_faces import FaceExtractor
-    from sync.video_fingerprints import telegram_phash
-
-    def fingerprint(video_id: str, duration: int, *, callback, frames_dir, width,
-                    max_bytes, max_frames, **extra) -> tuple[Any, int, bytes]:
-        return telegram_phash(video_id, duration, resolver_url=args.resolver_url,
-                              ml_frames_dir=frames_dir, ml_frame_width=width,
-                              ml_max_bytes=max_bytes, ml_max_frames=max_frames,
-                              ml_frame_callback=callback, **extra)
-
-    detector = FaceExtractor()
     db_url = (os.environ.get("DATABASE_URL") or os.environ.get("HUB_DB_URL")
               or "dbname=adulthub").strip()
     conn = db.connect(db_url)
     try:
-        reports = measure(conn, args.video_id, fingerprint=fingerprint, detector=detector,
+        video_ids = list(args.video_id) if args.video_id else select_videos(
+            conn, args.sample, minimum_matched=args.min_matched)
+        if args.select_only:
+            print(json.dumps({"ok": True, "selected": video_ids}, sort_keys=True))
+            return 0
+        if not video_ids:
+            print(json.dumps({"ok": False, "error_type": "NoVideosSelected"}, sort_keys=True))
+            return 1
+
+        from resolver.biometric_faces import FaceExtractor
+        from sync.video_fingerprints import telegram_phash
+
+        def fingerprint(video_id: str, duration: int, *, callback, frames_dir, width,
+                        max_bytes, max_frames, **extra) -> tuple[Any, int, bytes]:
+            return telegram_phash(video_id, duration, resolver_url=args.resolver_url,
+                                  ml_frames_dir=frames_dir, ml_frame_width=width,
+                                  ml_max_bytes=max_bytes, ml_max_frames=max_frames,
+                                  ml_frame_callback=callback, **extra)
+
+        detector = FaceExtractor()
+        reports = measure(conn, video_ids, fingerprint=fingerprint, detector=detector,
                           settings=settings, width=args.width, max_bytes=args.max_bytes,
                           max_frames=args.limit_frames)
+
     finally:
         conn.close()
 

@@ -10,7 +10,12 @@ from dataclasses import dataclass
 import numpy as np
 
 from common.performer_gallery_matching import MatchSettings
-from tools.measure_video_face_decisions import collect_observations, measure, video_durations
+from tools.measure_video_face_decisions import (
+    collect_observations,
+    measure,
+    select_videos,
+    video_durations,
+)
 
 
 def _blob(*values: float) -> bytes:
@@ -46,6 +51,17 @@ class FakeConn:
         return FakeCursor([])
 
 
+class RecordingConn:
+    """Captures the query parameters of the selection query."""
+
+    def __init__(self) -> None:
+        self.params = None
+
+    def execute(self, sql: str, params=None) -> "FakeCursor":
+        self.params = params
+        return FakeCursor([])
+
+
 @dataclass(frozen=True)
 class FakeFace:
     box_xywh: tuple[int, int, int, int]
@@ -75,6 +91,27 @@ class VideoDurationsTest(unittest.TestCase):
     def test_keeps_only_telegram_videos_with_duration(self) -> None:
         durations = video_durations(_gallery_fixture(), ["telegram:1:2:3", "telegram:1:2:4"])
         self.assertEqual(durations, {"telegram:1:2:3": 120.0})
+
+
+class SelectVideosTest(unittest.TestCase):
+    def test_returns_ids_in_query_order(self) -> None:
+        conn = FakeConn(videos=[("telegram:1:2:3", 2), ("telegram:1:2:5", 1)])
+        self.assertEqual(select_videos(conn, 5), ["telegram:1:2:3", "telegram:1:2:5"])
+
+    def test_passes_minimum_and_limit(self) -> None:
+        conn = RecordingConn()
+        select_videos(conn, 7, minimum_matched=2)
+        self.assertEqual(conn.params, (2, 7))
+
+    def test_zero_minimum_is_clamped_to_one(self) -> None:
+        conn = RecordingConn()
+        select_videos(conn, 3, minimum_matched=0)
+        self.assertEqual(conn.params[0], 1)
+
+    def test_limit_zero_is_clamped_to_one(self) -> None:
+        conn = RecordingConn()
+        select_videos(conn, 0)
+        self.assertEqual(conn.params[1], 1)
 
 
 class CollectObservationsTest(unittest.TestCase):
