@@ -89,6 +89,13 @@ class TestPhashFrames(FingerprintHarness):
         self.assertIs(server.virtual_mp4.budget, server.fingerprint_budget)
         self.assertIsNone(server.transfer_error)
 
+    def test_a_non_budget_transfer_error_is_included_in_frame_failure_detail(self):
+        result = Completed(returncode=1, stderr=b"Stream ends prematurely at 0")
+        server = type("Srv", (), {"transfer_error": "upstream read timeout", "request_ranges": [(0, 100)]})()
+        budget = self.budget()
+        with self.assertRaisesRegex(RuntimeError, r"transfer_error=upstream read timeout"):
+            self.module._raise_frame_failure(server, budget, result)
+
     def test_an_exhausted_byte_budget_is_named_with_its_size(self):
         self.subprocess.probe_range = (PREFETCH, PREFETCH + 31)
         self.subprocess.frames = [Completed(returncode=2, stderr=b"")]

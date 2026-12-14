@@ -13,11 +13,11 @@ if TYPE_CHECKING:
 
 TELEGRAM_BLOCK_BYTES = 64 * 1024
 
-# FFmpeg asks for a range that runs to the end of the file and keeps reading
-# until it has what it needs, so serving the whole request means a single probe
-# of a 1 GB film costs a gigabyte of Telegram transfer. Answer with one bounded
-# window and let FFmpeg ask again for whatever more it wants.
-RANGE_WINDOW_BYTES = 8 * 1024 * 1024
+# FFmpeg does not reopen a new Range request when a 206 response ends at its
+# Content-Length before EOF; it reports "Stream ends prematurely".  Keep the
+# window large enough for high-bitrate / long-GOP 1080p seeks while still
+# bounding any single open-ended probe.
+RANGE_WINDOW_BYTES = 32 * 1024 * 1024
 MIN_RANGE_WINDOW_BYTES = 1 * 1024 * 1024
 MAX_RANGE_WINDOW_BYTES = 64 * 1024 * 1024
 
