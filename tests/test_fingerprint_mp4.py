@@ -1,6 +1,7 @@
 """The bounded range server and the virtual faststart view over a tail-moov MP4."""
 
 import email.message
+import os
 import struct
 import types
 import unittest
@@ -10,14 +11,13 @@ from unittest import mock
 from sync.fingerprint_mp4 import (
     MAX_RANGE_WINDOW_BYTES,
     MIN_RANGE_WINDOW_BYTES,
-    RANGE_WINDOW_BYTES,
     TELEGRAM_BLOCK_BYTES,
     _FaststartMP4,
     _RangeHandler,
     _box_header,
     _relocated_moov,
     _top_level_layout,
-    range_window_bytes,
+    range_window_limit,
 )
 
 
@@ -698,12 +698,12 @@ class TestRangeRequests(RangeHandlerHarness):
         self.assertEqual(self.header(handler, "Content-Range"), f"bytes {start}-{len(self.image) - 1}/{len(self.image)}")
         self.assertEqual(handler.wfile.body, self.image[start:])
 
-    def test_an_open_ended_request_is_answered_with_one_bounded_window(self):
-        """A film read from an offset to the end must not cost the whole film."""
+    def test_an_operator_cap_still_bounds_one_response(self):
+        """PHASH_RANGE_WINDOW_BYTES stays available as an escape hatch."""
         self.serve(self.image * 4)
         total = len(self.image) * 4
 
-        with mock.patch("sync.fingerprint_mp4.range_window_bytes", return_value=100):
+        with mock.patch("sync.fingerprint_mp4.range_window_limit", return_value=100):
             handler = self.get("bytes=16-")
 
         self.assertEqual(self.header(handler, "Content-Range"), f"bytes 16-115/{total}")
@@ -712,37 +712,45 @@ class TestRangeRequests(RangeHandlerHarness):
         self.assertEqual(self.server.request_ranges, [(16, total - 1)],
                          "the request FFmpeg made is still reported as it was")
 
-    def test_the_default_window_covers_a_long_gop_seek(self):
-        """FFmpeg treats a 206 that ends before EOF as a premature stream end.
-
-        The failing production jobs needed more than 8 MiB in one open-ended read
-        (a long GOP at high bitrate), so the default must stay comfortably above
-        that; the response is still streamed lazily, so unused bytes are never
-        fetched from the source.
-        """
-        window = range_window_bytes()
-        self.assertGreaterEqual(window, 16 * 1024 * 1024,
-                                "a shorter window brings back the premature stream end")
-
+    def test_an_open_ended_request_runs_to_the_end_of_the_file(self):
+        """A shorter response is what FFmpeg reports as a premature stream end."""
         self.serve(self.image * 4)
         total = len(self.image) * 4
-        served_end = min(total, window) - 1
 
-        handler = self.get("bytes=0-")
+        with mock.patch.dict("os.environ", {}, clear=False):
+            os.environ.pop("PHASH_RANGE_WINDOW_BYTES", None)
+            handler = self.get("bytes=16-")
 
-        self.assertEqual(self.header(handler, "Content-Length"), str(served_end + 1))
-        self.assertEqual(self.header(handler, "Content-Range"),
-                         f"bytes 0-{served_end}/{total}")
+        self.assertEqual(self.header(handler, "Content-Range"), f"bytes 16-{total - 1}/{total}")
+        self.assertEqual(self.header(handler, "Content-Length"), str(total - 16))
+        self.assertEqual(handler.wfile.body, (self.image * 4)[16:])
+        self.assertIsNone(self.server.transfer_error)
 
-    def test_a_window_is_tunable_and_clamped(self):
+    def test_an_open_response_stops_reading_when_the_client_hangs_up(self):
+        """The client closing the socket is what ends the read, not a byte cap."""
+        data = b"x" * (8 * TELEGRAM_BLOCK_BYTES)
+        self.serve(data)
+        socket = RecordingSocket(error=BrokenPipeError())
+
+        self.get("bytes=0-", wfile=socket)
+
+        self.assertEqual(len(self.file.requests), 1, "only the first block was fetched")
+        self.assertEqual(self.file.bytes_read, TELEGRAM_BLOCK_BYTES)
+        self.assertIsNone(self.server.transfer_error)
+
+    def test_the_cap_is_unset_by_default_and_clamped_when_given(self):
+        os.environ.pop("PHASH_RANGE_WINDOW_BYTES", None)
+        self.assertIsNone(range_window_limit())
         with mock.patch.dict("os.environ", {"PHASH_RANGE_WINDOW_BYTES": "2097152"}):
-            self.assertEqual(range_window_bytes(), 2097152)
+            self.assertEqual(range_window_limit(), 2097152)
         with mock.patch.dict("os.environ", {"PHASH_RANGE_WINDOW_BYTES": "1"}):
-            self.assertEqual(range_window_bytes(), MIN_RANGE_WINDOW_BYTES)
+            self.assertEqual(range_window_limit(), MIN_RANGE_WINDOW_BYTES)
         with mock.patch.dict("os.environ", {"PHASH_RANGE_WINDOW_BYTES": str(1 << 40)}):
-            self.assertEqual(range_window_bytes(), MAX_RANGE_WINDOW_BYTES)
+            self.assertEqual(range_window_limit(), MAX_RANGE_WINDOW_BYTES)
         with mock.patch.dict("os.environ", {"PHASH_RANGE_WINDOW_BYTES": "nonsense"}):
-            self.assertEqual(range_window_bytes(), RANGE_WINDOW_BYTES)
+            self.assertIsNone(range_window_limit())
+        with mock.patch.dict("os.environ", {"PHASH_RANGE_WINDOW_BYTES": "0"}):
+            self.assertIsNone(range_window_limit())
 
     def test_a_request_shorter_than_a_window_is_served_in_full(self):
         self.serve(self.image)

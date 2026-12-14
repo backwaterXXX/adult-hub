@@ -70,7 +70,7 @@ Configure these settings in `.env` or Compose only when tuning specific performa
 | `TELEGRAM_PHASH_ENABLED` | `true` | Match by cached visual pHash when OSHASH yields no duration match. |
 | `TELEGRAM_PHASH_BYTE_BUDGET` | `268435456` | Byte limit for remote sample extraction when computing pHash (256 MB). |
 | `TELEGRAM_PHASH_TIMEOUT_SECONDS` | `1200` | Timeout per pHash calculation task (20 minutes). |
-| `PHASH_RANGE_WINDOW_BYTES` | `33554432` | Bytes one `206` response may carry when FFmpeg seeks for a pHash frame (clamped to 1–64 MiB). FFmpeg reports "Stream ends prematurely" when a response ends before EOF, so the window must cover a long GOP at high bitrate; the response is streamed lazily in 64 KiB blocks, so unused bytes are never fetched. |
+| `PHASH_RANGE_WINDOW_BYTES` | unset | Optional cap on the bytes one `206` response may carry when FFmpeg seeks for a pHash frame (clamped to 1–64 MiB). Leave it unset: FFmpeg treats a response that ends before EOF as "Stream ends prematurely" and does not ask again, so open-ended requests are normally answered to EOF and streamed lazily, with the transfer budget bounding the cost. Set it only to diagnose a misbehaving client. |
 | `TELEGRAM_FINGERPRINT_DAILY_BYTE_BUDGET` | `30000000000` | Daily bandwidth quota allocated to background fingerprinting (30 GB). |
 | `TELEGRAM_FINGERPRINT_MAX_BYTES_PER_SECOND`| `2097152` | Maximum download bandwidth for fingerprinting jobs (2 MB/s). |
 | `TELEGRAM_FINGERPRINT_USAGE_PATH` | `/data/cache/telegram-fingerprint-daily-usage.json` | Path to persistent daily bandwidth counter. |

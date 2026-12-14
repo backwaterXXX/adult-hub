@@ -13,24 +13,28 @@ if TYPE_CHECKING:
 
 TELEGRAM_BLOCK_BYTES = 64 * 1024
 
-# FFmpeg does not reopen a new Range request when a 206 response ends at its
-# Content-Length before EOF; it reports "Stream ends prematurely".  Keep the
-# window large enough for high-bitrate / long-GOP 1080p seeks while still
-# bounding any single open-ended probe.
-RANGE_WINDOW_BYTES = 32 * 1024 * 1024
+# FFmpeg asks for a range that runs to the end of the file and treats the end of
+# a 206 response as the end of the stream: it does not send a follow-up Range
+# request, it reports "Stream ends prematurely".  An open-ended request is
+# therefore answered to EOF, streamed block by block, and the client closing the
+# socket is what stops it - FFmpeg reads only the bytes it needs.  The transfer
+# budget, not a byte cap, bounds the cost.  ``PHASH_RANGE_WINDOW_BYTES`` stays as
+# an operator escape hatch that caps a single response when it is set.
 MIN_RANGE_WINDOW_BYTES = 1 * 1024 * 1024
 MAX_RANGE_WINDOW_BYTES = 64 * 1024 * 1024
 
 
-def range_window_bytes() -> int:
-    """Bytes one range response may carry, tuned with PHASH_RANGE_WINDOW_BYTES."""
+def range_window_limit() -> Optional[int]:
+    """Optional cap for one range response; ``None`` (the default) means no cap."""
     raw = os.environ.get("PHASH_RANGE_WINDOW_BYTES")
     if raw is None:
-        return RANGE_WINDOW_BYTES
+        return None
     try:
         value = int(raw)
     except (TypeError, ValueError):
-        return RANGE_WINDOW_BYTES
+        return None
+    if value <= 0:
+        return None
     return max(MIN_RANGE_WINDOW_BYTES, min(MAX_RANGE_WINDOW_BYTES, value))
 
 
@@ -74,7 +78,8 @@ class _RangeHandler(http.server.BaseHTTPRequestHandler):
         # the selected frame before FFmpeg can parse the MP4 index and seek.
         # Send bounded chunks as they arrive instead; FFmpeg closes the socket
         # once it has decoded a frame, so unused media is never fetched.
-        served_end = min(requested_end, start + range_window_bytes() - 1)
+        window = range_window_limit()
+        served_end = requested_end if window is None else min(requested_end, start + window - 1)
         self.send_response(206)
         self.send_header("Content-Range", f"bytes {start}-{served_end}/{total_size}")
         self.send_header("Content-Length", str(served_end - start + 1))
