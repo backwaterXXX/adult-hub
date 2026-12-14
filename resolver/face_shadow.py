@@ -22,6 +22,7 @@ from common.performer_gallery_matching import (
     decide,
 )
 from common.performer_gallery_index import decision_inputs
+from common.video_face_decisions import FaceDecisionRecord, record_decision
 from common.video_face_observations import FrameInput, observe_frames, read_frame
 
 LOGGER = logging.getLogger("resolver.face_shadow")
@@ -70,6 +71,7 @@ def make_shadow_callback(
     *,
     detector_factory: Callable[[], Any] | None = None,
     settings: MatchSettings | None = None,
+    video_id: str = "",
 ) -> tuple[Callable[[list[dict[str, Any]]], None] | None, dict[str, Any]]:
     """Build a Stage 5 callback for child-side face detection, or skip safely."""
     try:
@@ -82,15 +84,22 @@ def make_shadow_callback(
     except Exception as exc:
         return None, {"status": "skipped", "reason": type(exc).__name__}
 
-    state: dict[str, Any] = {"status": "skipped", "reason": "no_frames_extracted"}
+    state: dict[str, Any] = {
+        "status": "skipped",
+        "reason": "no_frames_extracted",
+        "video_id": str(video_id),
+        "model_version": str(getattr(detector, "model_version", "unknown")),
+    }
 
     def _callback(frames: list[dict[str, Any]]) -> None:
+        identity = {"video_id": state["video_id"], "model_version": state["model_version"]}
         try:
             state.clear()
             state.update(collect_shadow_observations(frames, detector, settings=settings))
         except Exception as exc:
             state.clear()
             state.update({"status": "skipped", "reason": type(exc).__name__})
+        state.update(identity)
 
     return _callback, state
 
@@ -146,6 +155,37 @@ def _format_frames_summary(frames: dict[str, Any]) -> str:
     )
 
 
+def store_decision(db_url: str | None, job_id: str, shadow_payload: dict[str, Any],
+                   summary: dict[str, Any], *, settings: MatchSettings | None = None,
+                   logger: logging.Logger | None = None) -> bool:
+    """Persist the decision, never failing the pHash job when storage hiccups."""
+    log = logger or LOGGER
+    active = settings or MatchSettings()
+    video_id = str(shadow_payload.get("video_id") or "").strip()
+    if not video_id:
+        return False
+    try:
+        record = FaceDecisionRecord.from_decision(
+            job_id=job_id,
+            video_id=video_id,
+            model_version=str(shadow_payload.get("model_version") or "unknown"),
+            threshold=active.threshold,
+            required_margin=active.margin,
+            decision=summary,
+            frames=dict(summary.get("frames") or {}),
+        )
+        conn = db.connect(db_url)
+        try:
+            stored = record_decision(conn, record)
+            conn.commit()
+        finally:
+            conn.close()
+    except Exception as exc:
+        log.warning("Face shadow job %s decision not stored (%s)", job_id, type(exc).__name__)
+        return False
+    return stored
+
+
 def evaluate_face_shadow(
     db_url: str | None,
     job_id: str,
@@ -196,4 +236,5 @@ def evaluate_face_shadow(
         summary["support"],
         _format_frames_summary(frames_summary),
     )
+    store_decision(db_url, job_id, shadow_payload, summary, settings=settings, logger=log)
     return summary

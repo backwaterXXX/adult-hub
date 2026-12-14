@@ -240,5 +240,56 @@ class TestGalleryInputsCache(unittest.TestCase):
         self.assertTrue(conn.rolled_back)
 
 
+class TestShadowDecisionStorage(unittest.TestCase):
+    """The decision is stored once per job, and storage never fails the job."""
+
+    summary = {
+        "level": "auto", "reason": "unambiguous", "score": 0.81, "margin": 0.29, "support": 2,
+        "frames": {"frames_in": 25, "frames_without_face": 9, "frames_multiple_faces": 1,
+                   "frames_small_face": 2, "frames_invalid": 0, "faces_usable": 13},
+    }
+
+    def test_stores_the_decision_with_the_settings_used(self):
+        captured = {}
+
+        class CommittingConn(_FakeConn):
+            def commit(self):
+                captured["committed"] = True
+
+        def fake_record(_conn, record):
+            captured["record"] = record
+            return True
+
+        with patch.object(face_shadow.db, "connect", return_value=CommittingConn()), \
+                patch.object(face_shadow, "record_decision", side_effect=fake_record):
+            stored = face_shadow.store_decision(
+                None, "p-store-1",
+                {"video_id": "telegram:-1:2:3", "model_version": "yunet:v1"},
+                self.summary,
+                settings=face_shadow.MatchSettings(threshold=0.62, margin=0.12))
+
+        self.assertTrue(stored)
+        self.assertTrue(captured["committed"])
+        record = captured["record"]
+        self.assertEqual(record.video_id, "telegram:-1:2:3")
+        self.assertEqual(record.model_version, "yunet:v1")
+        self.assertEqual(record.threshold, 0.62)
+        self.assertEqual(record.required_margin, 0.12)
+        self.assertEqual(record.faces_usable, 13)
+
+    def test_storage_failure_is_reported_not_raised(self):
+        with patch.object(face_shadow.db, "connect", side_effect=RuntimeError("database down")):
+            stored = face_shadow.store_decision(
+                None, "p-store-2", {"video_id": "telegram:-1:2:4", "model_version": "yunet:v1"},
+                self.summary)
+        self.assertFalse(stored)
+
+    def test_no_row_without_a_video_id(self):
+        with patch.object(face_shadow.db, "connect") as connect:
+            stored = face_shadow.store_decision(None, "p-store-3", {}, self.summary)
+        self.assertFalse(stored)
+        connect.assert_not_called()
+
+
 if __name__ == "__main__":
     unittest.main()

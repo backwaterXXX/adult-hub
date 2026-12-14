@@ -40,7 +40,8 @@ def _ml_kwargs(payload: dict, kind: str) -> tuple[dict, dict | None]:
             kwargs[key] = payload[key]
     shadow_state = None
     if payload.get("face_shadow"):
-        callback, shadow_state = make_shadow_callback()
+        callback, shadow_state = make_shadow_callback(
+            video_id=str(payload.get("video_id") or ""))
         if callback is not None:
             kwargs["ml_frame_callback"] = callback
     return kwargs, shadow_state

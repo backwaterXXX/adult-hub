@@ -52,6 +52,7 @@ from common.migrations.m0032_flatten_duplicate_alias_chains import migration as 
 from common.migrations.m0033_phash_job_priority import migration as phash_job_priority
 from common.migrations.m0034_playback_quality_events import migration as playback_quality_events
 from common.migrations.m0035_performer_reference_images import migration as performer_reference_images
+from common.migrations.m0036_video_face_decisions import migration as video_face_decisions
 
 logger = logging.getLogger(__name__)
 
@@ -93,6 +94,7 @@ MIGRATIONS: tuple[Migration, ...] = (
     phash_job_priority,
     playback_quality_events,
     performer_reference_images,
+    video_face_decisions,
 )
 
 
@@ -140,6 +142,7 @@ APPLICATION_TABLES: tuple[str, ...] = (
     "video_phash_provenance",
     "video_phash_thumbnails",
     "video_phash_jobs",
+    "video_face_decisions",
     "video_visual_signatures",
     "video_visual_comparisons",
     "video_visual_jobs",

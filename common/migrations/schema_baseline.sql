@@ -509,6 +509,34 @@ CREATE TABLE public.performer_photos (
     updated_at timestamp with time zone
 );
 
+CREATE TABLE public.video_face_decisions (
+    job_id text NOT NULL,
+    video_id text NOT NULL,
+    model_version text NOT NULL,
+    threshold real NOT NULL,
+    required_margin real NOT NULL,
+    level text NOT NULL,
+    reason text NOT NULL,
+    performer_id text,
+    score real,
+    score_margin real,
+    support smallint NOT NULL,
+    frames_in smallint NOT NULL,
+    frames_without_face smallint NOT NULL,
+    frames_multiple_faces smallint NOT NULL,
+    frames_small_face smallint NOT NULL,
+    frames_invalid smallint NOT NULL,
+    faces_usable smallint NOT NULL,
+    created_at timestamp with time zone DEFAULT CURRENT_TIMESTAMP NOT NULL,
+    CONSTRAINT video_face_decisions_level_ck CHECK ((level = ANY (ARRAY['auto'::text, 'candidate'::text, 'no_result'::text]))),
+    CONSTRAINT video_face_decisions_reason_ck CHECK ((btrim(reason) <> ''::text)),
+    CONSTRAINT video_face_decisions_threshold_ck CHECK (((threshold > (0)::double precision) AND (threshold <= (1)::double precision))),
+    CONSTRAINT video_face_decisions_margin_ck CHECK (((required_margin >= (0)::double precision) AND (required_margin <= (1)::double precision))),
+    CONSTRAINT video_face_decisions_support_ck CHECK ((support >= 0)),
+    CONSTRAINT video_face_decisions_frames_ck CHECK (((frames_in >= 0) AND (frames_without_face >= 0) AND (frames_multiple_faces >= 0) AND (frames_small_face >= 0) AND (frames_invalid >= 0) AND (faces_usable >= 0))),
+    CONSTRAINT video_face_decisions_score_ck CHECK (((score IS NULL) OR (score >= ('-1'::integer)::double precision AND score <= (1)::double precision)))
+);
+
 CREATE TABLE public.performer_reference_images (
     performer_id text NOT NULL,
     source text NOT NULL,
@@ -1677,3 +1705,11 @@ CREATE INDEX resolver_usage_events_ts_idx ON public.resolver_usage_events USING 
 
 CREATE INDEX resolver_usage_events_kind_ts_idx ON public.resolver_usage_events USING btree (kind, ts);
 CREATE INDEX resolver_playback_quality_events_ts_idx ON public.resolver_playback_quality_events USING btree (ts);
+CREATE INDEX idx_video_face_decisions_level ON public.video_face_decisions USING btree (level, created_at DESC);
+CREATE INDEX idx_video_face_decisions_performer ON public.video_face_decisions USING btree (performer_id, created_at DESC) WHERE (performer_id IS NOT NULL);
+CREATE INDEX idx_video_face_decisions_video ON public.video_face_decisions USING btree (video_id, created_at DESC);
+
+ALTER TABLE ONLY public.video_face_decisions
+    ADD CONSTRAINT video_face_decisions_pkey PRIMARY KEY (job_id);
+ALTER TABLE ONLY public.video_face_decisions
+    ADD CONSTRAINT video_face_decisions_job_fkey FOREIGN KEY (job_id) REFERENCES public.video_phash_jobs(id) ON DELETE CASCADE;
