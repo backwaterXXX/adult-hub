@@ -1,0 +1,209 @@
+"""Unit tests for the pHash worker biometric shadow decision mode."""
+
+from __future__ import annotations
+
+import io
+import json
+import logging
+import os
+import tempfile
+import unittest
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import patch
+
+import resolver.face_shadow as face_shadow
+import resolver.phash_subprocess_entry as phash_subprocess_entry
+import resolver.phash_worker as phash_worker
+
+
+class _FakeDetector:
+    def __init__(self, embedding=(1.0, 0.0, 0.0, 0.0), score=0.95, box=(10, 10, 120, 120)):
+        self.embedding = embedding
+        self.score = score
+        self.box = box
+
+    def extract(self, _image_bytes: bytes):
+        return [SimpleNamespace(
+            box_xywh=self.box,
+            detector_score=self.score,
+            embedding=self.embedding,
+        )]
+
+
+class _FakeConn:
+    def __init__(self) -> None:
+        self.rolled_back = False
+        self.closed = False
+
+    def rollback(self) -> None:
+        self.rolled_back = True
+
+    def close(self) -> None:
+        self.closed = True
+
+
+class TestFaceShadowDefaultsAndDegradation(unittest.TestCase):
+    def test_disabled_by_default_preserves_existing_behavior(self):
+        with patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("PHASH_FACE_SHADOW_ENABLED", None)
+            os.environ.pop("PHASH_ML_FRAMES_ENABLED", None)
+            self.assertFalse(face_shadow.face_shadow_enabled())
+            self.assertEqual(phash_worker._ml_frames_settings("combined"), ({}, None))
+
+        payload = {
+            "video_id": "telegram:-100:1:7",
+            "duration_us": 120_000_000,
+            "byte_budget": 50_000_000,
+            "timeout_seconds": 30,
+            "cache_dir": "/tmp/cache",
+            "cache_id": "cache-123",
+            "job_kind": "combined",
+            "playback_bytes_per_second": 500_000,
+            "idle_bytes_per_second": 2_000_000,
+        }
+        with patch("sys.stdin", io.StringIO(json.dumps(payload))), \
+             patch("sys.stdout", new_callable=io.StringIO) as out, \
+             patch("resolver.phash_subprocess_entry.telegram_phash", return_value=("fp", 100, b"jpg")) as mock_phash, \
+             patch("resolver.phash_subprocess_entry.make_shadow_callback") as mock_cb, \
+             patch("resolver.phash_subprocess_entry.signal.signal"):
+            phash_subprocess_entry.main()
+
+        mock_cb.assert_not_called()
+        self.assertNotIn("ml_frame_callback", mock_phash.call_args[1])
+        parsed = json.loads(out.getvalue())
+        self.assertNotIn("face_shadow", parsed)
+
+    def test_missing_biometric_opt_in_skips_shadow_without_failing_phash(self):
+        with patch.dict(os.environ, {"ADULT_HUB_BIOMETRIC_ENABLED": "false"}):
+            callback, state = face_shadow.make_shadow_callback()
+        self.assertIsNone(callback)
+        self.assertEqual(state, {"status": "skipped", "reason": "BiometricDisabled"})
+
+        with tempfile.TemporaryDirectory() as ml_dir:
+            payload = {
+                "video_id": "telegram:-100:1:7",
+                "duration_us": 120_000_000,
+                "byte_budget": 50_000_000,
+                "timeout_seconds": 30,
+                "cache_dir": "/tmp/cache",
+                "cache_id": "cache-123",
+                "job_kind": "combined",
+                "playback_bytes_per_second": 500_000,
+                "idle_bytes_per_second": 2_000_000,
+                "ml_frames_dir": ml_dir,
+                "face_shadow": True,
+            }
+            with patch.dict(os.environ, {"ADULT_HUB_BIOMETRIC_ENABLED": "false"}), \
+                 patch("sys.stdin", io.StringIO(json.dumps(payload))), \
+                 patch("sys.stdout", new_callable=io.StringIO) as out, \
+                 patch("resolver.phash_subprocess_entry.telegram_phash", return_value=("fp", 100, b"jpg")), \
+                 patch("resolver.phash_subprocess_entry.signal.signal"):
+                phash_subprocess_entry.main()
+
+        parsed = json.loads(out.getvalue())
+        self.assertTrue(parsed["ok"])
+        self.assertEqual(parsed["fingerprint"], "fp")
+        self.assertEqual(parsed["face_shadow"], {"status": "skipped", "reason": "BiometricDisabled"})
+
+
+class TestFaceShadowEndToEnd(unittest.TestCase):
+    def test_child_extracts_observations_and_parent_logs_sanitized_decision(self):
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            frame_a = Path(tmp_dir) / "frame_00.jpg"
+            frame_b = Path(tmp_dir) / "frame_01.jpg"
+            frame_a.write_bytes(b"fake-jpeg-a")
+            frame_b.write_bytes(b"fake-jpeg-b")
+            secret_vec = (0.987654321, 0.123456789, 0.0, 0.0)
+
+            callback, state = face_shadow.make_shadow_callback(
+                detector_factory=lambda: _FakeDetector(embedding=secret_vec),
+            )
+            assert callback is not None
+            callback([
+                {"index": 0, "timestamp": 10.0, "path": str(frame_a)},
+                {"index": 1, "timestamp": 20.0, "path": str(frame_b)},
+            ])
+
+        self.assertEqual(state["status"], "ok")
+        self.assertEqual(state["frames"]["faces_usable"], 2)
+
+        fake_conn = _FakeConn()
+        galleries = {
+            "perf-1": (1.0, 0.0, 0.0, 0.0),
+            "perf-2": (0.0, 1.0, 0.0, 0.0),
+        }
+        with patch("resolver.face_shadow.db.connect", return_value=fake_conn), \
+             self.assertLogs("resolver.face_shadow", level=logging.INFO) as captured:
+            decision = face_shadow.evaluate_face_shadow(
+                "postgresql://unused",
+                "job-42",
+                state,
+                gallery_loader=lambda _conn: (galleries, set()),
+            )
+
+        self.assertTrue(fake_conn.rolled_back)
+        self.assertTrue(fake_conn.closed)
+        self.assertEqual(decision["level"], "auto")
+        self.assertEqual(decision["reason"], "unambiguous")
+        self.assertEqual(decision["support"], 2)
+        self.assertGreater(decision["score"], 0.9)
+        self.assertGreater(decision["margin"], 0.8)
+
+        log_text = "\n".join(captured.output)
+        self.assertIn("decision=auto", log_text)
+        self.assertIn("reason=unambiguous", log_text)
+        self.assertIn("support=2", log_text)
+        self.assertNotIn("0.987654", log_text)
+        self.assertNotIn("0.123456", log_text)
+        self.assertNotIn("frame_00.jpg", log_text)
+        self.assertNotIn("http://", log_text)
+
+    def test_parent_shadow_error_never_fails_phash_job(self):
+        job = {
+            "id": "p-shadow-err",
+            "video_id": "telegram:-100:1:7",
+            "duration_us": 120_000_000,
+            "algorithm_version": "v2",
+            "decoder_profile": "prof",
+            "job_kind": "combined",
+            "lease_token": "tok",
+            "submitted_by_user_id": "u1",
+        }
+        compute_result = {
+            "ok": True,
+            "fingerprint": "0123456789abcdef",
+            "bytes_read": 1024,
+            "thumbnail": b"thumb",
+            "face_shadow": {"status": "ok", "frames": {"frames_in": 1, "faces_usable": 1}, "observations": []},
+        }
+        with patch.dict(os.environ, {"PHASH_FACE_SHADOW_ENABLED": "true"}), \
+             patch("resolver.phash_worker._maintain_lease"), \
+             patch("resolver.phash_worker._compute", return_value=compute_result), \
+             patch("resolver.phash_worker._store_success", return_value=True) as mock_store, \
+             patch("resolver.phash_worker._record_failed_result") as mock_fail, \
+             patch("resolver.phash_worker.evaluate_face_shadow", side_effect=RuntimeError("db vanished")):
+            phash_worker._process(job, leader=SimpleNamespace())
+
+        mock_store.assert_called_once()
+        mock_fail.assert_not_called()
+
+    def test_worker_enabled_enables_ml_frames_and_shadow_flag(self):
+        with tempfile.TemporaryDirectory() as ml_dir, \
+             patch.dict(os.environ, {
+                 "PHASH_FACE_SHADOW_ENABLED": "true",
+                 "PHASH_ML_FRAMES_ENABLED": "false",
+                 "PHASH_ML_FRAMES_DIR": ml_dir,
+             }):
+            settings, job_dir = phash_worker._ml_frames_settings("combined")
+            try:
+                self.assertTrue(settings["face_shadow"])
+                self.assertEqual(settings["ml_frames_dir"], job_dir)
+                self.assertTrue(Path(job_dir).is_dir())
+            finally:
+                if job_dir and Path(job_dir).exists():
+                    Path(job_dir).rmdir()
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -17,6 +17,7 @@ from common.telegram_transfer_budget import (
     DailyTelegramTransferBudgetUnavailable,
 )
 from common.telegram_playback_activity import has_active_playback
+from resolver.face_shadow import make_shadow_callback
 from sync.video_fingerprints import (
     FingerprintBudgetExceeded,
     cleanup_active_ml_dirs,
@@ -29,14 +30,36 @@ def _handle_sigterm(_signum, _frame) -> None:
     raise SystemExit(128 + signal.SIGTERM)
 
 
-def _ml_kwargs(payload: dict, kind: str) -> dict:
+def _ml_kwargs(payload: dict, kind: str) -> tuple[dict, dict | None]:
     if kind == "thumbnail" or not payload.get("ml_frames_dir"):
-        return {}
-    kwargs = {"ml_frames_dir": payload["ml_frames_dir"]}
+        shadow_state = {"status": "skipped", "reason": "ml_frames_disabled"} if payload.get("face_shadow") else None
+        return {}, shadow_state
+    kwargs: dict = {"ml_frames_dir": payload["ml_frames_dir"]}
     for key in ("ml_frame_width", "ml_max_bytes", "ml_max_frames"):
         if key in payload:
             kwargs[key] = payload[key]
-    return kwargs
+    shadow_state = None
+    if payload.get("face_shadow"):
+        callback, shadow_state = make_shadow_callback()
+        if callback is not None:
+            kwargs["ml_frame_callback"] = callback
+    return kwargs, shadow_state
+
+
+def _success_response(output: tuple, kind: str, shadow_state: dict | None) -> dict:
+    fingerprint, bytes_read = output[:2]
+    thumbnail = output[2] if kind != "phash" else None
+    if kind != "phash" and not thumbnail:
+        raise ValueError("thumbnail_missing")
+    response = {
+        "ok": True,
+        "fingerprint": fingerprint,
+        "bytes_read": bytes_read,
+        "thumbnail": base64.b64encode(thumbnail).decode("ascii") if thumbnail else None,
+    }
+    if shadow_state is not None:
+        response["face_shadow"] = shadow_state
+    return response
 
 
 def main() -> None:
@@ -49,6 +72,7 @@ def main() -> None:
 
     try:
         kind = payload["job_kind"]
+        ml_kwargs, shadow_state = _ml_kwargs(payload, kind)
         output = telegram_phash(
             payload["video_id"], payload["duration_us"] / 1000000,
             byte_budget=payload["byte_budget"], timeout_seconds=payload["timeout_seconds"],
@@ -57,15 +81,8 @@ def main() -> None:
             allow_rate_above_configured=True,
             cache_dir=payload["cache_dir"], cache_id=payload["cache_id"],
             include_thumbnail=(kind != "phash"), thumbnail_only=(kind == "thumbnail"),
-            **_ml_kwargs(payload, kind))
-        fingerprint, bytes_read = output[:2]
-        thumbnail = output[2] if kind != "phash" else None
-        if kind != "phash" and not thumbnail:
-            raise ValueError("thumbnail_missing")
-        print(json.dumps({
-            "ok": True, "fingerprint": fingerprint, "bytes_read": bytes_read,
-            "thumbnail": base64.b64encode(thumbnail).decode("ascii") if thumbnail else None,
-        }))
+            **ml_kwargs)
+        print(json.dumps(_success_response(output, kind, shadow_state)))
     except DailyTelegramTransferBudgetExceeded:
         print(json.dumps({"ok": False, "error_code": "daily_transfer_budget_exhausted", "retryable": False}))
     except DailyTelegramTransferBudgetUnavailable:

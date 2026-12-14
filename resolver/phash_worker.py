@@ -23,6 +23,7 @@ from common.logging_setup import configure_logging
 from common.worker_capabilities import publish_worker_capabilities
 
 from resolver.admin_v2_phash import _store
+from resolver.face_shadow import evaluate_face_shadow, face_shadow_enabled
 
 LOGGER = configure_logging("resolver.phash_worker")
 DB_URL = (os.getenv("DATABASE_URL") or "").strip() or None
@@ -70,7 +71,9 @@ def _resolver_ready() -> bool:
 def _ml_frames_settings(job_kind: str) -> tuple[dict, str | None]:
     if job_kind == "thumbnail":
         return {}, None
-    if os.getenv("PHASH_ML_FRAMES_ENABLED", "false").lower() != "true":
+    ml_enabled = os.getenv("PHASH_ML_FRAMES_ENABLED", "false").lower() == "true"
+    shadow_enabled = face_shadow_enabled()
+    if not ml_enabled and not shadow_enabled:
         return {}, None
     ml_root = (os.getenv("PHASH_ML_FRAMES_DIR") or "/data/cache/phash-ml-frames").strip()
     try:
@@ -82,12 +85,15 @@ def _ml_frames_settings(job_kind: str) -> tuple[dict, str | None]:
     width = max(320, min(1920, int(os.getenv("PHASH_ML_FRAME_WIDTH", "960"))))
     max_bytes = max(0, min(512 * 1024 * 1024, int(os.getenv("PHASH_ML_MAX_BYTES", str(64 * 1024 * 1024)))))
     max_frames = max(0, min(25, int(os.getenv("PHASH_ML_MAX_FRAMES", "25"))))
-    return {
+    settings: dict = {
         "ml_frames_dir": job_ml_dir,
         "ml_frame_width": width,
         "ml_max_bytes": max_bytes,
         "ml_max_frames": max_frames,
-    }, job_ml_dir
+    }
+    if shadow_enabled:
+        settings["face_shadow"] = True
+    return settings, job_ml_dir
 
 
 def _parse_worker_result(raw: str, job_kind: str) -> dict:
@@ -258,6 +264,17 @@ def _record_process_exception(job: dict, exc: Exception, lease_lost: threading.E
             LOGGER.exception("Could not record pHash job failure %s", job["id"])
 
 
+def _log_face_shadow(job: dict, result: dict) -> None:
+    if not face_shadow_enabled() or not result.get("face_shadow"):
+        return
+    try:
+        result["face_shadow_decision"] = evaluate_face_shadow(
+            DB_URL, job["id"], result["face_shadow"], logger=LOGGER,
+        )
+    except Exception as exc:
+        LOGGER.warning("Face shadow job %s failed (%s); keeping pHash", job["id"], type(exc).__name__)
+
+
 def _process(job: dict, leader) -> None:
     heartbeat_stop = threading.Event()
     lease_lost = threading.Event()
@@ -274,6 +291,7 @@ def _process(job: dict, leader) -> None:
             return
         if not _store_success(job, result):
             return
+        _log_face_shadow(job, result)
         LOGGER.info("Video %s job %s completed", job.get("job_kind", "combined"), job["id"])
     except Exception as exc:
         _record_process_exception(job, exc, lease_lost)
