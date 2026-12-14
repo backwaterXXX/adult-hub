@@ -32,7 +32,8 @@ def _duplicate_likelihood_priority(conn, video_id: str) -> int:
 
 
 def enqueue(db_url: str | None, *, video_id: str, duration_us: int,
-            algorithm_version: str, decoder_profile: str, user_id: str) -> dict:
+            algorithm_version: str, decoder_profile: str, user_id: str,
+            priority: int | None = None) -> dict:
     conn = db.connect(db_url)
     try:
         conn.row_factory = db.Record
@@ -70,8 +71,11 @@ def enqueue(db_url: str | None, *, video_id: str, duration_us: int,
         ).fetchone() is not None
         # The transfer budget is the scarce resource: a job whose video has a
         # same-fingerprint twin or a same-duration twin likely proves a duplicate
-        # the moment it completes, so it jumps ahead of the generic backlog.
-        priority = _duplicate_likelihood_priority(conn, video_id)
+        # the moment it completes, so it jumps ahead of the generic backlog. A
+        # caller planning a batch may ask for a lower rank instead, so its work
+        # never jumps ahead of what a person asked for.
+        priority = (max(0, int(priority)) if priority is not None
+                    else _duplicate_likelihood_priority(conn, video_id))
 
         rows = {}
         outcomes = {}
