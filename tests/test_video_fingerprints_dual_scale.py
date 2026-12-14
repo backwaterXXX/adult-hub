@@ -5,6 +5,7 @@ from __future__ import annotations
 import io
 import json
 import os
+import shutil
 import signal
 import subprocess
 import sys
@@ -19,6 +20,7 @@ from PIL import Image
 import resolver.phash_subprocess_entry as phash_subprocess_entry
 import resolver.phash_worker as phash_worker
 import sync.video_fingerprints as video_fingerprints
+import sync.video_fingerprints as vf
 
 try:
     from tests.test_video_fingerprints_serving import (
@@ -164,6 +166,53 @@ class TestDualScaleHarness(FingerprintHarness):
         self.assertEqual(len(self.resolver.requests), 2)
         self.assertEqual(list(ml_root.iterdir()), [])
 
+    def test_extra_samples_add_a_frame_between_each_phash_position(self):
+        ml_root = self.root / "ml-extra"
+        ml_root.mkdir()
+        seen: list[dict] = []
+        extra_seeks: list[float] = []
+
+        def fake_run(argv, **kwargs):
+            if "-filter_complex" in argv:
+                Path(argv[-1]).write_bytes(b"X" * 1000)
+                return Completed(stdout=frame_payload())
+            if str(argv[-1]).endswith("x.jpg"):
+                extra_seeks.append(float(argument(argv, "-ss")))
+                Path(argv[-1]).write_bytes(b"X" * 500)
+                return Completed()
+            return Completed(stdout=frame_payload())
+
+        self.subprocess.run = fake_run
+        digest = self.phash(ml_frames_dir=str(ml_root), ml_max_frames=50,
+                            ml_extra_samples=1, ml_frame_callback=seen.extend)
+
+        self.assertEqual(digest, ("1234567890abcdef", PREFETCH))
+        self.assertEqual(len(seen), 49, "25 pHash positions plus 24 between them")
+        sample = self.sample_times()
+        self.assertAlmostEqual(extra_seeks[0], (sample[0] + sample[1]) / 2.0, places=3)
+        self.assertEqual(list(ml_root.iterdir()), [])
+
+    def test_a_failed_extra_frame_never_fails_the_fingerprint(self):
+        ml_root = self.root / "ml-extra-fail"
+        ml_root.mkdir()
+        seen: list[dict] = []
+
+        def fake_run(argv, **kwargs):
+            if "-filter_complex" in argv:
+                Path(argv[-1]).write_bytes(b"X" * 1000)
+                return Completed(stdout=frame_payload())
+            if str(argv[-1]).endswith("x.jpg"):
+                return Completed(returncode=1, stderr=b"seek failed")
+            return Completed(stdout=frame_payload())
+
+        self.subprocess.run = fake_run
+        digest = self.phash(ml_frames_dir=str(ml_root), ml_max_frames=50,
+                            ml_extra_samples=1, ml_frame_callback=seen.extend)
+
+        self.assertEqual(digest, ("1234567890abcdef", PREFETCH))
+        self.assertEqual(len(seen), 25, "a lost extra frame is counted, not fatal")
+        self.assertEqual(list(ml_root.iterdir()), [])
+
     def test_ffmpeg_split_failure_falls_back_to_160px_without_redownload(self):
         ml_root = self.root / "ml-split-fail"
         ml_root.mkdir()
@@ -282,6 +331,17 @@ class TestDualScaleRealFfmpeg(unittest.TestCase):
         self.assertTrue(all(w == 374 for w, _ in sd_sizes))
         self.assertEqual(list(sd_ml_dir.iterdir()), [])
 
+    def test_the_ml_buffer_accepts_two_frames_per_phash_position(self):
+        with tempfile.TemporaryDirectory() as root:
+            state = vf._prepare_ml_state(root, 960, 1024 * 1024, 50, 1)
+            try:
+                self.assertEqual(state.max_frames, 50)
+                self.assertEqual(state.extra_samples, 1)
+                self.assertEqual(vf._prepare_ml_state(root, 960, 1024, 50, 9).extra_samples, 1)
+                self.assertEqual(vf._prepare_ml_state(root, 960, 1024, 50).extra_samples, 0)
+            finally:
+                shutil.rmtree(state.dir, ignore_errors=True)
+
     def test_sigterm_cleans_up_temp_ml_directory(self):
         ml_dir = self.root / "sigterm-ml"
         ml_dir.mkdir()
@@ -373,7 +433,8 @@ class TestDualScaleWorkerIntegration(unittest.TestCase):
             "ml_frames_dir": "/tmp/ml-job",
             "ml_frame_width": 640,
             "ml_max_bytes": 10_000_000,
-            "ml_max_frames": 25,
+            "ml_max_frames": 50,
+            "ml_extra_samples": 1,
         }
         with patch("sys.stdin", io.StringIO(json.dumps(payload))), \
              patch("sys.stdout", new_callable=io.StringIO), \
@@ -385,7 +446,8 @@ class TestDualScaleWorkerIntegration(unittest.TestCase):
             self.assertEqual(kw["ml_frames_dir"], "/tmp/ml-job")
             self.assertEqual(kw["ml_frame_width"], 640)
             self.assertEqual(kw["ml_max_bytes"], 10_000_000)
-            self.assertEqual(kw["ml_max_frames"], 25)
+            self.assertEqual(kw["ml_max_frames"], 50)
+            self.assertEqual(kw["ml_extra_samples"], 1)
 
 
 if __name__ == "__main__":

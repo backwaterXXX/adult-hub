@@ -317,6 +317,8 @@ class TestFaceShadowEndToEnd(unittest.TestCase):
             try:
                 self.assertTrue(settings["face_shadow"])
                 self.assertEqual(settings["ml_frames_dir"], job_dir)
+                self.assertEqual(settings["ml_extra_samples"], 0,
+                                 "one frame per position unless asked for more")
                 self.assertTrue(Path(job_dir).is_dir())
             finally:
                 if job_dir and Path(job_dir).exists():

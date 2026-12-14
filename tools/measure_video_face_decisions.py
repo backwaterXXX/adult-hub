@@ -143,6 +143,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--select-only", action="store_true",
                         help="With --sample, only print the chosen video ids")
     parser.add_argument("--limit-frames", type=int, default=25)
+    parser.add_argument("--extra-samples", type=int, default=0,
+                        help="Extra ML frames between pHash positions (0 or 1)")
     parser.add_argument("--width", type=int, default=960)
     parser.add_argument("--max-bytes", type=int, default=64 * 1024 * 1024)
     parser.add_argument("--threshold", type=float, default=0.60)
@@ -178,6 +180,7 @@ def main(argv: list[str] | None = None) -> int:
             return telegram_phash(video_id, duration, resolver_url=args.resolver_url,
                                   ml_frames_dir=frames_dir, ml_frame_width=width,
                                   ml_max_bytes=max_bytes, ml_max_frames=max_frames,
+                                  ml_extra_samples=args.extra_samples,
                                   ml_frame_callback=callback, **extra)
 
         detector = FaceExtractor()

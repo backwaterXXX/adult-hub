@@ -35,7 +35,7 @@ def _ml_kwargs(payload: dict, kind: str) -> tuple[dict, dict | None]:
         shadow_state = {"status": "skipped", "reason": "ml_frames_disabled"} if payload.get("face_shadow") else None
         return {}, shadow_state
     kwargs: dict = {"ml_frames_dir": payload["ml_frames_dir"]}
-    for key in ("ml_frame_width", "ml_max_bytes", "ml_max_frames"):
+    for key in ("ml_frame_width", "ml_max_bytes", "ml_max_frames", "ml_extra_samples"):
         if key in payload:
             kwargs[key] = payload[key]
     shadow_state = None

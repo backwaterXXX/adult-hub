@@ -60,6 +60,10 @@ MIN_ML_FRAME_WIDTH = 320
 MAX_ML_FRAME_WIDTH = 1920
 DEFAULT_ML_MAX_BYTES = 64 * 1024 * 1024
 DEFAULT_ML_MAX_FRAMES = 25
+# Extra ML-only frames sit between pHash positions, so a job can hold up to twice
+# the montage. They cost a decode each and never change the fingerprint.
+MAX_ML_FRAMES = 50
+MAX_ML_EXTRA_SAMPLES = 1
 
 _ACTIVE_ML_DIRS_LOCK = threading.Lock()
 _ACTIVE_ML_DIRS: set[str] = set()
@@ -519,11 +523,15 @@ def _raise_frame_failure(server, budget: FingerprintBudget, result) -> None:
 class _MlExtractionState:
     """Bounded per-job state for optional dual-scale ML frame extraction."""
 
-    def __init__(self, directory: str, width: int, max_bytes: int, max_frames: int) -> None:
+    def __init__(self, directory: str, width: int, max_bytes: int, max_frames: int,
+                 extra_samples: int = 0) -> None:
         self.dir = directory
         self.width = width
         self.max_bytes = max_bytes
         self.max_frames = max_frames
+        # One more sighting between two pHash positions: the 25 positions are
+        # Stash's montage and cannot move, but a face seen once is not support.
+        self.extra_samples = max(0, int(extra_samples))
         self.active = True
         self.bytes_used = 0
         self.skipped = 0
@@ -674,6 +682,47 @@ def _extract_sample_frame_dual(ffmpeg: str, video_url: str, timestamp: float, de
     return image
 
 
+def _extract_ml_frame_only(ffmpeg: str, video_url: str, timestamp: float, deadline: float,
+                           budget: FingerprintBudget, server, image_module,
+                           index: int, ml_state: _MlExtractionState) -> bool:
+    """Extract one extra scaled JPEG between two pHash positions.
+
+    A second sighting of the same performer is what separates a claim from a hint,
+    and the 25 pHash positions are fixed by Stash's montage. This frame costs one
+    decode and no pHash work; its failure is counted and never fails the job, so a
+    seek that lands badly cannot cost the fingerprint.
+    """
+    ml_temp_path = os.path.join(ml_state.dir, f"frame_{index:02d}x.jpg")
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        ml_state.skipped += 1
+        return False
+    _apply_window_scale(server, 1.0)
+    try:
+        result = subprocess.run(
+            [ffmpeg, "-nostdin", "-hide_banner", "-loglevel", "error", "-ss",
+             str(timestamp), "-seekable", "1", "-i", video_url,
+             "-vf", f"scale='min({ml_state.width},iw)':-2",
+             "-frames:v", "1", "-f", "image2", "-vcodec", "mjpeg", "-q:v", "4",
+             "-y", ml_temp_path],
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            timeout=max(1.0, min(120.0, remaining)), check=False,
+        )
+    except subprocess.TimeoutExpired:
+        _unlink_quietly(ml_temp_path)
+        ml_state.skipped += 1
+        return False
+    if result.returncode != 0 or not os.path.isfile(ml_temp_path):
+        _unlink_quietly(ml_temp_path)
+        ml_state.skipped += 1
+        if getattr(server, "transfer_error", None):
+            ml_state.active = False
+            ml_state.error = "ml_extra_transfer_failed"
+        return False
+    _record_ml_frame(ml_state, ml_temp_path, index, round(float(timestamp), 3))
+    return True
+
+
 def _visual_sample(image, timestamp: float, compute_dhash: Callable) -> dict:
     gray = image.convert("L")
     histogram = gray.histogram()
@@ -731,6 +780,13 @@ def _collect_sample_frames(ffmpeg: str, video_url: str, server, budget: Fingerpr
             visual_samples.append(_visual_sample(image, timestamp, deps.compute_dhash))
         if include_thumbnail:
             _note_thumbnail_candidate(image, index, thumbnail_candidates, deps)
+        if (ml_state is not None and ml_state.active and ml_state.extra_samples > 0
+                and index + 1 < len(sample_times)
+                and len(ml_state.frames) < ml_state.max_frames
+                and ml_state.bytes_used < ml_state.max_bytes):
+            midpoint = (timestamp + sample_times[index + 1]) / 2.0
+            _extract_ml_frame_only(ffmpeg, video_url, midpoint, deadline, budget, server,
+                                   deps.Image, index, ml_state)
     _apply_window_scale(server, 1.0)
 
 
@@ -795,6 +851,7 @@ def _prepare_ml_state(
     ml_frame_width: int,
     ml_max_bytes: int,
     ml_max_frames: int,
+    ml_extra_samples: int = 0,
 ) -> Optional[_MlExtractionState]:
     if not ml_frames_dir:
         return None
@@ -806,7 +863,8 @@ def _prepare_ml_state(
         directory=job_ml_dir,
         width=max(MIN_ML_FRAME_WIDTH, min(MAX_ML_FRAME_WIDTH, int(ml_frame_width))),
         max_bytes=max(0, int(ml_max_bytes)),
-        max_frames=max(0, min(25, int(ml_max_frames))),
+        max_frames=max(0, min(MAX_ML_FRAMES, int(ml_max_frames))),
+        extra_samples=max(0, min(MAX_ML_EXTRA_SAMPLES, int(ml_extra_samples))),
     )
 
 
@@ -919,6 +977,7 @@ def telegram_phash(video_id: str, duration: int, *, byte_budget: int = DEFAULT_B
                    ml_frame_width: int = DEFAULT_ML_FRAME_WIDTH,
                    ml_max_bytes: int = DEFAULT_ML_MAX_BYTES,
                    ml_max_frames: int = DEFAULT_ML_MAX_FRAMES,
+                   ml_extra_samples: int = 0,
                    ml_frame_callback: Optional[Callable[[list[dict[str, Any]]], Any]] = None,
                    ml_stats_sink: Optional[Callable[[dict[str, Any]], None]] = None):
     """Generate the Stash video pHash using a strict cumulative range budget.
@@ -961,7 +1020,8 @@ def telegram_phash(video_id: str, duration: int, *, byte_budget: int = DEFAULT_B
     _emit_phash_size(size_sink, chosen_variant, original_size, budget.total_size)
     ml_state = (
         None if thumbnail_only
-        else _prepare_ml_state(ml_frames_dir, ml_frame_width, ml_max_bytes, ml_max_frames)
+        else _prepare_ml_state(ml_frames_dir, ml_frame_width, ml_max_bytes, ml_max_frames,
+                               ml_extra_samples)
     )
     installed_sigterm = False
     previous_sigterm = None

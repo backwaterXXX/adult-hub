@@ -84,12 +84,15 @@ def _ml_frames_settings(job_kind: str) -> tuple[dict, str | None]:
         return {}, None
     width = max(320, min(1920, int(os.getenv("PHASH_ML_FRAME_WIDTH", "960"))))
     max_bytes = max(0, min(512 * 1024 * 1024, int(os.getenv("PHASH_ML_MAX_BYTES", str(64 * 1024 * 1024)))))
-    max_frames = max(0, min(25, int(os.getenv("PHASH_ML_MAX_FRAMES", "25"))))
+    max_frames = max(0, min(50, int(os.getenv("PHASH_ML_MAX_FRAMES", "25"))))
+    # A second ML frame between two pHash positions: one sighting is not support.
+    extra_samples = max(0, min(1, int(os.getenv("PHASH_ML_EXTRA_SAMPLES", "0"))))
     settings: dict = {
         "ml_frames_dir": job_ml_dir,
         "ml_frame_width": width,
         "ml_max_bytes": max_bytes,
         "ml_max_frames": max_frames,
+        "ml_extra_samples": extra_samples,
     }
     if shadow_enabled:
         settings["face_shadow"] = True
