@@ -74,6 +74,25 @@ Configure these settings in `.env` or Compose only when tuning specific performa
 | `TELEGRAM_FINGERPRINT_MAX_BYTES_PER_SECOND`| `2097152` | Maximum download bandwidth for fingerprinting jobs (2 MB/s). |
 | `TELEGRAM_FINGERPRINT_USAGE_PATH` | `/data/cache/telegram-fingerprint-daily-usage.json` | Path to persistent daily bandwidth counter. |
 
+#### Optional wide frames for face matching
+
+These switches make the pHash run also keep a few wider JPEG frames per video. The frames come from the same single decode pass that produces the pHash sample, so enabling them does not download anything extra. They are off by default: nothing in the application consumes the frames yet, and every enabled run writes them to disk.
+
+| Variable | Default | Description |
+| :--- | :--- | :--- |
+| `PHASH_ML_FRAMES_ENABLED` | `false` | Save up to `PHASH_ML_MAX_FRAMES` wider frames per video next to the pHash sample. |
+| `PHASH_ML_FRAMES_DIR` | `/data/cache/phash-ml-frames` | Root for the temporary per-job frame directories; each run uses its own `0700` subdirectory, removed when the run ends. |
+| `PHASH_ML_FRAME_WIDTH` | `960` | Width of the saved frames, clamped to 320–1920. Small sources keep their own width instead of being upscaled, so a 374 px film yields 374 px frames. |
+| `PHASH_ML_MAX_BYTES` | `67108864` | Byte budget for all frames of one video (64 MB), clamped to 0–512 MB; once it is reached, further frames of that video are skipped. |
+| `PHASH_ML_MAX_FRAMES` | `25` | Frames per video, clamped to 0–25. |
+
+Measured against a live Telegram stream behind the `256 KiB/s` fingerprinting limiter (3 films: 374x280, 640x360, 1280x720; 25 frames per run):
+
+| Width | pHash | Telegram bytes vs. disabled | Frame bytes per film | Playback latency |
+| :--- | :--- | :--- | :--- | :--- |
+| `640` | identical | `+0.00%` to `-7.61%` | 226–440 KB | not worse than disabled |
+| `960` | identical | `+0.00%` to `-1.76%` | 226–743 KB | not worse than disabled |
+
 ### 2.4 Duplicate Detection & Upkeep
 
 | Variable | Default | Description |
