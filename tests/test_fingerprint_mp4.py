@@ -9,7 +9,11 @@ from unittest import mock
 
 
 from sync.fingerprint_mp4 import (
+    ADAPTIVE_COVER_SECONDS,
+    FALLBACK_WINDOW_BYTES,
+    MAX_ADAPTIVE_WINDOW_BYTES,
     MAX_RANGE_WINDOW_BYTES,
+    MIN_ADAPTIVE_WINDOW_BYTES,
     MIN_RANGE_WINDOW_BYTES,
     TELEGRAM_BLOCK_BYTES,
     _FaststartMP4,
@@ -17,8 +21,11 @@ from sync.fingerprint_mp4 import (
     _box_header,
     _relocated_moov,
     _top_level_layout,
+    adaptive_window,
     range_window_limit,
 )
+
+MIB = 1024 * 1024
 
 
 def atom(kind: bytes, payload: bytes = b"", *, size: int = None) -> bytes:
@@ -404,6 +411,7 @@ class TestFrontLoadedVirtualFile(Mp4Harness):
         self.assertTrue(virtual.passthrough)
         self.assertEqual(virtual.moov, b"")
         self.assertEqual(virtual.moov_size, 0)
+        self.assertEqual(virtual.header_bytes, len(front))
         self.assertEqual(virtual.mdat_start, len(ftyp()))
         self.assertEqual(virtual.moov_virtual_start, len(ftyp()))
         self.assertEqual(virtual.data_virtual_start, len(ftyp()))
@@ -451,6 +459,7 @@ class TestTailLoadedVirtualFile(Mp4Harness):
         self.assertFalse(virtual.passthrough)
         self.assertEqual((virtual.moov_start, virtual.moov_size),
                          (len(self.image) - len(self.moov), len(self.moov)))
+        self.assertEqual(virtual.header_bytes, len(self.moov))
         self.assertEqual(virtual.mdat_start, self.mdat_start)
         self.assertEqual(virtual.moov_virtual_start, self.mdat_start)
         self.assertEqual(virtual.data_virtual_start, self.mdat_start + len(self.moov))
@@ -574,6 +583,131 @@ class TestTailLoadedVirtualFile(Mp4Harness):
 
         with self.assertRaisesRegex(ValueError, "MP4 already has a front-loaded moov atom"):
             self.build()
+
+
+class TestAdaptiveWindow(unittest.TestCase):
+    """One response covers the media around its start, sized to the film's bitrate."""
+
+    def test_the_window_covers_a_few_seconds_of_average_bitrate(self):
+        total = 2 * 1024 * MIB
+
+        self.assertEqual(adaptive_window(total, 1200),
+                         int(total / 1200 * ADAPTIVE_COVER_SECONDS))
+
+    def test_a_low_bitrate_film_still_gets_the_floor(self):
+        self.assertEqual(adaptive_window(8 * MIB, 1441), MIN_ADAPTIVE_WINDOW_BYTES)
+
+    def test_a_very_short_film_is_capped(self):
+        self.assertEqual(adaptive_window(64 * 1024 * MIB, 60), MAX_ADAPTIVE_WINDOW_BYTES)
+
+    def test_a_film_without_a_known_duration_gets_the_fallback(self):
+        self.assertEqual(adaptive_window(100 * MIB, None), FALLBACK_WINDOW_BYTES)
+
+    def test_a_widened_retry_scales_the_window(self):
+        base = adaptive_window(100 * MIB, 1200)
+
+        self.assertEqual(adaptive_window(100 * MIB, 1200, 4.0), base * 4)
+
+    def test_a_scale_below_one_never_shrinks_the_window(self):
+        self.assertEqual(adaptive_window(100 * MIB, 1200, 0.5),
+                         adaptive_window(100 * MIB, 1200))
+
+    def test_the_window_never_reaches_past_the_file(self):
+        self.assertEqual(adaptive_window(3 * 1024, 1441), 3 * 1024)
+
+    def test_a_film_without_a_size_is_refused(self):
+        with self.assertRaisesRegex(ValueError, "Invalid video size"):
+            adaptive_window(0, 1200)
+
+
+class TestWindowedResponses(RangeHandlerHarness):
+    """A response stops at the window, and a retried frame may lift it."""
+
+    def setUp(self):
+        super().setUp()
+        self.data = bytes(range(256)) * (256 * 1024)
+        self.serve(self.data)
+        self.server.video_duration = 1200
+        self.server.range_window_scale = 1.0
+        self.mp4.header_bytes = 0
+
+    def window(self, handler):
+        start, end = self.header(handler, "Content-Range").split(" ")[1].split("/")[0].split("-")
+        return int(end) - int(start) + 1
+
+    def test_a_seek_response_covers_a_few_seconds_from_its_start(self):
+        start = 20 * MIB
+
+        handler = self.get(f"bytes={start}-")
+
+        self.assertEqual(self.window(handler), adaptive_window(len(self.data), 1200))
+        self.assertEqual(len(handler.wfile.body), self.window(handler))
+        self.assertEqual(self.header(handler, "Content-Length"), str(self.window(handler)))
+
+    def test_the_rest_of_the_file_clips_the_window(self):
+        start = len(self.data) - 1024
+
+        handler = self.get(f"bytes={start}-")
+
+        self.assertEqual(self.header(handler, "Content-Range"),
+                         f"bytes {start}-{len(self.data) - 1}/{len(self.data)}")
+
+    def test_a_wider_retry_scale_widens_the_window(self):
+        self.server.range_window_scale = 4.0
+
+        handler = self.get("bytes=0-")
+
+        self.assertEqual(self.window(handler),
+                         adaptive_window(len(self.data), 1200, 4.0))
+
+    def test_a_lifted_window_serves_to_the_end_of_the_file(self):
+        """The last retry may read as far as FFmpeg wants instead of failing the film."""
+        self.server.range_window_scale = None
+
+        handler = self.get("bytes=1024-")
+
+        self.assertEqual(self.header(handler, "Content-Range"),
+                         f"bytes 1024-{len(self.data) - 1}/{len(self.data)}")
+        self.assertEqual(handler.wfile.body, self.data[1024:])
+        self.assertIsNone(self.server.transfer_error)
+
+    def test_the_first_response_also_carries_the_mp4_header(self):
+        self.mp4.header_bytes = 10 * MIB
+
+        handler = self.get("bytes=0-")
+
+        self.assertEqual(self.window(handler), 10 * MIB + MIN_ADAPTIVE_WINDOW_BYTES)
+
+    def test_a_seek_response_ignores_the_header_allowance(self):
+        self.mp4.header_bytes = 10 * MIB
+
+        handler = self.get(f"bytes={MIB}-")
+
+        self.assertEqual(self.window(handler), adaptive_window(len(self.data), 1200))
+
+    def test_a_response_that_ends_at_the_window_is_counted(self):
+        """The fetcher retries a frame only when a response really was cut short."""
+        self.get(f"bytes={20 * MIB}-")
+
+        self.assertEqual(self.server.truncated_responses, 1)
+
+    def test_a_response_that_reaches_the_end_of_the_file_is_not_counted(self):
+        self.get(f"bytes={len(self.data) - 1024}-")
+
+        self.assertFalse(getattr(self.server, "truncated_responses", 0))
+
+    def test_a_lifted_window_is_never_counted_as_truncated(self):
+        self.server.range_window_scale = None
+
+        self.get("bytes=0-")
+
+        self.assertFalse(getattr(self.server, "truncated_responses", 0))
+
+    def test_the_operator_cap_overrides_the_adaptive_window(self):
+        with mock.patch("sync.fingerprint_mp4.range_window_limit", return_value=3 * MIB):
+            handler = self.get("bytes=0-")
+
+        self.assertEqual(self.window(handler), 3 * MIB)
 
 
 class TestHeadRequest(RangeHandlerHarness):
@@ -712,8 +846,8 @@ class TestRangeRequests(RangeHandlerHarness):
         self.assertEqual(self.server.request_ranges, [(16, total - 1)],
                          "the request FFmpeg made is still reported as it was")
 
-    def test_an_open_ended_request_runs_to_the_end_of_the_file(self):
-        """A shorter response is what FFmpeg reports as a premature stream end."""
+    def test_an_open_ended_request_that_fits_one_window_is_served_to_the_end(self):
+        """The file is smaller than the adaptive window, so nothing is held back."""
         self.serve(self.image * 4)
         total = len(self.image) * 4
 

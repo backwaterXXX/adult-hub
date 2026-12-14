@@ -1,16 +1,21 @@
+import subprocess
+import time
 import unittest
 import sys
 import tempfile
 import types
+from io import BytesIO
 from unittest import mock
 
 import httpx
 from PIL import Image
 
+import sync.video_fingerprints as video_fingerprints
 from sync.video_fingerprints import (
     BLOCK_TIMEOUT_SECONDS,
     MAX_BLOCK_ATTEMPTS,
     MAX_BLOCK_TIMEOUT_SECONDS,
+    FRAME_WINDOW_SCALES,
     MAX_PREFETCH_BYTES,
     MIN_BLOCK_TIMEOUT_SECONDS,
     MIN_PREFETCH_BYTES,
@@ -305,8 +310,171 @@ class TestVideoFingerprints(unittest.TestCase):
             self.assertEqual(fresh_job.bytes_read, 0)
 
 
-if __name__ == "__main__":
-    unittest.main()
+def frame_bmp(width: int = 160, height: int = 90, colour=(10, 20, 30)) -> bytes:
+    handle = BytesIO()
+    Image.new("RGB", (width, height), colour).save(handle, format="BMP")
+    return handle.getvalue()
+
+
+def film_image(size: int = 512 * 1024) -> bytes:
+    """A front-moov MP4 byte image, enough for the range server to serve a film."""
+    ftyp = (16).to_bytes(4, "big") + b"ftyp" + b"isom0000"
+    moov = (1016).to_bytes(4, "big") + b"moov" + bytes(1008)
+    return (ftyp + moov).ljust(size, b"\x00")
+
+
+class _Completed:
+    """One FFmpeg result, optionally reached through a response that ended early."""
+
+    def __init__(self, *, returncode: int = 0, stdout: bytes = b"", stderr: bytes = b"",
+                 truncated: bool = False):
+        self.returncode = returncode
+        self.stdout = stdout
+        self.stderr = stderr
+        self.truncated = truncated
+
+
+class _FakeFfmpeg:
+    """``subprocess`` with a scripted answer per launch, recording the window scale."""
+
+    def __init__(self, server, answers):
+        self.server = server
+        self.answers = list(answers)
+        self.scales = []
+        self.PIPE = "pipe"
+        self.TimeoutExpired = subprocess.TimeoutExpired
+
+    def run(self, argv, **_kwargs):
+        self.scales.append(self.server.range_window_scale)
+        answer = self.answers.pop(0) if len(self.answers) > 1 else self.answers[0]
+        if isinstance(answer, BaseException):
+            raise answer
+        if answer.truncated:
+            self.server.truncated_responses += 1
+        return answer
+
+
+class _FrameServer:
+    """The attributes ``_extract_sample_frame`` reads off the range server."""
+
+    def __init__(self):
+        self.range_window_scale = 1.0
+        self.transfer_error = None
+        self.request_ranges = []
+        self.truncated_responses = 0
+
+
+class TestFrameWindowRetry(unittest.TestCase):
+    """A response that ended before FFmpeg's frame is read again, wider."""
+
+    def setUp(self):
+        self.server = _FrameServer()
+        self.budget = types.SimpleNamespace(bytes_read=0, budget=1 << 30)
+
+    def extract(self, *answers):
+        fake = _FakeFfmpeg(self.server, list(answers))
+        with mock.patch.object(video_fingerprints, "subprocess", fake):
+            image = video_fingerprints._extract_sample_frame(
+                "ffmpeg", "http://127.0.0.1:1/video.mp4", 12.5, time.monotonic() + 30,
+                self.budget, self.server, Image)
+        return image, fake
+
+    def test_a_frame_that_ends_at_the_range_end_is_read_again_wider(self):
+        truncated = _Completed(stdout=b"", stderr=b"[http] Stream ends prematurely at 4096\n",
+                               truncated=True)
+
+        image, fake = self.extract(truncated, _Completed(stdout=frame_bmp()))
+
+        self.assertEqual(image.size, (160, 90))
+        self.assertEqual(fake.scales, list(FRAME_WINDOW_SCALES[:2]))
+        self.assertEqual(self.server.range_window_scale, FRAME_WINDOW_SCALES[1])
+
+    def test_a_silent_empty_frame_is_retried_too(self):
+        """FFmpeg exits 0 with no frame when the range ends exactly on a packet."""
+        image, fake = self.extract(_Completed(stdout=b"", stderr=b"", truncated=True),
+                                   _Completed(stdout=frame_bmp()))
+
+        self.assertEqual(image.size, (160, 90))
+        self.assertEqual(len(fake.scales), 2)
+
+    def test_a_frame_is_not_reread_when_no_response_was_truncated(self):
+        """A broken film must not burn five windows per frame."""
+        broken = _Completed(stdout=b"", stderr=b"Stream ends prematurely at 4096\n")
+
+        with self.assertRaisesRegex(RuntimeError, "could not extract pHash frame"):
+            self.extract(broken)
+
+    def test_the_last_attempt_reads_without_a_window(self):
+        truncated = _Completed(stdout=b"", stderr=b"[http] Stream ends prematurely at 4096\n",
+                               truncated=True)
+
+        with self.assertRaisesRegex(RuntimeError, "could not extract pHash frame"):
+            self.extract(truncated)
+
+        self.assertEqual(self.server.range_window_scale, FRAME_WINDOW_SCALES[-1])
+        self.assertIsNone(FRAME_WINDOW_SCALES[-1], "the escape hatch is the uncapped window")
+
+    def test_a_frame_inside_the_window_is_read_once(self):
+        image, fake = self.extract(_Completed(stdout=frame_bmp()))
+
+        self.assertEqual(image.size, (160, 90))
+        self.assertEqual(fake.scales, [FRAME_WINDOW_SCALES[0]])
+
+    def test_a_real_ffmpeg_error_is_not_retried(self):
+        broken = _Completed(returncode=1, stderr=b"Invalid argument", truncated=True)
+
+        with self.assertRaisesRegex(RuntimeError, "Invalid argument"):
+            self.extract(broken)
+
+        self.assertEqual(self.server.range_window_scale, FRAME_WINDOW_SCALES[0])
+
+    def test_an_exhausted_budget_is_not_retried(self):
+        self.server.transfer_error = "Video fingerprint byte budget exhausted"
+        fake = _FakeFfmpeg(self.server, [_Completed(returncode=1, stderr=b"broken pipe")])
+
+        with mock.patch.object(video_fingerprints, "subprocess", fake):
+            with self.assertRaisesRegex(RuntimeError, "exhausted its .* transfer budget"):
+                video_fingerprints._extract_sample_frame(
+                    "ffmpeg", "http://127.0.0.1:1/video.mp4", 1.0, time.monotonic() + 30,
+                    self.budget, self.server, Image)
+
+        self.assertEqual(len(fake.scales), 1)
+
+
+class TestRangeServerWiring(unittest.TestCase):
+    """The server FFmpeg talks to knows the film length and the current window."""
+
+    def test_the_server_carries_the_duration_and_a_tight_window(self):
+        image = film_image()
+        budget = types.SimpleNamespace(total_size=len(image), bytes_read=0, budget=1 << 30,
+                                       fetch=lambda start, end: (end, image[start:end + 1]),
+                                       load_size=lambda: len(image))
+
+        server, thread = video_fingerprints._start_range_server(budget, 2432)
+        try:
+            self.assertEqual(server.video_duration, 2432)
+            self.assertEqual(server.range_window_scale, 1.0)
+            self.assertEqual(server.request_ranges, [])
+            self.assertIsNone(server.transfer_error)
+        finally:
+            server.shutdown()
+            server.server_close()
+            thread.join(timeout=5)
+
+    def test_a_server_without_a_duration_still_starts(self):
+        image = film_image()
+        budget = types.SimpleNamespace(total_size=len(image), bytes_read=0, budget=1 << 30,
+                                       fetch=lambda start, end: (end, image[start:end + 1]),
+                                       load_size=lambda: len(image))
+
+        server, thread = video_fingerprints._start_range_server(budget)
+        try:
+            self.assertIsNone(server.video_duration)
+        finally:
+            server.shutdown()
+            server.server_close()
+            thread.join(timeout=5)
+        self.assertIsNone(server.transfer_error)
 
 
 class _StallingClient:
@@ -348,6 +516,10 @@ class _Response:
 
     def iter_bytes(self):
         yield self.data
+
+
+if __name__ == "__main__":
+    unittest.main()
 
 
 class TestBlockRetry(unittest.TestCase):

@@ -5,6 +5,7 @@ from __future__ import annotations
 import http.server
 import os
 import re
+import socket
 from typing import TYPE_CHECKING, Optional
 
 if TYPE_CHECKING:
@@ -14,18 +15,51 @@ if TYPE_CHECKING:
 TELEGRAM_BLOCK_BYTES = 64 * 1024
 
 # FFmpeg asks for a range that runs to the end of the file and treats the end of
-# a 206 response as the end of the stream: it does not send a follow-up Range
-# request, it reports "Stream ends prematurely".  An open-ended request is
-# therefore answered to EOF, streamed block by block, and the client closing the
-# socket is what stops it - FFmpeg reads only the bytes it needs.  The transfer
-# budget, not a byte cap, bounds the cost.  ``PHASH_RANGE_WINDOW_BYTES`` stays as
-# an operator escape hatch that caps a single response when it is set.
+# a 206 response as the end of the stream: it reports "Stream ends prematurely"
+# and never asks for the bytes behind it.  Answering to EOF is not the way out
+# either: the daemon then streams far ahead of the client into the socket
+# buffers, and every block of that is charged to the transfer budget, which is
+# how a single film came to cost hundreds of MiB for 25 frames.  Each response is
+# sized to the media around its start instead: a pHash seek lands on a keyframe
+# and FFmpeg decodes forward from there, so a few seconds of average bitrate
+# cover the frame that is sampled next, and the remaining bytes of the file clip
+# the window near the end.  ``PHASH_RANGE_WINDOW_BYTES`` stays as an operator
+# override that replaces the adaptive window with a fixed cap.
 MIN_RANGE_WINDOW_BYTES = 1 * 1024 * 1024
 MAX_RANGE_WINDOW_BYTES = 64 * 1024 * 1024
+ADAPTIVE_COVER_SECONDS = 4.0
+MIN_ADAPTIVE_WINDOW_BYTES = 2 * 1024 * 1024
+MAX_ADAPTIVE_WINDOW_BYTES = 24 * 1024 * 1024
+FALLBACK_WINDOW_BYTES = 8 * 1024 * 1024
+
+# Bytes the daemon may queue on one connection ahead of FFmpeg.  Without these
+# bounds the kernel buffers several MiB of a response in front of a client that
+# has already decoded its frame, and the gateway pays for all of it.
+SOCKET_SEND_BUFFER_BYTES = 64 * 1024
+SOCKET_UNSENT_LOWAT_BYTES = 16 * 1024
+
+
+def adaptive_window(total_size: int, duration: Optional[float],
+                    scale: float = 1.0) -> int:
+    """Bytes one range response may carry before FFmpeg is satisfied at its start.
+
+    ``duration`` is the film length the caller knows; without it the window
+    falls back to a fixed allowance.  ``scale`` widens the window for a frame
+    FFmpeg could not finish reading within it.
+    """
+    if total_size <= 0:
+        raise ValueError("Invalid video size for a range window")
+    if duration and duration > 0:
+        cover = total_size / float(duration) * ADAPTIVE_COVER_SECONDS
+    else:
+        cover = float(FALLBACK_WINDOW_BYTES)
+    window = max(MIN_ADAPTIVE_WINDOW_BYTES, min(MAX_ADAPTIVE_WINDOW_BYTES, cover))
+    window = max(window, window * max(1.0, float(scale)))
+    return int(min(window, float(total_size)))
 
 
 def range_window_limit() -> Optional[int]:
-    """Optional cap for one range response; ``None`` (the default) means no cap."""
+    """Optional fixed cap for one range response; ``None`` (the default) means adaptive."""
     raw = os.environ.get("PHASH_RANGE_WINDOW_BYTES")
     if raw is None:
         return None
@@ -41,12 +75,58 @@ def range_window_limit() -> Optional[int]:
 class _RangeHandler(http.server.BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
 
+    def setup(self):
+        super().setup()
+        # Bound what the kernel queues in front of the client: bytes the client
+        # never reads are still charged to the transfer gateway.
+        for level, option, value in (
+            (socket.SOL_SOCKET, socket.SO_SNDBUF, SOCKET_SEND_BUFFER_BYTES),
+            (socket.IPPROTO_TCP, getattr(socket, "TCP_NOTSENT_LOWAT", None),
+             SOCKET_UNSENT_LOWAT_BYTES),
+        ):
+            if option is None:
+                continue
+            try:
+                self.connection.setsockopt(level, option, value)
+            except OSError:
+                pass
+
     def log_message(self, _format, *_args):
         return
 
     @property
     def budget(self) -> FingerprintBudget:
         return self.server.fingerprint_budget  # type: ignore[attr-defined]
+
+    def note_truncation(self, requested_end: int, served_end: int) -> None:
+        """Count a response that ends before the request did.
+
+        The fetcher reads the counter to decide whether a wider window can still
+        save the frame FFmpeg stopped on, so a broken film is not read five times.
+        """
+        if served_end >= requested_end:
+            return
+        self.server.truncated_responses = (  # type: ignore[attr-defined]
+            getattr(self.server, "truncated_responses", 0) + 1)
+
+    def response_window(self, start: int, total_size: int) -> Optional[int]:
+        """Bytes this one response may carry; ``None`` only for a widened retry."""
+        explicit = range_window_limit()
+        if explicit is not None:
+            return explicit
+        scale = getattr(self.server, "range_window_scale", 1.0)
+        if scale is None:
+            # A frame FFmpeg could not finish inside a wider window: let it read
+            # as far as it wants rather than fail the film.
+            return None
+        window = adaptive_window(total_size, getattr(self.server, "video_duration", None), scale)
+        if start == 0:
+            # The first response also carries the MP4 header FFmpeg parses before
+            # it seeks. A relocated moov is served from memory and never charged,
+            # but it still has to arrive inside a single response.
+            header = int(getattr(self.server.virtual_mp4, "header_bytes", 0) or 0)
+            window = max(window, header + MIN_ADAPTIVE_WINDOW_BYTES)
+        return window
 
     def do_HEAD(self):
         size = self.budget.load_size()
@@ -73,13 +153,15 @@ class _RangeHandler(http.server.BaseHTTPRequestHandler):
             return
         requested_end = min(requested_end, total_size - 1)
 
-        # FFmpeg commonly starts with an open-ended Range request. Buffering
-        # that entire response here makes it download from byte zero through
-        # the selected frame before FFmpeg can parse the MP4 index and seek.
-        # Send bounded chunks as they arrive instead; FFmpeg closes the socket
-        # once it has decoded a frame, so unused media is never fetched.
-        window = range_window_limit()
+        # FFmpeg commonly starts with an open-ended Range request and never asks
+        # again for the bytes behind the end of the answer, so the response has
+        # to cover everything it still needs for this frame - and no more, or the
+        # daemon streams megabytes the client never reads.  Responses are
+        # therefore sized to the media around `start`, and sent block by block so
+        # a client that hangs up early stops the read.
+        window = self.response_window(start, total_size)
         served_end = requested_end if window is None else min(requested_end, start + window - 1)
+        self.note_truncation(requested_end, served_end)
         self.send_response(206)
         self.send_header("Content-Range", f"bytes {start}-{served_end}/{total_size}")
         self.send_header("Content-Length", str(served_end - start + 1))
@@ -260,6 +342,8 @@ class _FaststartMP4:
             self.passthrough = True
             self.moov = b""
             self.moov_size = 0
+            # The front moov still has to reach FFmpeg inside one response.
+            self.header_bytes = moov_size
             self.moov_virtual_start = self.mdat_start
             self.data_virtual_start = self.mdat_start
             return
@@ -292,6 +376,7 @@ class _FaststartMP4:
         if len(raw_moov) != self.moov_size:
             raise RuntimeError("Could not read the complete MP4 moov atom within the byte budget")
         self.moov = _relocated_moov(raw_moov, self.moov_size)
+        self.header_bytes = self.moov_size
         self.moov_virtual_start = self.mdat_start
         self.data_virtual_start = self.mdat_start + self.moov_size
 
