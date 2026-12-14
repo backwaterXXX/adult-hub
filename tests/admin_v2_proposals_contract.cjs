@@ -62,7 +62,10 @@ const AdminV2 = {
   },
 };
 
-const sandbox = { window: { AdminV2 }, document, console, encodeURIComponent, Promise, Number, String, Object };
+const timers = [];
+const setInterval = (handler, ms) => { timers.push({ handler, ms }); return timers.length; };
+const sandbox = { window: { AdminV2 }, document, console, encodeURIComponent, Promise,
+  Number, String, Object, Date, setInterval };
 vm.createContext(sandbox);
 const source = fs.readFileSync(
   path.join(__dirname, '..', 'resolver', 'static', 'admin-v2', 'proposals.js'), 'utf8');
@@ -119,6 +122,11 @@ function queue(status) {
   assert.ok(summary.includes('Waiting for review'), 'summary shows the pending count');
   assert.ok(summary.includes('12'), 'summary shows how many analyses ran');
   assert.ok(summary.includes('2 pHash failures'), 'summary names the failures');
+
+  assert.ok(AdminV2.feedback.some(entry => /updated \d{2}:\d{2}:\d{2}/.test(entry.message)),
+    'the footer says when the queue was loaded');
+  assert.strictEqual(timers.length, 1, 'the queue refreshes itself while the pane is open');
+  assert.strictEqual(timers[0].ms, 60000);
 
   const rows = hosts.get('#proposalRows').textContent;
   assert.ok(rows.includes('Adam Awbride'), 'the performer is listed');

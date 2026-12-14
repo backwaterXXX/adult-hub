@@ -21,8 +21,13 @@
     experiment: 'Experiment',
     manual: 'Manual',
   };
+  // Analyses run in the background, so the queue a reviewer is looking at goes
+  // stale on its own. It reloads while the pane is open, and the footer says
+  // when it last did, so an old view cannot be mistaken for an empty one.
+  const REFRESH_MS = 60000;
   let requestSeq = 0;
   let statusFilter = 'pending';
+  let refreshTimer = null;
 
   const $ = selector => document.querySelector(selector);
   const el = (tag, className, text) => {
@@ -243,13 +248,28 @@
       window.AdminV2.setFeedback(
         feedback,
         `${proposals.length} ${statusFilter} proposal${proposals.length === 1 ? '' : 's'} shown, `
-        + `${count(pending)} waiting overall. Approving records the decision; `
-        + '“Apply to cast” writes the approved names into the film and adds nothing else.',
+        + `${count(pending)} waiting overall · updated ${stamp()}. `
+        + 'Approving records the decision; “Apply to cast” writes the approved '
+        + 'names into the film and adds nothing else.',
       );
+      scheduleRefresh();
     } catch (error) {
       if (seq !== requestSeq) return;
       window.AdminV2.setFeedback(feedback, error.message || 'Could not load the proposal queue.', 'error');
     }
+  }
+
+  function stamp() {
+    return new Date().toLocaleTimeString('en-GB', { hour12: false });
+  }
+
+  function scheduleRefresh() {
+    if (refreshTimer !== null || typeof setInterval !== 'function') return;
+    refreshTimer = setInterval(() => {
+      const pane = $('#libraryProposalsPane');
+      if (document.hidden || (pane && pane.hidden)) return;
+      loadProposals();
+    }, REFRESH_MS);
   }
 
   Object.assign(window.AdminV2, { loadProposals });
