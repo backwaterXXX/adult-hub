@@ -206,12 +206,13 @@ class TestDualScaleHarness(FingerprintHarness):
         digest = self.phash(ml_frames_dir=str(ml_root), ml_keep_frames=True)
 
         self.assertEqual(digest, ("1234567890abcdef", PREFETCH))
-        job_dirs = list(ml_root.iterdir())
-        self.assertEqual(len(job_dirs), 1, "the frames outlive the extraction process")
-        manifest = json.loads((job_dirs[0] / "manifest.json").read_text(encoding="utf-8"))
+        manifest_path = ml_root / "manifest.json"
+        self.assertTrue(manifest_path.is_file(),
+                        "the frames stay in the directory the caller handed over")
+        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
         self.assertEqual(len(manifest["frames"]), 25)
         self.assertTrue(all(Path(frame["path"]).is_file() for frame in manifest["frames"]))
-        shutil.rmtree(job_dirs[0], ignore_errors=True)
+        shutil.rmtree(ml_root, ignore_errors=True)
 
     def test_a_failed_extra_frame_never_fails_the_fingerprint(self):
         ml_root = self.root / "ml-extra-fail"

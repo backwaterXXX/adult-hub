@@ -860,9 +860,14 @@ def _prepare_ml_state(
     if not ml_frames_dir:
         return None
     os.makedirs(ml_frames_dir, mode=0o700, exist_ok=True)
-    job_ml_dir = tempfile.mkdtemp(prefix="ml-frames-", dir=ml_frames_dir)
-    with _ACTIVE_ML_DIRS_LOCK:
-        _ACTIVE_ML_DIRS.add(job_ml_dir)
+    if ml_keep_frames:
+        # The caller keeps this directory and hands it to the analysis process, so
+        # the frames go straight into it: a manifest one level down would be lost.
+        job_ml_dir = ml_frames_dir
+    else:
+        job_ml_dir = tempfile.mkdtemp(prefix="ml-frames-", dir=ml_frames_dir)
+        with _ACTIVE_ML_DIRS_LOCK:
+            _ACTIVE_ML_DIRS.add(job_ml_dir)
     return _MlExtractionState(
         directory=job_ml_dir,
         width=max(MIN_ML_FRAME_WIDTH, min(MAX_ML_FRAME_WIDTH, int(ml_frame_width))),
