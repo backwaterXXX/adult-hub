@@ -11,6 +11,7 @@ from typing import Callable
 from common import db
 from common.performer_catalog import normalize_name
 from common.http_rate_limit import request_with_host_limit
+from common.performer_reference_images import replace_reference_images_for_source_people
 
 logger = logging.getLogger("performer_catalog")
 ENDPOINT = os.getenv("STASHDB_API_URL", "https://stashdb.org/graphql")
@@ -74,6 +75,15 @@ def _cover_image_url(record: dict) -> str:
     return ""
 
 
+def _reference_image_urls(record: dict) -> list[str] | None:
+    """Return every StashDB image URL, or None when the field was not returned."""
+    images = record.get("images")
+    if not isinstance(images, list):
+        return None
+    return [str(image.get("url") or "").strip()
+            for image in images if isinstance(image, dict) and image.get("url")]
+
+
 def _post(payload, token: str):
     import httpx
     response = request_with_host_limit(
@@ -134,6 +144,7 @@ def sync_catalog(conn: db.Connection, *, token: str | None = None,
     records = _fetch_catalog_records(request, post, api_key, per_page, pause)
 
     alias_count = 0
+    reference_profiles = []
     with conn:
         for record in records:
             performer_id = "stashdb:" + str(record["id"])
@@ -163,5 +174,15 @@ def sync_catalog(conn: db.Connection, *, token: str | None = None,
                         alias=EXCLUDED.alias,approved=TRUE
                 """, (performer_id, alias, normalized))
                 alias_count += 1
-    logger.info("StashDB catalogue imported: %d people, %d alias spellings", len(records), alias_count)
+            image_urls = _reference_image_urls(record)
+            if image_urls is not None:
+                reference_profiles.append((
+                    performer_id,
+                    str(record["id"]),
+                    [] if bool(record.get("deleted")) else image_urls,
+                ))
+        reference_image_count = replace_reference_images_for_source_people(
+            conn, "stashdb", reference_profiles)
+    logger.info("StashDB catalogue imported: %d people, %d alias spellings, %d reference images",
+                len(records), alias_count, reference_image_count)
     return len(records), alias_count

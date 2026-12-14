@@ -10,6 +10,7 @@ cryptg==0.6.0
 numpy==2.5.4
 scipy==1.18.1
 pillow==12.3.0
+opencv-contrib-python-headless==5.1.0.95
 click==8.5.0
 PyYAML==6.0.3
 psycopg[binary]==3.2.10

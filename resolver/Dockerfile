@@ -35,9 +35,11 @@ LABEL org.opencontainers.image.version=${APP_VERSION}
 COPY VERSION /opt/adult-hub/VERSION
 COPY sync/ ./sync/
 COPY resolver/ ./resolver/
+COPY migrate_db.py ./migrate_db.py
 COPY tools/__init__.py ./tools/__init__.py
 COPY tools/export_video_duplicate_review_corpus.py ./tools/export_video_duplicate_review_corpus.py
 COPY tools/backfill_telegram_file_sizes.py ./tools/backfill_telegram_file_sizes.py
+COPY tools/build_performer_reference_galleries.py ./tools/build_performer_reference_galleries.py
 
 EXPOSE 8090
 

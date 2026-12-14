@@ -30,6 +30,9 @@ max-complexity = 10
 "tests/*.py" = ["E402"]
 "tests/test_resolver_http.py" = ["LOG001"]
 "tools/*.py" = ["T201"]
+# The gallery builder is also run from the repository root, so it puts the
+# checkout on sys.path before importing the packages it wraps.
+"tools/build_performer_reference_galleries.py" = ["E402", "T201"]
 
 [tool.coverage.run]
 source = ["common", "resolver", "sync"]

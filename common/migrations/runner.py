@@ -51,6 +51,7 @@ from common.migrations.m0031_usage_start_ms import migration as usage_start_ms
 from common.migrations.m0032_flatten_duplicate_alias_chains import migration as flatten_duplicate_alias_chains
 from common.migrations.m0033_phash_job_priority import migration as phash_job_priority
 from common.migrations.m0034_playback_quality_events import migration as playback_quality_events
+from common.migrations.m0035_performer_reference_images import migration as performer_reference_images
 
 logger = logging.getLogger(__name__)
 
@@ -91,6 +92,7 @@ MIGRATIONS: tuple[Migration, ...] = (
     flatten_duplicate_alias_chains,
     phash_job_priority,
     playback_quality_events,
+    performer_reference_images,
 )
 
 
@@ -156,6 +158,9 @@ APPLICATION_TABLES: tuple[str, ...] = (
     "performer_aliases",
     "performer_bios",
     "performer_photos",
+    "performer_reference_images",
+    "performer_reference_galleries",
+    "performer_reference_embeddings",
     "performer_catalog",
     "performer_catalog_aliases",
     "performer_profile_overrides",

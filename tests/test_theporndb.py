@@ -180,5 +180,95 @@ class TestThePornDB(PgTestCase):
             "Requested Performer", token="test-token", http_get=lambda *a, **k: payload))
 
 
+class TestThePornDBReferenceIdentity(PgTestCase):
+    """Profile images may only be imported for one unambiguous identity."""
+
+    def setUp(self):
+        super().setUp()
+        if not TPDB_AVAILABLE:
+            self.skipTest("theporndb module not available")
+
+    def test_reference_photos_are_only_returned_for_an_exact_match(self):
+        perf = {
+            "posters": [{"url": "https://cdn.example.com/one.jpg"}, "https://cdn.example.com/one.jpg"],
+            "image": "https://cdn.example.com/two.jpg",
+            "face": "https://cdn.example.com/two.jpg",
+        }
+        self.assertEqual(tpdb_module._performer_reference_photos(perf, exact_match=False), [])
+        self.assertEqual(
+            tpdb_module._performer_reference_photos(perf, exact_match=True),
+            ["https://cdn.example.com/one.jpg", "https://cdn.example.com/two.jpg"],
+        )
+
+    def test_repeated_exact_name_disqualifies_the_identity(self):
+        selected = {"id": "tpdb-1", "name": "Diego Sans"}
+        duplicate = [selected, {"id": "tpdb-2", "name": "diego sans"}]
+        self.assertTrue(tpdb_module._unique_exact_match(
+            [selected, {"id": "tpdb-9", "name": "Diego Sans Fan"}], "diegosans", selected))
+        self.assertFalse(tpdb_module._unique_exact_match(duplicate, "diegosans", selected))
+
+    def test_exact_match_must_be_the_selected_result(self):
+        selected = {"id": "tpdb-1", "name": "Diego Sans Fan"}
+        results = [{"id": "tpdb-1", "name": "Diego Sans Fan"},
+                   {"id": "tpdb-2", "name": "Diego Sans"}]
+        self.assertFalse(tpdb_module._unique_exact_match(results, "diegosans", selected))
+
+    def test_apply_attaches_reference_images_only_to_one_stashdb_identity(self):
+        with self.conn:
+            self.conn.execute(
+                "INSERT INTO performer_catalog (id, source, source_id, name, active) "
+                "VALUES ('stashdb:abc', 'stashdb', 'abc', 'Diego Sans', TRUE)")
+            self.conn.execute(
+                "INSERT INTO performer_bios (name, bio) VALUES ('Diego Sans', '')")
+        info = {
+            "bio": "Popular Brazilian performer.",
+            "source_person_id": "tpdb-1",
+            "reference_identity_exact": True,
+            "reference_images": ["https://cdn.theporndb.net/one.jpg",
+                                 "https://cdn.theporndb.net/two.jpg"],
+        }
+
+        tpdb_module._apply_tpdb_info(self.conn, "Diego Sans", info)
+
+        rows = self.conn.execute(
+            "SELECT source,source_person_id,active FROM performer_reference_images "
+            "WHERE performer_id='stashdb:abc' ORDER BY source_image_key").fetchall()
+        self.assertEqual([tuple(row) for row in rows],
+                         [("theporndb", "tpdb-1", True), ("theporndb", "tpdb-1", True)])
+
+    def test_apply_ignores_photos_from_a_non_exact_match(self):
+        with self.conn:
+            self.conn.execute(
+                "INSERT INTO performer_catalog (id, source, source_id, name, active) "
+                "VALUES ('stashdb:abc', 'stashdb', 'abc', 'Diego Sans', TRUE)")
+            self.conn.execute(
+                "INSERT INTO performer_bios (name, bio) VALUES ('Diego Sans', '')")
+
+        tpdb_module._apply_tpdb_info(self.conn, "Diego Sans", {
+            "bio": "Popular Brazilian performer.",
+            "source_person_id": "tpdb-1",
+            "reference_identity_exact": False,
+            "reference_images": ["https://cdn.theporndb.net/one.jpg"],
+        })
+
+        self.assertEqual(self.conn.execute(
+            "SELECT count(*) FROM performer_reference_images").fetchone()[0], 0)
+
+    def test_apply_ignores_photos_without_a_unique_stashdb_identity(self):
+        with self.conn:
+            self.conn.execute(
+                "INSERT INTO performer_bios (name, bio) VALUES ('Uncatalogued Person', '')")
+
+        tpdb_module._apply_tpdb_info(self.conn, "Uncatalogued Person", {
+            "bio": "",
+            "source_person_id": "tpdb-7",
+            "reference_identity_exact": True,
+            "reference_images": ["https://cdn.theporndb.net/one.jpg"],
+        })
+
+        self.assertEqual(self.conn.execute(
+            "SELECT count(*) FROM performer_reference_images").fetchone()[0], 0)
+
+
 if __name__ == "__main__":
     unittest.main()

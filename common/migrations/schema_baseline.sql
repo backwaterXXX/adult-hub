@@ -509,6 +509,75 @@ CREATE TABLE public.performer_photos (
     updated_at timestamp with time zone
 );
 
+CREATE TABLE public.performer_reference_images (
+    performer_id text NOT NULL,
+    source text NOT NULL,
+    source_person_id text NOT NULL,
+    source_image_key text NOT NULL,
+    source_url text NOT NULL,
+    content_sha256 text,
+    local_path text,
+    face_count smallint,
+    processed_model_version text,
+    processed_at timestamp with time zone,
+    active boolean DEFAULT true NOT NULL,
+    last_seen_at timestamp with time zone DEFAULT CURRENT_TIMESTAMP NOT NULL,
+    created_at timestamp with time zone DEFAULT CURRENT_TIMESTAMP NOT NULL,
+    updated_at timestamp with time zone DEFAULT CURRENT_TIMESTAMP NOT NULL,
+    CONSTRAINT performer_reference_images_source_ck CHECK ((source = ANY (ARRAY['stashdb'::text, 'theporndb'::text]))),
+    CONSTRAINT performer_reference_images_source_person_ck CHECK ((btrim(source_person_id) <> ''::text)),
+    CONSTRAINT performer_reference_images_key_ck CHECK ((source_image_key ~ '^[0-9a-f]{64}$'::text)),
+    CONSTRAINT performer_reference_images_url_ck CHECK ((source_url ~ '^https://'::text)),
+    CONSTRAINT performer_reference_images_content_sha256_ck CHECK (((content_sha256 IS NULL) OR (content_sha256 ~ '^[0-9a-f]{64}$'::text))),
+    CONSTRAINT performer_reference_images_face_count_ck CHECK (((face_count IS NULL) OR (face_count >= 0))),
+    CONSTRAINT performer_reference_images_processed_model_ck CHECK (((processed_model_version IS NULL) OR (btrim(processed_model_version) <> ''::text)))
+);
+
+CREATE TABLE public.performer_reference_galleries (
+    performer_id text NOT NULL,
+    model_version text NOT NULL,
+    status text NOT NULL,
+    centroid bytea,
+    embedding_dimensions smallint,
+    reference_image_count integer NOT NULL,
+    unique_image_count integer NOT NULL,
+    single_face_count integer NOT NULL,
+    accepted_reference_count integer NOT NULL,
+    excluded_reference_count integer NOT NULL,
+    consensus_threshold real NOT NULL,
+    minimum_support smallint NOT NULL,
+    minimum_coverage real NOT NULL,
+    source_counts jsonb DEFAULT '{}'::jsonb NOT NULL,
+    reference_set_updated_at timestamp with time zone NOT NULL,
+    retry_after timestamp with time zone,
+    last_failure text,
+    built_at timestamp with time zone DEFAULT CURRENT_TIMESTAMP NOT NULL,
+    CONSTRAINT performer_reference_galleries_status_ck CHECK ((status = ANY (ARRAY['ready'::text, 'no_vector'::text, 'incomplete'::text]))),
+    CONSTRAINT performer_reference_galleries_dimensions_ck CHECK (((embedding_dimensions IS NULL) OR (embedding_dimensions > 0))),
+    CONSTRAINT performer_reference_galleries_centroid_ck CHECK (centroid IS NULL OR (embedding_dimensions IS NOT NULL AND octet_length(centroid) = embedding_dimensions * 4)),
+    CONSTRAINT performer_reference_galleries_counts_ck CHECK (((reference_image_count >= 0) AND (unique_image_count >= 0) AND (single_face_count >= 0) AND (accepted_reference_count >= 0) AND (excluded_reference_count >= 0))),
+    CONSTRAINT performer_reference_galleries_threshold_ck CHECK (((consensus_threshold >= 0) AND (consensus_threshold <= 1) AND (minimum_coverage > 0) AND (minimum_coverage <= 1) AND (minimum_support >= 0))),
+    CONSTRAINT performer_reference_galleries_status_vector_ck CHECK ((((status = 'ready'::text) AND (centroid IS NOT NULL) AND (accepted_reference_count >= 3)) OR ((status = ANY (ARRAY['no_vector'::text, 'incomplete'::text])) AND (centroid IS NULL)))),
+    CONSTRAINT performer_reference_galleries_sources_ck CHECK ((jsonb_typeof(source_counts) = 'object'::text))
+);
+
+CREATE TABLE public.performer_reference_embeddings (
+    performer_id text NOT NULL,
+    model_version text NOT NULL,
+    content_sha256 text NOT NULL,
+    embedding bytea NOT NULL,
+    embedding_dimensions smallint NOT NULL,
+    detector_score real NOT NULL,
+    supporting_references smallint NOT NULL,
+    created_at timestamp with time zone DEFAULT CURRENT_TIMESTAMP NOT NULL,
+    updated_at timestamp with time zone DEFAULT CURRENT_TIMESTAMP NOT NULL,
+    CONSTRAINT performer_reference_embeddings_sha_ck CHECK ((content_sha256 ~ '^[0-9a-f]{64}$'::text)),
+    CONSTRAINT performer_reference_embeddings_model_ck CHECK ((btrim(model_version) <> ''::text)),
+    CONSTRAINT performer_reference_embeddings_dimensions_ck CHECK (((embedding_dimensions > 0) AND (octet_length(embedding) = (embedding_dimensions * 4)))),
+    CONSTRAINT performer_reference_embeddings_detector_score_ck CHECK (((detector_score >= 0) AND (detector_score <= 1))),
+    CONSTRAINT performer_reference_embeddings_support_ck CHECK ((supporting_references >= 0))
+);
+
 CREATE TABLE public.performer_profile_overrides (
     name text NOT NULL,
     fields jsonb DEFAULT '{}'::jsonb NOT NULL,
@@ -1109,6 +1178,24 @@ ALTER TABLE ONLY public.performer_catalog
 ALTER TABLE ONLY public.performer_photos
     ADD CONSTRAINT performer_photos_pkey PRIMARY KEY (name);
 
+ALTER TABLE ONLY public.performer_reference_images
+    ADD CONSTRAINT performer_reference_images_pkey PRIMARY KEY (performer_id, source, source_person_id, source_image_key);
+
+ALTER TABLE ONLY public.performer_reference_images
+    ADD CONSTRAINT performer_reference_images_performer_id_fkey FOREIGN KEY (performer_id) REFERENCES public.performer_catalog(id) ON DELETE CASCADE;
+
+ALTER TABLE ONLY public.performer_reference_galleries
+    ADD CONSTRAINT performer_reference_galleries_pkey PRIMARY KEY (performer_id);
+
+ALTER TABLE ONLY public.performer_reference_galleries
+    ADD CONSTRAINT performer_reference_galleries_performer_id_fkey FOREIGN KEY (performer_id) REFERENCES public.performer_catalog(id) ON DELETE CASCADE;
+
+ALTER TABLE ONLY public.performer_reference_embeddings
+    ADD CONSTRAINT performer_reference_embeddings_pkey PRIMARY KEY (performer_id, model_version, content_sha256);
+
+ALTER TABLE ONLY public.performer_reference_embeddings
+    ADD CONSTRAINT performer_reference_embeddings_performer_id_fkey FOREIGN KEY (performer_id) REFERENCES public.performer_catalog(id) ON DELETE CASCADE;
+
 ALTER TABLE ONLY public.performer_profile_overrides
     ADD CONSTRAINT performer_profile_overrides_pkey PRIMARY KEY (name);
 
@@ -1289,6 +1376,14 @@ CREATE INDEX idx_performer_catalog_lower_name ON public.performer_catalog USING 
 CREATE INDEX idx_performer_aliases_canonical_lower ON public.performer_aliases USING btree (lower(canonical));
 
 CREATE INDEX idx_performer_photos_lower_name ON public.performer_photos USING btree (lower(name));
+
+CREATE INDEX idx_performer_reference_images_active ON public.performer_reference_images USING btree (performer_id, source) WHERE active;
+
+CREATE INDEX idx_performer_reference_images_content_sha256 ON public.performer_reference_images USING btree (content_sha256) WHERE (content_sha256 IS NOT NULL);
+
+CREATE INDEX idx_performer_reference_images_source_person ON public.performer_reference_images USING btree (source, source_person_id) WHERE active;
+
+CREATE INDEX idx_performer_reference_embeddings_model ON public.performer_reference_embeddings USING btree (performer_id, model_version);
 
 CREATE INDEX idx_sf_video_id ON public.synced_files USING btree (video_id);
 

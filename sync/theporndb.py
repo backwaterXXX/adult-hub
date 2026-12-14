@@ -140,7 +140,25 @@ def _performer_photo(perf: dict) -> str:
     return photo
 
 
-def _performer_result(perf: dict, name_clean: str) -> Optional[Dict[str, object]]:
+def _performer_reference_photos(perf: dict, *, exact_match: bool) -> list[str]:
+    """Return all profile image URLs only for one exact source identity."""
+    if not exact_match:
+        return []
+    urls = []
+    posters = perf.get("posters")
+    if isinstance(posters, list):
+        for item in posters:
+            value = item.get("url") if isinstance(item, dict) else item
+            if isinstance(value, str) and value.strip():
+                urls.append(value.strip())
+    for field in ("image", "face", "thumbnail", "poster"):
+        value = perf.get(field)
+        if isinstance(value, str) and value.strip():
+            urls.append(value.strip())
+    return list(dict.fromkeys(urls))
+
+
+def _performer_result(perf: dict, name_clean: str, *, exact_match: bool = False) -> Optional[Dict[str, object]]:
     bio = (perf.get("bio") or perf.get("description") or "").strip()
     extras = perf.get("extras") if isinstance(perf.get("extras"), dict) else {}
     birth = (extras.get("birthday") or perf.get("birthday") or perf.get("date_of_birth") or "").strip()
@@ -160,7 +178,36 @@ def _performer_result(perf: dict, name_clean: str) -> Optional[Dict[str, object]
         "nationality": nationality,
         "aliases": deduped_aliases,
         "photo": photo,
+        "source_person_id": _source_person_id(perf),
+        "reference_identity_exact": exact_match,
+        "reference_images": _performer_reference_photos(perf, exact_match=exact_match),
     }
+
+
+def _source_person_id(perf: dict) -> str:
+    return str(perf.get("id") or perf.get("slug") or perf.get("_id") or "").strip()
+
+
+def _unique_exact_match(results: list, name_clean: str, selected: dict) -> bool:
+    """True only when the selected performer is the sole exact name match.
+
+    Profile images are attached to a gallery only under an unambiguous identity,
+    so a search result set that repeats the normalized name disqualifies itself.
+    """
+    exact_matches = []
+    for candidate in results:
+        if not isinstance(candidate, dict):
+            continue
+        candidate_aliases = candidate.get("aliases") or []
+        if not isinstance(candidate_aliases, (list, tuple)):
+            candidate_aliases = [candidate_aliases]
+        candidate_names = [candidate.get("name"), *candidate_aliases]
+        if any(normalize_name(str(value or "")) == name_clean for value in candidate_names):
+            exact_matches.append(candidate)
+    if len(exact_matches) != 1:
+        return False
+    return bool(_source_person_id(exact_matches[0])) and \
+        _source_person_id(exact_matches[0]) == _source_person_id(selected)
 
 
 def search_performer(
@@ -208,9 +255,10 @@ def search_performer(
     perf = _select_performer(results, name_clean)
     if perf is None:
         return None
+    exact_match = _unique_exact_match(results, name_clean, perf)
 
     _merge_performer_details(perf, name, headers, http_get)
-    return _performer_result(perf, name_clean)
+    return _performer_result(perf, name_clean, exact_match=exact_match)
 
 
 def _append_extra_candidates(conn: db.Connection, candidates: list, limit: int) -> None:
@@ -315,6 +363,8 @@ def _apply_tpdb_info(conn: db.Connection, name: str, info: dict) -> None:
     nationality = info.get("nationality") or ""
     aliases = info.get("aliases") or []
     photo = info.get("photo") or ""
+    reference_images = info.get("reference_images")
+    source_person_id = str(info.get("source_person_id") or "").strip()
     now = int(time.time())
     lock_profile_enrichment(conn, name)
     locked_fields = get_override_fields(conn, name)
@@ -325,6 +375,14 @@ def _apply_tpdb_info(conn: db.Connection, name: str, info: dict) -> None:
         link_aliases(conn, name, aliases, locked_fields)
         if photo and "photo" not in locked_fields:
             store_photo(conn, name, photo, now)
+        if (info.get("reference_identity_exact") and source_person_id
+                and isinstance(reference_images, list)):
+            from common.performer_reference_images import exact_stashdb_performer_id, upsert_reference_images
+
+            performer_id = exact_stashdb_performer_id(conn, name)
+            if performer_id:
+                upsert_reference_images(
+                    conn, performer_id, "theporndb", source_person_id, reference_images)
     record_attempt(conn, "performer", entity_key(name), "theporndb", "found")
 
 
