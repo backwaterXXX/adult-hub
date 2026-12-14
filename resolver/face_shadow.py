@@ -221,6 +221,9 @@ def evaluate_face_shadow(
     summary = {
         "level": decision.get("level", NO_RESULT),
         "reason": decision.get("reason", ""),
+        # The stored row must name the performer the decision was about, otherwise
+        # the shadow table cannot be used to measure how often the matcher is right.
+        "performer_id": decision.get("performer_id"),
         "score": decision.get("score"),
         "margin": decision.get("margin"),
         "support": int(decision.get("support", 0) or 0),

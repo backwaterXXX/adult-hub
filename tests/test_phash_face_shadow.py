@@ -35,9 +35,13 @@ class _FakeConn:
     def __init__(self) -> None:
         self.rolled_back = False
         self.closed = False
+        self.committed = False
 
     def rollback(self) -> None:
         self.rolled_back = True
+
+    def commit(self) -> None:
+        self.committed = True
 
     def close(self) -> None:
         self.closed = True
@@ -146,6 +150,7 @@ class TestFaceShadowEndToEnd(unittest.TestCase):
         self.assertTrue(fake_conn.closed)
         self.assertEqual(decision["level"], "auto")
         self.assertEqual(decision["reason"], "unambiguous")
+        self.assertEqual(decision["performer_id"], "perf-1")
         self.assertEqual(decision["support"], 2)
         self.assertGreater(decision["score"], 0.9)
         self.assertGreater(decision["margin"], 0.8)
@@ -276,6 +281,32 @@ class TestShadowDecisionStorage(unittest.TestCase):
         self.assertEqual(record.threshold, 0.62)
         self.assertEqual(record.required_margin, 0.12)
         self.assertEqual(record.faces_usable, 13)
+
+    def test_stored_row_names_the_performer_the_decision_was_about(self):
+        captured = {}
+
+        with patch.object(face_shadow.db, "connect", return_value=_FakeConn()), \
+                patch.object(face_shadow, "record_decision",
+                             side_effect=lambda _conn, record: captured.setdefault("record", record)):
+            face_shadow.store_decision(
+                None, "p-store-performer",
+                {"video_id": "telegram:-1:2:5", "model_version": "yunet:v1"},
+                {**self.summary, "performer_id": "stashdb:abc"})
+
+        self.assertEqual(captured["record"].performer_id, "stashdb:abc")
+
+    def test_stored_row_leaves_the_performer_empty_when_there_is_none(self):
+        captured = {}
+
+        with patch.object(face_shadow.db, "connect", return_value=_FakeConn()), \
+                patch.object(face_shadow, "record_decision",
+                             side_effect=lambda _conn, record: captured.setdefault("record", record)):
+            face_shadow.store_decision(
+                None, "p-store-no-performer",
+                {"video_id": "telegram:-1:2:6", "model_version": "yunet:v1"},
+                {**self.summary, "performer_id": None})
+
+        self.assertIsNone(captured["record"].performer_id)
 
     def test_storage_failure_is_reported_not_raised(self):
         with patch.object(face_shadow.db, "connect", side_effect=RuntimeError("database down")):
