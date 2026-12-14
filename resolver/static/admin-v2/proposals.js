@@ -1,6 +1,7 @@
 // Cast proposal queue: what every source suggests, and the reviewer's decisions.
-// Approve, reject and revert go through /admin/api/v2/proposals; nothing here
-// writes cast entries, so an approval only records the decision.
+// Approve, reject and revert go through /admin/api/v2/proposals and only record a
+// decision. Writing cast entries is the separate "Apply to cast" step, which adds
+// the approved names to the film and never removes anything.
 (() => {
   'use strict';
   const endpoint = '/admin/api/v2/proposals';
@@ -34,6 +35,11 @@
   const percent = value => (typeof value === 'number' ? `${(value * 100).toFixed(1)}%` : '—');
   const sourceName = source => SOURCE_LABELS[source] || String(source || '—');
   const statusName = status => STATUS_LABELS[status] || String(status || '—');
+  const STORED_LABEL = 'in cast';
+  const statusText = proposal => {
+    const label = statusName(proposal.status);
+    return proposal.applied ? `${label} · ${STORED_LABEL}` : label;
+  };
 
   function metricCard(label, value, caption) {
     const card = el('article', 'metric-card');
@@ -86,7 +92,16 @@
         actionButton('Approve', 'button button-primary', proposal, 'approved'),
         actionButton('Reject', 'button button-quiet', proposal, 'rejected'),
       );
-    } else if (status === 'approved' || status === 'rejected') {
+    } else if (status === 'approved') {
+      if (!proposal.applied) {
+        const apply = el('button', 'button button-primary', 'Apply to cast');
+        apply.type = 'button';
+        apply.setAttribute('data-apply-video', proposal.video_id);
+        apply.addEventListener('click', () => applyToCast(proposal, apply));
+        actions.append(apply);
+      }
+      actions.append(actionButton('Revert', 'button button-quiet', proposal, 'pending'));
+    } else if (status === 'rejected') {
       actions.append(actionButton('Revert', 'button button-quiet', proposal, 'pending'));
     }
     return actions;
@@ -117,6 +132,33 @@
       }
     } catch (error) {
       window.AdminV2.setFeedback(feedback, error.message || 'The decision was not stored.', 'error');
+    } finally {
+      button.disabled = false;
+      loadProposals();
+    }
+  }
+
+  async function applyToCast(proposal, button) {
+    const feedback = $('#proposalFeedback');
+    button.disabled = true;
+    window.AdminV2.setFeedback(feedback, `Writing the approved cast of ${proposal.video_id}…`);
+    try {
+      const result = await window.AdminV2.postJson(`${endpoint}/apply`,
+        { video_id: proposal.video_id, actor: 'admin' });
+      const added = (result && result.added) || [];
+      const skipped = (result && result.skipped) || [];
+      if (added.length) {
+        window.AdminV2.setFeedback(feedback,
+          `${added.join(', ')} added to the cast of ${proposal.video_id}.`);
+      } else if (skipped.length) {
+        window.AdminV2.setFeedback(feedback,
+          `Nothing was written: ${skipped.length} claim(s) could not be applied.`, 'error');
+      } else {
+        window.AdminV2.setFeedback(feedback,
+          'Nothing was written: the approved claims are already in the cast.');
+      }
+    } catch (error) {
+      window.AdminV2.setFeedback(feedback, error.message || 'The cast was not written.', 'error');
     } finally {
       button.disabled = false;
       loadProposals();
@@ -168,7 +210,7 @@
         cell(sourceName(proposal.source), false, 'Source'),
         cell(percent(proposal.confidence), true, 'Confidence'),
         cell(evidenceSummary(proposal.evidence), false, 'Evidence'),
-        cell(statusName(proposal.status), false, 'Status'),
+        cell(statusText(proposal), false, 'Status'),
         decisionButtons(proposal),
       );
       return row;
@@ -201,7 +243,8 @@
       window.AdminV2.setFeedback(
         feedback,
         `${proposals.length} ${statusFilter} proposal${proposals.length === 1 ? '' : 's'} shown, `
-        + `${count(pending)} waiting overall. Approving records the decision; it does not write cast.`,
+        + `${count(pending)} waiting overall. Approving records the decision; `
+        + '“Apply to cast” writes the approved names into the film and adds nothing else.',
       );
     } catch (error) {
       if (seq !== requestSeq) return;

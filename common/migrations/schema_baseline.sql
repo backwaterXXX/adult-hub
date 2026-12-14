@@ -523,6 +523,8 @@ CREATE TABLE public.video_cast_proposals (
     updated_at timestamp with time zone DEFAULT CURRENT_TIMESTAMP NOT NULL,
     decided_at timestamp with time zone,
     decided_by text,
+    applied_at timestamp with time zone,
+    applied_by text,
     CONSTRAINT video_cast_proposals_confidence_ck CHECK (((confidence IS NULL) OR ((confidence >= (0)::double precision) AND (confidence <= (1)::double precision)))),
     CONSTRAINT video_cast_proposals_decided_ck CHECK (((status = ANY (ARRAY['pending'::text, 'withdrawn'::text])) OR (decided_at IS NOT NULL))),
     CONSTRAINT video_cast_proposals_evidence_ck CHECK ((jsonb_typeof(evidence) = 'object'::text)),
@@ -1787,6 +1789,8 @@ CREATE UNIQUE INDEX uq_video_cast_proposals_evidence ON public.video_cast_propos
 CREATE INDEX idx_video_cast_proposals_source ON public.video_cast_proposals USING btree (source, status, created_at DESC);
 
 CREATE INDEX idx_video_cast_proposals_video ON public.video_cast_proposals USING btree (video_id, status);
+
+CREATE INDEX idx_video_cast_proposals_unapplied ON public.video_cast_proposals USING btree (video_id) WHERE ((status = 'approved'::text) AND (applied_at IS NULL));
 
 CREATE INDEX idx_video_cast_proposal_events_proposal ON public.video_cast_proposal_events USING btree (proposal_id, created_at DESC);
 

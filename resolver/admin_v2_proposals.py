@@ -125,9 +125,50 @@ def _route_decision(router, admin):
         return admin.JSONResponse({"ok": True, "changed": bool(changed), "status": status})
 
 
+def _route_apply(router, admin):
+    @router.post("/api/v2/proposals/apply")
+    async def apply_to_cast(request: Request, payload: dict = Body(...)):
+        if admin._admin_blocked(request):
+            return admin.JSONResponse({"ok": False, "error": "Admin is only available locally."},
+                                      status_code=403)
+        video_id = str(payload.get("video_id") or "").strip()
+        if not video_id:
+            return admin.JSONResponse({"ok": False, "error": "A video id is required."},
+                                      status_code=400)
+        dry_run = bool(payload.get("dry_run", False))
+        actor = str(payload.get("actor") or "reviewer").strip()[:120]
+        try:
+            from common import db
+            from common.video_cast_proposals import UnknownVideo, apply_approved_cast
+
+            def write():
+                conn = db.connect(admin.HUB_DB_URL)
+                try:
+                    report = apply_approved_cast(conn, video_id, actor=actor, dry_run=dry_run)
+                    if dry_run:
+                        conn.rollback()
+                    else:
+                        conn.commit()
+                finally:
+                    conn.close()
+                return report
+
+            report = await admin.asyncio.to_thread(write)
+        except UnknownVideo as exc:
+            return admin.JSONResponse({"ok": False, "error": str(exc)}, status_code=404)
+        except ValueError as exc:
+            return admin.JSONResponse({"ok": False, "error": str(exc)}, status_code=400)
+        except Exception:
+            logger.warning("Request failed in cast application", exc_info=True)
+            return admin.JSONResponse({"ok": False, "error": "The cast was not written."},
+                                      status_code=503)
+        return admin.JSONResponse({"ok": True, **report})
+
+
 def build_router(admin):
     router = APIRouter(route_class=V2ErrorRoute)
     _route_overview(router, admin)
     _route_queue(router, admin)
     _route_decision(router, admin)
+    _route_apply(router, admin)
     return router

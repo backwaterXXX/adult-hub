@@ -6,10 +6,11 @@ film. They call :func:`upsert_proposal` with the source that produced the claim;
 the row keeps the evidence, the confidence and the status, and every status change
 is appended to the history so a decision can be explained and reverted.
 
-Nothing here writes cast entries. A proposal is only a claim: a reviewer approves
-or rejects it, and the caller that finally writes ``video_performers`` reads
-:func:`approved_performers`. Biometric claims are deliberately not allowed to
-promote themselves - a wrong performer on an adult film is expensive to undo.
+A proposal is only a claim, and no source can promote its own claim: a reviewer
+approves or rejects it. Only then does :func:`apply_approved_cast` turn the
+approved claims of one film into cast entries, and only by adding names that are
+missing - biometric claims never reach the cast on their own, because a wrong
+performer on an adult film is expensive to undo.
 """
 
 from __future__ import annotations
@@ -23,9 +24,22 @@ STATUSES = ("pending", "approved", "rejected", "withdrawn")
 # Sources whose claim may never be applied without a human decision.
 NEEDS_REVIEW = ("ocr", "phash", "experiment", "duplicate")
 
+
+class UnknownVideo(ValueError):
+    """The film a cast write names does not exist."""
+
+
 _COLUMNS = ("proposal_id", "video_id", "performer_id", "performer_name", "source",
             "status", "confidence", "evidence", "note", "created_at", "updated_at",
-            "decided_at", "decided_by")
+            "decided_at", "decided_by", "applied_at", "applied_by")
+
+# Approved claims of one film, with the state of the cast write they led to.
+_UNAPPLIED_APPROVED_SQL = """
+    SELECT proposal_id, performer_id, performer_name, source, confidence, applied_at
+    FROM video_cast_proposals
+    WHERE video_id = %s AND status = 'approved'
+    ORDER BY lower(performer_name)
+"""
 
 
 def _validate_source(source: str) -> str:
@@ -93,6 +107,7 @@ def _row(conn_row) -> dict[str, Any]:
     evidence (score, margin, support), not a quoted blob.
     """
     record = dict(zip(_COLUMNS, conn_row, strict=True))
+    record["applied"] = record.get("applied_at") is not None
     if isinstance(record.get("evidence"), (str, bytes)):
         try:
             record["evidence"] = json.loads(record["evidence"])
@@ -214,6 +229,120 @@ def approved_performers(conn, video_id: str) -> list[dict[str, Any]]:
     ).fetchall()
     return [{"performer_id": row[0], "performer_name": row[1], "source": row[2],
              "confidence": row[3], "decided_by": row[4]} for row in rows]
+
+
+def _cast_names(value: Any) -> list[str]:
+    """The names stored on ``videos.performers``, in the order the film shows them."""
+    if value is None:
+        return []
+    if isinstance(value, (str, bytes)):
+        try:
+            value = json.loads(value)
+        except ValueError:
+            return []
+    if not isinstance(value, (list, tuple)):
+        return []
+    return [str(name) for name in value if str(name or "").strip()]
+
+
+def _catalog_name(conn, performer_id: str | None, performer_name: str) -> str | None:
+    """The catalogue spelling of a claim, or None when the performer is unknown.
+
+    Cast entries are names, and the panel resolves them through
+    ``performer_catalog``; writing a name the catalogue does not know would put an
+    unresolvable performer on a film, so such a claim is reported instead.
+    """
+    if performer_id:
+        row = conn.execute("SELECT name FROM performer_catalog WHERE id = %s",
+                           (str(performer_id),)).fetchone()
+        name = str(row[0]).strip() if row else ""
+        return name or None
+    row = conn.execute("SELECT name FROM performer_catalog WHERE lower(name) = lower(%s)",
+                       (str(performer_name).strip(),)).fetchone()
+    name = str(row[0]).strip() if row else ""
+    return name or None
+
+
+def apply_approved_cast(conn, video_id: str, *, actor: str = "reviewer",
+                        dry_run: bool = False) -> dict[str, Any]:
+    """Write the approved claims of one film into its cast - the deliberate step.
+
+    An approval is only a decision. This function is the single place that turns
+    it into cast entries, and it only ever adds: existing names keep their order
+    and nothing is removed, so a mistake costs an edit rather than a lost cast.
+    Claims whose performer the catalogue does not know are reported, not written,
+    and a rerun writes nothing: each applied proposal remembers when it reached
+    the cast, so a name removed by hand later stays removed until somebody reverts
+    the decision.
+    """
+    video = str(video_id or "").strip()
+    if not video:
+        raise ValueError("A video id is needed to write cast")
+    row = conn.execute(
+        "SELECT performers FROM videos WHERE id = %s" + ("" if dry_run else " FOR UPDATE"),
+        (video,),
+    ).fetchone()
+    if row is None:
+        raise UnknownVideo(f"Unknown video: {video}")
+
+    current = _cast_names(row[0])
+    present = {name.casefold() for name in current}
+    rows = conn.execute(_UNAPPLIED_APPROVED_SQL, (video,)).fetchall()
+    added: list[str] = []
+    already_in_cast: list[str] = []
+    skipped: list[dict[str, str]] = []
+    applied_ids: list[str] = []
+    for proposal_id, performer_id, performer_name, _source, _confidence, applied_at in rows:
+        if applied_at is not None:
+            skipped.append({"proposal_id": str(proposal_id),
+                            "performer_name": str(performer_name),
+                            "reason": "already_applied"})
+            continue
+        name = _catalog_name(conn, performer_id, performer_name)
+        if name is None:
+            skipped.append({"proposal_id": str(proposal_id),
+                            "performer_name": str(performer_name),
+                            "reason": "unknown_performer"})
+            continue
+        applied_ids.append(str(proposal_id))
+        if name.casefold() in present:
+            already_in_cast.append(name)
+            continue
+        present.add(name.casefold())
+        added.append(name)
+
+    cast = current + added
+    if not dry_run:
+        if added:
+            conn.execute("UPDATE videos SET performers = %s WHERE id = %s",
+                         (json.dumps(cast, ensure_ascii=False), video))
+        if applied_ids:
+            conn.execute(
+                "UPDATE video_cast_proposals"
+                " SET applied_at = CURRENT_TIMESTAMP, applied_by = %s,"
+                "     updated_at = CURRENT_TIMESTAMP"
+                " WHERE proposal_id = ANY(%s) AND applied_at IS NULL",
+                (str(actor)[:120], applied_ids),
+            )
+    return {"video_id": video, "mode": "dry_run" if dry_run else "apply",
+            "approved": len(rows), "added": added, "already_in_cast": already_in_cast,
+            "skipped": skipped, "cast": cast, "changed": bool(added)}
+
+
+def pending_application(conn, *, limit: int = 100) -> list[dict[str, Any]]:
+    """Films whose approved claims have not reached the cast yet."""
+    rows = conn.execute(
+        """
+        SELECT video_id, count(*) AS proposals
+        FROM video_cast_proposals
+        WHERE status = 'approved' AND applied_at IS NULL
+        GROUP BY video_id
+        ORDER BY count(*) DESC, video_id
+        LIMIT %s
+        """,
+        (max(1, min(int(limit), 5000)),),
+    ).fetchall()
+    return [{"video_id": str(row[0]), "proposals": int(row[1])} for row in rows]
 
 
 def proposal_stats(conn, *, since_hours: int = 168) -> dict[str, Any]:

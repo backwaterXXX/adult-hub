@@ -161,11 +161,42 @@ function queue(status) {
   AdminV2.feedback.length = 0;
   await AdminV2.loadProposals('approved');
   const approvedRow = firstRow();
-  const revert = approvedRow.children[approvedRow.children.length - 1].children[0];
-  assert.strictEqual(revert.textContent, 'Revert');
+  const approvedActions = approvedRow.children[approvedRow.children.length - 1].children;
+  const revert = approvedActions.find(button => button.textContent === 'Revert');
+  assert.ok(revert, 'an approval can be reverted');
   requests.length = 0;
   await revert.listeners.click[0]();
   assert.strictEqual(requests.find(item => item.method === 'POST').payload.status, 'pending');
+
+  // An approved claim can be written to the cast, and the panel says what changed.
+  queuePayload = queue('approved');
+  decisionPayload = { ok: true, changed: true, mode: 'apply', added: ['Adam Awbride'],
+    already_in_cast: [], skipped: [], cast: ['Adam Awbride'] };
+  AdminV2.feedback.length = 0;
+  await AdminV2.loadProposals('approved');
+  const castRow = firstRow();
+  const castActions = castRow.children[castRow.children.length - 1];
+  assert.strictEqual(castActions.children[0].textContent, 'Apply to cast', 'an approval offers the write');
+  requests.length = 0;
+  await castActions.children[0].listeners.click[0]();
+
+  const applyPost = requests.find(item => item.method === 'POST');
+  assert.ok(applyPost, 'the application is posted');
+  assert.strictEqual(applyPost.url, '/admin/api/v2/proposals/apply');
+  assert.strictEqual(applyPost.payload.video_id, 'telegram:1:2:3');
+  assert.ok(AdminV2.feedback.some(entry => /added to the cast/.test(entry.message)),
+    'the reviewer is told what reached the cast');
+
+  // A claim already written to the cast says so and offers no second write.
+  queuePayload = queue('approved');
+  queuePayload.proposals[0].applied = true;
+  AdminV2.feedback.length = 0;
+  await AdminV2.loadProposals('approved');
+  const storedRow = firstRow();
+  assert.ok(storedRow.textContent.includes('in cast'), 'an applied claim shows its state');
+  const storedActions = storedRow.children[storedRow.children.length - 1];
+  assert.ok(!storedActions.children.some(child => child.textContent === 'Apply to cast'),
+    'an applied claim is not written twice');
 
   AdminV2.getJson = async () => { throw new Error('backend down'); };
   AdminV2.feedback.length = 0;

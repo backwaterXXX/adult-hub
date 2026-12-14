@@ -31,25 +31,42 @@ class _Conn:
         self.proposals = list(proposals)
         self.stats = stats or ((1, 0, 0, 0, 1), ((("phash", "pending", 1),)), (("created", 1),))
         self.row_for_update: list[tuple] = []
+        self.cast: str | None = None
+        self.approved: list[tuple] = []
+        self.catalog: dict[str, str] = {}
+        self.written: list[tuple] = []
         self.committed = False
         self.rolled_back = False
         self.closed = False
 
+    def _rows(self, statement: str, params) -> list[tuple]:
+        if "SELECT performers FROM videos" in statement:
+            return [] if self.cast is None else [(self.cast,)]
+        if "ORDER BY lower(performer_name)" in statement:
+            return self.approved
+        if "FROM performer_catalog WHERE id" in statement:
+            name = self.catalog.get(str((params or ("",))[0]))
+            return [] if name is None else [(name,)]
+        if "AS analyses" in statement:
+            return [self.overview]
+        if "FROM video_cast_proposals" in statement and "GROUP BY source" in statement:
+            return self.stats[1]
+        if "FROM video_cast_proposal_events" in statement:
+            return self.stats[2]
+        if "count(*) FILTER" in statement:
+            return [self.stats[0]]
+        if "UPDATE video_cast_proposals" in statement:
+            return self.row_for_update
+        if "SELECT proposal_id" in statement:
+            return self.proposals
+        return []
+
     def execute(self, sql, params=None) -> _Cursor:
         statement = " ".join(sql.split())
-        if "AS analyses" in statement:
-            return _Cursor([self.overview])
-        if "FROM video_cast_proposals" in statement and "GROUP BY source" in statement:
-            return _Cursor(self.stats[1])
-        if "FROM video_cast_proposal_events" in statement:
-            return _Cursor(self.stats[2])
-        if "count(*) FILTER" in statement:
-            return _Cursor([self.stats[0]])
-        if "UPDATE video_cast_proposals" in statement:
-            return _Cursor(self.row_for_update)
-        if "SELECT proposal_id" in statement:
-            return _Cursor(self.proposals)
-        return _Cursor()
+        if "UPDATE videos SET performers" in statement:
+            self.written.append(tuple(params or ()))
+            return _Cursor()
+        return _Cursor(self._rows(statement, params))
 
     def commit(self) -> None:
         self.committed = True
@@ -104,7 +121,8 @@ class ProposalPanelTests(unittest.TestCase):
 
     def test_queue_returns_the_proposals_it_was_given(self):
         self.conn.proposals = [("prop-1", "telegram:1:2:3", "stashdb:a", "Adam", "phash",
-                               "pending", 0.7, {}, None, None, None, None, None)]
+                               "pending", 0.7, {}, None, None, None, None, None,
+                               None, None)]
         client, _ = _client(self.conn)
         response = client.get("/api/v2/proposals?status=pending")
         self.assertEqual(response.status_code, 200, response.text)
@@ -128,6 +146,46 @@ class ProposalPanelTests(unittest.TestCase):
         self.assertEqual(response.status_code, 200, response.text)
         self.assertTrue(response.json()["changed"])
         self.assertTrue(self.conn.committed)
+
+    def _castable(self):
+        self.conn.cast = '["Existing Name"]'
+        self.conn.approved = [("prop-1", "stashdb:a", "Adam Awbride", "phash", 0.8, None)]
+        self.conn.catalog = {"stashdb:a": "Adam Awbride"}
+
+    def test_apply_requires_a_film(self):
+        client, _ = _client(self.conn)
+        response = client.post("/api/v2/proposals/apply", json={})
+        self.assertEqual(response.status_code, 400)
+
+    def test_apply_dry_run_reports_and_rolls_back(self):
+        self._castable()
+        client, _ = _client(self.conn)
+        response = client.post("/api/v2/proposals/apply",
+                               json={"video_id": "telegram:1:2:3", "dry_run": True})
+        self.assertEqual(response.status_code, 200, response.text)
+        body = response.json()
+        self.assertEqual(body["mode"], "dry_run")
+        self.assertEqual(body["added"], ["Adam Awbride"])
+        self.assertEqual(body["cast"], ["Existing Name", "Adam Awbride"])
+        self.assertEqual(self.conn.written, [])
+        self.assertTrue(self.conn.rolled_back)
+        self.assertFalse(self.conn.committed)
+
+    def test_apply_writes_the_cast_and_commits(self):
+        self._castable()
+        client, _ = _client(self.conn)
+        response = client.post("/api/v2/proposals/apply",
+                               json={"video_id": "telegram:1:2:3", "actor": "admin"})
+        self.assertEqual(response.status_code, 200, response.text)
+        self.assertTrue(response.json()["changed"])
+        self.assertEqual(len(self.conn.written), 1)
+        self.assertIn("Adam Awbride", self.conn.written[0][0])
+        self.assertTrue(self.conn.committed)
+
+    def test_apply_to_an_unknown_film_is_not_found(self):
+        client, _ = _client(self.conn)
+        response = client.post("/api/v2/proposals/apply", json={"video_id": "telegram:missing"})
+        self.assertEqual(response.status_code, 404)
 
 
 if __name__ == "__main__":

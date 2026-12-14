@@ -40,8 +40,15 @@ class ProposalPanelWiringTest(unittest.TestCase):
         self.assertIn("/decision", self.panel)
         self.assertIn("Object.assign(window.AdminV2, { loadProposals });", self.panel)
 
-    def test_panel_states_that_a_decision_does_not_write_cast(self):
-        self.assertIn("it does not write cast", self.panel)
+    def test_panel_separates_the_decision_from_the_cast_write(self):
+        self.assertIn("records the decision", self.panel)
+        self.assertIn("Apply to cast", self.panel)
+        self.assertIn("`${endpoint}/apply`", self.panel)
+        self.assertIn("postJson(`${endpoint}/apply`", self.panel)
+
+    def test_an_applied_claim_is_shown_as_stored_in_the_cast(self):
+        self.assertIn("proposal.applied", self.panel)
+        self.assertIn("in cast", self.panel)
 
 
 if __name__ == "__main__":
