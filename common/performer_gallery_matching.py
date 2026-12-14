@@ -36,6 +36,9 @@ class FrameObservation:
     embedding: tuple[float, ...]
     detector_score: float = 0.0
     box_min_side: int = 0
+    # The detector box, so the face behind a decision can be shown to the person
+    # reviewing it; the embedding alone cannot explain a match.
+    box_xywh: tuple[int, int, int, int] | None = None
 
 
 @dataclass(frozen=True)

@@ -32,6 +32,10 @@ class _Conn:
         self.stats = stats or ((1, 0, 0, 0, 1), ((("phash", "pending", 1),)), (("created", 1),))
         self.row_for_update: list[tuple] = []
         self.cast: str | None = None
+        self.target: tuple | None = None
+        self.reference_url: str | None = None
+        self.catalog_image: str | None = None
+        self.evidence: tuple | None = None
         self.approved: list[tuple] = []
         self.catalog: dict[str, str] = {}
         self.written: list[tuple] = []
@@ -39,7 +43,25 @@ class _Conn:
         self.rolled_back = False
         self.closed = False
 
+    def _evidence_rows(self, statement: str) -> list[tuple] | None:
+        """The queries of the evidence screen, or None when this is another one."""
+        if "FROM performer_reference_images" in statement:
+            return [] if self.reference_url is None else [(self.reference_url,)]
+        if "SELECT image_url FROM performer_catalog" in statement:
+            return [] if self.catalog_image is None else [(self.catalog_image,)]
+        if "FROM video_face_evidence" in statement:
+            return [] if self.evidence is None else [self.evidence]
+        if "SELECT video_id, performer_id, decision_job_id" in statement:
+            return [] if self.target is None else [self.target]
+        return None
+
     def _rows(self, statement: str, params) -> list[tuple]:
+        evidence = self._evidence_rows(statement)
+        if evidence is not None:
+            return evidence
+        return self._queue_rows(statement, params)
+
+    def _queue_rows(self, statement: str, params) -> list[tuple]:
         if "SELECT performers FROM videos" in statement:
             return [] if self.cast is None else [(self.cast,)]
         if "ORDER BY lower(performer_name)" in statement:
@@ -122,7 +144,7 @@ class ProposalPanelTests(unittest.TestCase):
     def test_queue_returns_the_proposals_it_was_given(self):
         self.conn.proposals = [("prop-1", "telegram:1:2:3", "stashdb:a", "Adam", "phash",
                                "pending", 0.7, {}, None, None, None, None, None,
-                               None, None)]
+                               None, None, "p-job-1")]
         client, _ = _client(self.conn)
         response = client.get("/api/v2/proposals?status=pending")
         self.assertEqual(response.status_code, 200, response.text)
@@ -181,6 +203,39 @@ class ProposalPanelTests(unittest.TestCase):
         self.assertEqual(len(self.conn.written), 1)
         self.assertIn("Adam Awbride", self.conn.written[0][0])
         self.assertTrue(self.conn.committed)
+
+    def test_evidence_shows_the_reference_photo_and_the_compared_face(self):
+        self.conn.target = ("telegram:1:2:3", "stashdb:a", "p-job-1")
+        self.conn.reference_url = "https://stashdb.org/images/ref.jpg"
+        self.conn.evidence = ("p-job-1", "telegram:1:2:3", 412.5, 96, 0.93,
+                              b"\xff\xd8crop", "a" * 64, "m1", None)
+        client, _ = _client(self.conn)
+
+        response = client.get("/api/v2/proposals/prop-1/evidence")
+
+        self.assertEqual(response.status_code, 200, response.text)
+        body = response.json()
+        self.assertEqual(body["reference_url"], "https://stashdb.org/images/ref.jpg")
+        self.assertEqual(body["reference_source"], "reference_image")
+        self.assertTrue(body["frame"]["image_data_url"].startswith("data:image/jpeg;base64,"))
+        self.assertEqual(body["frame"]["timestamp_seconds"], 412.5)
+        self.assertTrue(body["has_frame"])
+
+    def test_the_catalogue_artwork_is_the_fallback_reference(self):
+        self.conn.target = ("telegram:1:2:3", "stashdb:a", None)
+        self.conn.catalog_image = "https://stashdb.org/images/catalog.jpg"
+        client, _ = _client(self.conn)
+
+        body = client.get("/api/v2/proposals/prop-1/evidence").json()
+
+        self.assertEqual(body["reference_source"], "catalog_image")
+        self.assertIsNone(body["frame"])
+        self.assertFalse(body["has_frame"])
+
+    def test_evidence_of_an_unknown_proposal_is_not_found(self):
+        client, _ = _client(self.conn)
+        response = client.get("/api/v2/proposals/prop-missing/evidence")
+        self.assertEqual(response.status_code, 404)
 
     def test_apply_to_an_unknown_film_is_not_found(self):
         client, _ = _client(self.conn)

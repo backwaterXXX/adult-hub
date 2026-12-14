@@ -79,6 +79,65 @@
     return node;
   }
 
+  // The two pictures a decision is made of: the performer's reference photo and
+  // the face the matcher compared. They are fetched per row because the list can
+  // hold a hundred proposals and an image does not belong in the list payload.
+  let faceSlots = new Map();
+
+  function facePair(proposal) {
+    const wrapper = el('div', 'face-pair');
+    const reference = el('figure');
+    const referenceImage = el('img');
+    referenceImage.setAttribute('alt', '');
+    referenceImage.setAttribute('loading', 'lazy');
+    referenceImage.hidden = true;
+    const referenceCaption = el('figcaption', '', 'reference');
+    reference.append(referenceImage, referenceCaption);
+    const frame = el('figure');
+    const frameImage = el('img');
+    frameImage.setAttribute('alt', '');
+    frameImage.setAttribute('loading', 'lazy');
+    frameImage.hidden = true;
+    const frameCaption = el('figcaption', '', 'matched frame');
+    frame.append(frameImage, frameCaption);
+    wrapper.append(reference, frame);
+    faceSlots.set(proposal.proposal_id, {
+      referenceImage, referenceCaption, frameImage, frameCaption,
+    });
+    return wrapper;
+  }
+
+  function showFace(slot, image, caption, url, text) {
+    if (!slot) return;
+    if (!url) {
+      image.hidden = true;
+      caption.textContent = text;
+      return;
+    }
+    image.setAttribute('src', url);
+    image.hidden = false;
+    caption.textContent = text;
+  }
+
+  async function loadEvidence(proposal) {
+    const slot = faceSlots.get(proposal.proposal_id);
+    if (!slot) return;
+    try {
+      const data = await window.AdminV2.getJson(
+        `${endpoint}/${encodeURIComponent(proposal.proposal_id)}/evidence`);
+      const frames = data && data.frame;
+      showFace(slot, slot.referenceImage, slot.referenceCaption,
+        data && data.reference_url, data && data.reference_url ? 'reference' : 'no reference photo');
+      showFace(slot, slot.frameImage, slot.frameCaption, frames && frames.image_data_url,
+        frames && typeof frames.timestamp_seconds === 'number'
+          ? `matched at ${Math.round(frames.timestamp_seconds)}s`
+          : 'no matched frame kept');
+    } catch {
+      showFace(slot, slot.referenceImage, slot.referenceCaption, null, 'evidence unavailable');
+      showFace(slot, slot.frameImage, slot.frameCaption, null, 'evidence unavailable');
+    }
+  }
+
   function evidenceSummary(evidence) {
     if (!evidence || typeof evidence !== 'object') return '—';
     const parts = [];
@@ -207,10 +266,12 @@
   }
 
   function renderQueue(proposals) {
+    faceSlots = new Map();
     const rows = proposals.map(proposal => {
       const row = el('tr');
       row.append(
         cell(proposal.performer_name, false, 'Performer'),
+        facePair(proposal),
         cell(proposal.video_id, false, 'Film'),
         cell(sourceName(proposal.source), false, 'Source'),
         cell(percent(proposal.confidence), true, 'Confidence'),
@@ -221,12 +282,13 @@
       return row;
     });
     $('#proposalRows')?.replaceChildren(table(
-      [['Performer', false], ['Film', false], ['Source', false], ['Confidence', true],
-        ['Evidence', false], ['Status', false], ['', false]],
+      [['Performer', false], ['Faces', false], ['Film', false], ['Source', false],
+        ['Confidence', true], ['Evidence', false], ['Status', false], ['', false]],
       rows, statusFilter === 'pending'
         ? 'Nothing is waiting for review. Analyses fill this queue as pHash jobs run.'
         : 'No proposal has this status in the current window.',
     ));
+    proposals.forEach(proposal => { loadEvidence(proposal); });
   }
 
   async function loadProposals(nextStatus) {

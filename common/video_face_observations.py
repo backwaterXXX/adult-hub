@@ -133,11 +133,13 @@ def observe_frames(frames: Iterable[FrameInput], detector: FaceDetector, *,
         if side < settings.minimum_face_side:
             counters["frames_small_face"] += 1
             continue
+        box = tuple(int(value) for value in face.box_xywh)
         observations.append(FrameObservation(
             timestamp=float(frame.timestamp),
             embedding=tuple(float(value) for value in face.embedding),
             detector_score=float(face.detector_score),
             box_min_side=side,
+            box_xywh=box if len(box) == 4 else None,
         ))
 
     return VideoFaceObservations(observations=tuple(observations), **counters)

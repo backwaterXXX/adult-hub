@@ -31,7 +31,7 @@ class UnknownVideo(ValueError):
 
 _COLUMNS = ("proposal_id", "video_id", "performer_id", "performer_name", "source",
             "status", "confidence", "evidence", "note", "created_at", "updated_at",
-            "decided_at", "decided_by", "applied_at", "applied_by")
+            "decided_at", "decided_by", "applied_at", "applied_by", "decision_job_id")
 
 # Approved claims of one film, with the state of the cast write they led to.
 _UNAPPLIED_APPROVED_SQL = """
@@ -60,7 +60,7 @@ def _evidence(payload: Any) -> str:
 def upsert_proposal(conn, *, video_id: str, performer_name: str, source: str,
                     performer_id: str | None = None, confidence: float | None = None,
                     evidence: dict[str, Any] | None = None, note: str | None = None,
-                    actor: str = "system") -> str:
+                    actor: str = "system", decision_job_id: str | None = None) -> str:
     """Record one claim, or refresh the evidence of an identical one.
 
     A repeated claim from the same source for the same video and performer keeps a
@@ -81,18 +81,21 @@ def upsert_proposal(conn, *, video_id: str, performer_name: str, source: str,
         """
         INSERT INTO video_cast_proposals
             (proposal_id, video_id, performer_id, performer_name, source,
-             confidence, evidence, note)
-        VALUES (%s, %s, %s, %s, %s, %s, %s::jsonb, %s)
+             confidence, evidence, note, decision_job_id)
+        VALUES (%s, %s, %s, %s, %s, %s, %s::jsonb, %s, %s)
         ON CONFLICT (video_id, source, coalesce(performer_id, ''), lower(performer_name))
         DO UPDATE SET
             confidence = EXCLUDED.confidence,
             evidence = EXCLUDED.evidence,
             note = COALESCE(EXCLUDED.note, video_cast_proposals.note),
+            decision_job_id = COALESCE(EXCLUDED.decision_job_id,
+                                       video_cast_proposals.decision_job_id),
             updated_at = CURRENT_TIMESTAMP
         RETURNING proposal_id
         """,
         (proposal_id, video, performer_id, name, resolved_source,
-         None if confidence is None else float(confidence), payload, note),
+         None if confidence is None else float(confidence), payload, note,
+         None if decision_job_id is None else str(decision_job_id).strip() or None),
     ).fetchone()
     stored_id = str(row[0])
     if stored_id == proposal_id:

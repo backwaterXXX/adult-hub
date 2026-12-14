@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import base64
 import io
 import json
 import logging
@@ -507,3 +508,115 @@ class TestShadowDecisionStorage(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class _RecordingConn(_FakeConn):
+    """A connection that remembers what was written to it."""
+
+    def __init__(self, performer_name: str | None = None) -> None:
+        super().__init__(performer_name)
+        self.calls: list[tuple[str, tuple | None]] = []
+
+    def execute(self, sql, params=None):
+        self.calls.append((" ".join(str(sql).split()), params))
+        return super().execute(sql, params)
+
+
+def _sample_jpeg(size=(320, 240)) -> bytes:
+    from PIL import Image
+
+    out = io.BytesIO()
+    Image.new("RGB", size, (90, 120, 160)).save(out, format="JPEG")
+    return out.getvalue()
+
+
+class TestFaceMatchEvidence(unittest.TestCase):
+    """The reviewer must see the face a decision compared, not only its cosine."""
+
+    def test_observations_ship_the_face_they_compared(self):
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            frame = Path(tmp_dir) / "frame_00.jpg"
+            frame.write_bytes(_sample_jpeg())
+            payload = face_shadow.collect_shadow_observations(
+                [{"index": 0, "timestamp": 12.5, "path": str(frame)}],
+                _FakeDetector(box=(40, 30, 90, 90)),
+            )
+
+        observation = payload["observations"][0]
+        self.assertIn("crop_base64", observation)
+        crop = base64.b64decode(observation["crop_base64"])
+        self.assertTrue(crop.startswith(b"\xff\xd8"))
+
+    def test_a_named_decision_keeps_the_largest_face(self):
+        conn = _RecordingConn()
+        payload = {"video_id": "telegram:1", "model_version": "m1", "status": "ok",
+                   "frames": {"frames_in": 2},
+                   "observations": [
+                       {"timestamp": 5.0, "box_min_side": 40,
+                        "crop_base64": base64.b64encode(b"small").decode()},
+                       {"timestamp": 9.0, "box_min_side": 120, "detector_score": 0.9,
+                        "crop_base64": base64.b64encode(b"large").decode()},
+                   ]}
+        summary = {"level": "auto", "reason": "unambiguous", "performer_id": "stashdb:x",
+                   "score": 0.9, "margin": 0.4, "support": 2, "frames": {"frames_in": 2}}
+
+        with patch.object(face_shadow.db, "connect", return_value=conn):
+            stored = face_shadow.store_evidence("unused", "p-job", payload, summary)
+
+        self.assertTrue(stored)
+        self.assertTrue(conn.committed)
+        insert = [call for call in conn.calls if "INSERT INTO video_face_evidence" in call[0]]
+        self.assertEqual(len(insert), 1)
+        params = insert[0][1]
+        self.assertEqual(params[0], "p-job")
+        self.assertEqual(params[1], "telegram:1")
+        self.assertEqual(params[2], 9.0)
+        self.assertEqual(params[3], 120)
+        self.assertEqual(params[4], 0.9)
+        self.assertEqual(params[5], b"large")
+        self.assertEqual(params[7], "m1")
+
+    def test_a_decision_that_names_nobody_keeps_no_face(self):
+        conn = _RecordingConn()
+        summary = {"level": "no_result", "reason": "no_usable_face", "performer_id": None}
+
+        with patch.object(face_shadow.db, "connect", return_value=conn):
+            stored = face_shadow.store_evidence("unused", "p-job", {"observations": []}, summary)
+
+        self.assertFalse(stored)
+        self.assertEqual(conn.calls, [])
+
+    def test_a_named_decision_without_a_crop_keeps_nothing(self):
+        conn = _RecordingConn()
+        payload = {"video_id": "telegram:1", "observations": [{"timestamp": 1.0, "box_min_side": 10}]}
+        summary = {"level": "candidate", "performer_id": "stashdb:x"}
+
+        with patch.object(face_shadow.db, "connect", return_value=conn):
+            self.assertFalse(face_shadow.store_evidence("unused", "p-job", payload, summary))
+        self.assertEqual(conn.calls, [])
+
+    def test_a_storage_failure_is_reported_not_raised(self):
+        class _Broken(_RecordingConn):
+            def execute(self, sql, params=None):
+                raise RuntimeError("boom")
+
+        payload = {"video_id": "telegram:1", "observations": [
+            {"timestamp": 1.0, "box_min_side": 10,
+             "crop_base64": base64.b64encode(b"x").decode()}]}
+
+        with patch.object(face_shadow.db, "connect", return_value=_Broken()):
+            self.assertFalse(face_shadow.store_evidence(
+                "unused", "p-job", payload, {"level": "auto", "performer_id": "p"}))
+
+    def test_the_proposal_remembers_the_job_behind_it(self):
+        conn = _RecordingConn(performer_name="Dante Colle")
+        payload = {"video_id": "telegram:1", "model_version": "m1", "observations": []}
+        summary = {"level": "auto", "reason": "unambiguous", "performer_id": "stashdb:x",
+                   "score": 0.84, "margin": 0.4, "support": 3, "frames": {}}
+
+        with patch.object(face_shadow.db, "connect", return_value=conn):
+            self.assertTrue(face_shadow.record_decision_proposal("unused", "p-job", payload, summary))
+
+        insert = [call for call in conn.calls if "INSERT INTO video_cast_proposals" in call[0]]
+        self.assertEqual(len(insert), 1)
+        self.assertEqual(insert[0][1][-1], "p-job")

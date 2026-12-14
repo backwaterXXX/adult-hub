@@ -20,12 +20,14 @@ the job that produced them.
 
 from __future__ import annotations
 
+import base64
 import logging
 import os
 import time
 from typing import Any, Callable
 
 from common import db
+from common.image_utils import face_crop_jpeg
 from common.performer_gallery_matching import (
     NO_RESULT,
     FrameObservation,
@@ -35,6 +37,7 @@ from common.performer_gallery_matching import (
 from common.performer_gallery_index import decision_inputs
 from common.video_cast_proposals import upsert_proposal
 from common.video_face_decisions import FaceDecisionRecord, record_decision
+from common.video_face_evidence import store_evidence as store_face_evidence
 from common.video_face_observations import FrameInput, observe_frames, read_frame
 
 LOGGER = logging.getLogger("resolver.face_shadow")
@@ -70,6 +73,11 @@ def detection_budget_seconds() -> float:
     return min(value, 600.0)
 
 
+# A crop travels to the parent process once per decision; anything larger than
+# this is not a face crop and is dropped instead of shipped.
+MAX_EVIDENCE_CROP_BYTES = 64 * 1024
+
+
 def collect_shadow_observations(
     frames: list[dict[str, Any]],
     detector: Any,
@@ -77,7 +85,12 @@ def collect_shadow_observations(
     settings: MatchSettings | None = None,
     deadline: float | None = None,
 ) -> dict[str, Any]:
-    """Run face detection on Stage 5 frames and return JSON-safe observations."""
+    """Run face detection on Stage 5 frames and return JSON-safe observations.
+
+    Each observation also carries the cropped face the detector compared, so the
+    person reviewing the decision can see it. The frames themselves are deleted
+    with the job directory, so this is the only moment the picture exists.
+    """
     inputs: list[FrameInput] = []
     for frame in frames:
         data = read_frame(str(frame.get("path", "")))
@@ -85,18 +98,24 @@ def collect_shadow_observations(
             continue
         inputs.append(FrameInput(timestamp=float(frame.get("timestamp", 0.0)), image_bytes=data))
     observations = observe_frames(inputs, detector, settings=settings, deadline=deadline)
+    by_stamp = {round(float(item.timestamp), 3): item.image_bytes for item in inputs}
+    payloads = []
+    for item in observations.observations:
+        payload = {
+            "timestamp": item.timestamp,
+            "embedding": list(item.embedding),
+            "detector_score": item.detector_score,
+            "box_min_side": item.box_min_side,
+        }
+        source = by_stamp.get(round(float(item.timestamp), 3))
+        crop = face_crop_jpeg(source, item.box_xywh) if source and item.box_xywh else None
+        if crop and len(crop) <= MAX_EVIDENCE_CROP_BYTES:
+            payload["crop_base64"] = base64.b64encode(crop).decode("ascii")
+        payloads.append(payload)
     return {
         "status": "ok",
         "frames": observations.summary(),
-        "observations": [
-            {
-                "timestamp": item.timestamp,
-                "embedding": list(item.embedding),
-                "detector_score": item.detector_score,
-                "box_min_side": item.box_min_side,
-            }
-            for item in observations.observations
-        ],
+        "observations": payloads,
     }
 
 
@@ -143,6 +162,57 @@ def make_shadow_callback(
         state.update(identity)
 
     return _callback, state
+
+
+def _supporting_observation(shadow_payload: dict[str, Any]) -> dict[str, Any] | None:
+    """The observation whose face best explains the decision, or None.
+
+    The decision names a performer; the frame behind it is the largest usable face
+    that was compared, which is the one the detector was most sure it could see.
+    A crop that was never kept is not reconstructed from the numbers.
+    """
+    best = None
+    for item in shadow_payload.get("observations") or []:
+        if not isinstance(item, dict) or not item.get("crop_base64"):
+            continue
+        if best is None or int(item.get("box_min_side") or 0) > int(best.get("box_min_side") or 0):
+            best = item
+    return best
+
+
+def store_evidence(db_url: str | None, job_id: str, shadow_payload: dict[str, Any],
+                   summary: dict[str, Any], *, logger: logging.Logger | None = None) -> bool:
+    """Keep the face behind a named decision; a failure never fails the pHash job."""
+    log = logger or LOGGER
+    performer_id = summary.get("performer_id")
+    if summary.get("level") not in PROPOSAL_LEVELS or not performer_id:
+        return False
+    observation = _supporting_observation(shadow_payload)
+    if observation is None:
+        return False
+    try:
+        image = base64.b64decode(str(observation["crop_base64"]), validate=True)
+    except (ValueError, KeyError):
+        return False
+    try:
+        conn = db.connect(db_url)
+        try:
+            store_face_evidence(
+                conn, job_id=str(job_id),
+                video_id=str(shadow_payload.get("video_id") or ""),
+                timestamp_seconds=float(observation.get("timestamp") or 0.0),
+                box_min_side=int(observation.get("box_min_side") or 0),
+                detector_score=observation.get("detector_score"),
+                image_bytes=image,
+                model_version=str(shadow_payload.get("model_version") or "unknown"),
+            )
+            conn.commit()
+        finally:
+            conn.close()
+    except Exception as exc:
+        log.warning("Face shadow job %s evidence not stored (%s)", job_id, type(exc).__name__)
+        return False
+    return True
 
 
 def _known_model_version(model_version: Any) -> str | None:
@@ -292,6 +362,7 @@ def record_decision_proposal(db_url: str | None, job_id: str, shadow_payload: di
                 },
                 note=f"pHash shadow job {job_id}",
                 actor="phash-shadow",
+                decision_job_id=job_id,
             )
             conn.commit()
         finally:
@@ -372,5 +443,6 @@ def evaluate_face_shadow(
         _format_frames_summary(frames_summary),
     )
     store_decision(db_url, job_id, shadow_payload, summary, settings=settings, logger=log)
+    store_evidence(db_url, job_id, shadow_payload, summary, logger=log)
     record_decision_proposal(db_url, job_id, shadow_payload, summary, logger=log)
     return summary

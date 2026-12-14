@@ -262,6 +262,54 @@ def hamming_distance(h1: str, h2: str) -> int:
         return 64
 
 
+def face_crop_jpeg(image_bytes: bytes, box: tuple[int, int, int, int], *,
+                   margin: float = 0.6, max_side: int = 200,
+                   quality: int = 82) -> Optional[bytes]:
+    """Crop the face a decision compared, with some context around it.
+
+    The frame a match came from is explicit footage; the reviewer needs the face
+    and enough around it to recognise the person, not the whole scene. Returns
+    None when the bytes or the box cannot produce a usable crop, because a
+    missing preview must never break a decision that was already taken.
+    """
+    img = None
+    try:
+        if not isinstance(box, (tuple, list)) or len(box) != 4:
+            return None
+        x, y, width, height = (int(value) for value in box)
+        if width <= 0 or height <= 0:
+            return None
+        source = Image.open(io.BytesIO(image_bytes))
+        img = source
+        frame_w, frame_h = source.size
+        pad_x = int(width * max(0.0, min(float(margin), 2.0)) / 2)
+        pad_y = int(height * max(0.0, min(float(margin), 2.0)) / 2)
+        left = max(0, x - pad_x)
+        upper = max(0, y - pad_y)
+        right = min(frame_w, x + width + pad_x)
+        lower = min(frame_h, y + height + pad_y)
+        if right <= left or lower <= upper:
+            return None
+        crop = source.convert("RGB").crop((left, upper, right, lower))
+        longest = max(crop.size)
+        if longest > max_side:
+            scale = max_side / float(longest)
+            crop = crop.resize((max(1, int(crop.width * scale)), max(1, int(crop.height * scale))),
+                               Image.LANCZOS)
+        out = io.BytesIO()
+        crop.save(out, format="JPEG", quality=max(40, min(int(quality), 95)), optimize=True)
+        data = out.getvalue()
+        return data or None
+    except Exception:
+        return None
+    finally:
+        if img is not None:
+            try:
+                img.close()
+            except Exception:
+                logger.debug("Ignored exception in face_crop_jpeg", exc_info=True)
+
+
 def content_box(grey: Image.Image, min_brightness: int = FRAME_CONTENT_MIN_BRIGHTNESS):
     """Return the box of the picture inside uniform black bars, or None when empty."""
     mask = grey.point(lambda value: 255 if value > min_brightness else 0)

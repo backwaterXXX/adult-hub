@@ -973,3 +973,23 @@ h2 { margin-bottom: 0; font-size: 17px; letter-spacing: -.4px; }
   .usage-table-block .video-table th, .usage-table-block .video-table td { padding: 8px; }
   .usage-clients-table td:first-child { min-width: 100px; overflow-wrap: anywhere; }
 }
+
+/* The two pictures a reviewer compares: the performer's reference photo and the
+   face the matcher actually compared. Small on purpose - the row stays scannable,
+   and the crop is a face, not a scene. */
+.face-pair { display: flex; gap: 8px; align-items: flex-start; }
+.face-pair figure { margin: 0; width: 64px; }
+.face-pair img {
+  display: block; width: 64px; height: 64px; object-fit: cover;
+  border-radius: 8px; background: rgba(255, 255, 255, 0.06);
+  border: 1px solid rgba(255, 255, 255, 0.08);
+}
+.face-pair figcaption {
+  margin-top: 3px; font-size: 9px; line-height: 1.3; color: var(--muted);
+  text-align: center; overflow-wrap: anywhere;
+}
+.face-pair .face-missing {
+  display: flex; align-items: center; justify-content: center;
+  width: 64px; height: 64px; border-radius: 8px; font-size: 16px;
+  color: var(--muted); border: 1px dashed rgba(255, 255, 255, 0.14);
+}

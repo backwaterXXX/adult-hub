@@ -525,6 +525,7 @@ CREATE TABLE public.video_cast_proposals (
     decided_by text,
     applied_at timestamp with time zone,
     applied_by text,
+    decision_job_id text,
     CONSTRAINT video_cast_proposals_confidence_ck CHECK (((confidence IS NULL) OR ((confidence >= (0)::double precision) AND (confidence <= (1)::double precision)))),
     CONSTRAINT video_cast_proposals_decided_ck CHECK (((status = ANY (ARRAY['pending'::text, 'withdrawn'::text])) OR (decided_at IS NOT NULL))),
     CONSTRAINT video_cast_proposals_evidence_ck CHECK ((jsonb_typeof(evidence) = 'object'::text)),
@@ -1014,6 +1015,22 @@ CREATE TABLE public.video_phash_provenance (
     CONSTRAINT video_phash_provenance_fingerprint_check CHECK ((fingerprint ~ '^[0-9a-f]{16}$'::text))
 );
 
+CREATE TABLE public.video_face_evidence (
+    job_id text NOT NULL,
+    video_id text NOT NULL,
+    timestamp_seconds real NOT NULL,
+    box_min_side integer NOT NULL,
+    detector_score real,
+    image_bytes bytea NOT NULL,
+    image_sha256 text NOT NULL,
+    model_version text,
+    created_at timestamp with time zone DEFAULT CURRENT_TIMESTAMP NOT NULL,
+    CONSTRAINT video_face_evidence_box_ck CHECK ((box_min_side >= 0)),
+    CONSTRAINT video_face_evidence_image_ck CHECK (((octet_length(image_bytes) >= 1) AND (octet_length(image_bytes) <= 200000))),
+    CONSTRAINT video_face_evidence_sha_ck CHECK ((image_sha256 ~ '^[0-9a-f]{64}$'::text)),
+    CONSTRAINT video_face_evidence_timestamp_ck CHECK ((timestamp_seconds >= (0)::double precision))
+);
+
 CREATE TABLE public.video_phash_thumbnails (
     video_id text NOT NULL,
     image_bytes bytea NOT NULL,
@@ -1379,6 +1396,10 @@ ALTER TABLE ONLY public.video_phash_provenance
 
 ALTER TABLE ONLY public.video_phash_thumbnails
     ADD CONSTRAINT video_phash_thumbnails_pkey PRIMARY KEY (video_id);
+ALTER TABLE ONLY public.video_face_evidence
+    ADD CONSTRAINT video_face_evidence_pkey PRIMARY KEY (job_id);
+ALTER TABLE ONLY public.video_face_evidence
+    ADD CONSTRAINT video_face_evidence_job_fkey FOREIGN KEY (job_id) REFERENCES public.video_phash_jobs(id) ON DELETE CASCADE;
 
 ALTER TABLE ONLY public.video_sources
     ADD CONSTRAINT video_sources_pkey PRIMARY KEY (id);
@@ -1791,6 +1812,10 @@ CREATE INDEX idx_video_cast_proposals_source ON public.video_cast_proposals USIN
 CREATE INDEX idx_video_cast_proposals_video ON public.video_cast_proposals USING btree (video_id, status);
 
 CREATE INDEX idx_video_cast_proposals_unapplied ON public.video_cast_proposals USING btree (video_id) WHERE ((status = 'approved'::text) AND (applied_at IS NULL));
+
+CREATE INDEX idx_video_cast_proposals_job ON public.video_cast_proposals USING btree (decision_job_id) WHERE (decision_job_id IS NOT NULL);
+
+CREATE INDEX idx_video_face_evidence_video ON public.video_face_evidence USING btree (video_id, created_at DESC);
 
 CREATE INDEX idx_video_cast_proposal_events_proposal ON public.video_cast_proposal_events USING btree (proposal_id, created_at DESC);
 

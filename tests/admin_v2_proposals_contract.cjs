@@ -49,11 +49,13 @@ const requests = [];
 let overviewPayload = null;
 let queuePayload = null;
 let decisionPayload = null;
+let evidencePayload = null;
 const AdminV2 = {
   feedback: [],
   setFeedback(target, message, kind) { this.feedback.push({ message, kind: kind || 'status' }); },
   async getJson(url) {
     requests.push({ method: 'GET', url });
+    if (url.endsWith('/evidence')) return evidencePayload;
     return url.includes('/overview') ? overviewPayload : queuePayload;
   },
   async postJson(url, payload) {
@@ -110,6 +112,15 @@ function queue(status) {
 (async () => {
   overviewPayload = overview();
   queuePayload = queue('pending');
+  evidencePayload = {
+    ok: true,
+    reference_url: 'https://stashdb.org/images/ref.jpg',
+    reference_source: 'reference_image',
+    frame: { job_id: 'p-job-1', timestamp_seconds: 12.4, box_min_side: 96,
+      image_data_url: 'data:image/jpeg;base64,AAAA' },
+    has_reference: true,
+    has_frame: true,
+  };
   decisionPayload = { ok: true, changed: true, status: 'approved' };
 
   await AdminV2.loadProposals();
@@ -127,6 +138,24 @@ function queue(status) {
     'the footer says when the queue was loaded');
   assert.strictEqual(timers.length, 1, 'the queue refreshes itself while the pane is open');
   assert.strictEqual(timers[0].ms, 60000);
+
+  // The pictures are fetched per row, so give those promises their turn.
+  await new Promise(resolve => setImmediate(resolve));
+  assert.ok(requests.some(url => url.url && url.url.endsWith('/evidence')),
+    'the row asks for its evidence');
+  const imageRow = hosts.get('#proposalRows').children[0];
+  const faces = imageRow.textContent;
+  assert.ok(faces.includes('reference'), 'the reference photo is labelled');
+  assert.ok(faces.includes('matched at 12s'), 'the matched frame says when it was');
+  const images = [];
+  const collect = node => {
+    if (node.tagName === 'img') images.push(node);
+    (node.children || []).forEach(collect);
+  };
+  collect(imageRow);
+  assert.strictEqual(images.length, 2, 'reference and matched frame');
+  assert.ok(images.some(img => img.attributes.src === 'https://stashdb.org/images/ref.jpg'));
+  assert.ok(images.some(img => String(img.attributes.src || '').startsWith('data:image/jpeg')));
 
   const rows = hosts.get('#proposalRows').textContent;
   assert.ok(rows.includes('Adam Awbride'), 'the performer is listed');

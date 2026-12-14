@@ -5,6 +5,7 @@ Every source that believes a performer belongs to a film writes one row through
 through and the numbers the panel shows before any historical batch runs.
 """
 
+import base64
 import logging
 
 from fastapi import APIRouter, Body, Query, Request
@@ -125,6 +126,81 @@ def _route_decision(router, admin):
         return admin.JSONResponse({"ok": True, "changed": bool(changed), "status": status})
 
 
+# The reviewer compares two pictures: the performer's reference photo and the face
+# the matcher actually compared. Both are read on demand for one proposal, so a
+# queue of a hundred rows does not ship a hundred images with the list.
+REFERENCE_SQL = """
+    SELECT source_url FROM performer_reference_images
+    WHERE performer_id = %s AND active
+    ORDER BY created_at DESC, source_url
+    LIMIT 1
+"""
+CATALOG_IMAGE_SQL = "SELECT image_url FROM performer_catalog WHERE id = %s"
+PROPOSAL_TARGET_SQL = """
+    SELECT video_id, performer_id, decision_job_id
+    FROM video_cast_proposals WHERE proposal_id = %s
+"""
+
+
+def _reference_url(conn, performer_id: str | None) -> tuple[str | None, str | None]:
+    """The performer's own photo: a reference image first, catalogue artwork after."""
+    if not performer_id:
+        return None, None
+    row = conn.execute(REFERENCE_SQL, (str(performer_id),)).fetchone()
+    if row and str(row[0] or "").strip():
+        return str(row[0]).strip(), "reference_image"
+    row = conn.execute(CATALOG_IMAGE_SQL, (str(performer_id),)).fetchone()
+    if row and str(row[0] or "").strip():
+        return str(row[0]).strip(), "catalog_image"
+    return None, None
+
+
+def _route_evidence(router, admin):
+    @router.get("/api/v2/proposals/{proposal_id}/evidence")
+    async def proposal_evidence(proposal_id: str, request: Request):
+        if admin._admin_blocked(request):
+            return admin.JSONResponse({"ok": False, "error": "Admin is only available locally."},
+                                      status_code=403)
+        try:
+            from common import db
+            from common.video_face_evidence import load_evidence
+
+            def build():
+                conn = db.connect(admin.HUB_DB_URL)
+                try:
+                    row = conn.execute(PROPOSAL_TARGET_SQL, (str(proposal_id),)).fetchone()
+                    if row is None:
+                        return None
+                    video_id, performer_id, job_id = row[0], row[1], row[2]
+                    reference_url, reference_source = _reference_url(conn, performer_id)
+                    evidence = load_evidence(conn, job_id) if job_id else None
+                    conn.rollback()
+                finally:
+                    conn.close()
+                frame = None
+                if evidence is not None:
+                    frame = {
+                        "job_id": evidence["job_id"],
+                        "timestamp_seconds": evidence["timestamp_seconds"],
+                        "box_min_side": evidence["box_min_side"],
+                        "detector_score": evidence["detector_score"],
+                        "image_data_url": "data:image/jpeg;base64,"
+                                          + base64.b64encode(evidence["image_bytes"]).decode("ascii"),
+                    }
+                return {"video_id": video_id, "reference_url": reference_url,
+                        "reference_source": reference_source, "frame": frame,
+                        "has_reference": reference_url is not None, "has_frame": frame is not None}
+
+            payload = await admin.asyncio.to_thread(build)
+        except Exception:
+            logger.warning("Request failed in proposal evidence", exc_info=True)
+            return admin.JSONResponse({"ok": False, "error": "Evidence is unavailable."},
+                                      status_code=503)
+        if payload is None:
+            return admin.JSONResponse({"ok": False, "error": "No such proposal."}, status_code=404)
+        return admin.JSONResponse({"ok": True, **payload})
+
+
 def _route_apply(router, admin):
     @router.post("/api/v2/proposals/apply")
     async def apply_to_cast(request: Request, payload: dict = Body(...)):
@@ -171,4 +247,5 @@ def build_router(admin):
     _route_queue(router, admin)
     _route_decision(router, admin)
     _route_apply(router, admin)
+    _route_evidence(router, admin)
     return router

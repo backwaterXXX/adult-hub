@@ -56,6 +56,7 @@ from common.migrations.m0036_video_face_decisions import migration as video_face
 from common.migrations.m0037_performer_lookalike_exclusions import migration as performer_lookalike_exclusions
 from common.migrations.m0038_video_cast_proposals import migration as video_cast_proposals
 from common.migrations.m0039_cast_proposal_application import migration as cast_proposal_application
+from common.migrations.m0040_face_match_evidence import migration as face_match_evidence
 
 logger = logging.getLogger(__name__)
 
@@ -101,6 +102,7 @@ MIGRATIONS: tuple[Migration, ...] = (
     performer_lookalike_exclusions,
     video_cast_proposals,
     cast_proposal_application,
+    face_match_evidence,
 )
 
 
@@ -148,6 +150,7 @@ APPLICATION_TABLES: tuple[str, ...] = (
     "video_phash_provenance",
     "video_phash_thumbnails",
     "video_phash_jobs",
+    "video_face_evidence",
     "video_cast_proposal_events",
     "video_cast_proposals",
     "video_face_decisions",

@@ -51,6 +51,14 @@ class ProposalPanelWiringTest(unittest.TestCase):
         self.assertIn("`${endpoint}/apply`", self.panel)
         self.assertIn("postJson(`${endpoint}/apply`", self.panel)
 
+    def test_the_row_shows_the_reference_photo_and_the_compared_face(self):
+        self.assertIn("face-pair", self.panel)
+        self.assertIn("/evidence`", self.panel)
+        self.assertIn("reference", self.panel)
+        self.assertIn("matched at ", self.panel)
+        self.assertIn(".face-pair", (REPO_ROOT / "resolver" / "static" / "admin-v2"
+                                     / "admin-v2.css").read_text(encoding="utf-8"))
+
     def test_an_applied_claim_is_shown_as_stored_in_the_cast(self):
         self.assertIn("proposal.applied", self.panel)
         self.assertIn("in cast", self.panel)
