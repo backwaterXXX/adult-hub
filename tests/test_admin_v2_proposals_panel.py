@@ -71,6 +71,22 @@ class ProposalPanelWiringTest(unittest.TestCase):
         self.assertIn(".face-preview", css)
         self.assertIn("position: fixed", css)
 
+    def test_the_queue_names_the_film_and_never_its_provider_id(self):
+        self.assertIn("proposal.video_title", self.panel)
+        self.assertIn("'untitled film'", self.panel)
+        self.assertNotIn("cell(proposal.video_id", self.panel)
+
+    def test_tiles_are_square_and_the_window_holds_the_frame_and_the_references(self):
+        css = (REPO_ROOT / "resolver" / "static" / "admin-v2" / "admin-v2.css").read_text(
+            encoding="utf-8")
+        self.assertIn("height: 88px", css)
+        self.assertIn(".face-preview-panel", css)
+        self.assertIn(".face-preview-frame img", css)
+        self.assertIn(".face-preview-reference img", css)
+        self.assertIn("face-preview-nav", self.panel)
+        self.assertIn("stepPreview", self.panel)
+        self.assertIn("ArrowRight", self.panel)
+
     def test_a_proposal_can_be_skipped_and_the_queue_filters_on_it(self):
         self.assertIn("'skipped'", self.panel)
         self.assertIn("Not sure", self.panel)

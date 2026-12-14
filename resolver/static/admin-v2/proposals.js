@@ -81,43 +81,15 @@
   }
 
   // A decision is made of two things: the face the matcher compared and the
-  // performer's own photos. One reference photo is rarely enough to recognise
-  // somebody at 76 pixels, so the row carries a strip of them that scrolls
-  // sideways instead of widening the table.
+  // performer's own photos. The row shows them as square tiles; clicking one opens
+  // a larger window with the film frame beside the references, which can be clicked
+  // through - one picture is rarely enough to recognise somebody.
   let faceSlots = new Map();
   let preview = null;
+  let previewSlot = null;
+  let previewIndex = 0;
 
-  // Enlarging a tile inside the table pushed its neighbours apart, so the zoom
-  // lives in one overlay outside the flow and closes on click or Escape.
-  function previewNode() {
-    if (preview) return preview;
-    if (!document.body) return null;
-    const overlay = el('div', 'face-preview');
-    overlay.hidden = true;
-    const image = el('img');
-    image.setAttribute('alt', '');
-    const caption = el('p', 'face-preview-caption', '');
-    overlay.append(image, caption);
-    overlay.addEventListener('click', () => { overlay.hidden = true; });
-    document.body.append(overlay);
-    if (typeof document.addEventListener === 'function') {
-      document.addEventListener('keydown', event => {
-        if (event && event.key === 'Escape') overlay.hidden = true;
-      });
-    }
-    preview = { overlay, image, caption };
-    return preview;
-  }
-
-  function openPreview(url, text) {
-    const node = previewNode();
-    if (!node || !url) return;
-    node.image.setAttribute('src', url);
-    node.caption.textContent = text || '';
-    node.overlay.hidden = false;
-  }
-
-  function faceTile(captionText) {
+  function faceTile(captionText, onOpen) {
     const figure = el('figure', 'face-tile');
     const image = el('img');
     image.setAttribute('alt', '');
@@ -125,23 +97,25 @@
     image.hidden = true;
     const caption = el('figcaption', '', captionText);
     figure.append(image, caption);
-    image.addEventListener('click', () => {
-      if (image.hidden) return;
-      openPreview(image.getAttribute('src'), caption.textContent);
-    });
+    if (onOpen) {
+      image.addEventListener('click', () => {
+        if (!image.hidden) onOpen();
+      });
+    }
     return { figure, image, caption };
   }
 
   // The strip sits in a real table cell: a bare <div> inside <tr> is invalid markup
   // and browsers hoist it out of the table.
   function faceStrip(proposal) {
+    const slot = { references: [], referenceTiles: [] };
     const strip = el('div', 'face-strip');
-    const frame = faceTile('matched frame');
-    strip.append(frame.figure);
+    slot.frame = faceTile('matched frame', () => showPreview(slot, 0));
+    strip.append(slot.frame.figure);
+    slot.strip = strip;
     const cellNode = el('td');
     cellNode.setAttribute('data-label', 'Faces');
     cellNode.append(strip);
-    const slot = { strip, frame, references: [] };
     faceSlots.set(proposal.proposal_id, slot);
     return cellNode;
   }
@@ -149,27 +123,116 @@
   function showTile(tile, url, text) {
     if (!tile) return;
     tile.caption.textContent = text;
-    if (!url) {
-      tile.image.hidden = true;
-      return;
-    }
-    tile.image.setAttribute('src', url);
-    tile.image.hidden = false;
+    if (url) tile.image.setAttribute('src', url);
+    tile.image.hidden = !url;
+    tile.url = url || null;
   }
 
   // Every performer photo gets its own tile; without any, one tile says so rather
   // than leaving the reviewer to guess whether the picture is still loading.
   function renderReferences(slot, urls, emptyText) {
     if (!slot) return;
-    const tiles = urls && urls.length
-      ? urls.map((url, index) => {
-        const tile = faceTile(urls.length > 1 ? `reference ${index + 1}` : 'reference');
-        showTile(tile, url, tile.caption.textContent);
+    slot.references = urls.map((url, position) => ({
+      url,
+      text: urls.length > 1 ? `reference ${position + 1}` : 'reference',
+    }));
+    const tiles = slot.references.length
+      ? slot.references.map((item, position) => {
+        const tile = faceTile(item.text, () => showPreview(slot, position));
+        showTile(tile, item.url, item.text);
         return tile;
       })
       : [faceTile(emptyText || 'no reference photo')];
-    slot.references = tiles;
+    slot.referenceTiles = tiles;
     slot.strip.replaceChildren(slot.frame.figure, ...tiles.map(tile => tile.figure));
+  }
+
+  // One overlay outside the table flow: enlarging a tile in place pushed the
+  // neighbouring rows apart. Inside it the film frame stays put while the reference
+  // photos are clicked through, because the question is "does this face appear in
+  // this film", not "what does this one picture look like".
+  function previewNode() {
+    if (preview) return preview;
+    if (!document.body) return null;
+    const overlay = el('div', 'face-preview');
+    overlay.hidden = true;
+    const panel = el('div', 'face-preview-panel');
+
+    const frameFigure = el('figure', 'face-preview-frame');
+    const frameImage = el('img');
+    frameImage.setAttribute('alt', '');
+    const frameCaption = el('figcaption', '', '');
+    frameFigure.append(frameImage, frameCaption);
+
+    const referenceFigure = el('figure', 'face-preview-reference');
+    const referenceImage = el('img');
+    referenceImage.setAttribute('alt', '');
+    const referenceCaption = el('figcaption', '', '');
+    const nav = el('div', 'face-preview-nav');
+    const previous = el('button', 'button button-quiet', '‹');
+    previous.type = 'button';
+    previous.setAttribute('data-face-step', '-1');
+    const counter = el('span', 'face-preview-counter', '');
+    const next = el('button', 'button button-quiet', '›');
+    next.type = 'button';
+    next.setAttribute('data-face-step', '1');
+    nav.append(previous, counter, next);
+    referenceFigure.append(referenceImage, referenceCaption, nav);
+
+    const close = el('button', 'button button-quiet face-preview-close', 'Close');
+    close.type = 'button';
+
+    panel.append(frameFigure, referenceFigure, close);
+    overlay.append(panel);
+    // Only the backdrop closes: a click on the picture itself is not a dismissal.
+    overlay.addEventListener('click', event => {
+      if (event && event.target === overlay) overlay.hidden = true;
+    });
+    close.addEventListener('click', () => { overlay.hidden = true; });
+    previous.addEventListener('click', () => stepPreview(-1));
+    next.addEventListener('click', () => stepPreview(1));
+    document.body.append(overlay);
+    if (typeof document.addEventListener === 'function') {
+      document.addEventListener('keydown', event => {
+        if (!event || overlay.hidden) return;
+        if (event.key === 'Escape') overlay.hidden = true;
+        else if (event.key === 'ArrowLeft') stepPreview(-1);
+        else if (event.key === 'ArrowRight') stepPreview(1);
+      });
+    }
+    preview = { overlay, frameImage, frameCaption, referenceImage, referenceCaption,
+      counter, previous, next, close };
+    return preview;
+  }
+
+  function paintPreview() {
+    if (!preview || !previewSlot) return;
+    const slot = previewSlot;
+    const references = slot.references || [];
+    const current = references[previewIndex];
+    showTile({ image: preview.frameImage, caption: preview.frameCaption },
+      slot.frame && slot.frame.url, (slot.frame && slot.frame.caption.textContent) || 'matched frame');
+    showTile({ image: preview.referenceImage, caption: preview.referenceCaption },
+      current && current.url, (current && current.text) || 'no reference photo');
+    preview.counter.textContent = references.length
+      ? `${previewIndex + 1} / ${references.length}`
+      : 'no references';
+    preview.overlay.hidden = false;
+  }
+
+  function stepPreview(delta) {
+    const total = (previewSlot && previewSlot.references.length) || 0;
+    if (total < 2) return;
+    previewIndex = (previewIndex + delta + total) % total;
+    paintPreview();
+  }
+
+  function showPreview(slot, index) {
+    if (!slot || !previewNode()) return;
+    const total = slot.references.length;
+    previewSlot = slot;
+    previewIndex = total ? Math.max(0, Math.min(index, total - 1)) : 0;
+    paintPreview();
   }
 
   // The crop is the face the matcher compared. When a proposal predates the crop
@@ -339,7 +402,7 @@
       row.append(
         cell(proposal.performer_name, false, 'Performer'),
         faceStrip(proposal),
-        cell(proposal.video_id, false, 'Film'),
+        cell(proposal.video_title || 'untitled film', false, 'Film'),
         cell(sourceName(proposal.source), false, 'Source'),
         cell(percent(proposal.confidence), true, 'Confidence'),
         cell(evidenceSummary(proposal.evidence), false, 'Evidence'),

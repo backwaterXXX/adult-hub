@@ -85,7 +85,7 @@ class _Conn:
             return [self.stats[0]]
         if "UPDATE video_cast_proposals" in statement:
             return self.row_for_update
-        if "SELECT proposal_id" in statement:
+        if "p.proposal_id" in statement or "SELECT proposal_id" in statement:
             return self.proposals
         return []
 
@@ -150,11 +150,13 @@ class ProposalPanelTests(unittest.TestCase):
     def test_queue_returns_the_proposals_it_was_given(self):
         self.conn.proposals = [("prop-1", "telegram:1:2:3", "stashdb:a", "Adam", "phash",
                                "pending", 0.7, {}, None, None, None, None, None,
-                               None, None, "p-job-1")]
+                               None, None, "p-job-1", "Brother Crush 8")]
         client, _ = _client(self.conn)
         response = client.get("/api/v2/proposals?status=pending")
         self.assertEqual(response.status_code, 200, response.text)
-        self.assertEqual(response.json()["proposals"][0]["proposal_id"], "prop-1")
+        proposal = response.json()["proposals"][0]
+        self.assertEqual(proposal["proposal_id"], "prop-1")
+        self.assertEqual(proposal["video_title"], "Brother Crush 8")
 
     def test_unknown_source_is_a_client_error(self):
         client, _ = _client(self.conn)

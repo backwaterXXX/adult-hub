@@ -32,6 +32,9 @@ class UnknownVideo(ValueError):
 _COLUMNS = ("proposal_id", "video_id", "performer_id", "performer_name", "source",
             "status", "confidence", "evidence", "note", "created_at", "updated_at",
             "decided_at", "decided_by", "applied_at", "applied_by", "decision_job_id")
+# The review queue adds the film's name to every row, so the panel never has to
+# show a provider id to the person reading it.
+_QUEUE_COLUMNS = _COLUMNS + ("video_title",)
 
 # Approved claims of one film, with the state of the cast write they led to.
 _UNAPPLIED_APPROVED_SQL = """
@@ -103,13 +106,13 @@ def upsert_proposal(conn, *, video_id: str, performer_name: str, source: str,
     return stored_id
 
 
-def _row(conn_row) -> dict[str, Any]:
+def _row(conn_row, columns: tuple[str, ...] = _COLUMNS) -> dict[str, Any]:
     """One proposal as a mapping, with the evidence decoded.
 
     psycopg hands jsonb back as text, and the review screen needs the parts of the
     evidence (score, margin, support), not a quoted blob.
     """
-    record = dict(zip(_COLUMNS, conn_row, strict=True))
+    record = dict(zip(columns, conn_row, strict=True))
     record["applied"] = record.get("applied_at") is not None
     if isinstance(record.get("evidence"), (str, bytes)):
         try:
@@ -201,22 +204,26 @@ def list_proposals(conn, *, video_id: str | None = None, status: str | None = No
     """Review queue: newest first, optionally narrowed to one video or one source."""
     clauses, params = [], []
     if video_id:
-        clauses.append("video_id = %s")
+        clauses.append("p.video_id = %s")
         params.append(str(video_id))
     if status:
-        clauses.append("status = %s")
+        clauses.append("p.status = %s")
         params.append(str(status).strip().lower())
     if source:
-        clauses.append("source = %s")
+        clauses.append("p.source = %s")
         params.append(_validate_source(source))
     where = f" WHERE {' AND '.join(clauses)}" if clauses else ""
     params.append(max(1, min(int(limit), 500)))
+    # A reviewer recognises a film by its name, not by the provider id it happens to
+    # live under, so the queue carries the title (and the file name behind it).
     rows = conn.execute(
-        "SELECT " + ", ".join(_COLUMNS) + " FROM video_cast_proposals"
-        + where + " ORDER BY created_at DESC LIMIT %s",
+        "SELECT " + ", ".join(f"p.{column}" for column in _COLUMNS)
+        + ", COALESCE(NULLIF(btrim(v.title), ''), NULLIF(btrim(v.source_filename), ''))"
+        " FROM video_cast_proposals AS p LEFT JOIN videos AS v ON v.id = p.video_id"
+        + where + " ORDER BY p.created_at DESC LIMIT %s",
         tuple(params),
     ).fetchall()
-    return [_row(row) for row in rows]
+    return [_row(row, _QUEUE_COLUMNS) for row in rows]
 
 
 def approved_performers(conn, video_id: str) -> list[dict[str, Any]]:

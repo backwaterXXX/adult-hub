@@ -104,6 +104,7 @@ function queue(status) {
     proposals: [{
       proposal_id: 'prop-1',
       video_id: 'telegram:1:2:3',
+      video_title: 'Brother Crush 8',
       performer_name: 'Adam Awbride',
       source: 'phash',
       status,
@@ -173,21 +174,52 @@ function queue(status) {
   const strip = stripCell.children[0];
   assert.strictEqual(strip.className, 'face-strip', 'the references scroll in a strip');
 
-  // Enlarging a tile no longer pushes the neighbouring rows apart: the zoom is one
-  // overlay outside the table.
-  const frameImage = images.find(img => String(img.attributes.src || '').startsWith('data:image/jpeg'));
-  frameImage.click();
-  assert.strictEqual(body.children.length, 1, 'one shared zoom overlay');
+  // Clicking a tile no longer pushes the neighbouring rows apart: it opens one
+  // window outside the table with the film frame beside the reference photos.
+  const frameImage = images.find(img => String(img.attributes.src || '')
+    .startsWith('data:image/jpeg'));
+  const referenceImages = images.filter(img => String(img.attributes.src || '')
+    .startsWith('https://'));
+  referenceImages[1].click();
+  assert.strictEqual(body.children.length, 1, 'one shared window');
   const overlay = body.children[0];
   assert.strictEqual(overlay.className, 'face-preview');
-  assert.strictEqual(overlay.hidden, false, 'clicking a tile opens the zoom');
-  assert.strictEqual(overlay.children[0].attributes.src, frameImage.attributes.src,
-    'the overlay shows the picture that was clicked');
-  overlay.click();
-  assert.strictEqual(overlay.hidden, true, 'a click closes the zoom');
+  assert.strictEqual(overlay.hidden, false, 'clicking a tile opens the window');
+  const panel = overlay.children[0];
+  assert.strictEqual(panel.className, 'face-preview-panel');
+  const frameFigure = panel.children[0];
+  const referenceFigure = panel.children[1];
+  assert.strictEqual(frameFigure.children[0].attributes.src, frameImage.attributes.src,
+    'the film frame stays beside the references');
+  assert.strictEqual(referenceFigure.children[0].attributes.src,
+    'https://stashdb.org/images/ref2.jpg', 'the clicked reference opens first');
+
+  // The references are clicked through, so one photo does not have to settle it.
+  const [previous, counter, next] = referenceFigure.children[2].children;
+  assert.strictEqual(counter.textContent, '2 / 3');
+  next.click();
+  assert.strictEqual(counter.textContent, '3 / 3');
+  assert.strictEqual(referenceFigure.children[0].attributes.src,
+    'https://stashdb.org/images/ref3.jpg');
+  next.click();
+  assert.strictEqual(counter.textContent, '1 / 3', 'the last reference wraps to the first');
+  previous.click();
+  assert.strictEqual(counter.textContent, '3 / 3', 'and the first wraps back to the last');
+
+  // Escape and the close button both dismiss it; so does the backdrop, not the photo.
+  document.listeners.keydown[0]({ key: 'Escape' });
+  assert.strictEqual(overlay.hidden, true, 'Escape closes the window');
+  referenceImages[0].click();
+  overlay.listeners.click[0]({ target: overlay });
+  assert.strictEqual(overlay.hidden, true, 'the backdrop closes the window');
+  referenceImages[0].click();
+  panel.children[2].click();
+  assert.strictEqual(overlay.hidden, true, 'the close button closes the window');
 
   const rows = hosts.get('#proposalRows').textContent;
   assert.ok(rows.includes('Adam Awbride'), 'the performer is listed');
+  assert.ok(rows.includes('Brother Crush 8'), 'the film is named, not its provider id');
+  assert.ok(!rows.includes('telegram:'), 'the provider id is not shown to a reviewer');
   assert.ok(rows.includes('cos 0.812'), 'the evidence explains the claim');
   assert.ok(rows.includes('pHash'), 'the source is human-readable');
 

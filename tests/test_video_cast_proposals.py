@@ -156,6 +156,28 @@ class ProposalQueueTest(PgTestCase):
             " ORDER BY event_id", (proposal_id,)).fetchall()]
         self.assertEqual(actions, ["created", "skipped", "reverted"])
 
+    def test_the_queue_names_the_film_and_falls_back_to_the_file_name(self):
+        upsert_proposal(self.conn, video_id=VIDEO, performer_name="Named Film", source="phash")
+        upsert_proposal(self.conn, video_id="telegram:-100:1:9002", performer_name="No Row",
+                        source="phash")
+        self.conn.execute(
+            "INSERT INTO videos (id, provider, title, source_filename) VALUES (%s, %s, %s, %s)"
+            " ON CONFLICT (id) DO UPDATE SET title = EXCLUDED.title", (VIDEO, "telegram",
+                                                                     "Brother Crush 8", "bc8.mp4"))
+        self.conn.execute(
+            "INSERT INTO videos (id, provider, title, source_filename) VALUES (%s, %s, %s, %s)"
+            " ON CONFLICT (id) DO UPDATE SET title = EXCLUDED.title",
+            ("telegram:-100:1:9003", "telegram", "  ", "unnamed-scene.mkv"))
+        upsert_proposal(self.conn, video_id="telegram:-100:1:9003", performer_name="No Title",
+                        source="phash")
+        self.conn.commit()
+
+        titles = {row["performer_name"]: row["video_title"]
+                  for row in list_proposals(self.conn, status="pending")}
+        self.assertEqual(titles["Named Film"], "Brother Crush 8")
+        self.assertEqual(titles["No Title"], "unnamed-scene.mkv")
+        self.assertIsNone(titles["No Row"])
+
     def test_stats_report_sources_and_history(self):
         first = upsert_proposal(self.conn, video_id=VIDEO, performer_name="A", source="ocr")
         upsert_proposal(self.conn, video_id=VIDEO, performer_name="B", source="ocr")
