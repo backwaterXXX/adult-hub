@@ -1,4 +1,6 @@
+import os
 import subprocess
+import threading
 import time
 import unittest
 import sys
@@ -516,6 +518,56 @@ class _Response:
 
     def iter_bytes(self):
         yield self.data
+
+
+class MlHookBudgetTests(unittest.TestCase):
+    """A wedged detector must not hold the pHash result."""
+
+    def _state(self):
+        state = video_fingerprints._MlExtractionState.__new__(video_fingerprints._MlExtractionState)
+        state.dir = ""
+        state.frames = [{"index": 0, "timestamp": 1.0, "path": "/tmp/frame_00.jpg"}]
+        state.bytes_used = 0
+        state.skipped = 0
+        state.width = 960
+        state.error = None
+        return state
+
+    def test_hanging_callback_is_abandoned_with_an_error(self):
+        state = self._state()
+        release = threading.Event()
+
+        def hang(_frames):
+            release.wait(30)
+
+        with mock.patch.dict(os.environ, {"PHASH_FACE_SHADOW_TIMEOUT_SECONDS": "0.1"}):
+            started = time.monotonic()
+            video_fingerprints._run_ml_hooks(state, hang, None)
+            elapsed = time.monotonic() - started
+        release.set()
+
+        self.assertLess(elapsed, 10)
+        self.assertEqual(state.error, "MlTimeout")
+
+    def test_callback_error_still_only_logs(self):
+        state = self._state()
+
+        def boom(_frames):
+            raise RuntimeError("detector exploded")
+
+        with mock.patch.dict(os.environ, {"PHASH_FACE_SHADOW_TIMEOUT_SECONDS": "5"}):
+            video_fingerprints._run_ml_hooks(state, boom, None)
+
+        self.assertEqual(state.error, "RuntimeError")
+
+    def test_zero_budget_disables_the_cap(self):
+        with mock.patch.dict(os.environ, {"PHASH_FACE_SHADOW_TIMEOUT_SECONDS": "0"}):
+            self.assertIsNone(video_fingerprints.ml_hook_timeout_seconds())
+
+    def test_default_cap_leaves_room_for_the_callback_deadline(self):
+        with mock.patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("PHASH_FACE_SHADOW_TIMEOUT_SECONDS", None)
+            self.assertEqual(video_fingerprints.ml_hook_timeout_seconds(), 65.0)
 
 
 if __name__ == "__main__":

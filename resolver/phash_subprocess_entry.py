@@ -44,7 +44,36 @@ def _ml_kwargs(payload: dict, kind: str) -> tuple[dict, dict | None]:
             video_id=str(payload.get("video_id") or ""))
         if callback is not None:
             kwargs["ml_frame_callback"] = callback
+            # The stats sink is the only report of a detection step that was cut
+            # short (its own deadline or the wall-clock backstop), so keep it: the
+            # parent turns it into a recorded "skipped" reason instead of losing
+            # the attempt.
+            stats: dict = {}
+
+            def _collect(stats_payload: dict) -> None:
+                stats.update(stats_payload)
+
+            kwargs["ml_stats_sink"] = _collect
+            shadow_state["_stats"] = stats
     return kwargs, shadow_state
+
+
+def _final_shadow_state(shadow_state: dict | None) -> dict | None:
+    """Fold the ML stats into the payload: a cut-short analysis keeps its reason."""
+    if shadow_state is None:
+        return None
+    state = {key: value for key, value in shadow_state.items() if not key.startswith("_")}
+    stats = shadow_state.get("_stats") or {}
+    error = stats.get("error")
+    if error:
+        state["status"] = "skipped"
+        state["reason"] = str(error)
+        state["frames"] = {
+            "frames_in": int(stats.get("frames") or 0),
+            "frames_skipped_deadline": int(stats.get("skipped") or 0),
+            "faces_usable": int((state.get("frames") or {}).get("faces_usable") or 0),
+        }
+    return state
 
 
 def _success_response(output: tuple, kind: str, shadow_state: dict | None) -> dict:
@@ -58,8 +87,9 @@ def _success_response(output: tuple, kind: str, shadow_state: dict | None) -> di
         "bytes_read": bytes_read,
         "thumbnail": base64.b64encode(thumbnail).decode("ascii") if thumbnail else None,
     }
-    if shadow_state is not None:
-        response["face_shadow"] = shadow_state
+    final_state = _final_shadow_state(shadow_state)
+    if final_state is not None:
+        response["face_shadow"] = final_state
     return response
 
 

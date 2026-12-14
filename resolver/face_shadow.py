@@ -44,10 +44,29 @@ LOGGER = logging.getLogger("resolver.face_shadow")
 GALLERY_CACHE_SECONDS = 600.0
 _GALLERY_CACHE: dict[str, Any] = {"inputs": None, "loaded_at": 0.0, "model_version": ""}
 
+# Detection shares its process with the pHash run, so it gets a wall-clock budget:
+# when the models are slow or wedged, the remaining frames are dropped and the
+# pHash still returns. 0 disables the budget.
+DEFAULT_DETECTION_BUDGET_SECONDS = 60.0
+
 
 def face_shadow_enabled() -> bool:
     """Return True only when ``PHASH_FACE_SHADOW_ENABLED`` is explicitly true."""
     return os.getenv("PHASH_FACE_SHADOW_ENABLED", "false").strip().lower() == "true"
+
+
+def detection_budget_seconds() -> float:
+    """How long detection may run inside one pHash job (0 means no limit)."""
+    raw = os.getenv("PHASH_FACE_SHADOW_TIMEOUT_SECONDS")
+    if raw is None:
+        return DEFAULT_DETECTION_BUDGET_SECONDS
+    try:
+        value = float(raw)
+    except (TypeError, ValueError):
+        return DEFAULT_DETECTION_BUDGET_SECONDS
+    if value <= 0:
+        return 0.0
+    return min(value, 600.0)
 
 
 def collect_shadow_observations(
@@ -55,6 +74,7 @@ def collect_shadow_observations(
     detector: Any,
     *,
     settings: MatchSettings | None = None,
+    deadline: float | None = None,
 ) -> dict[str, Any]:
     """Run face detection on Stage 5 frames and return JSON-safe observations."""
     inputs: list[FrameInput] = []
@@ -63,7 +83,7 @@ def collect_shadow_observations(
         if data is None:
             continue
         inputs.append(FrameInput(timestamp=float(frame.get("timestamp", 0.0)), image_bytes=data))
-    observations = observe_frames(inputs, detector, settings=settings)
+    observations = observe_frames(inputs, detector, settings=settings, deadline=deadline)
     return {
         "status": "ok",
         "frames": observations.summary(),
@@ -84,6 +104,7 @@ def make_shadow_callback(
     detector_factory: Callable[[], Any] | None = None,
     settings: MatchSettings | None = None,
     video_id: str = "",
+    budget_seconds: float | None = None,
 ) -> tuple[Callable[[list[dict[str, Any]]], None] | None, dict[str, Any]]:
     """Build a Stage 5 callback for child-side face detection, or skip safely."""
     try:
@@ -103,11 +124,15 @@ def make_shadow_callback(
         "model_version": str(getattr(detector, "model_version", "unknown")),
     }
 
+    budget = detection_budget_seconds() if budget_seconds is None else float(budget_seconds)
+    deadline = time.monotonic() + budget if budget > 0 else None
+
     def _callback(frames: list[dict[str, Any]]) -> None:
         identity = {"video_id": state["video_id"], "model_version": state["model_version"]}
         try:
             state.clear()
-            state.update(collect_shadow_observations(frames, detector, settings=settings))
+            state.update(collect_shadow_observations(
+                frames, detector, settings=settings, deadline=deadline))
         except Exception as exc:
             state.clear()
             state.update({"status": "skipped", "reason": type(exc).__name__})

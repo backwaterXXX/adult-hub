@@ -211,6 +211,46 @@ class TestFaceShadowEndToEnd(unittest.TestCase):
         mock_store.assert_called_once()
         mock_fail.assert_not_called()
 
+    def test_flag_can_be_switched_off_without_a_restart(self):
+        with tempfile.TemporaryDirectory() as ml_dir:
+            with patch.dict(os.environ, {
+                "PHASH_FACE_SHADOW_ENABLED": "true",
+                "PHASH_ML_FRAMES_DIR": ml_dir,
+            }):
+                enabled, job_dir = phash_worker._ml_frames_settings("combined")
+                self.assertTrue(enabled.get("face_shadow"))
+                self.assertIsNotNone(job_dir)
+            with patch.dict(os.environ, {"PHASH_FACE_SHADOW_ENABLED": "false"}):
+                disabled, no_dir = phash_worker._ml_frames_settings("combined")
+        self.assertEqual(disabled, {})
+        self.assertIsNone(no_dir)
+
+    def test_detection_budget_is_bounded_and_can_be_disabled(self):
+        with patch.dict(os.environ, {"PHASH_FACE_SHADOW_TIMEOUT_SECONDS": "15"}):
+            self.assertEqual(face_shadow.detection_budget_seconds(), 15.0)
+        with patch.dict(os.environ, {"PHASH_FACE_SHADOW_TIMEOUT_SECONDS": "0"}):
+            self.assertEqual(face_shadow.detection_budget_seconds(), 0.0)
+        with patch.dict(os.environ, {"PHASH_FACE_SHADOW_TIMEOUT_SECONDS": "nonsense"}):
+            self.assertEqual(face_shadow.detection_budget_seconds(),
+                             face_shadow.DEFAULT_DETECTION_BUDGET_SECONDS)
+
+    def test_a_cut_short_analysis_keeps_its_reason_in_the_payload(self):
+        from resolver.phash_subprocess_entry import _final_shadow_state
+
+        state = {"status": "skipped", "reason": "no_frames_extracted",
+                 "_stats": {"frames": 25, "skipped": 0, "error": "MlTimeout"}}
+        final = _final_shadow_state(state)
+        payload = {"status": "ok", "reason": "", "frames": {"faces_usable": 3}}
+
+        folded = _final_shadow_state({**payload, "_stats": {"frames": 25, "error": "MlTimeout"}})
+
+        self.assertEqual(state["status"], "skipped")
+        self.assertEqual(final["reason"], "MlTimeout")
+        self.assertNotIn("_stats", final)
+        self.assertEqual(folded["status"], "skipped")
+        self.assertEqual(folded["reason"], "MlTimeout")
+        self.assertEqual(folded["frames"]["faces_usable"], 3)
+
     def test_worker_enabled_enables_ml_frames_and_shadow_flag(self):
         with tempfile.TemporaryDirectory() as ml_dir, \
              patch.dict(os.environ, {

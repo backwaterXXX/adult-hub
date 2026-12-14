@@ -96,6 +96,24 @@ Measured against a live Telegram stream behind the `256 KiB/s` fingerprinting li
 | `640` | identical | `+0.00%` to `-7.61%` | 226–440 KB | not worse than disabled |
 | `960` | identical | `+0.00%` to `-1.76%` | 226–743 KB | not worse than disabled |
 
+#### Face-shadow detection budget
+
+Detection runs inside the pHash process, so it is bounded twice: it stops between
+frames once `PHASH_FACE_SHADOW_TIMEOUT_SECONDS` passes, and the callback itself is
+abandoned (as `MlTimeout`) if a single detector call never returns. Either way the
+pHash result is still produced, and the parent records the attempt with
+`reason=skipped:MlTimeout`.
+
+| Variable | Default | Description |
+| :--- | :--- | :--- |
+| `PHASH_FACE_SHADOW_TIMEOUT_SECONDS` | `60` | Wall-clock budget for detection in one pHash job, clamped to 0–600. `0` removes the limit. Dropped frames are counted as `frames_skipped_deadline`. |
+| `PHASH_FACE_SHADOW_ENABLED` | `false` | Read per job, so setting it back to `false` stops detection on the next film without a restart; nothing is extracted or scored. |
+
+`tools/observe_face_shadow.py --since-hours 24` reports decisions per level and
+reason (including `skipped:` attempts), pHash timeouts and failures, and pHash
+duration and transfer for jobs with and without a decision - the numbers Stage 5.2
+watches while normal jobs run.
+
 #### Reference-gallery lookalike audit
 
 An automatic face match must abstain when two performers' reference galleries are

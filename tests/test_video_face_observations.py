@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import os
 import tempfile
+import time
 import unittest
 from dataclasses import dataclass
 
@@ -99,6 +100,26 @@ class ObserveFramesTest(unittest.TestCase):
         self.assertEqual(result.frames_invalid, 1)
         self.assertEqual(len(result.observations), 1)
         self.assertEqual(result.observations[0].timestamp, 2.0)
+
+    def test_deadline_drops_the_remaining_frames(self) -> None:
+        detector = FakeDetector({b"frame": [face(120)]})
+        frames = [FrameInput(timestamp=float(index), image_bytes=b"frame") for index in range(4)]
+
+        result = observe_frames(frames, detector, deadline=time.monotonic() - 1)
+
+        self.assertEqual(result.frames_in, 0)
+        self.assertEqual(result.frames_skipped_deadline, 4)
+        self.assertEqual(result.observations, ())
+        self.assertEqual(result.summary()["frames_skipped_deadline"], 4)
+
+    def test_deadline_in_the_future_keeps_every_frame(self) -> None:
+        detector = FakeDetector({b"frame": [face(120)]})
+        frames = [FrameInput(timestamp=float(index), image_bytes=b"frame") for index in range(3)]
+
+        result = observe_frames(frames, detector, deadline=time.monotonic() + 60)
+
+        self.assertEqual(result.frames_in, 3)
+        self.assertEqual(result.frames_skipped_deadline, 0)
 
     def test_empty_input_yields_empty_counts(self) -> None:
         result = observe_frames([], FakeDetector())

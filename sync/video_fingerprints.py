@@ -818,6 +818,57 @@ def _cleanup_ml_state(ml_state: Optional[_MlExtractionState]) -> None:
     shutil.rmtree(ml_state.dir, ignore_errors=True)
 
 
+def ml_hook_timeout_seconds() -> Optional[float]:
+    """Hard cap for the ML callback, a backstop behind its own per-frame deadline.
+
+    The callback already stops between frames when it runs out of budget; this
+    guards the case where a single detector call never returns. ``None`` means no
+    cap.
+    """
+    raw = os.environ.get("PHASH_FACE_SHADOW_TIMEOUT_SECONDS")
+    try:
+        value = float(raw) if raw is not None else 60.0
+    except (TypeError, ValueError):
+        value = 60.0
+    if value <= 0:
+        return None
+    # Slack for a detector call that is already in flight to return; the callback
+    # itself stops between frames at its own deadline.
+    return min(value, 600.0) + 5.0
+
+
+class _MlHookTimeout(RuntimeError):
+    """The optional ML callback did not return inside its wall-clock budget."""
+
+
+def _call_with_timeout(callback: Callable[..., Any], payload: Any,
+                       timeout_seconds: Optional[float]) -> Any:
+    """Run ``callback`` and give up waiting after ``timeout_seconds``.
+
+    A detector wedged inside a native call cannot be interrupted from Python, so
+    the callback runs in a daemon thread: the pHash result does not wait for it,
+    and the thread dies with the child process that is about to exit anyway.
+    """
+    if timeout_seconds is None:
+        return callback(payload)
+    outcome: dict[str, Any] = {}
+
+    def run() -> None:
+        try:
+            outcome["value"] = callback(payload)
+        except BaseException as exc:  # re-raised in the caller
+            outcome["error"] = exc
+
+    thread = threading.Thread(target=run, daemon=True)
+    thread.start()
+    thread.join(timeout_seconds)
+    if thread.is_alive():
+        raise _MlHookTimeout(f"ML callback exceeded {timeout_seconds:.0f}s")
+    if "error" in outcome:
+        raise outcome["error"]
+    return outcome.get("value")
+
+
 def _run_ml_hooks(
     ml_state: Optional[_MlExtractionState],
     ml_frame_callback: Optional[Callable[[list[dict[str, Any]]], Any]],
@@ -827,7 +878,13 @@ def _run_ml_hooks(
         return
     if ml_frame_callback is not None and ml_state.frames:
         try:
-            ml_frame_callback(list(ml_state.frames))
+            _call_with_timeout(ml_frame_callback, list(ml_state.frames),
+                               ml_hook_timeout_seconds())
+        except _MlHookTimeout:
+            ml_state.error = "MlTimeout"
+            logger.warning(
+                "Optional ML frame analysis exceeded its budget; continuing pHash"
+            )
         except Exception as exc:
             ml_state.error = type(exc).__name__
             logger.warning(
