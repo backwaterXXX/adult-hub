@@ -212,7 +212,7 @@
   const SECTION_TAB_PANES = {
     libraryTabList: { videos: '#libraryVideosPane', duplicates: '#libraryDuplicatesPane',
       suggestions: '#librarySuggestionsPane', quarantine: '#libraryQuarantinePane',
-      matching: '#libraryMatchingPane' },
+      matching: '#libraryMatchingPane', proposals: '#libraryProposalsPane' },
     performersTabList: { directory: '#performerDirectoryPane', review: '#performerReviewPane', 'name-variants': '#performerNameVariantsPane' }
   };
   // Each tab anchor keeps its panel id in sync, following the <name>Tab / <name>Pane convention.

@@ -29,6 +29,11 @@ class ProposalPanelWiringTest(unittest.TestCase):
                        "proposalSourceRows", "proposalHistoryRows", "proposalRefresh"):
             self.assertIn(f'id="{anchor}"', self.template, anchor)
 
+    def test_core_unhides_the_pane_when_the_tab_is_active(self):
+        # A pane missing from this map stays hidden for ever: the tab looks
+        # dead even though its loader ran.
+        self.assertIn("proposals: '#libraryProposalsPane'", self.core)
+
     def test_core_routes_the_tab_and_loads_it(self):
         self.assertIn("'proposals'", self.core)
         self.assertIn("if (tab === 'proposals') loadProposals();", self.core)
