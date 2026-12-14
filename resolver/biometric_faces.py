@@ -122,19 +122,27 @@ class FaceExtractor:
 
         try:
             with Image.open(BytesIO(image_bytes)) as source:
-                width, height = source.size
+                # The detector must be told the size of the pixels it will see, so
+                # measure the image after the EXIF rotation: a portrait photo with
+                # a landscape sensor orientation swaps width and height here, and a
+                # stale input size makes YuNet reject the frame.
+                upright = ImageOps.exif_transpose(source)
+                width, height = upright.size
                 if (width < 1 or height < 1 or max(width, height) > MAX_IMAGE_SIDE
                         or width * height > MAX_IMAGE_PIXELS):
                     raise BiometricConfigurationError("Image dimensions exceed the configured limit")
-                rgb = np.asarray(ImageOps.exif_transpose(source).convert("RGB"), dtype=np.uint8)
+                rgb = np.asarray(upright.convert("RGB"), dtype=np.uint8)
         except BiometricConfigurationError:
             raise
         except (Image.DecompressionBombError, OSError, ValueError) as exc:
             raise BiometricConfigurationError("Input is not a supported image") from exc
         frame = np.ascontiguousarray(rgb[:, :, ::-1])
 
-        self._detector.setInputSize((width, height))
-        _status, detections = self._detector.detect(frame)
+        try:
+            self._detector.setInputSize((frame.shape[1], frame.shape[0]))
+            _status, detections = self._detector.detect(frame)
+        except self._cv2.error as exc:
+            raise BiometricConfigurationError("Input is not a supported image") from exc
         if detections is None or len(detections) == 0:
             return ()
 

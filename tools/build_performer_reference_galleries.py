@@ -117,14 +117,23 @@ def main(argv: list[str] | None = None) -> int:
                 headers={"User-Agent": "AdultHub-Local-Reference-Builder/1.0"},
             ) as client:
                 for candidate in candidates[:limit]:
-                    result = build_performer_reference_gallery(
-                        conn,
-                        candidate.performer_id,
-                        extractor,
-                        client,
-                        apply=bool(args.apply),
-                        pause_seconds=pause_seconds,
-                    )
+                    try:
+                        result = build_performer_reference_gallery(
+                            conn,
+                            candidate.performer_id,
+                            extractor,
+                            client,
+                            apply=bool(args.apply),
+                            pause_seconds=pause_seconds,
+                        )
+                    except Exception as exc:  # one unusable profile must not empty the batch
+                        conn.rollback()
+                        results.append({
+                            "performer_id": candidate.performer_id,
+                            "state": "failed",
+                            "failure_reason": type(exc).__name__,
+                        })
+                        continue
                     results.append({
                         "performer_id": result.performer_id,
                         "state": result.state,
