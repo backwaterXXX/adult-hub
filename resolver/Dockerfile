@@ -40,6 +40,7 @@ COPY tools/__init__.py ./tools/__init__.py
 COPY tools/export_video_duplicate_review_corpus.py ./tools/export_video_duplicate_review_corpus.py
 COPY tools/backfill_telegram_file_sizes.py ./tools/backfill_telegram_file_sizes.py
 COPY tools/build_performer_reference_galleries.py ./tools/build_performer_reference_galleries.py
+COPY tools/audit_reference_galleries.py ./tools/audit_reference_galleries.py
 
 EXPOSE 8090
 

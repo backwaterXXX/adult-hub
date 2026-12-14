@@ -1,0 +1,173 @@
+#!/usr/bin/env python3
+"""Report the state and quality of the local performer reference galleries.
+
+Usage:
+    python3 tools/audit_reference_galleries.py
+
+The tool only reads PostgreSQL. It prints a single JSON object with the
+gallery status counts, the coherence of each ready gallery, the strongest
+similarities between different performers' centroids, the per-source share of
+accepted references, and why the remaining profiles abstained. Embeddings and
+centroids are summarised as similarity statistics; no vectors, image bytes or
+source URLs are printed.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+from pathlib import Path
+import statistics
+import sys
+
+import numpy as np
+
+REPO_ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(REPO_ROOT))
+
+from common import db  # noqa: E402 - the checkout is added to sys.path above
+
+
+def _vector(blob: bytes, dimensions: int) -> np.ndarray:
+    return np.frombuffer(blob, dtype="<f4").astype(np.float32).reshape(dimensions)
+
+
+def _round(value: float | None) -> float | None:
+    return None if value is None else round(float(value), 4)
+
+
+def _coherence(conn, galleries: list[tuple]) -> list[dict]:
+    """Median and minimum pairwise cosine inside each ready gallery."""
+    report = []
+    for performer_id, name, centroid, dimensions in galleries:
+        rows = conn.execute(
+            "SELECT embedding FROM performer_reference_embeddings WHERE performer_id=%s",
+            (performer_id,),
+        ).fetchall()
+        if len(rows) < 2:
+            continue
+        matrix = np.asarray([_vector(row[0], dimensions) for row in rows], dtype=np.float32)
+        similarities = matrix @ matrix.T
+        pairs = [float(similarities[left, right])
+                 for left in range(len(matrix)) for right in range(left + 1, len(matrix))]
+        mean = matrix.mean(axis=0)
+        report.append({
+            "performer_id": performer_id,
+            "name": name,
+            "references": len(rows),
+            "pairwise_cosine_median": _round(statistics.median(pairs)),
+            "pairwise_cosine_minimum": _round(min(pairs)),
+            # Guards the stored centroid against drifting away from its members.
+            "centroid_vs_member_mean": _round(
+                float(_vector(centroid, dimensions) @ (mean / np.linalg.norm(mean)))),
+        })
+    report.sort(key=lambda item: item["pairwise_cosine_median"])
+    return report
+
+
+def _separation(conn, galleries: list[tuple], limit: int = 5) -> dict:
+    """Strongest centroid similarity between two different performers."""
+    centroids = [(_vector(centroid, dimensions), name)
+                 for _performer_id, name, centroid, dimensions in galleries]
+    if len(centroids) < 2:
+        return {"pairs": [], "above_threshold": 0, "maximum": None}
+    matrix = np.asarray([item[0] for item in centroids], dtype=np.float32)
+    similarities = matrix @ matrix.T
+    np.fill_diagonal(similarities, -1.0)
+    pairs = []
+    for left in range(len(centroids)):
+        for right in range(left + 1, len(centroids)):
+            pairs.append((float(similarities[left, right]),
+                          centroids[left][1], centroids[right][1]))
+    pairs.sort(reverse=True)
+    return {
+        "maximum": _round(pairs[0][0]),
+        "top_pairs": [{"cosine": _round(score), "performers": [first, second]}
+                      for score, first, second in pairs[:limit]],
+        "above_intra_gallery_threshold": sum(1 for score, _first, _second in pairs
+                                            if score >= 0.5),
+    }
+
+
+def _source_mix(conn) -> list[dict]:
+    """How many accepted references each provider contributed on its own."""
+    rows = conn.execute("""
+        SELECT single_source.source, count(*) AS accepted
+        FROM performer_reference_embeddings AS e
+        JOIN (
+            SELECT performer_id, content_sha256, min(source) AS source
+            FROM performer_reference_images
+            WHERE active=TRUE AND content_sha256 IS NOT NULL
+            GROUP BY performer_id, content_sha256
+            HAVING count(DISTINCT source) = 1
+        ) AS single_source
+          ON single_source.performer_id = e.performer_id
+         AND single_source.content_sha256 = e.content_sha256
+        GROUP BY single_source.source
+        ORDER BY accepted DESC
+    """).fetchall()
+    return [{"source": str(row[0]), "accepted_references": int(row[1])} for row in rows]
+
+
+def _abstentions(conn) -> list[dict]:
+    rows = conn.execute("""
+        SELECT CASE WHEN single_face_count < 3 THEN 'too_few_single_face_images'
+                    ELSE 'consensus_without_a_dominant_cluster' END AS reason,
+               count(*) AS profiles,
+               min(reference_image_count) AS fewest_images,
+               max(reference_image_count) AS most_images
+        FROM performer_reference_galleries
+        WHERE status = 'no_vector'
+        GROUP BY 1
+        ORDER BY profiles DESC
+    """).fetchall()
+    return [{"reason": str(row[0]), "profiles": int(row[1]),
+             "images_range": [int(row[2]), int(row[3])]} for row in rows]
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--top-pairs", type=int, default=5)
+    args = parser.parse_args(argv)
+
+    db_url = (os.environ.get("DATABASE_URL") or os.environ.get("HUB_DB_URL")
+              or "dbname=adulthub").strip()
+    conn = db.connect(db_url)
+    try:
+        statuses = conn.execute(
+            "SELECT status, count(*) FROM performer_reference_galleries "
+            "GROUP BY status ORDER BY status").fetchall()
+        faces = conn.execute(
+            "SELECT face_count, count(*) FROM performer_reference_images "
+            "WHERE processed_at IS NOT NULL GROUP BY face_count ORDER BY face_count").fetchall()
+        galleries = conn.execute("""
+            SELECT performer_id, model_version, centroid, embedding_dimensions, name
+            FROM performer_reference_galleries AS g
+            JOIN performer_catalog AS c ON c.id = g.performer_id
+            WHERE g.status = 'ready'
+        """).fetchall()
+        accepted = conn.execute(
+            "SELECT count(*) FROM performer_reference_embeddings").fetchone()[0]
+        model_versions = {str(row[1]) for row in galleries}
+        ready = [(row[0], row[4], row[2], row[3]) for row in galleries]
+
+        print(json.dumps({
+            "ok": True,
+            "galleries_by_status": {str(name): int(count) for name, count in statuses},
+            "ready_galleries": len(ready),
+            "accepted_references": int(accepted),
+            "model_versions": sorted(model_versions),
+            "processed_images_by_face_count": {str(name): int(count) for name, count in faces},
+            "weakest_galleries": _coherence(conn, ready)[:args.top_pairs],
+            "centroid_separation": _separation(conn, ready, args.top_pairs),
+            "accepted_references_by_source": _source_mix(conn),
+            "abstentions": _abstentions(conn),
+        }, sort_keys=True))
+        return 0
+    finally:
+        conn.close()
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
