@@ -57,6 +57,7 @@ from common.migrations.m0037_performer_lookalike_exclusions import migration as 
 from common.migrations.m0038_video_cast_proposals import migration as video_cast_proposals
 from common.migrations.m0039_cast_proposal_application import migration as cast_proposal_application
 from common.migrations.m0040_face_match_evidence import migration as face_match_evidence
+from common.migrations.m0041_cast_proposal_skipped import migration as cast_proposal_skipped
 
 logger = logging.getLogger(__name__)
 
@@ -103,6 +104,7 @@ MIGRATIONS: tuple[Migration, ...] = (
     video_cast_proposals,
     cast_proposal_application,
     face_match_evidence,
+    cast_proposal_skipped,
 )
 
 

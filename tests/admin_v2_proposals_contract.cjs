@@ -33,16 +33,20 @@ for (const id of ['#proposalFeedback', '#proposalSummary', '#proposalRows',
   '#proposalSourceRows', '#proposalHistoryRows', '#proposalRefresh']) {
   hosts.set(id, new Element('div'));
 }
-const filterButtons = ['pending', 'approved', 'rejected'].map(status => {
+const filterButtons = ['pending', 'approved', 'rejected', 'skipped'].map(status => {
   const button = new Element('button');
   button.setAttribute('data-proposal-filter', status);
   return button;
 });
 
+const body = new Element('body');
 const document = {
   querySelector: selector => hosts.get(selector) || null,
   querySelectorAll: selector => (selector === '[data-proposal-filter]' ? filterButtons : []),
   createElement: tag => new Element(tag),
+  body,
+  listeners: {},
+  addEventListener(name, handler) { (this.listeners[name] = this.listeners[name] || []).push(handler); },
 };
 
 const requests = [];
@@ -80,7 +84,7 @@ function overview() {
     errors: 2,
     analysed_jobs: 30,
     since_hours: 168,
-    totals: { pending: 3, approved: 1, rejected: 4, withdrawn: 0, videos: 8 },
+    totals: { pending: 3, approved: 1, rejected: 4, withdrawn: 0, skipped: 2, videos: 8 },
     by_source: [{ source: 'phash', status: 'pending', proposals: 3 }],
     history: [{ action: 'approved', events: 1 }, { action: 'rejected', events: 4 }],
   };
@@ -115,6 +119,8 @@ function queue(status) {
   evidencePayload = {
     ok: true,
     reference_url: 'https://stashdb.org/images/ref.jpg',
+    reference_urls: ['https://stashdb.org/images/ref.jpg', 'https://stashdb.org/images/ref2.jpg',
+      'https://stashdb.org/images/ref3.jpg'],
     reference_source: 'reference_image',
     frame: { job_id: 'p-job-1', timestamp_seconds: 12.4, box_min_side: 96,
       image_data_url: 'data:image/jpeg;base64,AAAA' },
@@ -143,7 +149,7 @@ function queue(status) {
   await new Promise(resolve => setImmediate(resolve));
   assert.ok(requests.some(url => url.url && url.url.endsWith('/evidence')),
     'the row asks for its evidence');
-  const imageRow = hosts.get('#proposalRows').children[0];
+  const imageRow = firstRow();
   const faces = imageRow.textContent;
   assert.ok(faces.includes('reference'), 'the reference photo is labelled');
   assert.ok(faces.includes('matched at 12s'), 'the matched frame says when it was');
@@ -153,9 +159,32 @@ function queue(status) {
     (node.children || []).forEach(collect);
   };
   collect(imageRow);
-  assert.strictEqual(images.length, 2, 'reference and matched frame');
+  assert.strictEqual(images.length, 4, 'the matched frame and three reference photos');
   assert.ok(images.some(img => img.attributes.src === 'https://stashdb.org/images/ref.jpg'));
+  assert.ok(images.some(img => img.attributes.src === 'https://stashdb.org/images/ref3.jpg'),
+    'every reference photo gets a tile');
   assert.ok(images.some(img => String(img.attributes.src || '').startsWith('data:image/jpeg')));
+  assert.ok(faces.includes('reference 1') && faces.includes('reference 3'),
+    'the reference tiles are distinguishable');
+
+  // The strip lives in a real cell, so the table is not broken by the pictures.
+  const stripCell = imageRow.children.find(child => child.getAttribute('data-label') === 'Faces');
+  assert.ok(stripCell, 'the pictures sit in a table cell');
+  const strip = stripCell.children[0];
+  assert.strictEqual(strip.className, 'face-strip', 'the references scroll in a strip');
+
+  // Enlarging a tile no longer pushes the neighbouring rows apart: the zoom is one
+  // overlay outside the table.
+  const frameImage = images.find(img => String(img.attributes.src || '').startsWith('data:image/jpeg'));
+  frameImage.click();
+  assert.strictEqual(body.children.length, 1, 'one shared zoom overlay');
+  const overlay = body.children[0];
+  assert.strictEqual(overlay.className, 'face-preview');
+  assert.strictEqual(overlay.hidden, false, 'clicking a tile opens the zoom');
+  assert.strictEqual(overlay.children[0].attributes.src, frameImage.attributes.src,
+    'the overlay shows the picture that was clicked');
+  overlay.click();
+  assert.strictEqual(overlay.hidden, true, 'a click closes the zoom');
 
   const rows = hosts.get('#proposalRows').textContent;
   assert.ok(rows.includes('Adam Awbride'), 'the performer is listed');
@@ -179,6 +208,34 @@ function queue(status) {
   assert.strictEqual(post.payload.status, 'approved');
   assert.ok(requests.some(item => item.method === 'GET'), 'the queue is reloaded after a decision');
   assert.ok(AdminV2.feedback.some(entry => /approved/i.test(entry.message)), 'the reviewer is told what happened');
+
+  // A reviewer who cannot judge the frame skips it instead of guessing.
+  queuePayload = queue('pending');
+  decisionPayload = { ok: true, changed: true, status: 'skipped' };
+  AdminV2.feedback.length = 0;
+  await AdminV2.loadProposals();
+  const pendingRow = firstRow();
+  const pendingActions = pendingRow.children[pendingRow.children.length - 1].children;
+  const skip = pendingActions.find(button => button.textContent === 'Not sure');
+  assert.ok(skip, 'a pending proposal can be skipped');
+  assert.strictEqual(skip.getAttribute('data-status'), 'skipped');
+  requests.length = 0;
+  await skip.listeners.click[0]();
+  assert.strictEqual(requests.find(item => item.method === 'POST').payload.status, 'skipped');
+
+  // A skipped proposal is not a decision to live with for ever: it can be reverted.
+  queuePayload = queue('skipped');
+  decisionPayload = { ok: true, changed: true, status: 'pending' };
+  AdminV2.feedback.length = 0;
+  await AdminV2.loadProposals('skipped');
+  assert.ok(hosts.get('#proposalRows').textContent.includes('Skipped'),
+    'a skipped proposal says so');
+  const skippedRow = firstRow();
+  const skippedActions = skippedRow.children[skippedRow.children.length - 1].children;
+  assert.strictEqual(skippedActions.length, 1, 'a skipped proposal offers only the revert');
+  requests.length = 0;
+  await skippedActions[0].listeners.click[0]();
+  assert.strictEqual(requests.find(item => item.method === 'POST').payload.status, 'pending');
 
   // A decision that changed nothing is reported as such, not as success.
   queuePayload = queue('pending');

@@ -5,6 +5,7 @@ from __future__ import annotations
 import unittest
 
 from common.video_cast_proposals import (
+    STATUSES,
     approved_performers,
     decide_proposal,
     list_proposals,
@@ -35,9 +36,10 @@ class ProposalValidationTest(unittest.TestCase):
             upsert_proposal(None, video_id=VIDEO, performer_name="A", source="phash",
                             confidence=1.4)
 
-    def test_only_approved_or_rejected_are_decisions(self):
+    def test_a_decision_is_approved_rejected_or_skipped(self):
         with self.assertRaises(ValueError):
             decide_proposal(None, "prop-1", status="pending")
+        self.assertIn("skipped", STATUSES)
 
 
 class ProposalQueueTest(PgTestCase):
@@ -130,6 +132,30 @@ class ProposalQueueTest(PgTestCase):
         queue = proposals_needing_review(self.conn)
         self.assertEqual([row["performer_name"] for row in queue], ["B"])
 
+    def test_a_reviewer_can_skip_a_proposal_and_take_it_back(self):
+        # "Not sure" is neither approval nor rejection: the claim leaves the queue
+        # and never reaches the cast, but the decision stays in the history.
+        proposal_id = upsert_proposal(self.conn, video_id=VIDEO, performer_name="Skips A Lot",
+                                      source="phash", confidence=0.51)
+        self.conn.commit()
+
+        self.assertTrue(decide_proposal(self.conn, proposal_id, status="skipped",
+                                       actor="reviewer@local"))
+        self.conn.commit()
+        self.assertEqual(list_proposals(self.conn, status="pending"), [])
+        skipped = list_proposals(self.conn, status="skipped")
+        self.assertEqual([row["proposal_id"] for row in skipped], [proposal_id])
+        self.assertEqual(skipped[0]["decided_by"], "reviewer@local")
+        self.assertEqual(approved_performers(self.conn, VIDEO), [])
+
+        self.assertTrue(revert_proposal(self.conn, proposal_id, actor="reviewer@local"))
+        self.conn.commit()
+        self.assertEqual(list_proposals(self.conn, status="pending")[0]["proposal_id"], proposal_id)
+        actions = [row[0] for row in self.conn.execute(
+            "SELECT action FROM video_cast_proposal_events WHERE proposal_id = %s"
+            " ORDER BY event_id", (proposal_id,)).fetchall()]
+        self.assertEqual(actions, ["created", "skipped", "reverted"])
+
     def test_stats_report_sources_and_history(self):
         first = upsert_proposal(self.conn, video_id=VIDEO, performer_name="A", source="ocr")
         upsert_proposal(self.conn, video_id=VIDEO, performer_name="B", source="ocr")
@@ -139,6 +165,7 @@ class ProposalQueueTest(PgTestCase):
         stats = proposal_stats(self.conn, since_hours=24)
         self.assertEqual(stats["totals"]["pending"], 1)
         self.assertEqual(stats["totals"]["rejected"], 1)
+        self.assertEqual(stats["totals"]["skipped"], 0)
         self.assertEqual(stats["totals"]["videos"], 1)
         sources = {(row["source"], row["status"]): row["proposals"] for row in stats["by_source"]}
         self.assertEqual(sources[("ocr", "pending")], 1)

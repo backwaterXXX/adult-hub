@@ -10,6 +10,7 @@
     pending: 'Waiting for review',
     approved: 'Approved',
     rejected: 'Rejected',
+    skipped: 'Skipped (not sure)',
     withdrawn: 'Withdrawn',
   };
   const SOURCE_LABELS = {
@@ -79,46 +80,96 @@
     return node;
   }
 
-  // The two pictures a decision is made of: the performer's reference photo and
-  // the face the matcher compared. They are fetched per row because the list can
-  // hold a hundred proposals and an image does not belong in the list payload.
+  // A decision is made of two things: the face the matcher compared and the
+  // performer's own photos. One reference photo is rarely enough to recognise
+  // somebody at 76 pixels, so the row carries a strip of them that scrolls
+  // sideways instead of widening the table.
   let faceSlots = new Map();
+  let preview = null;
 
-  function facePair(proposal) {
-    const wrapper = el('div', 'face-pair');
-    const reference = el('figure');
-    const referenceImage = el('img');
-    referenceImage.setAttribute('alt', '');
-    referenceImage.setAttribute('loading', 'lazy');
-    referenceImage.hidden = true;
-    referenceImage.addEventListener('click', () => referenceImage.classList.toggle('is-large'));
-    const referenceCaption = el('figcaption', '', 'reference');
-    reference.append(referenceImage, referenceCaption);
-    const frame = el('figure');
-    const frameImage = el('img');
-    frameImage.setAttribute('alt', '');
-    frameImage.setAttribute('loading', 'lazy');
-    frameImage.hidden = true;
-    frameImage.addEventListener('click', () => frameImage.classList.toggle('is-large'));
-    const frameCaption = el('figcaption', '', 'matched frame');
-    frame.append(frameImage, frameCaption);
-    wrapper.append(reference, frame);
-    faceSlots.set(proposal.proposal_id, {
-      referenceImage, referenceCaption, frameImage, frameCaption,
-    });
-    return wrapper;
+  // Enlarging a tile inside the table pushed its neighbours apart, so the zoom
+  // lives in one overlay outside the flow and closes on click or Escape.
+  function previewNode() {
+    if (preview) return preview;
+    if (!document.body) return null;
+    const overlay = el('div', 'face-preview');
+    overlay.hidden = true;
+    const image = el('img');
+    image.setAttribute('alt', '');
+    const caption = el('p', 'face-preview-caption', '');
+    overlay.append(image, caption);
+    overlay.addEventListener('click', () => { overlay.hidden = true; });
+    document.body.append(overlay);
+    if (typeof document.addEventListener === 'function') {
+      document.addEventListener('keydown', event => {
+        if (event && event.key === 'Escape') overlay.hidden = true;
+      });
+    }
+    preview = { overlay, image, caption };
+    return preview;
   }
 
-  function showFace(slot, image, caption, url, text) {
-    if (!slot) return;
+  function openPreview(url, text) {
+    const node = previewNode();
+    if (!node || !url) return;
+    node.image.setAttribute('src', url);
+    node.caption.textContent = text || '';
+    node.overlay.hidden = false;
+  }
+
+  function faceTile(captionText) {
+    const figure = el('figure', 'face-tile');
+    const image = el('img');
+    image.setAttribute('alt', '');
+    image.setAttribute('loading', 'lazy');
+    image.hidden = true;
+    const caption = el('figcaption', '', captionText);
+    figure.append(image, caption);
+    image.addEventListener('click', () => {
+      if (image.hidden) return;
+      openPreview(image.getAttribute('src'), caption.textContent);
+    });
+    return { figure, image, caption };
+  }
+
+  // The strip sits in a real table cell: a bare <div> inside <tr> is invalid markup
+  // and browsers hoist it out of the table.
+  function faceStrip(proposal) {
+    const strip = el('div', 'face-strip');
+    const frame = faceTile('matched frame');
+    strip.append(frame.figure);
+    const cellNode = el('td');
+    cellNode.setAttribute('data-label', 'Faces');
+    cellNode.append(strip);
+    const slot = { strip, frame, references: [] };
+    faceSlots.set(proposal.proposal_id, slot);
+    return cellNode;
+  }
+
+  function showTile(tile, url, text) {
+    if (!tile) return;
+    tile.caption.textContent = text;
     if (!url) {
-      image.hidden = true;
-      caption.textContent = text;
+      tile.image.hidden = true;
       return;
     }
-    image.setAttribute('src', url);
-    image.hidden = false;
-    caption.textContent = text;
+    tile.image.setAttribute('src', url);
+    tile.image.hidden = false;
+  }
+
+  // Every performer photo gets its own tile; without any, one tile says so rather
+  // than leaving the reviewer to guess whether the picture is still loading.
+  function renderReferences(slot, urls, emptyText) {
+    if (!slot) return;
+    const tiles = urls && urls.length
+      ? urls.map((url, index) => {
+        const tile = faceTile(urls.length > 1 ? `reference ${index + 1}` : 'reference');
+        showTile(tile, url, tile.caption.textContent);
+        return tile;
+      })
+      : [faceTile(emptyText || 'no reference photo')];
+    slot.references = tiles;
+    slot.strip.replaceChildren(slot.frame.figure, ...tiles.map(tile => tile.figure));
   }
 
   // The crop is the face the matcher compared. When a proposal predates the crop
@@ -139,13 +190,13 @@
       const data = await window.AdminV2.getJson(
         `${endpoint}/${encodeURIComponent(proposal.proposal_id)}/evidence`);
       const frames = data && data.frame;
-      showFace(slot, slot.referenceImage, slot.referenceCaption,
-        data && data.reference_url, data && data.reference_url ? 'reference' : 'no reference photo');
-      showFace(slot, slot.frameImage, slot.frameCaption, frames && frames.image_data_url,
-        frameCaptionFor(frames));
+      showTile(slot.frame, frames && frames.image_data_url, frameCaptionFor(frames));
+      const listed = data && Array.isArray(data.reference_urls) ? data.reference_urls : [];
+      const urls = listed.length ? listed : [data && data.reference_url].filter(Boolean);
+      renderReferences(slot, urls);
     } catch {
-      showFace(slot, slot.referenceImage, slot.referenceCaption, null, 'evidence unavailable');
-      showFace(slot, slot.frameImage, slot.frameCaption, null, 'evidence unavailable');
+      showTile(slot.frame, null, 'evidence unavailable');
+      renderReferences(slot, [], 'evidence unavailable');
     }
   }
 
@@ -166,6 +217,9 @@
       actions.append(
         actionButton('Approve', 'button button-primary', proposal, 'approved'),
         actionButton('Reject', 'button button-quiet', proposal, 'rejected'),
+        // Not every frame can be judged: skipping keeps the proposal out of the
+        // cast without claiming the reviewer believes it is wrong.
+        actionButton('Not sure', 'button button-quiet', proposal, 'skipped'),
       );
     } else if (status === 'approved') {
       if (!proposal.applied) {
@@ -176,7 +230,7 @@
         actions.append(apply);
       }
       actions.append(actionButton('Revert', 'button button-quiet', proposal, 'pending'));
-    } else if (status === 'rejected') {
+    } else if (status === 'rejected' || status === 'skipped') {
       actions.append(actionButton('Revert', 'button button-quiet', proposal, 'pending'));
     }
     return actions;
@@ -240,7 +294,9 @@
     }
   }
 
-  const labelFor = status => (status === 'pending' ? 'Reverting' : `${status === 'approved' ? 'Approving' : 'Rejecting'}`);
+  const labelFor = status => ({
+    pending: 'Reverting', approved: 'Approving', rejected: 'Rejecting', skipped: 'Skipping',
+  }[status] || 'Updating');
 
   function renderOverview(data) {
     const totals = data.totals || {};
@@ -282,7 +338,7 @@
       const row = el('tr');
       row.append(
         cell(proposal.performer_name, false, 'Performer'),
-        facePair(proposal),
+        faceStrip(proposal),
         cell(proposal.video_id, false, 'Film'),
         cell(sourceName(proposal.source), false, 'Source'),
         cell(percent(proposal.confidence), true, 'Confidence'),

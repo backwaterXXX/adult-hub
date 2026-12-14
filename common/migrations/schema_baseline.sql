@@ -531,7 +531,7 @@ CREATE TABLE public.video_cast_proposals (
     CONSTRAINT video_cast_proposals_evidence_ck CHECK ((jsonb_typeof(evidence) = 'object'::text)),
     CONSTRAINT video_cast_proposals_name_ck CHECK ((btrim(performer_name) <> ''::text)),
     CONSTRAINT video_cast_proposals_source_ck CHECK ((source = ANY (ARRAY['ocr'::text, 'phash'::text, 'stashdb'::text, 'duplicate'::text, 'title'::text, 'experiment'::text, 'manual'::text]))),
-    CONSTRAINT video_cast_proposals_status_ck CHECK ((status = ANY (ARRAY['pending'::text, 'approved'::text, 'rejected'::text, 'withdrawn'::text])))
+    CONSTRAINT video_cast_proposals_status_ck CHECK ((status = ANY (ARRAY['pending'::text, 'approved'::text, 'rejected'::text, 'withdrawn'::text, 'skipped'::text])))
 );
 
 CREATE TABLE public.video_cast_proposal_events (
@@ -543,8 +543,8 @@ CREATE TABLE public.video_cast_proposal_events (
     actor text,
     note text,
     created_at timestamp with time zone DEFAULT CURRENT_TIMESTAMP NOT NULL,
-    CONSTRAINT video_cast_proposal_events_action_ck CHECK ((action = ANY (ARRAY['created'::text, 'approved'::text, 'rejected'::text, 'reverted'::text, 'withdrawn'::text]))),
-    CONSTRAINT video_cast_proposal_events_to_status_ck CHECK ((to_status = ANY (ARRAY['pending'::text, 'approved'::text, 'rejected'::text, 'withdrawn'::text])))
+    CONSTRAINT video_cast_proposal_events_action_ck CHECK ((action = ANY (ARRAY['created'::text, 'approved'::text, 'rejected'::text, 'reverted'::text, 'withdrawn'::text, 'skipped'::text]))),
+    CONSTRAINT video_cast_proposal_events_to_status_ck CHECK ((to_status = ANY (ARRAY['pending'::text, 'approved'::text, 'rejected'::text, 'withdrawn'::text, 'skipped'::text])))
 );
 
 CREATE SEQUENCE public.video_cast_proposal_events_event_id_seq

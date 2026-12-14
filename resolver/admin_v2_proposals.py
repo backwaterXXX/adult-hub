@@ -93,9 +93,9 @@ def _route_decision(router, admin):
             return admin.JSONResponse({"ok": False, "error": "Admin is only available locally."},
                                       status_code=403)
         status = str(payload.get("status") or "").strip().lower()
-        if status not in ("approved", "rejected", "pending"):
+        if status not in ("approved", "rejected", "skipped", "pending"):
             return admin.JSONResponse(
-                {"ok": False, "error": "Status must be approved, rejected or pending."},
+                {"ok": False, "error": "Status must be approved, rejected, skipped or pending."},
                 status_code=400)
         actor = str(payload.get("actor") or "reviewer").strip()[:120]
         note = payload.get("note")
@@ -129,12 +129,15 @@ def _route_decision(router, admin):
 # The reviewer compares two pictures: the performer's reference photo and the face
 # the matcher actually compared. Both are read on demand for one proposal, so a
 # queue of a hundred rows does not ship a hundred images with the list.
+# One reference photo is rarely enough to recognise somebody, so the screen gets a
+# small scrollable set: recent active reference images, newest first.
 REFERENCE_SQL = """
-    SELECT source_url FROM performer_reference_images
+    SELECT DISTINCT source_url FROM performer_reference_images
     WHERE performer_id = %s AND active
-    ORDER BY created_at DESC, source_url
-    LIMIT 1
+    ORDER BY source_url
+    LIMIT 8
 """
+REFERENCE_LIMIT = 8
 CATALOG_IMAGE_SQL = "SELECT image_url FROM performer_catalog WHERE id = %s"
 POSTER_SQL = "SELECT image_bytes FROM video_phash_thumbnails WHERE video_id = %s"
 PROPOSAL_TARGET_SQL = """
@@ -143,17 +146,18 @@ PROPOSAL_TARGET_SQL = """
 """
 
 
-def _reference_url(conn, performer_id: str | None) -> tuple[str | None, str | None]:
-    """The performer's own photo: a reference image first, catalogue artwork after."""
+def _reference_urls(conn, performer_id: str | None) -> tuple[list[str], str | None]:
+    """The performer's own photos: reference images first, catalogue artwork after."""
     if not performer_id:
-        return None, None
-    row = conn.execute(REFERENCE_SQL, (str(performer_id),)).fetchone()
-    if row and str(row[0] or "").strip():
-        return str(row[0]).strip(), "reference_image"
+        return [], None
+    rows = conn.execute(REFERENCE_SQL, (str(performer_id),)).fetchall()
+    urls = [str(row[0]).strip() for row in rows if str(row[0] or "").strip()]
+    if urls:
+        return urls, "reference_image"
     row = conn.execute(CATALOG_IMAGE_SQL, (str(performer_id),)).fetchone()
     if row and str(row[0] or "").strip():
-        return str(row[0]).strip(), "catalog_image"
-    return None, None
+        return [str(row[0]).strip()], "catalog_image"
+    return [], None
 
 
 def _route_evidence(router, admin):
@@ -173,7 +177,7 @@ def _route_evidence(router, admin):
                     if row is None:
                         return None
                     video_id, performer_id, job_id = row[0], row[1], row[2]
-                    reference_url, reference_source = _reference_url(conn, performer_id)
+                    reference_urls, reference_source = _reference_urls(conn, performer_id)
                     evidence = load_evidence(conn, job_id) if job_id else None
                     poster = None
                     if evidence is None:
@@ -207,9 +211,11 @@ def _route_evidence(router, admin):
                         "image_data_url": "data:image/jpeg;base64,"
                                           + base64.b64encode(poster).decode("ascii"),
                     }
-                return {"video_id": video_id, "reference_url": reference_url,
+                return {"video_id": video_id,
+                        "reference_url": reference_urls[0] if reference_urls else None,
+                        "reference_urls": reference_urls[:REFERENCE_LIMIT],
                         "reference_source": reference_source, "frame": frame,
-                        "has_reference": reference_url is not None, "has_frame": frame is not None}
+                        "has_reference": bool(reference_urls), "has_frame": frame is not None}
 
             payload = await admin.asyncio.to_thread(build)
         except Exception:

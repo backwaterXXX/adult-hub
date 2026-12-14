@@ -51,14 +51,31 @@ class ProposalPanelWiringTest(unittest.TestCase):
         self.assertIn("`${endpoint}/apply`", self.panel)
         self.assertIn("postJson(`${endpoint}/apply`", self.panel)
 
-    def test_the_row_shows_the_reference_photo_and_the_compared_face(self):
-        self.assertIn("face-pair", self.panel)
+    def test_the_row_shows_the_compared_face_and_a_set_of_references(self):
         self.assertIn("/evidence`", self.panel)
-        self.assertIn("reference", self.panel)
+        self.assertIn("reference_urls", self.panel)
+        self.assertIn("face-strip", self.panel)
         self.assertIn("matched at ", self.panel)
-        self.assertIn("is-large", self.panel)
-        self.assertIn(".face-pair", (REPO_ROOT / "resolver" / "static" / "admin-v2"
-                                     / "admin-v2.css").read_text(encoding="utf-8"))
+        css = (REPO_ROOT / "resolver" / "static" / "admin-v2" / "admin-v2.css").read_text(
+            encoding="utf-8")
+        self.assertIn(".face-strip", css)
+        self.assertIn("overflow-x: auto", css)
+
+    def test_the_enlarged_photo_is_an_overlay_outside_the_table(self):
+        # Zooming in place pushed the neighbouring rows apart.
+        self.assertIn("face-preview", self.panel)
+        self.assertIn("document.body.append(overlay)", self.panel)
+        self.assertNotIn("is-large", self.panel)
+        css = (REPO_ROOT / "resolver" / "static" / "admin-v2" / "admin-v2.css").read_text(
+            encoding="utf-8")
+        self.assertIn(".face-preview", css)
+        self.assertIn("position: fixed", css)
+
+    def test_a_proposal_can_be_skipped_and_the_queue_filters_on_it(self):
+        self.assertIn("'skipped'", self.panel)
+        self.assertIn("Not sure", self.panel)
+        self.assertIn('data-proposal-filter="skipped"', self.template)
+        self.assertIn("status === 'rejected' || status === 'skipped'", self.panel)
 
     def test_an_applied_claim_is_shown_as_stored_in_the_cast(self):
         self.assertIn("proposal.applied", self.panel)

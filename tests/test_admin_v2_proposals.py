@@ -29,11 +29,12 @@ class _Conn:
     def __init__(self, overview=(1, 2, 3), proposals=(), stats=None) -> None:
         self.overview = overview
         self.proposals = list(proposals)
-        self.stats = stats or ((1, 0, 0, 0, 1), ((("phash", "pending", 1),)), (("created", 1),))
+        self.stats = stats or ((1, 0, 0, 0, 0, 1), ((("phash", "pending", 1),)), (("created", 1),))
         self.row_for_update: list[tuple] = []
         self.cast: str | None = None
         self.target: tuple | None = None
         self.reference_url: str | None = None
+        self.reference_urls: list[str] = []
         self.catalog_image: str | None = None
         self.evidence: tuple | None = None
         self.poster: bytes | None = None
@@ -47,6 +48,8 @@ class _Conn:
     def _evidence_rows(self, statement: str) -> list[tuple] | None:
         """The queries of the evidence screen, or None when this is another one."""
         if "FROM performer_reference_images" in statement:
+            if self.reference_urls:
+                return [(url,) for url in self.reference_urls]
             return [] if self.reference_url is None else [(self.reference_url,)]
         if "SELECT image_url FROM performer_catalog" in statement:
             return [] if self.catalog_image is None else [(self.catalog_image,)]
@@ -163,6 +166,17 @@ class ProposalPanelTests(unittest.TestCase):
         response = client.post("/api/v2/proposals/prop-1/decision", json={"status": "maybe"})
         self.assertEqual(response.status_code, 400)
 
+    def test_decision_records_a_skip(self):
+        # A reviewer who cannot judge the frame skips it: the proposal leaves the
+        # queue without claiming the matcher was wrong.
+        self.conn.row_for_update = [("prop-1",)]
+        client, _ = _client(self.conn)
+        response = client.post("/api/v2/proposals/prop-1/decision",
+                               json={"status": "skipped", "actor": "reviewer"})
+        self.assertEqual(response.status_code, 200, response.text)
+        self.assertTrue(response.json()["changed"])
+        self.assertTrue(self.conn.committed)
+
     def test_decision_commits_an_approval(self):
         self.conn.row_for_update = [("prop-1",)]
         client, _ = _client(self.conn)
@@ -223,6 +237,20 @@ class ProposalPanelTests(unittest.TestCase):
         self.assertTrue(body["frame"]["image_data_url"].startswith("data:image/jpeg;base64,"))
         self.assertEqual(body["frame"]["timestamp_seconds"], 412.5)
         self.assertTrue(body["has_frame"])
+
+    def test_several_reference_photos_are_offered_at_once(self):
+        # One photo is rarely enough to recognise somebody, so the screen gets the
+        # performer's whole set, newest first, and the first one stays the primary.
+        self.conn.target = ("telegram:1:2:3", "stashdb:a", "p-job-1")
+        self.conn.reference_urls = [f"https://stashdb.org/images/ref{index}.jpg"
+                                    for index in range(3)]
+        client, _ = _client(self.conn)
+
+        body = client.get("/api/v2/proposals/prop-1/evidence").json()
+
+        self.assertEqual(body["reference_urls"], self.conn.reference_urls)
+        self.assertEqual(body["reference_url"], "https://stashdb.org/images/ref0.jpg")
+        self.assertTrue(body["has_reference"])
 
     def test_the_catalogue_artwork_is_the_fallback_reference(self):
         self.conn.target = ("telegram:1:2:3", "stashdb:a", None)

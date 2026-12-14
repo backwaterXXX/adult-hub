@@ -20,7 +20,7 @@ import uuid
 from typing import Any, Iterable
 
 SOURCES = ("ocr", "phash", "stashdb", "duplicate", "title", "experiment", "manual")
-STATUSES = ("pending", "approved", "rejected", "withdrawn")
+STATUSES = ("pending", "approved", "rejected", "withdrawn", "skipped")
 # Sources whose claim may never be applied without a human decision.
 NEEDS_REVIEW = ("ocr", "phash", "experiment", "duplicate")
 
@@ -133,10 +133,10 @@ def _record_event(conn, proposal_id: str, action: str, from_status: str | None,
 
 def decide_proposal(conn, proposal_id: str, *, status: str, actor: str = "reviewer",
                     note: str | None = None) -> bool:
-    """Approve or reject one proposal; returns False when nothing changed."""
+    """Approve, reject or skip one proposal; returns False when nothing changed."""
     target = str(status or "").strip().lower()
-    if target not in ("approved", "rejected"):
-        raise ValueError("A decision is either approved or rejected")
+    if target not in ("approved", "rejected", "skipped"):
+        raise ValueError("A decision is approved, rejected or skipped")
     row = conn.execute(
         """
         UPDATE video_cast_proposals
@@ -165,7 +165,7 @@ def revert_proposal(conn, proposal_id: str, *, actor: str = "reviewer",
             decided_at = NULL,
             decided_by = NULL,
             updated_at = CURRENT_TIMESTAMP
-        WHERE proposal_id = %s AND status IN ('approved', 'rejected')
+        WHERE proposal_id = %s AND status IN ('approved', 'rejected', 'skipped')
         RETURNING status
         """,
         (proposal_id,),
@@ -365,6 +365,7 @@ def proposal_stats(conn, *, since_hours: int = 168) -> dict[str, Any]:
                count(*) FILTER (WHERE status = 'approved'),
                count(*) FILTER (WHERE status = 'rejected'),
                count(*) FILTER (WHERE status = 'withdrawn'),
+               count(*) FILTER (WHERE status = 'skipped'),
                count(DISTINCT video_id)
         FROM video_cast_proposals
         WHERE created_at >= now() - make_interval(hours => %s)
@@ -383,7 +384,7 @@ def proposal_stats(conn, *, since_hours: int = 168) -> dict[str, Any]:
         "since_hours": hours,
         "totals": {"pending": int(totals[0]), "approved": int(totals[1]),
                    "rejected": int(totals[2]), "withdrawn": int(totals[3]),
-                   "videos": int(totals[4])},
+                   "skipped": int(totals[4]), "videos": int(totals[5])},
         "by_source": [{"source": row[0], "status": row[1], "proposals": int(row[2])}
                       for row in by_source],
         "history": [{"action": row[0], "events": int(row[1])} for row in history],
