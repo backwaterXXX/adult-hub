@@ -1,0 +1,177 @@
+// Contract for the cast proposal panel: it loads the queue and the overview from
+// /admin/api/v2/proposals, renders the numbers the reviewer needs, and sends
+// approve / reject / revert decisions without pretending they succeeded.
+'use strict';
+const assert = require('node:assert');
+const fs = require('node:fs');
+const path = require('node:path');
+const vm = require('node:vm');
+
+class Element {
+  constructor(tag) {
+    this.tagName = tag;
+    this.children = [];
+    this.className = '';
+    this.attributes = {};
+    this.disabled = false;
+    this._text = '';
+    this.listeners = {};
+  }
+  append(...nodes) { this.children.push(...nodes); }
+  addEventListener(name, handler) { (this.listeners[name] = this.listeners[name] || []).push(handler); }
+  setAttribute(name, value) { this.attributes[name] = String(value); }
+  getAttribute(name) { return this.attributes[name]; }
+  replaceChildren(...nodes) { this.children = nodes; }
+  set textContent(value) { this._text = String(value); }
+  get textContent() { return this._text + this.children.map(child => child.textContent).join(' '); }
+  querySelectorAll() { return []; }
+  click() { (this.listeners.click || []).forEach(handler => handler({ preventDefault() {} })); }
+}
+
+const hosts = new Map();
+for (const id of ['#proposalFeedback', '#proposalSummary', '#proposalRows',
+  '#proposalSourceRows', '#proposalHistoryRows', '#proposalRefresh']) {
+  hosts.set(id, new Element('div'));
+}
+const filterButtons = ['pending', 'approved', 'rejected'].map(status => {
+  const button = new Element('button');
+  button.setAttribute('data-proposal-filter', status);
+  return button;
+});
+
+const document = {
+  querySelector: selector => hosts.get(selector) || null,
+  querySelectorAll: selector => (selector === '[data-proposal-filter]' ? filterButtons : []),
+  createElement: tag => new Element(tag),
+};
+
+const requests = [];
+let overviewPayload = null;
+let queuePayload = null;
+let decisionPayload = null;
+const AdminV2 = {
+  feedback: [],
+  setFeedback(target, message, kind) { this.feedback.push({ message, kind: kind || 'status' }); },
+  async getJson(url) {
+    requests.push({ method: 'GET', url });
+    return url.includes('/overview') ? overviewPayload : queuePayload;
+  },
+  async postJson(url, payload) {
+    requests.push({ method: 'POST', url, payload });
+    return decisionPayload;
+  },
+};
+
+const sandbox = { window: { AdminV2 }, document, console, encodeURIComponent, Promise, Number, String, Object };
+vm.createContext(sandbox);
+const source = fs.readFileSync(
+  path.join(__dirname, '..', 'resolver', 'static', 'admin-v2', 'proposals.js'), 'utf8');
+vm.runInContext(source, sandbox);
+
+function overview() {
+  return {
+    ok: true,
+    analyses: 12,
+    errors: 2,
+    analysed_jobs: 30,
+    since_hours: 168,
+    totals: { pending: 3, approved: 1, rejected: 4, withdrawn: 0, videos: 8 },
+    by_source: [{ source: 'phash', status: 'pending', proposals: 3 }],
+    history: [{ action: 'approved', events: 1 }, { action: 'rejected', events: 4 }],
+  };
+}
+
+// The rendered queue is a wrapper around a table: pick the first body row.
+function firstRow() {
+  const wrapper = hosts.get('#proposalRows').children[0];
+  const table = wrapper.children.find(child => child.tagName === 'table');
+  const body = table.children[1];
+  return body.children[0];
+}
+
+function queue(status) {
+  return {
+    ok: true,
+    proposals: [{
+      proposal_id: 'prop-1',
+      video_id: 'telegram:1:2:3',
+      performer_name: 'Adam Awbride',
+      source: 'phash',
+      status,
+      confidence: 0.81,
+      evidence: { score: 0.812, margin: 0.29, support: 2, reason: 'unambiguous' },
+    }],
+  };
+}
+
+(async () => {
+  overviewPayload = overview();
+  queuePayload = queue('pending');
+  decisionPayload = { ok: true, changed: true, status: 'approved' };
+
+  await AdminV2.loadProposals();
+
+  const gets = requests.filter(item => item.method === 'GET').map(item => item.url);
+  assert.ok(gets.some(url => url.startsWith('/admin/api/v2/proposals/overview')), 'overview is loaded');
+  assert.ok(gets.some(url => url.includes('status=pending')), 'the queue asks for pending work');
+
+  const summary = hosts.get('#proposalSummary').children.map(child => child.textContent).join(' | ');
+  assert.ok(summary.includes('Waiting for review'), 'summary shows the pending count');
+  assert.ok(summary.includes('12'), 'summary shows how many analyses ran');
+  assert.ok(summary.includes('2 pHash failures'), 'summary names the failures');
+
+  const rows = hosts.get('#proposalRows').textContent;
+  assert.ok(rows.includes('Adam Awbride'), 'the performer is listed');
+  assert.ok(rows.includes('cos 0.812'), 'the evidence explains the claim');
+  assert.ok(rows.includes('pHash'), 'the source is human-readable');
+
+  const sources = hosts.get('#proposalSourceRows').textContent;
+  assert.ok(sources.includes('StashDB') || sources.includes('pHash'), 'source breakdown rendered');
+  assert.ok(hosts.get('#proposalHistoryRows').textContent.includes('approved'), 'history rendered');
+
+  // Approving sends the decision and reloads the queue.
+  const row = firstRow();
+  const actions = row.children[row.children.length - 1];
+  const approve = actions.children[0];
+  requests.length = 0;
+  await approve.listeners.click[0]();
+
+  const post = requests.find(item => item.method === 'POST');
+  assert.ok(post, 'a decision is posted');
+  assert.strictEqual(post.url, '/admin/api/v2/proposals/prop-1/decision');
+  assert.strictEqual(post.payload.status, 'approved');
+  assert.ok(requests.some(item => item.method === 'GET'), 'the queue is reloaded after a decision');
+  assert.ok(AdminV2.feedback.some(entry => /approved/i.test(entry.message)), 'the reviewer is told what happened');
+
+  // A decision that changed nothing is reported as such, not as success.
+  queuePayload = queue('pending');
+  decisionPayload = { ok: true, changed: false, status: 'approved' };
+  AdminV2.feedback.length = 0;
+  await AdminV2.loadProposals();
+  const again = firstRow();
+  await again.children[again.children.length - 1].children[0].listeners.click[0]();
+  assert.ok(
+    AdminV2.feedback.some(entry => entry.kind === 'error' && /already been decided/i.test(entry.message)),
+    'an unchanged decision is not reported as success',
+  );
+
+  // A rejected proposal offers a revert, and a failing request surfaces an error.
+  queuePayload = queue('approved');
+  decisionPayload = { ok: true, changed: true, status: 'pending' };
+  AdminV2.feedback.length = 0;
+  await AdminV2.loadProposals('approved');
+  const approvedRow = firstRow();
+  const revert = approvedRow.children[approvedRow.children.length - 1].children[0];
+  assert.strictEqual(revert.textContent, 'Revert');
+  requests.length = 0;
+  await revert.listeners.click[0]();
+  assert.strictEqual(requests.find(item => item.method === 'POST').payload.status, 'pending');
+
+  AdminV2.getJson = async () => { throw new Error('backend down'); };
+  AdminV2.feedback.length = 0;
+  await AdminV2.loadProposals();
+  assert.ok(AdminV2.feedback.some(entry => entry.kind === 'error' && /backend down/.test(entry.message)),
+    'a failed load is reported as an error');
+
+  console.log('admin_v2 proposals contract: ok');
+})();

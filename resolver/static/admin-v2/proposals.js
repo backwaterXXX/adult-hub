@@ -1,0 +1,217 @@
+// Cast proposal queue: what every source suggests, and the reviewer's decisions.
+// Approve, reject and revert go through /admin/api/v2/proposals; nothing here
+// writes cast entries, so an approval only records the decision.
+(() => {
+  'use strict';
+  const endpoint = '/admin/api/v2/proposals';
+  const overviewEndpoint = '/admin/api/v2/proposals/overview';
+  const STATUS_LABELS = {
+    pending: 'Waiting for review',
+    approved: 'Approved',
+    rejected: 'Rejected',
+    withdrawn: 'Withdrawn',
+  };
+  const SOURCE_LABELS = {
+    ocr: 'OCR',
+    phash: 'pHash',
+    stashdb: 'StashDB',
+    duplicate: 'Duplicates',
+    title: 'Title',
+    experiment: 'Experiment',
+    manual: 'Manual',
+  };
+  let requestSeq = 0;
+  let statusFilter = 'pending';
+
+  const $ = selector => document.querySelector(selector);
+  const el = (tag, className, text) => {
+    const node = document.createElement(tag);
+    if (className) node.className = className;
+    if (text !== undefined) node.textContent = String(text);
+    return node;
+  };
+  const count = value => (Number.isFinite(value) ? value.toLocaleString('en-US') : '—');
+  const percent = value => (typeof value === 'number' ? `${(value * 100).toFixed(1)}%` : '—');
+  const sourceName = source => SOURCE_LABELS[source] || String(source || '—');
+  const statusName = status => STATUS_LABELS[status] || String(status || '—');
+
+  function metricCard(label, value, caption) {
+    const card = el('article', 'metric-card');
+    const top = el('div', 'metric-top');
+    top.append(el('span', '', label));
+    card.append(top, el('strong', 'metric-value', value));
+    if (caption) card.append(el('span', 'metric-caption', caption));
+    return card;
+  }
+
+  function table(headers, rows, emptyMessage) {
+    if (!rows.length) return el('p', 'catalog-feedback', emptyMessage);
+    const wrapper = el('div', 'table-wrap');
+    const node = el('table', 'video-table');
+    const head = el('tr');
+    for (const [label, numeric] of headers) {
+      head.append(el('th', numeric ? 'numeric' : undefined, label));
+    }
+    const thead = el('thead');
+    thead.append(head);
+    node.append(thead);
+    const body = el('tbody');
+    for (const row of rows) body.append(row);
+    node.append(body);
+    wrapper.append(node);
+    return wrapper;
+  }
+
+  function cell(value, numeric, label) {
+    const node = el('td', numeric ? 'numeric' : undefined, value);
+    if (label) node.setAttribute('data-label', label);
+    return node;
+  }
+
+  function evidenceSummary(evidence) {
+    if (!evidence || typeof evidence !== 'object') return '—';
+    const parts = [];
+    if (typeof evidence.score === 'number') parts.push(`cos ${evidence.score.toFixed(3)}`);
+    if (typeof evidence.margin === 'number') parts.push(`margin ${evidence.margin.toFixed(3)}`);
+    if (typeof evidence.support === 'number') parts.push(`support ${evidence.support}`);
+    if (evidence.reason) parts.push(String(evidence.reason));
+    return parts.length ? parts.join(' · ') : '—';
+  }
+
+  function decisionButtons(proposal) {
+    const actions = el('td');
+    const status = proposal.status;
+    if (status === 'pending') {
+      actions.append(
+        actionButton('Approve', 'button button-primary', proposal, 'approved'),
+        actionButton('Reject', 'button button-quiet', proposal, 'rejected'),
+      );
+    } else if (status === 'approved' || status === 'rejected') {
+      actions.append(actionButton('Revert', 'button button-quiet', proposal, 'pending'));
+    }
+    return actions;
+  }
+
+  function actionButton(label, className, proposal, status) {
+    const button = el('button', className, label);
+    button.type = 'button';
+    button.setAttribute('data-proposal', proposal.proposal_id);
+    button.setAttribute('data-status', status);
+    button.addEventListener('click', () => decide(proposal, status, button));
+    return button;
+  }
+
+  async function decide(proposal, status, button) {
+    const feedback = $('#proposalFeedback');
+    button.disabled = true;
+    window.AdminV2.setFeedback(feedback, `${labelFor(status)} ${proposal.performer_name}…`);
+    try {
+      const result = await window.AdminV2.postJson(
+        `${endpoint}/${encodeURIComponent(proposal.proposal_id)}/decision`,
+        { status, actor: 'admin', note: null },
+      );
+      if (result && result.changed === false) {
+        window.AdminV2.setFeedback(feedback, 'That proposal had already been decided; the queue is being reloaded.', 'error');
+      } else {
+        window.AdminV2.setFeedback(feedback, `${proposal.performer_name}: ${statusName(status).toLowerCase()}.`);
+      }
+    } catch (error) {
+      window.AdminV2.setFeedback(feedback, error.message || 'The decision was not stored.', 'error');
+    } finally {
+      button.disabled = false;
+      loadProposals();
+    }
+  }
+
+  const labelFor = status => (status === 'pending' ? 'Reverting' : `${status === 'approved' ? 'Approving' : 'Rejecting'}`);
+
+  function renderOverview(data) {
+    const totals = data.totals || {};
+    const summary = $('#proposalSummary');
+    if (summary) {
+      summary.replaceChildren(
+        metricCard('Waiting for review', count(totals.pending), `${count(totals.videos)} films in the window`),
+        metricCard('Approved', count(totals.approved), 'decided by a reviewer'),
+        metricCard('Rejected', count(totals.rejected), 'kept out of the cast'),
+        metricCard('Analyses', count(data.analyses), `${count(data.errors)} pHash failures · ${count(data.analysed_jobs)} jobs done`),
+      );
+    }
+    const sources = (data.by_source || []).map(item => {
+      const row = el('tr');
+      row.append(
+        cell(sourceName(item.source), false, 'Source'),
+        cell(statusName(item.status), false, 'Status'),
+        cell(count(item.proposals), true, 'Proposals'),
+      );
+      return row;
+    });
+    $('#proposalSourceRows')?.replaceChildren(table(
+      [['Source', false], ['Status', false], ['Proposals', true]],
+      sources, 'No source has proposed anything in this window.',
+    ));
+    const history = (data.history || []).map(item => {
+      const row = el('tr');
+      row.append(cell(item.action, false, 'Action'), cell(count(item.events), true, 'Events'));
+      return row;
+    });
+    $('#proposalHistoryRows')?.replaceChildren(table(
+      [['Action', false], ['Events', true]], history, 'No decisions recorded yet.',
+    ));
+  }
+
+  function renderQueue(proposals) {
+    const rows = proposals.map(proposal => {
+      const row = el('tr');
+      row.append(
+        cell(proposal.performer_name, false, 'Performer'),
+        cell(proposal.video_id, false, 'Film'),
+        cell(sourceName(proposal.source), false, 'Source'),
+        cell(percent(proposal.confidence), true, 'Confidence'),
+        cell(evidenceSummary(proposal.evidence), false, 'Evidence'),
+        cell(statusName(proposal.status), false, 'Status'),
+        decisionButtons(proposal),
+      );
+      return row;
+    });
+    $('#proposalRows')?.replaceChildren(table(
+      [['Performer', false], ['Film', false], ['Source', false], ['Confidence', true],
+        ['Evidence', false], ['Status', false], ['', false]],
+      rows, statusFilter === 'pending'
+        ? 'Nothing is waiting for review. Analyses fill this queue as pHash jobs run.'
+        : 'No proposal has this status in the current window.',
+    ));
+  }
+
+  async function loadProposals(nextStatus) {
+    if (typeof nextStatus === 'string') statusFilter = nextStatus;
+    const feedback = $('#proposalFeedback');
+    if (!feedback) return;
+    const seq = ++requestSeq;
+    window.AdminV2.setFeedback(feedback, 'Loading the proposal queue…');
+    try {
+      const [overview, queue] = await Promise.all([
+        window.AdminV2.getJson(`${overviewEndpoint}?hours=168`),
+        window.AdminV2.getJson(`${endpoint}?status=${encodeURIComponent(statusFilter)}&limit=100`),
+      ]);
+      if (seq !== requestSeq) return;
+      renderOverview(overview || {});
+      const proposals = (queue && queue.proposals) || [];
+      renderQueue(proposals);
+      const pending = (overview && overview.totals && overview.totals.pending) || 0;
+      window.AdminV2.setFeedback(
+        feedback,
+        `${proposals.length} ${statusFilter} proposal${proposals.length === 1 ? '' : 's'} shown, `
+        + `${count(pending)} waiting overall. Approving records the decision; it does not write cast.`,
+      );
+    } catch (error) {
+      if (seq !== requestSeq) return;
+      window.AdminV2.setFeedback(feedback, error.message || 'Could not load the proposal queue.', 'error');
+    }
+  }
+
+  Object.assign(window.AdminV2, { loadProposals });
+  document.querySelector('#proposalRefresh')?.addEventListener('click', () => loadProposals());
+  document.querySelectorAll('[data-proposal-filter]').forEach(button => {
+    button.addEventListener('click', () => loadProposals(button.getAttribute('data-proposal-filter')));
+  });
+})();

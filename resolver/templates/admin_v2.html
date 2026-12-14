@@ -15,6 +15,7 @@
   <script defer src="/admin/assets-v2/admin-v2-people.js"></script>
   <script defer src="/admin/assets-v2/admin-v2-review.js"></script>
   <script defer src="/admin/assets-v2/matching.js"></script>
+  <script defer src="/admin/assets-v2/proposals.js"></script>
   <script defer src="/admin/assets-v2/devices.js"></script>
   <script defer src="/admin/assets-v2/admin-v2-main.js"></script>
   <script defer src="/admin/assets-v2/section-tabs.js"></script>
@@ -104,6 +105,7 @@
             <a href="#library?tab=suggestions" id="librarySuggestionsTab" role="tab" aria-selected="false" aria-controls="librarySuggestionsPane">Metadata suggestions</a>
             <a href="#library?tab=quarantine" id="libraryQuarantineTab" role="tab" aria-selected="false" aria-controls="libraryQuarantinePane">Quarantine</a>
             <a href="#library?tab=matching" id="libraryMatchingTab" role="tab" aria-selected="false" aria-controls="libraryMatchingPane">Catalog matching</a>
+            <a href="#library?tab=proposals" id="libraryProposalsTab" role="tab" aria-selected="false" aria-controls="libraryProposalsPane">Cast proposals</a>
           </nav>
           <div class="library-pane" id="libraryVideosPane" role="tabpanel" aria-labelledby="libraryVideosTab">
           <section class="panel library-panel">
@@ -186,6 +188,19 @@
               <div id="matchingAttemptRows"></div>
               <div class="panel-heading"><div><p class="eyebrow">BY CHANNEL</p><h3>Largest backlogs</h3><p class="page-intro">Unmatched films per channel with the material available to identify them.</p></div></div>
               <div id="matchingChannelRows"></div>
+            </section>
+          </div>
+          <div class="library-pane" id="libraryProposalsPane" role="tabpanel" aria-labelledby="libraryProposalsTab" hidden>
+            <section class="panel organize-panel" aria-labelledby="libraryProposalsTitle">
+              <div class="panel-heading"><div><p class="eyebrow">CAST PROPOSALS</p><h2 id="libraryProposalsTitle">Review queue</h2><p class="page-intro">Every source that believes a performer belongs to a film writes one proposal here. Approving records the decision; it never writes cast entries.</p></div><div class="jobs-filter-actions"><button class="button button-quiet" type="button" data-proposal-filter="pending">Waiting</button><button class="button button-quiet" type="button" data-proposal-filter="approved">Approved</button><button class="button button-quiet" type="button" data-proposal-filter="rejected">Rejected</button><button class="button button-quiet" id="proposalRefresh" type="button">Refresh</button></div></div>
+              <div id="proposalFeedback" class="catalog-feedback" role="status">Ready to load the proposal queue.</div>
+              <div id="proposalSummary" class="status-grid"></div>
+              <div class="panel-heading"><div><p class="eyebrow">QUEUE</p><h3>Proposals</h3><p class="page-intro">Confidence and evidence come from the source; the decision belongs to a person.</p></div></div>
+              <div id="proposalRows"></div>
+              <div class="panel-heading"><div><p class="eyebrow">BY SOURCE</p><h3>Where the proposals come from</h3><p class="page-intro">Last seven days.</p></div></div>
+              <div id="proposalSourceRows"></div>
+              <div class="panel-heading"><div><p class="eyebrow">HISTORY</p><h3>Decisions recorded</h3><p class="page-intro">Every approval, rejection and revert is appended, so a decision can be explained and undone.</p></div></div>
+              <div id="proposalHistoryRows"></div>
             </section>
           </div>
           <dialog class="operation-dialog" id="metadataDialog" aria-labelledby="metadataDialogTitle"><section class="operation-dialog-panel"><button class="drawer-close" type="button" aria-label="Close metadata editor" data-close-dialog="metadataDialog">×</button><div id="metadataDialogContent"></div><div class="operation-dialog-actions" id="metadataDialogActions"></div></section></dialog>

@@ -10,6 +10,7 @@
   const loadPeople = (...args) => AV.loadPeople(...args);
   const loadQuarantine = (...args) => AV.loadQuarantine(...args);
   const loadMatchingOverview = (...args) => AV.loadMatchingOverview(...args);
+  const loadProposals = (...args) => AV.loadProposals(...args);
   const loadStatus = (...args) => AV.loadStatus(...args);
   const loadSystemStatus = (...args) => AV.loadSystemStatus(...args);
   const loadVideos = (...args) => AV.loadVideos(...args);
@@ -55,7 +56,7 @@
     usage: { title: 'Usage', intro: 'Playback, prewarm and internal scan traffic served by the resolver.' },
     system: { title: 'System', intro: 'Service status, backups and maintenance.' }
   };
-  const LIBRARY_TABS = ['videos', 'duplicates', 'suggestions', 'quarantine', 'matching'];
+  const LIBRARY_TABS = ['videos', 'duplicates', 'suggestions', 'quarantine', 'matching', 'proposals'];
   const PERFORMER_TABS = ['directory', 'review', 'name-variants'];
   const DUPLICATE_MATCHES = ['catalog', 'visual'];
   const navOwner = route => route;
@@ -121,7 +122,6 @@
         : target('library', tab === 'quarantine' ? 'quarantine' : 'duplicates');
     }
     if (route === 'library' && tab === 'visual') return target('library', 'duplicates', { match: 'visual' });
-    if (route === 'library' && tab === 'proposals') return target('library', 'suggestions');
     if (route === 'quality' && tab === 'visual') return target('library', 'duplicates', { match: 'visual' });
     if (route === 'quality' && tab === 'enrichment') return target('library', 'suggestions');
     if (route === 'quality' && ['duplicates', 'quarantine'].includes(tab)) return target('library', tab);
@@ -387,6 +387,7 @@
     }
     if (tab === 'quarantine') loadQuarantine();
     if (tab === 'matching') loadMatchingOverview();
+    if (tab === 'proposals') loadProposals();
   }
   function showPerformersTab(tab) {
     if (tab === 'directory') loadPeople();
