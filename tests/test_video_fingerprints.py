@@ -4,15 +4,22 @@ import tempfile
 import types
 from unittest import mock
 
+import httpx
 from PIL import Image
 
 from sync.video_fingerprints import (
+    BLOCK_TIMEOUT_SECONDS,
+    MAX_BLOCK_ATTEMPTS,
+    MAX_BLOCK_TIMEOUT_SECONDS,
     MAX_PREFETCH_BYTES,
+    MIN_BLOCK_TIMEOUT_SECONDS,
     MIN_PREFETCH_BYTES,
     PREFETCH_BYTES,
     FingerprintBudget,
     _stash_phash,
     _stash_sample_times,
+    block_attempts,
+    block_timeout_seconds,
     prefetch_bytes,
 )
 from sync.fingerprint_mp4 import _FaststartMP4, _top_level_layout
@@ -299,3 +306,98 @@ class TestVideoFingerprints(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class _StallingClient:
+    """A range gateway that stalls a few times before it answers, or never does."""
+
+    def __init__(self, stall_attempts, *, total, content_range=None):
+        self.stall_attempts = stall_attempts
+        self.total = total
+        self.content_range = content_range
+        self.calls = 0
+
+    def stream(self, _method, _url, *, headers, timeout):
+        self.calls += 1
+        start, end = map(int, headers["Range"].removeprefix("bytes=").split("-"))
+        if self.calls <= self.stall_attempts:
+            raise httpx.ReadTimeout("timed out")
+        content_range = self.content_range or f"bytes {start}-{end}/{self.total}"
+        return _Response(content_range, b"y" * (end - start + 1))
+
+
+class _Response:
+    status_code = 206
+
+    def __init__(self, content_range, data):
+        self.headers = {"content-range": content_range}
+        self.data = data
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *_exc):
+        return False
+
+    def iter_bytes(self):
+        yield self.data
+
+
+class TestBlockRetry(unittest.TestCase):
+    def _budget(self, client):
+        budget = FingerprintBudget("telegram:-1001234567890:42:999", budget=1024 * 1024)
+        budget.total_size = 1024 * 1024
+        budget.http_client = client
+        return budget
+
+    def test_a_stalled_block_is_retried_instead_of_failing_the_film(self):
+        client = _StallingClient(2, total=1024 * 1024)
+        budget = self._budget(client)
+
+        with mock.patch("sync.video_fingerprints.time.sleep"):
+            start, data = budget.fetch(0, 100)
+
+        self.assertEqual(start, 100)
+        self.assertEqual(len(data), 101)
+        self.assertEqual(client.calls, 3)
+
+    def test_the_last_error_names_the_block_and_the_attempts(self):
+        client = _StallingClient(99, total=1024 * 1024)
+        budget = self._budget(client)
+
+        with mock.patch("sync.video_fingerprints.time.sleep"):
+            with self.assertRaises(RuntimeError) as caught:
+                budget.fetch(0, 100)
+
+        message = str(caught.exception)
+        self.assertIn("pHash range block 0-", message)
+        self.assertIn(f"failed after {block_attempts()} attempt(s)", message)
+        self.assertIn("ReadTimeout", message)
+        self.assertEqual(client.calls, block_attempts())
+
+    def test_a_wrong_range_is_not_retried(self):
+        client = _StallingClient(0, total=1024 * 1024,
+                                 content_range="bytes 0-100/999999")
+        budget = self._budget(client)
+
+        with mock.patch("sync.video_fingerprints.time.sleep"):
+            with self.assertRaises(ValueError):
+                budget.fetch(0, 100)
+
+        self.assertEqual(client.calls, 1)
+
+    def test_the_timeout_and_attempts_are_tunable_and_clamped(self):
+        with mock.patch.dict("os.environ", {"PHASH_BLOCK_TIMEOUT_SECONDS": "45"}):
+            self.assertEqual(block_timeout_seconds(), 45.0)
+        with mock.patch.dict("os.environ", {"PHASH_BLOCK_TIMEOUT_SECONDS": "1"}):
+            self.assertEqual(block_timeout_seconds(), MIN_BLOCK_TIMEOUT_SECONDS)
+        with mock.patch.dict("os.environ", {"PHASH_BLOCK_TIMEOUT_SECONDS": "99999"}):
+            self.assertEqual(block_timeout_seconds(), MAX_BLOCK_TIMEOUT_SECONDS)
+        with mock.patch.dict("os.environ", {"PHASH_BLOCK_TIMEOUT_SECONDS": "nonsense"}):
+            self.assertEqual(block_timeout_seconds(), BLOCK_TIMEOUT_SECONDS)
+        with mock.patch.dict("os.environ", {"PHASH_BLOCK_ATTEMPTS": "1"}):
+            self.assertEqual(block_attempts(), 1)
+        with mock.patch.dict("os.environ", {"PHASH_BLOCK_ATTEMPTS": "99"}):
+            self.assertEqual(block_attempts(), MAX_BLOCK_ATTEMPTS)
+        with mock.patch.dict("os.environ", {"PHASH_BLOCK_ATTEMPTS": "0"}):
+            self.assertEqual(block_attempts(), 1)

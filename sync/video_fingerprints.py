@@ -83,6 +83,37 @@ def prefetch_bytes() -> int:
     return max(MIN_PREFETCH_BYTES, min(MAX_PREFETCH_BYTES, value))
 
 
+BLOCK_TIMEOUT_SECONDS = 60.0
+MIN_BLOCK_TIMEOUT_SECONDS = 10.0
+MAX_BLOCK_TIMEOUT_SECONDS = 300.0
+BLOCK_ATTEMPTS = 3
+MAX_BLOCK_ATTEMPTS = 5
+
+
+def block_timeout_seconds() -> float:
+    """How long one range block may stall before it is retried (PHASH_BLOCK_TIMEOUT_SECONDS)."""
+    raw = os.environ.get("PHASH_BLOCK_TIMEOUT_SECONDS")
+    if raw is None:
+        return BLOCK_TIMEOUT_SECONDS
+    try:
+        value = float(raw)
+    except (TypeError, ValueError):
+        return BLOCK_TIMEOUT_SECONDS
+    return max(MIN_BLOCK_TIMEOUT_SECONDS, min(MAX_BLOCK_TIMEOUT_SECONDS, value))
+
+
+def block_attempts() -> int:
+    """Attempts per range block before the job fails (PHASH_BLOCK_ATTEMPTS)."""
+    raw = os.environ.get("PHASH_BLOCK_ATTEMPTS")
+    if raw is None:
+        return BLOCK_ATTEMPTS
+    try:
+        value = int(raw)
+    except (TypeError, ValueError):
+        return BLOCK_ATTEMPTS
+    return max(1, min(MAX_BLOCK_ATTEMPTS, value))
+
+
 class FingerprintBudgetExceeded(RuntimeError):
     """The cumulative upstream transfer allowance for this job is exhausted."""
 
@@ -285,11 +316,39 @@ class FingerprintBudget:
         return length
 
     def _download_block(self, fetch_start: int, length: int) -> bytes:
+        """Fetch one range block, retrying a stalled or dropped connection.
+
+        A deep seek can queue behind the fingerprint limiter or a playback read,
+        and a single stalled block used to fail the whole job - which then retried
+        the entire film. Retry the block instead; the bytes were already reserved
+        and a retry only costs the block it replaces.
+        """
         end = fetch_start + length - 1
+        attempts = block_attempts()
+        last_error: Optional[BaseException] = None
+        for attempt in range(1, attempts + 1):
+            try:
+                return self._stream_block(fetch_start, end, length)
+            except (httpx.TimeoutException, httpx.TransportError,
+                    TimeoutError, ConnectionError) as exc:
+                last_error = exc
+                logger.warning(
+                    "pHash range block %s-%s attempt %d/%d failed (%s)",
+                    fetch_start, end, attempt, attempts, type(exc).__name__,
+                )
+                if attempt < attempts:
+                    time.sleep(min(5.0, float(attempt)))
+        raise RuntimeError(
+            f"pHash range block {fetch_start}-{end} failed after {attempts} attempt(s): "
+            f"{type(last_error).__name__}: {last_error}"
+        ) from last_error
+
+    def _stream_block(self, fetch_start: int, end: int, length: int) -> bytes:
         with self.http_client.stream(
             "GET", self.stream_url,
             headers={"Range": f"bytes={fetch_start}-{end}",
-                     "X-Adult-Hub-Transfer": "phash"}, timeout=20.0,
+                     "X-Adult-Hub-Transfer": "phash"},
+            timeout=block_timeout_seconds(),
         ) as response:
             if response.status_code != 206:
                 raise ValueError("Resolver did not honor a bounded byte range")
