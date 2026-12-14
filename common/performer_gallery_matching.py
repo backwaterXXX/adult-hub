@@ -46,7 +46,10 @@ class MatchSettings:
     """Operating point; defaults follow the benchmark protocol."""
 
     threshold: float = 0.60
-    margin: float = 0.10
+    # Every decision that named a performer on the pilot batch cleared a margin of
+    # 0.20, so 0.10 gated nothing. 0.20 keeps the rule meaningful without moving
+    # any decision measured so far.
+    margin: float = 0.20
     minimum_support_frames: int = 2
     minimum_frame_gap_seconds: float = 1.0
     minimum_face_side: int = 64

@@ -35,7 +35,7 @@ class MatchSettingsValidationTest(unittest.TestCase):
     def test_defaults_follow_protocol(self) -> None:
         settings = MatchSettings()
         self.assertEqual(settings.threshold, 0.60)
-        self.assertEqual(settings.margin, 0.10)
+        self.assertEqual(settings.margin, 0.20)
         self.assertEqual(settings.minimum_support_frames, 2)
         self.assertEqual(settings.ambiguity_ratio, 0.9)
 
@@ -144,7 +144,7 @@ class DecideTest(unittest.TestCase):
         self.assertEqual(result["reason"], "margin_too_small")
         self.assertEqual(result["performer_id"], "alice")
         self.assertEqual(result["runner_up_performer_id"], "twin")
-        self.assertLess(result["margin"], 0.10)
+        self.assertLess(result["margin"], 0.20)
 
     def test_conflicting_performers_give_no_result(self) -> None:
         frames = [frame(0.0, unit(1.0, 0.0)), frame(2.0, unit(0.0, 1.0))]
