@@ -22,7 +22,7 @@ printed.
 from __future__ import annotations
 
 import argparse
-from collections import Counter, defaultdict
+from collections import Counter
 import json
 import math
 import os
@@ -41,60 +41,12 @@ from common.performer_gallery_matching import (  # noqa: E402
     MatchSettings,
     decide,
 )
-from tools.find_performer_lookalikes import build_groups  # noqa: E402
-
-
-def _unit(vector: np.ndarray) -> np.ndarray:
-    norm = float(np.linalg.norm(vector))
-    return vector / norm if norm else vector
-
-
-def _embedding(blob: bytes, dimensions: int) -> np.ndarray:
-    return _unit(np.frombuffer(blob, dtype="<f4").astype(np.float32).reshape(dimensions))
-
-
-def load_galleries(conn) -> list[tuple[str, str, np.ndarray]]:
-    rows = conn.execute("""
-        SELECT g.performer_id, c.name, g.centroid, g.embedding_dimensions
-        FROM performer_reference_galleries AS g
-        JOIN performer_catalog AS c ON c.id = g.performer_id
-        WHERE g.status = 'ready'
-        ORDER BY g.performer_id
-    """).fetchall()
-    return [(str(row[0]), str(row[1]), _embedding(row[2], row[3])) for row in rows]
-
-
-def load_photos(conn, performer_ids: list[str]) -> dict[str, np.ndarray]:
-    photos: dict[str, list[np.ndarray]] = defaultdict(list)
-    for performer_id, blob, dimensions in conn.execute(
-            "SELECT performer_id, embedding, embedding_dimensions "
-            "FROM performer_reference_embeddings WHERE performer_id = ANY(%s)",
-            (performer_ids,)):
-        photos[str(performer_id)].append(_embedding(blob, dimensions))
-    return {performer_id: np.asarray(vectors, dtype=np.float32)
-            for performer_id, vectors in photos.items()}
-
-
-def lookalike_exclusions(performer_ids: list[str], centroids: np.ndarray,
-                         photos: dict[str, np.ndarray]) -> set[str]:
-    """Reuse the production grouping so the benchmark skips the same people."""
-    similarity = centroids @ centroids.T
-    pairs = []
-    for left, left_id in enumerate(performer_ids):
-        left_matrix = photos.get(left_id)
-        for right in range(left + 1, len(performer_ids)):
-            right_matrix = photos.get(performer_ids[right])
-            individual = None
-            if left_matrix is not None and right_matrix is not None:
-                individual = float(np.median(left_matrix @ right_matrix.T))
-            pairs.append({
-                "a": left_id,
-                "b": performer_ids[right],
-                "centroid_cosine": float(similarity[left, right]),
-                "individual_median": individual,
-            })
-    groups = build_groups(performer_ids, pairs)
-    return {member for group in groups for member in group["members"]}
+from common.performer_lookalikes import unit  # noqa: E402
+from common.performer_gallery_index import (  # noqa: E402
+    load_gallery_photos,
+    load_ready_galleries,
+    lookalike_exclusions,
+)
 
 
 def sample_photos(photos: dict[str, np.ndarray], limit: int) -> list[tuple[str, int]]:
@@ -124,7 +76,7 @@ def leave_one_out(vectors: np.ndarray, index: int) -> np.ndarray | None:
     """Centroid of the gallery without this photo, or None for a single photo."""
     if len(vectors) < 2:
         return None
-    return _unit(vectors.sum(axis=0) - vectors[index])
+    return unit(vectors.sum(axis=0) - vectors[index])
 
 
 def _summary(values: list[float]) -> dict:
@@ -137,13 +89,13 @@ def _summary(values: list[float]) -> dict:
 
 
 def evaluate(conn, *, limit: int, settings: MatchSettings) -> dict:
-    galleries = load_galleries(conn)
+    galleries = load_ready_galleries(conn)
     if len(galleries) < 2:
         return {"ok": False, "error_type": "TooFewReadyGalleries"}
     performer_ids = [row[0] for row in galleries]
     centroids = np.asarray([row[2] for row in galleries], dtype=np.float32)
     stored = {row[0]: tuple(float(value) for value in row[2]) for row in galleries}
-    photos = load_photos(conn, performer_ids)
+    photos = load_gallery_photos(conn, performer_ids)
     excluded = lookalike_exclusions(performer_ids, centroids, photos)
 
     levels: Counter[str] = Counter()

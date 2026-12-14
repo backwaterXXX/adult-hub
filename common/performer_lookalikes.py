@@ -1,0 +1,92 @@
+"""Group the reference galleries that an automatic matcher must not decide.
+
+A gallery centroid is an average, so two different performers can end up closer
+than the threshold used inside one gallery. Where that happens an automatic
+decision is unsafe even with a margin, because a face of one person can score
+higher against the other person's vector. This module builds those groups from
+the stored galleries so the decision layer can abstain for all of them.
+
+A pair joins a group when either signal crosses its threshold: the centroid
+cosine, or the median cosine between the two galleries' own photos, which catches
+pairs that look alike photo by photo rather than only after averaging. Grouping
+is transitive, so a chain of overlapping pairs becomes one group.
+"""
+
+from __future__ import annotations
+
+from collections import defaultdict
+
+import numpy as np
+
+DEFAULT_CENTROID_THRESHOLD = 0.60
+DEFAULT_INDIVIDUAL_THRESHOLD = 0.45
+
+
+def unit(vector: np.ndarray) -> np.ndarray:
+    norm = float(np.linalg.norm(vector))
+    return vector / norm if norm else vector
+
+
+def gallery_matrix(vectors: list[tuple[bytes, int]]) -> np.ndarray:
+    """Row-normalized embeddings of one gallery, or an empty matrix."""
+    if not vectors:
+        return np.zeros((0, 0), dtype=np.float32)
+    return np.asarray(
+        [unit(np.frombuffer(blob, dtype="<f4").astype(np.float32).reshape(dimensions))
+         for blob, dimensions in vectors], dtype=np.float32)
+
+
+def pair_reasons(pair: dict, centroid_threshold: float = DEFAULT_CENTROID_THRESHOLD,
+                 individual_threshold: float = DEFAULT_INDIVIDUAL_THRESHOLD) -> list[str]:
+    """Which signals mark this pair as indistinguishable, if any."""
+    reasons = []
+    if pair["centroid_cosine"] >= centroid_threshold:
+        reasons.append(f"centroid>={centroid_threshold}")
+    individual = pair["individual_median"]
+    if individual is not None and individual >= individual_threshold:
+        reasons.append(f"individual_median>={individual_threshold}")
+    return reasons
+
+
+def build_groups(members: list[str], pairs: list[dict], *,
+                 centroid_threshold: float = DEFAULT_CENTROID_THRESHOLD,
+                 individual_threshold: float = DEFAULT_INDIVIDUAL_THRESHOLD) -> list[dict]:
+    """Union performer pairs that either signal marks as indistinguishable."""
+    parent = {member: member for member in members}
+
+    def find(item: str) -> str:
+        while parent[item] != item:
+            parent[item] = parent[parent[item]]
+            item = parent[item]
+        return item
+
+    def union(left: str, right: str) -> None:
+        left_root, right_root = find(left), find(right)
+        if left_root != right_root:
+            parent[right_root] = left_root
+
+    grouped_pairs = []
+    for pair in pairs:
+        reasons = pair_reasons(pair, centroid_threshold, individual_threshold)
+        if not reasons:
+            continue
+        union(pair["a"], pair["b"])
+        grouped_pairs.append({**pair, "reasons": reasons})
+
+    buckets: dict[str, list[dict]] = defaultdict(list)
+    for pair in grouped_pairs:
+        buckets[find(pair["a"])].append(pair)
+
+    groups = []
+    for bucket in buckets.values():
+        involved = sorted({pair["a"] for pair in bucket} | {pair["b"] for pair in bucket})
+        groups.append({
+            "members": involved,
+            "size": len(involved),
+            "max_centroid_cosine": round(max(pair["centroid_cosine"] for pair in bucket), 4),
+            "max_individual_median": round(
+                max((pair["individual_median"] or 0.0) for pair in bucket), 4),
+            "reasons": sorted({reason for pair in bucket for reason in pair["reasons"]}),
+        })
+    groups.sort(key=lambda group: (group["size"], group["max_centroid_cosine"]), reverse=True)
+    return groups

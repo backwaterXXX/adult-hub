@@ -36,7 +36,7 @@ from common.video_face_observations import (  # noqa: E402
     observe_frames,
     read_frame,
 )
-from tools.preview_video_face_matches import gallery_inputs  # noqa: E402
+from common.performer_gallery_index import decision_inputs  # noqa: E402
 
 Fingerprint = Callable[..., tuple[Any, int, bytes]]
 
@@ -96,7 +96,7 @@ def measure(conn, video_ids: list[str], *, fingerprint: Fingerprint, detector,
             extra: dict | None = None) -> list[dict]:
     """Run one pHash extraction per video and report what the matcher would decide."""
     durations = video_durations(conn, video_ids)
-    names, galleries, excluded = gallery_inputs(conn)
+    names, galleries, excluded = decision_inputs(conn)
     reports = []
     for video_id in video_ids:
         if video_id not in durations:

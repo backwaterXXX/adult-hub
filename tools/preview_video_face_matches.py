@@ -25,8 +25,6 @@ import os
 from pathlib import Path
 import sys
 
-import numpy as np
-
 REPO_ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(REPO_ROOT))
 
@@ -41,11 +39,7 @@ from common.video_face_observations import (  # noqa: E402
     observe_frames,
     read_frame,
 )
-from tools.benchmark_gallery_decision_layer import (  # noqa: E402
-    load_galleries,
-    load_photos,
-    lookalike_exclusions,
-)
+from common.performer_gallery_index import decision_inputs  # noqa: E402
 
 
 def frames_from_directory(directory: str | Path, *, step: float = 1.0) -> list[FrameInput]:
@@ -70,23 +64,11 @@ def frames_from_manifest(entries: list[dict]) -> list[FrameInput]:
     return frames
 
 
-def gallery_inputs(conn) -> tuple[dict[str, str], dict[str, tuple[float, ...]], set[str]]:
-    """Performer names, their centroids, and the performers an automatic match must skip."""
-    galleries = load_galleries(conn)
-    performer_ids = [row[0] for row in galleries]
-    centroids = np.asarray([row[2] for row in galleries], dtype=np.float32)
-    names = {row[0]: row[1] for row in galleries}
-    photos = load_photos(conn, performer_ids)
-    excluded = lookalike_exclusions(performer_ids, centroids, photos)
-    plain = {row[0]: tuple(float(value) for value in row[2]) for row in galleries}
-    return names, plain, excluded
-
-
 def preview(conn, frames: list[FrameInput], detector, *,
             settings: MatchSettings | None = None) -> dict:
     settings = settings or MatchSettings()
     observations = observe_frames(frames, detector, settings=settings)
-    names, galleries, excluded = gallery_inputs(conn)
+    names, galleries, excluded = decision_inputs(conn)
     if not observations.observations:
         return {"frames": observations.summary(), "decision": None,
                 "reason": "no_usable_face", "galleries": len(galleries)}

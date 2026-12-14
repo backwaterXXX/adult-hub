@@ -40,75 +40,7 @@ sys.path.insert(0, str(REPO_ROOT))
 from common import db  # noqa: E402 - the checkout is added to sys.path above
 
 
-def _unit(vector: np.ndarray) -> np.ndarray:
-    norm = float(np.linalg.norm(vector))
-    return vector / norm if norm else vector
-
-
-def gallery_matrix(vectors: list[tuple[bytes, int]]) -> np.ndarray:
-    """Row-normalized embeddings of one gallery, or an empty matrix."""
-    if not vectors:
-        return np.zeros((0, 0), dtype=np.float32)
-    matrix = np.asarray(
-        [_unit(np.frombuffer(blob, dtype="<f4").astype(np.float32).reshape(dimensions))
-         for blob, dimensions in vectors], dtype=np.float32)
-    return matrix
-
-
-def _pair_reasons(pair: dict, centroid_threshold: float,
-                  individual_threshold: float) -> list[str]:
-    """Which signals mark this pair as indistinguishable, if any."""
-    reasons = []
-    if pair["centroid_cosine"] >= centroid_threshold:
-        reasons.append(f"centroid>={centroid_threshold}")
-    individual = pair["individual_median"]
-    if individual is not None and individual >= individual_threshold:
-        reasons.append(f"individual_median>={individual_threshold}")
-    return reasons
-
-
-def build_groups(members: list[str], pairs: list[dict], *,
-                 centroid_threshold: float = 0.60,
-                 individual_threshold: float = 0.45) -> list[dict]:
-    """Union performer pairs that either signal marks as indistinguishable."""
-    parent = {member: member for member in members}
-
-    def find(item: str) -> str:
-        while parent[item] != item:
-            parent[item] = parent[parent[item]]
-            item = parent[item]
-        return item
-
-    def union(left: str, right: str) -> None:
-        left_root, right_root = find(left), find(right)
-        if left_root != right_root:
-            parent[right_root] = left_root
-
-    grouped_pairs = []
-    for pair in pairs:
-        reasons = _pair_reasons(pair, centroid_threshold, individual_threshold)
-        if not reasons:
-            continue
-        union(pair["a"], pair["b"])
-        grouped_pairs.append({**pair, "reasons": reasons})
-
-    buckets: dict[str, list[dict]] = defaultdict(list)
-    for pair in grouped_pairs:
-        buckets[find(pair["a"])].append(pair)
-
-    groups = []
-    for bucket in buckets.values():
-        involved = sorted({pair["a"] for pair in bucket} | {pair["b"] for pair in bucket})
-        groups.append({
-            "members": involved,
-            "size": len(involved),
-            "max_centroid_cosine": round(max(pair["centroid_cosine"] for pair in bucket), 4),
-            "max_individual_median": round(
-                max((pair["individual_median"] or 0.0) for pair in bucket), 4),
-            "reasons": sorted({reason for pair in bucket for reason in pair["reasons"]}),
-        })
-    groups.sort(key=lambda group: (group["size"], group["max_centroid_cosine"]), reverse=True)
-    return groups
+from common.performer_lookalikes import build_groups, gallery_matrix, unit  # noqa: E402
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -141,7 +73,7 @@ def main(argv: list[str] | None = None) -> int:
         ids = [str(row[0]) for row in rows]
         names = {str(row[0]): str(row[1]) for row in rows}
         centroids = np.asarray(
-            [_unit(np.frombuffer(row[2], dtype="<f4").astype(np.float32).reshape(row[3]))
+            [unit(np.frombuffer(row[2], dtype="<f4").astype(np.float32).reshape(row[3]))
              for row in rows], dtype=np.float32)
 
         # One query for every gallery's photos, so the pair loop stays in memory.
