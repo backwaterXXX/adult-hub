@@ -41,6 +41,7 @@ COPY tools/export_video_duplicate_review_corpus.py ./tools/export_video_duplicat
 COPY tools/backfill_telegram_file_sizes.py ./tools/backfill_telegram_file_sizes.py
 COPY tools/build_performer_reference_galleries.py ./tools/build_performer_reference_galleries.py
 COPY tools/audit_reference_galleries.py ./tools/audit_reference_galleries.py
+COPY tools/benchmark_reference_gallery_identity.py ./tools/benchmark_reference_gallery_identity.py
 
 EXPOSE 8090
 
