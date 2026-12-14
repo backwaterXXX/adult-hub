@@ -36,6 +36,7 @@ class _Conn:
         self.reference_url: str | None = None
         self.catalog_image: str | None = None
         self.evidence: tuple | None = None
+        self.poster: bytes | None = None
         self.approved: list[tuple] = []
         self.catalog: dict[str, str] = {}
         self.written: list[tuple] = []
@@ -49,6 +50,8 @@ class _Conn:
             return [] if self.reference_url is None else [(self.reference_url,)]
         if "SELECT image_url FROM performer_catalog" in statement:
             return [] if self.catalog_image is None else [(self.catalog_image,)]
+        if "FROM video_phash_thumbnails" in statement:
+            return [] if self.poster is None else [(self.poster,)]
         if "FROM video_face_evidence" in statement:
             return [] if self.evidence is None else [self.evidence]
         if "SELECT video_id, performer_id, decision_job_id" in statement:
@@ -231,6 +234,29 @@ class ProposalPanelTests(unittest.TestCase):
         self.assertEqual(body["reference_source"], "catalog_image")
         self.assertIsNone(body["frame"])
         self.assertFalse(body["has_frame"])
+
+    def test_a_proposal_without_a_kept_crop_shows_the_film_poster(self):
+        self.conn.target = ("telegram:1:2:3", "stashdb:a", "p-job-1")
+        self.conn.poster = b"\xff\xd8poster"
+        client, _ = _client(self.conn)
+
+        body = client.get("/api/v2/proposals/prop-1/evidence").json()
+
+        self.assertEqual(body["frame"]["source"], "poster")
+        self.assertTrue(body["frame"]["image_data_url"].startswith("data:image/jpeg;base64,"))
+        self.assertIsNone(body["frame"]["timestamp_seconds"])
+
+    def test_the_kept_crop_wins_over_the_poster(self):
+        self.conn.target = ("telegram:1:2:3", "stashdb:a", "p-job-1")
+        self.conn.poster = b"\xff\xd8poster"
+        self.conn.evidence = ("p-job-1", "telegram:1:2:3", 412.5, 96, 0.93,
+                              b"\xff\xd8crop", "a" * 64, "m1", None)
+        client, _ = _client(self.conn)
+
+        body = client.get("/api/v2/proposals/prop-1/evidence").json()
+
+        self.assertEqual(body["frame"]["source"], "match")
+        self.assertEqual(body["frame"]["timestamp_seconds"], 412.5)
 
     def test_evidence_of_an_unknown_proposal_is_not_found(self):
         client, _ = _client(self.conn)

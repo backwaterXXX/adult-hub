@@ -136,6 +136,7 @@ REFERENCE_SQL = """
     LIMIT 1
 """
 CATALOG_IMAGE_SQL = "SELECT image_url FROM performer_catalog WHERE id = %s"
+POSTER_SQL = "SELECT image_bytes FROM video_phash_thumbnails WHERE video_id = %s"
 PROPOSAL_TARGET_SQL = """
     SELECT video_id, performer_id, decision_job_id
     FROM video_cast_proposals WHERE proposal_id = %s
@@ -174,18 +175,37 @@ def _route_evidence(router, admin):
                     video_id, performer_id, job_id = row[0], row[1], row[2]
                     reference_url, reference_source = _reference_url(conn, performer_id)
                     evidence = load_evidence(conn, job_id) if job_id else None
+                    poster = None
+                    if evidence is None:
+                        # A proposal made before the crop was kept still needs a
+                        # picture of the film: the poster frame is already stored
+                        # for every fingerprinted film and costs no transfer.
+                        poster_row = conn.execute(POSTER_SQL, (video_id,)).fetchone()
+                        poster = None if poster_row is None or not poster_row[0] \
+                            else bytes(poster_row[0])
                     conn.rollback()
                 finally:
                     conn.close()
                 frame = None
                 if evidence is not None:
                     frame = {
+                        "source": "match",
                         "job_id": evidence["job_id"],
                         "timestamp_seconds": evidence["timestamp_seconds"],
                         "box_min_side": evidence["box_min_side"],
                         "detector_score": evidence["detector_score"],
                         "image_data_url": "data:image/jpeg;base64,"
                                           + base64.b64encode(evidence["image_bytes"]).decode("ascii"),
+                    }
+                elif poster:
+                    frame = {
+                        "source": "poster",
+                        "job_id": None,
+                        "timestamp_seconds": None,
+                        "box_min_side": None,
+                        "detector_score": None,
+                        "image_data_url": "data:image/jpeg;base64,"
+                                          + base64.b64encode(poster).decode("ascii"),
                     }
                 return {"video_id": video_id, "reference_url": reference_url,
                         "reference_source": reference_source, "frame": frame,

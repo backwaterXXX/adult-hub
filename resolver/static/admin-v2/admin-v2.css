@@ -978,10 +978,12 @@ h2 { margin-bottom: 0; font-size: 17px; letter-spacing: -.4px; }
    face the matcher actually compared. Small on purpose - the row stays scannable,
    and the crop is a face, not a scene. */
 .face-pair { display: flex; gap: 8px; align-items: flex-start; }
-.face-pair figure { margin: 0; width: 64px; }
+/* Tiles keep the picture's proportions: a square crop of a face cuts the chin
+   and the hair, and the reviewer cannot tell who it is. */
+.face-pair figure { margin: 0; width: 76px; }
 .face-pair img {
-  display: block; width: 64px; height: 64px; object-fit: cover;
-  border-radius: 8px; background: rgba(255, 255, 255, 0.06);
+  display: block; width: 76px; height: 92px; object-fit: contain;
+  border-radius: 8px; background: rgba(0, 0, 0, 0.35);
   border: 1px solid rgba(255, 255, 255, 0.08);
 }
 .face-pair figcaption {
@@ -990,6 +992,6 @@ h2 { margin-bottom: 0; font-size: 17px; letter-spacing: -.4px; }
 }
 .face-pair .face-missing {
   display: flex; align-items: center; justify-content: center;
-  width: 64px; height: 64px; border-radius: 8px; font-size: 16px;
+  width: 76px; height: 92px; border-radius: 8px; font-size: 16px;
   color: var(--muted); border: 1px dashed rgba(255, 255, 255, 0.14);
 }

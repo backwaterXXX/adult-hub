@@ -263,13 +263,17 @@ def hamming_distance(h1: str, h2: str) -> int:
 
 
 def face_crop_jpeg(image_bytes: bytes, box: tuple[int, int, int, int], *,
-                   margin: float = 0.6, max_side: int = 200,
-                   quality: int = 82) -> Optional[bytes]:
-    """Crop the face a decision compared, with some context around it.
+                   margin: float = 1.0, headroom: float = 0.45, max_side: int = 240,
+                   quality: int = 84) -> Optional[bytes]:
+    """Crop the face a decision compared, with context around it.
 
-    The frame a match came from is explicit footage; the reviewer needs the face
-    and enough around it to recognise the person, not the whole scene. Returns
-    None when the bytes or the box cannot produce a usable crop, because a
+    A detector box is tight around the eyes, nose and mouth, so a crop of exactly
+    that box - or one squeezed into a square tile - cuts the chin and the hair and
+    makes people unrecognisable. The crop keeps the frame's proportions, adds a
+    wide margin on every side and extra room above the head; the reviewer compares
+    a face, not a fragment of one.
+
+    Returns None when the bytes or the box cannot produce a usable crop, because a
     missing preview must never break a decision that was already taken.
     """
     img = None
@@ -282,12 +286,17 @@ def face_crop_jpeg(image_bytes: bytes, box: tuple[int, int, int, int], *,
         source = Image.open(io.BytesIO(image_bytes))
         img = source
         frame_w, frame_h = source.size
-        pad_x = int(width * max(0.0, min(float(margin), 2.0)) / 2)
-        pad_y = int(height * max(0.0, min(float(margin), 2.0)) / 2)
+        side_margin = max(0.0, min(float(margin), 3.0))
+        pad_x = int(width * side_margin / 2)
+        pad_y = int(height * side_margin / 2)
+        # Hair and forehead sit above the detector box; a box-height of headroom
+        # keeps the head whole instead of slicing it at the eyebrows.
+        pad_top = pad_y + int(height * max(0.0, min(float(headroom), 1.5)))
         left = max(0, x - pad_x)
-        upper = max(0, y - pad_y)
+        upper = max(0, y - pad_top)
         right = min(frame_w, x + width + pad_x)
         lower = min(frame_h, y + height + pad_y)
+
         if right <= left or lower <= upper:
             return None
         crop = source.convert("RGB").crop((left, upper, right, lower))

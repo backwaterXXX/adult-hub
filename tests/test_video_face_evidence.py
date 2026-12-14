@@ -38,6 +38,15 @@ class FaceCropTest(unittest.TestCase):
         # The box plus its margin, not the whole frame.
         self.assertLess(image.width, 480)
 
+    def test_the_crop_keeps_the_head_whole_instead_of_a_square_fragment(self):
+        # A square box yields a taller picture: room below the chin and above the
+        # eyebrows, which a square tile would cut away.
+        crop = face_crop_jpeg(_jpeg(size=(640, 480)), (200, 200, 90, 90))
+
+        image = Image.open(io.BytesIO(crop))
+        self.assertGreater(image.height, image.width)
+        self.assertGreater(image.height, 90)
+
     def test_a_crop_survives_a_box_at_the_frame_edge(self):
         crop = face_crop_jpeg(_jpeg(), (460, 250, 80, 80))
 

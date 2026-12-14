@@ -235,6 +235,17 @@ function queue(status) {
   assert.ok(!storedActions.children.some(child => child.textContent === 'Apply to cast'),
     'an applied claim is not written twice');
 
+  // A proposal made before the crop was kept shows the poster frame, labelled.
+  evidencePayload = {
+    ok: true, reference_url: 'https://stashdb.org/images/ref.jpg', reference_source: 'reference_image',
+    frame: { source: 'poster', image_data_url: 'data:image/jpeg;base64,BBBB' },
+    has_reference: true, has_frame: true,
+  };
+  await AdminV2.loadProposals('approved');
+  await new Promise(resolve => setImmediate(resolve));
+  assert.ok(hosts.get('#proposalRows').textContent.includes('film frame, not the match'),
+    'a poster frame is not passed off as the matched moment');
+
   AdminV2.getJson = async () => { throw new Error('backend down'); };
   AdminV2.feedback.length = 0;
   await AdminV2.loadProposals();

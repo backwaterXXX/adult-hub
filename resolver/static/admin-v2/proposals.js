@@ -119,6 +119,17 @@
     caption.textContent = text;
   }
 
+  // The crop is the face the matcher compared. When a proposal predates the crop
+  // being kept, the film's poster frame is shown instead - labelled as such, so a
+  // reviewer never mistakes it for the moment the decision was made on.
+  function frameCaptionFor(frames) {
+    if (!frames || !frames.image_data_url) return 'no film frame kept';
+    if (frames.source === 'poster') return 'film frame, not the match';
+    return typeof frames.timestamp_seconds === 'number'
+      ? `matched at ${Math.round(frames.timestamp_seconds)}s`
+      : 'matched frame';
+  }
+
   async function loadEvidence(proposal) {
     const slot = faceSlots.get(proposal.proposal_id);
     if (!slot) return;
@@ -129,9 +140,7 @@
       showFace(slot, slot.referenceImage, slot.referenceCaption,
         data && data.reference_url, data && data.reference_url ? 'reference' : 'no reference photo');
       showFace(slot, slot.frameImage, slot.frameCaption, frames && frames.image_data_url,
-        frames && typeof frames.timestamp_seconds === 'number'
-          ? `matched at ${Math.round(frames.timestamp_seconds)}s`
-          : 'no matched frame kept');
+        frameCaptionFor(frames));
     } catch {
       showFace(slot, slot.referenceImage, slot.referenceCaption, null, 'evidence unavailable');
       showFace(slot, slot.frameImage, slot.frameCaption, null, 'evidence unavailable');
