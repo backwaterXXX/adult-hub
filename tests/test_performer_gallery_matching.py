@@ -37,6 +37,7 @@ class MatchSettingsValidationTest(unittest.TestCase):
         self.assertEqual(settings.threshold, 0.60)
         self.assertEqual(settings.margin, 0.10)
         self.assertEqual(settings.minimum_support_frames, 2)
+        self.assertEqual(settings.ambiguity_ratio, 0.9)
 
     def test_rejects_out_of_range_threshold(self) -> None:
         for threshold in (0.0, -0.1, 1.01):
@@ -52,6 +53,9 @@ class MatchSettingsValidationTest(unittest.TestCase):
             MatchSettings(minimum_frame_gap_seconds=-1.0)
         with self.assertRaises(ValueError):
             MatchSettings(minimum_face_side=-1)
+        for ratio in (0.0, -0.1, 1.01):
+            with self.assertRaises(ValueError):
+                MatchSettings(ambiguity_ratio=ratio)
 
 
 class ScoreFramesTest(unittest.TestCase):

@@ -87,12 +87,12 @@ def _largest(faces: list[object]) -> object:
     return max(faces, key=lambda face: (_box_side(face.box_xywh), float(face.detector_score)))
 
 
-def _ambiguous(faces: list[object]) -> bool:
+def _ambiguous(faces: list[object], ratio: float = 0.9) -> bool:
     """True when the two largest faces are effectively the same size."""
     if len(faces) < 2:
         return False
     ordered = sorted((_box_side(face.box_xywh) for face in faces), reverse=True)
-    return ordered[0] > 0 and ordered[1] >= ordered[0] * 0.9
+    return ordered[0] > 0 and ordered[1] >= ordered[0] * ratio
 
 
 def observe_frames(frames: Iterable[FrameInput], detector: FaceDetector, *,
@@ -113,7 +113,7 @@ def observe_frames(frames: Iterable[FrameInput], detector: FaceDetector, *,
         if not faces:
             counters["frames_without_face"] += 1
             continue
-        if _ambiguous(faces):
+        if _ambiguous(faces, settings.ambiguity_ratio):
             counters["frames_multiple_faces"] += 1
             continue
         face = _largest(faces)

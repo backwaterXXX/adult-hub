@@ -70,6 +70,20 @@ class ObserveFramesTest(unittest.TestCase):
         self.assertEqual(result.frames_multiple_faces, 0)
         self.assertEqual(result.observations[0].box_min_side, 100)
 
+    def test_custom_ambiguity_ratio_controls_two_face_rejection(self) -> None:
+        detector = FakeDetector({b"frame": [face(100), face(80)]})
+        default_res = observe_frames([FrameInput(timestamp=1.0, image_bytes=b"frame")], detector)
+        self.assertEqual(default_res.frames_multiple_faces, 0)
+        self.assertEqual(len(default_res.observations), 1)
+
+        strict_res = observe_frames(
+            [FrameInput(timestamp=1.0, image_bytes=b"frame")],
+            detector,
+            settings=MatchSettings(ambiguity_ratio=0.75),
+        )
+        self.assertEqual(strict_res.frames_multiple_faces, 1)
+        self.assertEqual(strict_res.observations, ())
+
     def test_skips_faces_below_the_configured_side(self) -> None:
         detector = FakeDetector({b"frame": [face(30)]})
         result = observe_frames([FrameInput(timestamp=1.0, image_bytes=b"frame")], detector,

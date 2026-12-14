@@ -147,6 +147,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--max-bytes", type=int, default=64 * 1024 * 1024)
     parser.add_argument("--threshold", type=float, default=0.60)
     parser.add_argument("--margin", type=float, default=0.10)
+    parser.add_argument("--ambiguity-ratio", type=float, default=0.9)
     parser.add_argument("--resolver-url", default=None)
     parser.add_argument("--csv", default=None, help="Also write one row per video to this file")
     args = parser.parse_args(argv)
@@ -154,7 +155,8 @@ def main(argv: list[str] | None = None) -> int:
     if bool(args.video_id) == bool(args.sample):
         parser.error("pass either --video-id or --sample")
 
-    settings = MatchSettings(threshold=args.threshold, margin=args.margin)
+    settings = MatchSettings(threshold=args.threshold, margin=args.margin,
+                             ambiguity_ratio=args.ambiguity_ratio)
     db_url = (os.environ.get("DATABASE_URL") or os.environ.get("HUB_DB_URL")
               or "dbname=adulthub").strip()
     conn = db.connect(db_url)

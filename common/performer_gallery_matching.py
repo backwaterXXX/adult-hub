@@ -47,6 +47,7 @@ class MatchSettings:
     minimum_support_frames: int = 2
     minimum_frame_gap_seconds: float = 1.0
     minimum_face_side: int = 64
+    ambiguity_ratio: float = 0.9
 
     def __post_init__(self) -> None:
         if not 0.0 < self.threshold <= 1.0:
@@ -59,6 +60,8 @@ class MatchSettings:
             raise ValueError("minimum_frame_gap_seconds cannot be negative")
         if self.minimum_face_side < 0:
             raise ValueError("minimum_face_side cannot be negative")
+        if not 0.0 < self.ambiguity_ratio <= 1.0:
+            raise ValueError("ambiguity_ratio must be above 0 and at most 1")
 
 
 def _unit(vector) -> np.ndarray | None:
