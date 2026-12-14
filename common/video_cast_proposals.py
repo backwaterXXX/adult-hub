@@ -86,6 +86,21 @@ def upsert_proposal(conn, *, video_id: str, performer_name: str, source: str,
     return stored_id
 
 
+def _row(conn_row) -> dict[str, Any]:
+    """One proposal as a mapping, with the evidence decoded.
+
+    psycopg hands jsonb back as text, and the review screen needs the parts of the
+    evidence (score, margin, support), not a quoted blob.
+    """
+    record = dict(zip(_COLUMNS, conn_row, strict=True))
+    if isinstance(record.get("evidence"), (str, bytes)):
+        try:
+            record["evidence"] = json.loads(record["evidence"])
+        except ValueError:
+            record["evidence"] = {}
+    return record
+
+
 def _record_event(conn, proposal_id: str, action: str, from_status: str | None,
                   to_status: str, actor: str | None, note: str | None) -> None:
     conn.execute(
@@ -183,7 +198,7 @@ def list_proposals(conn, *, video_id: str | None = None, status: str | None = No
         + where + " ORDER BY created_at DESC LIMIT %s",
         tuple(params),
     ).fetchall()
-    return [dict(zip(_COLUMNS, row, strict=True)) for row in rows]
+    return [_row(row) for row in rows]
 
 
 def approved_performers(conn, video_id: str) -> list[dict[str, Any]]:
@@ -251,4 +266,4 @@ def proposals_needing_review(conn, *, limit: int = 50) -> Iterable[dict[str, Any
         " ORDER BY created_at DESC LIMIT %s",
         (list(NEEDS_REVIEW), max(1, min(int(limit), 500))),
     ).fetchall()
-    return [dict(zip(_COLUMNS, row, strict=True)) for row in rows]
+    return [_row(row) for row in rows]

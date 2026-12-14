@@ -62,6 +62,18 @@ class ProposalQueueTest(PgTestCase):
         ).fetchall()
         self.assertEqual([row[0] for row in events], ["created"])
 
+    def test_evidence_comes_back_as_a_mapping(self):
+        upsert_proposal(self.conn, video_id=VIDEO, performer_name="Magnus Loki",
+                        source="phash", confidence=0.67,
+                        evidence={"score": 0.6745, "support": 1, "reason": "single_moment_support"})
+        self.conn.commit()
+
+        row = list_proposals(self.conn, video_id=VIDEO)[0]
+
+        self.assertIsInstance(row["evidence"], dict)
+        self.assertEqual(row["evidence"]["score"], 0.6745)
+        self.assertEqual(row["evidence"]["reason"], "single_moment_support")
+
     def test_review_decisions_are_recorded_and_revertible(self):
         proposal_id = upsert_proposal(self.conn, video_id=VIDEO, performer_name="Nick Floyd",
                                       source="experiment", confidence=0.67)
