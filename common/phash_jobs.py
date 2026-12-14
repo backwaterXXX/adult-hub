@@ -31,6 +31,21 @@ def _duplicate_likelihood_priority(conn, video_id: str) -> int:
     return 0 if row and row[0] else 100
 
 
+def _should_requeue(row) -> bool:
+    """Whether a finished job is queued again when somebody asks for it.
+
+    A fingerprint that is already computed and a thumbnail that exists are
+    reported as complete before this is consulted; anything that was cancelled,
+    finished or stopped by yesterday's transfer budget is work nobody is doing,
+    so a new request may start it again instead of silently doing nothing.
+    """
+    if row['state'] in {'done', 'cancelled'}:
+        return True
+    return (row['state'] == 'failed'
+            and row['error_code'] == 'daily_transfer_budget_exhausted'
+            and (timestamp_seconds(row['updated_at']) or 0) < current_local_day_start_timestamp())
+
+
 def enqueue(db_url: str | None, *, video_id: str, duration_us: int,
             algorithm_version: str, decoder_profile: str, user_id: str,
             priority: int | None = None) -> dict:
@@ -110,9 +125,7 @@ def enqueue(db_url: str | None, *, video_id: str, duration_us: int,
                         (current[0] if kind == 'phash' else None, row['id']),
                     ).fetchone()
                 outcome = 'complete'
-            elif row['state'] == 'done' or (row['state'] == 'failed'
-                    and row['error_code'] == 'daily_transfer_budget_exhausted'
-                    and (timestamp_seconds(row['updated_at']) or 0) < current_local_day_start_timestamp()):
+            elif _should_requeue(row):
                 row = conn.execute(
                     """UPDATE video_phash_jobs SET state='queued',duration_us=%s,attempts=0,priority=%s,
                        available_at=CURRENT_TIMESTAMP,lease_token=NULL,lease_until=NULL,

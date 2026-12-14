@@ -154,6 +154,25 @@ class BackfillPlanTest(PgTestCase):
         self.assertEqual(report["candidates"][0]["video_id"], "telegram:1:-100:1")
         self.assertIn("estimate", report)
 
+    def test_a_cancelled_film_is_planned_and_queued_again(self):
+        from common.phash_jobs import cancel_job
+
+        self._video("telegram:1:-100:1")
+        self._job("telegram:1:-100:1")
+        self.conn.commit()
+        job_id = self.conn.execute(
+            "SELECT id FROM video_phash_jobs WHERE video_id = 'telegram:1:-100:1'"
+        ).fetchone()[0]
+        self.assertEqual(cancel_job(os.environ["TEST_DATABASE_URL"], job_id), "cancelled")
+        self.assertEqual(len(candidates(self.conn)), 1)
+
+        report = enqueue(os.environ["TEST_DATABASE_URL"], candidates(self.conn))
+
+        self.assertEqual(report["queued"], 1)
+        state = self.conn.execute(
+            "SELECT state FROM video_phash_jobs WHERE id = %s", (job_id,)).fetchone()[0]
+        self.assertEqual(state, "queued")
+
     def test_queueing_puts_the_batch_behind_real_work(self):
         self._video("telegram:1:-100:1", duration=3600)
         self._video("telegram:1:-100:2", duration=1200)

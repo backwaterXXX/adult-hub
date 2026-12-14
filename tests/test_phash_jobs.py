@@ -119,6 +119,21 @@ class TestPhashJobs(PgTestCase):
             ("queued", 0),
         )
 
+    def test_a_cancelled_job_is_queued_again_when_asked_for(self):
+        """Cancelling a batch must not leave those films unqueueable for ever."""
+        video_id = "telegram:-100:1:41"
+        self.add_video(video_id)
+        queued = self.enqueue(video_id)
+        target = queued["phash_job"]["id"]
+        self.assertEqual(phash_jobs.cancel_job(self.db_url, target), "cancelled")
+
+        again = self.enqueue(video_id)
+
+        self.assertEqual(again["job"]["state"], "queued")
+        row = self.conn.execute(
+            "SELECT state, attempts FROM video_phash_jobs WHERE id=%s", (target,)).fetchone()
+        self.assertEqual(tuple(row), ("queued", 0))
+
     def test_done_requires_matching_provenance_and_thumbnail(self):
         video_id = "telegram:-100:1:31"
         fingerprint = "0123456789abcdef"

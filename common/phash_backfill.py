@@ -145,9 +145,12 @@ def enqueue(db_url: str | None, chosen: list[dict[str, Any]], *,
             failed.append({"video_id": film["video_id"], "error": type(exc).__name__})
             continue
         outcome = str(result.get("outcome") or "")
-        if outcome in ("existing", "not_found"):
-            existing.append({"video_id": film["video_id"], "outcome": outcome})
-        else:
+        if outcome == "queued":
             queued.append({"video_id": film["video_id"], "outcome": outcome})
+        else:
+            # existing: already in flight, terminal: nothing left to do,
+            # not_found: no such film. None of them is a queued job, and
+            # reporting them as one would make a plan look successful.
+            existing.append({"video_id": film["video_id"], "outcome": outcome})
     return {"queued": len(queued), "existing": existing, "failed": failed,
             "queued_films": queued}
