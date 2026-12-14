@@ -125,12 +125,15 @@ def make_shadow_callback(
         "model_version": str(getattr(detector, "model_version", "unknown")),
     }
 
-    budget = detection_budget_seconds() if budget_seconds is None else float(budget_seconds)
-    deadline = time.monotonic() + budget if budget > 0 else None
-
     def _callback(frames: list[dict[str, Any]]) -> None:
         identity = {"video_id": state["video_id"], "model_version": state["model_version"]}
         try:
+            # The budget belongs to the detection step, not to the download in
+            # front of it: a callback built before a two-minute fetch must still
+            # have its whole budget when the frames finally arrive, or a slow
+            # video would silently analyse nothing.
+            budget = detection_budget_seconds() if budget_seconds is None else float(budget_seconds)
+            deadline = time.monotonic() + budget if budget > 0 else None
             state.clear()
             state.update(collect_shadow_observations(
                 frames, detector, settings=settings, deadline=deadline))
@@ -206,7 +209,8 @@ def _format_frames_summary(frames: dict[str, Any]) -> str:
         f"no_face={int(frames.get('frames_without_face', 0))},"
         f"multi={int(frames.get('frames_multiple_faces', 0))},"
         f"small={int(frames.get('frames_small_face', 0))},"
-        f"invalid={int(frames.get('frames_invalid', 0))}"
+        f"invalid={int(frames.get('frames_invalid', 0))},"
+        f"deadline={int(frames.get('frames_skipped_deadline', 0))}"
     )
 
 

@@ -170,6 +170,54 @@ class TestFaceShadowEndToEnd(unittest.TestCase):
         self.assertNotIn("frame_00.jpg", log_text)
         self.assertNotIn("http://", log_text)
 
+    def test_the_detection_budget_starts_when_the_frames_arrive(self):
+        """A slow download must not spend the analysis budget before it starts.
+
+        The callback is built before the frames are fetched, and a fingerprint of
+        a long film reads for two minutes. Measuring the budget from construction
+        silently analysed nothing on exactly those videos, and the decision looked
+        like "no usable face" instead of "out of time".
+        """
+        clock = {"now": 0.0}
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            frame = Path(tmp_dir) / "frame_00.jpg"
+            frame.write_bytes(b"fake-jpeg")
+            with patch.object(face_shadow.time, "monotonic", lambda: clock["now"]):
+                callback, state = face_shadow.make_shadow_callback(
+                    detector_factory=lambda: _FakeDetector(),
+                    budget_seconds=60.0,
+                )
+                clock["now"] = 240.0  # the download took four budgets
+                assert callback is not None
+                callback([{"index": 0, "timestamp": 10.0, "path": str(frame)}])
+
+        self.assertEqual(state["status"], "ok")
+        self.assertEqual(state["frames"]["frames_in"], 1)
+        self.assertEqual(state["frames"]["faces_usable"], 1)
+        self.assertEqual(state["frames"]["frames_skipped_deadline"], 0)
+
+    def test_a_slow_detector_still_loses_the_remaining_frames(self):
+        clock = {"now": 0.0}
+        class _SlowDetector(_FakeDetector):
+            def extract(self, image_bytes: bytes):
+                clock["now"] += 40.0
+                return super().extract(image_bytes)
+
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            frames = []
+            for index in range(3):
+                path = Path(tmp_dir) / f"frame_{index:02d}.jpg"
+                path.write_bytes(b"fake-jpeg")
+                frames.append({"index": index, "timestamp": float(index), "path": str(path)})
+            with patch.object(face_shadow.time, "monotonic", lambda: clock["now"]):
+                callback, state = face_shadow.make_shadow_callback(
+                    detector_factory=_SlowDetector, budget_seconds=60.0)
+                assert callback is not None
+                callback(frames)
+
+        self.assertEqual(state["frames"]["frames_in"], 2)
+        self.assertEqual(state["frames"]["frames_skipped_deadline"], 1)
+
     def test_skipped_attempt_is_recorded_so_the_denominator_exists(self):
         payload = {
             "status": "skipped", "reason": "BiometricDisabled",
