@@ -32,10 +32,16 @@ class _FakeDetector:
 
 
 class _FakeConn:
-    def __init__(self) -> None:
+    def __init__(self, performer_name: str | None = None) -> None:
         self.rolled_back = False
         self.closed = False
         self.committed = False
+        self.performer_name = performer_name
+
+    def execute(self, _sql, _params=None):
+        name = self.performer_name
+        return SimpleNamespace(fetchone=lambda: (name,) if name else None,
+                               fetchall=lambda: [])
 
     def rollback(self) -> None:
         self.rolled_back = True
@@ -309,6 +315,69 @@ class TestGalleryInputsCache(unittest.TestCase):
             face_shadow.gallery_inputs_cached(
                 None, gallery_loader=self._loader, model_version="model-b", now=110.0)
         self.assertEqual(self.loads, 2)
+
+
+class TestDecisionProposal(unittest.TestCase):
+    """A decision that names somebody is offered to the review queue, never applied."""
+
+    def _summary(self, **overrides):
+        summary = {"level": "auto", "reason": "unambiguous", "performer_id": "stashdb:a",
+                   "score": 0.81, "margin": 0.29, "support": 2,
+                   "frames": {"frames_in": 25, "faces_usable": 11}}
+        summary.update(overrides)
+        return summary
+
+    def test_named_decision_becomes_a_pending_phash_proposal(self):
+        captured = {}
+        conn = _FakeConn(performer_name="Adam Awbride")
+
+        def fake_upsert(_conn, **kwargs):
+            captured.update(kwargs)
+            return "prop-1"
+
+        with patch.object(face_shadow.db, "connect", return_value=conn), \
+                patch.object(face_shadow, "upsert_proposal", side_effect=fake_upsert):
+            stored = face_shadow.record_decision_proposal(
+                "postgresql://unused", "job-1", {"video_id": "telegram:-1:2:3"},
+                self._summary())
+
+        self.assertTrue(stored)
+        self.assertTrue(conn.committed)
+        self.assertTrue(conn.closed)
+        self.assertEqual(captured["source"], "phash")
+        self.assertEqual(captured["performer_name"], "Adam Awbride")
+        self.assertEqual(captured["performer_id"], "stashdb:a")
+        self.assertEqual(captured["video_id"], "telegram:-1:2:3")
+        self.assertEqual(captured["confidence"], 0.81)
+        self.assertEqual(captured["evidence"]["support"], 2)
+
+    def test_decision_without_a_performer_proposes_nothing(self):
+        with patch.object(face_shadow, "upsert_proposal") as upsert:
+            stored = face_shadow.record_decision_proposal(
+                "postgresql://unused", "job-2", {"video_id": "telegram:-1:2:4"},
+                self._summary(level="no_result", performer_id=None, score=None, margin=None))
+
+        self.assertFalse(stored)
+        upsert.assert_not_called()
+
+    def test_unknown_performer_is_reported_not_written(self):
+        conn = _FakeConn(performer_name=None)
+        with patch.object(face_shadow.db, "connect", return_value=conn), \
+                patch.object(face_shadow, "upsert_proposal") as upsert:
+            stored = face_shadow.record_decision_proposal(
+                "postgresql://unused", "job-3", {"video_id": "telegram:-1:2:5"},
+                self._summary())
+
+        self.assertFalse(stored)
+        upsert.assert_not_called()
+
+    def test_storage_failure_never_raises(self):
+        with patch.object(face_shadow.db, "connect", side_effect=RuntimeError("database down")):
+            stored = face_shadow.record_decision_proposal(
+                "postgresql://unused", "job-4", {"video_id": "telegram:-1:2:6"},
+                self._summary())
+
+        self.assertFalse(stored)
 
 
 class TestShadowDecisionStorage(unittest.TestCase):

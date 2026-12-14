@@ -114,6 +114,15 @@ reason (including `skipped:` attempts), pHash timeouts and failures, and pHash
 duration and transfer for jobs with and without a decision - the numbers Stage 5.2
 watches while normal jobs run.
 
+#### Cast proposals from the shadow phase
+
+A face decision that names a performer (`auto` or `candidate`) writes one row to
+`video_cast_proposals` with source `phash` and the numbers behind it as evidence.
+That row is a claim for a reviewer, not a cast change: the panel in
+Library → Cast proposals approves, rejects or reverts it, and only an approved
+row may be used by a cast write. A failed proposal write is logged and never fails
+the pHash job.
+
 #### Reference-gallery lookalike audit
 
 An automatic face match must abstain when two performers' reference galleries are

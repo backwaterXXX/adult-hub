@@ -33,6 +33,7 @@ from common.performer_gallery_matching import (
     decide,
 )
 from common.performer_gallery_index import decision_inputs
+from common.video_cast_proposals import upsert_proposal
 from common.video_face_decisions import FaceDecisionRecord, record_decision
 from common.video_face_observations import FrameInput, observe_frames, read_frame
 
@@ -240,6 +241,63 @@ def store_decision(db_url: str | None, job_id: str, shadow_payload: dict[str, An
     return stored
 
 
+# A decision that names somebody becomes a row in the shared proposal queue, where
+# a reviewer approves or rejects it. Nothing here writes cast: the proposal is a
+# claim, and approving it is a separate, human step.
+PROPOSAL_LEVELS = ("auto", "candidate")
+
+
+def _performer_name(conn: Any, performer_id: str) -> str | None:
+    row = conn.execute("SELECT name FROM performer_catalog WHERE id = %s",
+                       (performer_id,)).fetchone()
+    return None if row is None else str(row[0])
+
+
+def record_decision_proposal(db_url: str | None, job_id: str, shadow_payload: dict[str, Any],
+                             summary: dict[str, Any], *,
+                             logger: logging.Logger | None = None) -> bool:
+    """Offer the named performer to the review queue, never failing the pHash job."""
+    log = logger or LOGGER
+    performer_id = summary.get("performer_id")
+    if summary.get("level") not in PROPOSAL_LEVELS or not performer_id:
+        return False
+    video_id = str(shadow_payload.get("video_id") or "").strip()
+    if not video_id:
+        return False
+    try:
+        conn = db.connect(db_url)
+        try:
+            name = _performer_name(conn, str(performer_id))
+            if name is None:
+                log.warning("Face shadow job %s proposal skipped (unknown performer)", job_id)
+                return False
+            upsert_proposal(
+                conn,
+                video_id=video_id,
+                performer_name=name,
+                source="phash",
+                performer_id=str(performer_id),
+                confidence=None if summary.get("score") is None else float(summary["score"]),
+                evidence={
+                    "level": summary.get("level"),
+                    "reason": summary.get("reason"),
+                    "score": summary.get("score"),
+                    "margin": summary.get("margin"),
+                    "support": summary.get("support"),
+                    "frames": summary.get("frames") or {},
+                },
+                note=f"pHash shadow job {job_id}",
+                actor="phash-shadow",
+            )
+            conn.commit()
+        finally:
+            conn.close()
+    except Exception as exc:
+        log.warning("Face shadow job %s proposal not stored (%s)", job_id, type(exc).__name__)
+        return False
+    return True
+
+
 def evaluate_face_shadow(
     db_url: str | None,
     job_id: str,
@@ -310,4 +368,5 @@ def evaluate_face_shadow(
         _format_frames_summary(frames_summary),
     )
     store_decision(db_url, job_id, shadow_payload, summary, settings=settings, logger=log)
+    record_decision_proposal(db_url, job_id, shadow_payload, summary, logger=log)
     return summary
