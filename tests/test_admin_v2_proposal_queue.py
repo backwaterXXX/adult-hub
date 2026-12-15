@@ -56,16 +56,23 @@ class _Admin:
     asyncio = asyncio
     HUB_DB_URL = "dbname=unused"
 
-    def __init__(self, blocked: bool = False) -> None:
+    def __init__(self, blocked: bool = False, denied: bool = False) -> None:
         self.blocked = blocked
+        self.denied = denied
 
     def _admin_blocked(self, request) -> bool:
         return self.blocked
 
+    def _write_denied(self, request):
+        if self.denied:
+            return JSONResponse({"error": "Matching Origin required."}, status_code=403)
+        return None
 
-def _client(blocked: bool = False) -> TestClient:
+
+def _client(blocked: bool = False, denied: bool = False) -> TestClient:
     app = FastAPI()
-    app.include_router(admin_v2_proposal_queue.build_router(_Admin(blocked=blocked)))
+    app.include_router(admin_v2_proposal_queue.build_router(
+        _Admin(blocked=blocked, denied=denied)))
     return TestClient(app)
 
 
@@ -122,6 +129,78 @@ class ProposalQueueApiTests(unittest.TestCase):
         patcher.start()
         self.addCleanup(patcher.stop)
         response = _client().get("/api/v2/proposal-queue")
+        self.assertEqual(response.status_code, 503)
+        self.assertFalse(response.json()["ok"])
+
+
+class ProposalQueueDecisionTests(unittest.TestCase):
+    """The decision route: who may write, what it stores, and what it refuses."""
+
+    def setUp(self) -> None:
+        self.conn = mock.Mock()
+        self.conn.execute.return_value = _Cursor()
+        patcher = mock.patch("common.db.connect", return_value=self.conn)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def _post(self, payload, *, denied: bool = False, proposal: str = "prop-1"):
+        with mock.patch("common.proposals.decide_proposal", return_value=True) as decide, \
+             mock.patch("common.proposals.revert_proposal", return_value="approved") as revert:
+            response = _client(denied=denied).post(
+                f"/api/v2/proposal-queue/{proposal}/decision", json=payload)
+        return response, decide, revert
+
+    def test_approving_records_the_decision_and_names_the_actor(self):
+        response, decide, _revert = self._post({"status": "approved", "actor": "konrad"})
+        self.assertEqual(response.status_code, 200, response.text)
+        body = response.json()
+        self.assertTrue(body["changed"])
+        self.assertEqual(body["status"], "approved")
+        self.assertTrue(decide.called)
+        _args, kwargs = decide.call_args
+        self.assertEqual(kwargs["status"], "approved")
+        self.assertEqual(kwargs["actor"], "konrad")
+        self.assertTrue(self.conn.commit.called)
+
+    def test_pending_means_revert_and_reports_what_it_came_back_from(self):
+        response, decide, revert = self._post({"status": "pending", "actor": "konrad"})
+        self.assertEqual(response.status_code, 200, response.text)
+        body = response.json()
+        self.assertTrue(body["changed"])
+        self.assertEqual(body["previous"], "approved")
+        self.assertTrue(revert.called)
+        self.assertFalse(decide.called)
+
+    def test_reverting_something_already_pending_changes_nothing(self):
+        with mock.patch("common.proposals.revert_proposal", return_value=None):
+            response = _client().post("/api/v2/proposal-queue/prop-1/decision",
+                                      json={"status": "pending"})
+        self.assertEqual(response.status_code, 200, response.text)
+        self.assertFalse(response.json()["changed"])
+
+    def test_an_unknown_status_is_refused_before_any_write(self):
+        with mock.patch("common.proposals.decide_proposal") as decide:
+            response = _client().post("/api/v2/proposal-queue/prop-1/decision",
+                                      json={"status": "maybe"})
+        self.assertEqual(response.status_code, 400)
+        self.assertFalse(decide.called)
+        self.assertFalse(self.conn.commit.called)
+
+    def test_a_body_is_required(self):
+        response = _client().post("/api/v2/proposal-queue/prop-1/decision")
+        self.assertEqual(response.status_code, 400)
+
+    def test_a_write_without_authorization_never_reaches_the_queue(self):
+        response, decide, revert = self._post({"status": "approved"}, denied=True)
+        self.assertEqual(response.status_code, 403)
+        self.assertFalse(decide.called)
+        self.assertFalse(revert.called)
+        self.assertFalse(self.conn.commit.called)
+
+    def test_a_failing_database_says_so_instead_of_reports_success(self):
+        with mock.patch("common.db.connect", side_effect=OSError("down")):
+            response = _client().post("/api/v2/proposal-queue/prop-1/decision",
+                                      json={"status": "approved"})
         self.assertEqual(response.status_code, 503)
         self.assertFalse(response.json()["ok"])
 

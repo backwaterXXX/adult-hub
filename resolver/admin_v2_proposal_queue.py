@@ -1,12 +1,14 @@
-"""Read-only API for the shared proposal queue (Stage 6.2).
+"""The shared proposal queue over HTTP (Stage 6.2).
 
 The panel still reviews cast claims through ``/api/v2/proposals``, which reads
 ``video_cast_proposals``. This module serves the queue those claims now also land
-in - ``video_proposals`` - so the next screen can show every kind in one place
-without waiting for the old table to be retired.
+in - ``video_proposals`` - so a name or a metadata change can be reviewed without
+waiting for the old table to be retired.
 
-Read-only on purpose: a decision endpoint needs the reviewer's UI beside it, or it
-is an invitation to change a queue nobody can see.
+Reading is open to the panel; deciding is a write and goes through the same
+authorization as every other admin mutation. A decision records the reviewer and
+the time and appends an event, and nothing here writes cast: approving a claim is
+still a decision, not an edit.
 """
 
 from __future__ import annotations
@@ -47,6 +49,61 @@ def _route_overview(router, admin):
             return admin.JSONResponse(
                 {"ok": False, "error": "Proposal queue overview is unavailable."},
                 status_code=503)
+
+
+DECISION_STATUSES = ("approved", "rejected", "skipped", "withdrawn")
+
+
+def _route_decision(router, admin):
+    @router.post("/api/v2/proposal-queue/{proposal_id}/decision")
+    async def decide(proposal_id: str, request: Request):
+        denied = admin._write_denied(request)
+        if denied is not None:
+            return denied
+        # The body is read after authorization, like every other mutation: a
+        # malformed payload must not be answered before the origin check.
+        from resolver.admin_v2_proposals import _json_body
+
+        payload = await _json_body(request)
+        if payload is None:
+            return admin.JSONResponse({"ok": False, "error": "A JSON body is required."},
+                                      status_code=400)
+        status = str(payload.get("status") or "").strip().lower()
+        if status != "pending" and status not in DECISION_STATUSES:
+            return admin.JSONResponse(
+                {"ok": False,
+                 "error": "Status must be approved, rejected, skipped, withdrawn or pending."},
+                status_code=400)
+        actor = str(payload.get("actor") or "reviewer").strip()[:120] or "reviewer"
+        note = payload.get("note")
+        try:
+            from common import db
+            from common.proposals import decide_proposal, revert_proposal
+
+            def apply():
+                conn = db.connect(admin.HUB_DB_URL)
+                try:
+                    if status == "pending":
+                        previous = revert_proposal(conn, proposal_id, actor=actor, note=note)
+                        outcome = previous is not None
+                    else:
+                        outcome = decide_proposal(conn, proposal_id, status=status,
+                                                  actor=actor, note=note)
+                        previous = status if outcome else None
+                    conn.commit()
+                finally:
+                    conn.close()
+                return outcome, previous
+
+            changed, previous = await admin.asyncio.to_thread(apply)
+        except ValueError as exc:
+            return admin.JSONResponse({"ok": False, "error": str(exc)}, status_code=400)
+        except Exception:
+            logger.warning("Request failed in proposal queue decision", exc_info=True)
+            return admin.JSONResponse({"ok": False, "error": "The decision was not stored."},
+                                      status_code=503)
+        return admin.JSONResponse({"ok": True, "changed": bool(changed), "status": status,
+                                   "previous": previous})
 
 
 def _route_queue(router, admin):
@@ -92,4 +149,5 @@ def build_router(admin):
     router = APIRouter(route_class=V2ErrorRoute)
     _route_overview(router, admin)
     _route_queue(router, admin)
+    _route_decision(router, admin)
     return router
