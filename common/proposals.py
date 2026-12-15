@@ -44,6 +44,11 @@ KINDS = (
      "human_only": True},
     {"kind": "metadata", "subject": "video", "apply_path": "apply_metadata",
      "human_only": True},
+    # A duplicate merge that could not reconcile two casts files this instead of
+    # picking a winner: the merge already kept the surviving film's cast, and the
+    # approval is what adds the names the duplicates claimed.
+    {"kind": "duplicate_cast", "subject": "video", "apply_path": "apply_duplicate_cast",
+     "human_only": True},
 )
 
 
@@ -477,8 +482,100 @@ def _performer_name_writer(*, conn, row: dict[str, Any], actor: str,
             "video_id": video_id, "cast": cast, "performer_name": name}
 
 
+def _extend_manual_cast(conn, video_id: str, claimed: list[str], *,
+                        dry_run: bool) -> tuple[dict[str, Any] | None, list[str]]:
+    """Add claimed names to a hand-written cast list, and report what was added.
+
+    A ``performers`` override is what the panel shows and what the next metadata
+    resolution writes back to the film, so an approval has to reach it too - adding
+    the name to the film alone would be undone by the next resolve.
+    """
+    import json as _json
+
+    from common.cast_merge import cast_names, flatten_name
+
+    row = conn.execute(
+        "SELECT fields FROM video_metadata_overrides WHERE video_id = %s"
+        + ("" if dry_run else " FOR UPDATE"),
+        (video_id,),
+    ).fetchone()
+    if row is None:
+        return None, []
+    fields = row[0]
+    if isinstance(fields, (str, bytes)):
+        fields = _json.loads(fields)
+    fields = dict(fields or {})
+    if "performers" not in fields:
+        return fields, []
+    manual = cast_names(fields.get("performers"))
+    known = {flatten_name(name) for name in manual}
+    extra = [name for name in claimed if flatten_name(name) not in known]
+    if extra:
+        fields["performers"] = [*manual, *extra]
+    return fields, extra
+
+
+def _duplicate_cast_writer(*, conn, row: dict[str, Any], actor: str,
+                           dry_run: bool) -> dict[str, Any]:
+    """Add the names a merge could not reconcile - only after a person agreed.
+
+    The merge already kept the surviving film's cast, so this writer is the other
+    half of the pair: approving the exception says the duplicate's names belong on
+    the film too. It only ever adds, and it extends a hand-written cast list for
+    the film when one exists, because the next metadata resolution would otherwise
+    drop the names again.
+    """
+    import json as _json
+
+    from common.cast_merge import cast_names, flatten_name, unique_names
+
+    video_id = row.get("video_id")
+    if not video_id:
+        raise ValueError("A duplicate cast proposal without a film cannot be applied")
+    payload = row.get("payload") or {}
+    claimed = unique_names([*(payload.get("withheld") or []),
+                            *(payload.get("candidate_cast") or [])])
+    if not claimed:
+        return {"changed": False, "reason": "nothing_to_add", "video_id": video_id}
+    video = conn.execute(
+        "SELECT performers FROM videos WHERE id = %s" + ("" if dry_run else " FOR UPDATE"),
+        (video_id,),
+    ).fetchone()
+    if video is None:
+        return {"changed": False, "reason": "unknown_video", "video_id": video_id}
+    current = cast_names(video[0])
+    present = {flatten_name(name) for name in current}
+    added = [name for name in claimed if flatten_name(name) not in present]
+    cast = [*current, *added]
+    override_fields, override_added = _extend_manual_cast(conn, video_id, claimed,
+                                                          dry_run=dry_run)
+    if not dry_run:
+        if added:
+            conn.execute("UPDATE videos SET performers = %s WHERE id = %s",
+                         (_json.dumps(cast, ensure_ascii=False), video_id))
+        if override_added:
+            conn.execute(
+                "UPDATE video_metadata_overrides SET fields = %s,"
+                " revision = revision + 1, updated_at = CURRENT_TIMESTAMP"
+                " WHERE video_id = %s",
+                (_json.dumps(override_fields, ensure_ascii=False), video_id),
+            )
+        conn.execute(
+            "UPDATE video_proposals SET applied_at = clock_timestamp(), applied_by = %s,"
+            " updated_at = clock_timestamp() WHERE proposal_id = %s",
+            (actor, row["proposal_id"]),
+        )
+        _record_event(conn, row["proposal_id"], "applied", "approved", "approved", actor,
+                      f"added {len(added)} duplicate cast name(s)")
+    return {"changed": bool(added or override_added),
+            "reason": "applied" if added or override_added else "already_in_cast",
+            "video_id": video_id, "added": added, "cast": cast,
+            "manual_cast_extended": override_added}
+
+
 _WRITERS = {"apply_approved_cast": _cast_writer, "apply_metadata": _metadata_writer,
-            "apply_performer_name": _performer_name_writer}
+            "apply_performer_name": _performer_name_writer,
+            "apply_duplicate_cast": _duplicate_cast_writer}
 
 
 def apply_proposal(conn, proposal_id: str, *, actor: str = "reviewer",

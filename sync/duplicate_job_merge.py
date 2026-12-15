@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import logging
 
+from common import cast_merge
 from sync import duplicate_jobs as _core
 
 logger = logging.getLogger(__name__)
@@ -74,7 +75,6 @@ class _KeeperMerge:
             'overrides': self.override_fields,
             'override_updated_at': _epoch(self.override_row[1]) if self.override_row else None,
         }
-        self.merged_perfs = set(_parse_list_field(self.k_vid.get('performers')))
         self.merged_cats = set(_parse_list_field(self.k_vid.get('categories')))
         self.merged_tags = set(_parse_list_field(self.k_vid.get('tags')))
         self.k_studio = (self.k_vid.get('studio') or '').strip()
@@ -82,6 +82,10 @@ class _KeeperMerge:
         self.metadata_candidates = {field: [] for field in self.metadata_fields}
         self.list_override_candidates = {'performers': [], 'tags': []}
         self.performer_candidates = []
+        # A hand-written cast list on the keeper, and whether the keeper owns it:
+        # a duplicate's list may only be inherited when the keeper has none.
+        self.performers_override = None
+        self.performers_override_from_keeper = False
         self.merged_override_fields = None
         keeper_performers = _parse_list_field(self.k_vid.get('performers'))
         if keeper_performers:
@@ -159,7 +163,6 @@ def _attach_loser_source(conn, keeper: str, loser: str, now) -> None:
 
 
 def _merge_loser_sets(merge: _KeeperMerge, l_vid: dict) -> None:
-    merge.merged_perfs.update(_parse_list_field(l_vid.get('performers')))
     merge.merged_cats.update(_parse_list_field(l_vid.get('categories')))
     merge.merged_tags.update(_parse_list_field(l_vid.get('tags')))
     l_studio = (l_vid.get('studio') or '').strip()
@@ -283,37 +286,72 @@ def _merge_loser(conn, merge: _KeeperMerge, keeper: str, job_id, payload: dict, 
 
 
 def _apply_list_override_winners(merge: _KeeperMerge) -> None:
+    """Carry hand-written list overrides over, keeping a person's cast intact.
+
+    A tag or category list is a set a person added to, so the newest override wins
+    outright. The cast is different: it is the list a person reads on the film, and
+    letting a duplicate's override replace the surviving film's own hand-written
+    list is exactly a silent loss of a decision. The keeper's own list therefore
+    always wins, and a duplicate's list is only inherited when the keeper has none.
+    """
     for field, candidates in merge.list_override_candidates.items():
-        if candidates:
-            candidates.sort(key=lambda item: (item[0], item[1]), reverse=True)
-            value = candidates[0][2]
-            if field == 'performers':
-                merge.merged_perfs = set(_parse_list_field(value))
+        if not candidates:
+            continue
+        candidates.sort(key=lambda item: (item[0], item[1]), reverse=True)
+        winner = candidates[0]
+        if field == 'performers':
+            keeper_owned = [item for item in candidates if item[1]]
+            merge.performers_override_from_keeper = bool(keeper_owned)
+            if keeper_owned:
+                winner = max(keeper_owned, key=lambda item: item[0])
             else:
-                merge.merged_tags = set(_parse_list_field(value))
-            merge.merged_override_fields[field] = value
+                merge.merged_override_fields[field] = winner[2]
+            merge.performers_override = _parse_list_field(winner[2])
+            continue
+        merge.merged_tags = set(_parse_list_field(winner[2]))
+        merge.merged_override_fields[field] = winner[2]
 
 
-def _strongest_performers(merge: _KeeperMerge) -> None:
-    if not merge.list_override_candidates['performers'] and merge.performer_candidates:
-        strongest_priority = max(item[0] for item in merge.performer_candidates)
-        merge.merged_perfs = {
-            performer for priority, _length, _is_keeper, values in merge.performer_candidates
-            if priority == strongest_priority for performer in values
-        }
+def _resolve_merged_cast(conn, merge: _KeeperMerge, keeper: str) -> dict:
+    """Decide what the merged cast may be: additive, never a replacement.
+
+    The strongest source used to replace the whole list, which lost names on the
+    surviving film. The merge now keeps every name the keeper had, appends what
+    only the duplicates carried, and reports a disagreement instead of choosing a
+    winner - see ``common/cast_merge.py``.
+    """
+    resolved = cast_merge.resolve_cast(
+        keeper_cast=merge.k_vid.get('performers'),
+        loser_casts=[values for priority, _length, is_keeper, values
+                     in sorted(merge.performer_candidates, key=lambda item: item[0], reverse=True)
+                     if not is_keeper],
+        override_cast=merge.performers_override,
+        rejected=cast_merge.rejected_names(conn, keeper),
+    )
+    return resolved
+
+
+def _file_cast_exception(conn, keeper: str, snapshots, resolved: dict) -> None:
+    """At most one exception per merge, filed in the shared proposal queue."""
+    if not resolved.get('disagreement'):
+        return
+    loser_ids = [str((snapshot.get('video') or {}).get('id') or '') for snapshot in snapshots or []]
+    cast_merge.file_exception(
+        conn, keeper, loser_ids=[item for item in loser_ids if item], outcome=resolved,
+        sources={'sources': [{'video_id': item} for item in loser_ids if item]})
 
 
 def _finalize_keeper_row(conn, merge: _KeeperMerge, keeper: str, job_id, snapshots) -> None:
     k_vid = merge.k_vid
-    merge.merged_perfs.update(_parse_list_field(k_vid.get('performers')))
     merge.merged_tags.update(_parse_list_field(k_vid.get('tags')))
     merge.merged_cats.update(_parse_list_field(k_vid.get('categories')))
     _apply_list_override_winners(merge)
-    _strongest_performers(merge)
+    resolved = _resolve_merged_cast(conn, merge, keeper)
+    cast = resolved['cast']
     conn.execute('UPDATE videos SET title=%s,plot=%s,studio=%s,date_released=%s,thumbnail=%s,performers=%s,categories=%s,tags=%s,scene_match_source=%s,scene_match_external_id=%s,scene_match_url=%s,scene_match_confidence=%s WHERE id=%s',
                  (k_vid.get('title'), k_vid.get('plot'), k_vid.get('studio'),
                   k_vid.get('date_released'), k_vid.get('thumbnail'),
-                  _core.json.dumps(sorted(merge.merged_perfs), ensure_ascii=False),
+                  _core.json.dumps(cast, ensure_ascii=False),
                   _core.json.dumps(sorted(merge.merged_cats), ensure_ascii=False),
                   _core.json.dumps(sorted(merge.merged_tags), ensure_ascii=False),
                   k_vid.get('scene_match_source'), k_vid.get('scene_match_external_id'),
@@ -337,6 +375,9 @@ def _finalize_keeper_row(conn, merge: _KeeperMerge, keeper: str, job_id, snapsho
     )
     for snapshot in snapshots:
         snapshot['keeper_after'] = {'video': keeper_after, 'overrides': keeper_after_overrides}
+    # One exception at most: the merge kept the cast, and a person decides whether
+    # the duplicate's names belong on the surviving film.
+    _file_cast_exception(conn, keeper, snapshots, resolved)
     for cat in merge.merged_cats:
         conn.execute('INSERT INTO video_categories (video_id, category) VALUES (%s, %s) ON CONFLICT DO NOTHING', (keeper, cat))
 

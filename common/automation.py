@@ -129,6 +129,11 @@ RULES: tuple[Rule, ...] = (
     Rule("review.metadata_decision", DECISION_REVIEW, "Metadata change a person should read",
          "The change is not provably the published data of this exact material, and "
          "not already true. A person decides."),
+    Rule("review.cast_conflict", DECISION_REVIEW, "Two sources disagree about the cast",
+         "A duplicate merge found a cast that the surviving film's own names or a "
+         "person's list do not match. The merge kept the existing cast and wrote "
+         "nothing away; whether the duplicate's names belong is a person's call, so "
+         "the conflict waits as one exception instead of being resolved silently."),
     Rule("review.unclassified", DECISION_REVIEW, "No rule covers this claim",
          "The claim matches no rule, which is a gap in the automation, not permission "
          "to act. It stays for a person until a rule describes it."),
@@ -605,6 +610,21 @@ def _evaluate_name(conn, record: dict[str, Any], movie: dict[str, Any],
 NAME_KINDS = ("cast", "performer_name", "alias")
 
 
+def _evaluate_cast_conflict(record: dict[str, Any],
+                            enabled: set[str]) -> Evaluation | None:
+    """One duplicate merge that could not reconcile two casts, for a person."""
+    if "review.cast_conflict" not in enabled:
+        return None
+    payload = record.get("payload") or {}
+    return _decide("review.cast_conflict",
+                   {"reason": payload.get("reason"),
+                    "reasons": list(payload.get("reasons") or []),
+                    "withheld": list(payload.get("withheld") or []),
+                    "duplicates": len(payload.get("candidate_cast") or []),
+                    "keepers": len(payload.get("keeper_cast") or []),
+                    "conflict": "true"})
+
+
 def evaluate(conn, record: dict[str, Any], *, rules: dict[str, dict[str, Any]],
              now: float | None = None) -> Evaluation:
     """Decide what kind of attention one pending proposal deserves.
@@ -630,6 +650,8 @@ def evaluate(conn, record: dict[str, Any], *, rules: dict[str, dict[str, Any]],
         verdict = _evaluate_name(conn, record, movie, enabled)
     elif kind == "metadata":
         verdict = _evaluate_metadata(conn, record, movie, enabled)
+    elif kind == "duplicate_cast":
+        verdict = _evaluate_cast_conflict(record, enabled)
     else:
         verdict = None
     if verdict is not None:
