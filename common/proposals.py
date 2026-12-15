@@ -212,7 +212,8 @@ def revert_proposal(conn, proposal_id: str, *, actor: str = "reviewer",
 
 
 def list_proposals(conn, *, kind: str | None = None, status: str | None = None,
-                   video_id: str | None = None, limit: int = 50) -> list[dict[str, Any]]:
+                   video_id: str | None = None, offset: int = 0,
+                   limit: int = 50) -> list[dict[str, Any]]:
     """The queue, newest first, optionally narrowed to one kind, status or film."""
     clauses, params = [], []
     if kind:
@@ -228,10 +229,10 @@ def list_proposals(conn, *, kind: str | None = None, status: str | None = None,
         clauses.append("video_id = %s")
         params.append(str(video_id))
     where = f" WHERE {' AND '.join(clauses)}" if clauses else ""
-    params.append(max(1, min(int(limit), 500)))
+    params.extend((max(1, min(int(limit), 500)), max(0, int(offset))))
     rows = conn.execute(
         "SELECT " + ", ".join(_COLUMNS) + " FROM video_proposals"
-        + where + " ORDER BY created_at DESC LIMIT %s",
+        + where + " ORDER BY created_at DESC LIMIT %s OFFSET %s",
         tuple(params),
     ).fetchall()
     return [_row(row) for row in rows]
