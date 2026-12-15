@@ -539,6 +539,9 @@ class _MlExtractionState:
         self.bytes_used = 0
         self.skipped = 0
         self.error: Optional[str] = None
+        # The fixed name says which stage gave up; the detail says why, because
+        # "ffmpeg_split_failed" alone cannot be acted on.
+        self.error_detail: Optional[str] = None
         self.frames: list[dict[str, Any]] = []
 
 
@@ -638,6 +641,15 @@ def _record_ml_frame(ml_state: _MlExtractionState, ml_temp_path: str,
         ml_state.error = type(exc).__name__
 
 
+def _stderr_detail(result) -> str:
+    """The last line of ffmpeg's complaint, shortened and stripped of URLs."""
+    lines = [line.strip() for line in
+             (result.stderr or b"").decode("utf-8", "replace").splitlines() if line.strip()]
+    detail = lines[-1] if lines else f"ffmpeg exit {result.returncode}"
+    detail = re.sub(r"\w+://\S+", "<url>", detail)
+    return detail[:200]
+
+
 def _extract_sample_frame_dual(ffmpeg: str, video_url: str, timestamp: float, deadline: float,
                                budget: FingerprintBudget, server, image_module,
                                index: int, ml_state: _MlExtractionState):
@@ -672,9 +684,10 @@ def _extract_sample_frame_dual(ffmpeg: str, video_url: str, timestamp: float, de
             _raise_frame_failure(server, budget, result)
         ml_state.active = False
         ml_state.error = "ffmpeg_split_failed"
+        ml_state.error_detail = _stderr_detail(result)
         logger.warning(
-            "Dual-scale ML extraction failed at frame %d; falling back to 160px pHash",
-            index,
+            "Dual-scale ML extraction failed at frame %d (%s); falling back to 160px pHash",
+            index, ml_state.error_detail,
         )
         return _extract_sample_frame(ffmpeg, video_url, timestamp, deadline, budget, server, image_module)
     image = image_module.open(BytesIO(result.stdout)).convert("RGBA")
@@ -990,6 +1003,7 @@ def _run_ml_hooks(
                 "skipped": ml_state.skipped,
                 "width": ml_state.width,
                 "error": ml_state.error,
+                "error_detail": ml_state.error_detail,
             })
         except Exception:
             logger.debug("Ignored exception in ml_stats_sink", exc_info=True)

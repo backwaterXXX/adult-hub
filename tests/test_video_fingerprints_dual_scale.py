@@ -256,8 +256,30 @@ class TestDualScaleHarness(FingerprintHarness):
         self.assertEqual(call_modes[0], "split")
         self.assertEqual(call_modes[1:], ["legacy"] * 25)
         self.assertEqual(stats_seen[0]["error"], "ffmpeg_split_failed")
+        self.assertEqual(stats_seen[0]["error_detail"], "mjpeg write error")
         self.assertEqual(len(self.resolver.requests), 2)
         self.assertEqual(list(ml_root.iterdir()), [])
+
+    def test_a_split_failure_logs_the_reason_without_the_stream_url(self):
+        ml_root = self.root / "ml-split-url"
+        ml_root.mkdir()
+
+        def fake_run(argv, **kwargs):
+            if "-filter_complex" in argv:
+                Path(argv[-1]).write_bytes(b"partial")
+                return Completed(returncode=1, stderr=(
+                    b"[mjpeg @ 0x1] write error: Broken pipe\n"
+                    b"https://cdn.example.invalid/secret-token/stream.mp4: Invalid data found\n"))
+            return Completed(stdout=frame_payload())
+
+        self.subprocess.run = fake_run
+        with self.assertLogs(self.module.logger.name, level="WARNING") as logs:
+            self.phash(ml_frames_dir=str(ml_root))
+
+        message = "\n".join(logs.output)
+        self.assertIn("Invalid data found", message)
+        self.assertIn("<url>", message)
+        self.assertNotIn("secret-token", message)
 
     def test_temp_dir_cleaned_up_when_budget_exhausted_or_error_raised(self):
         ml_root = self.root / "ml-cleanup-err"
