@@ -32,6 +32,7 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(REPO_ROOT))
 
 from common import db  # noqa: E402 - the checkout is added to sys.path above
+from common.performer_lookalikes import audit_freshness  # noqa: E402
 
 RESOLUTION_BUCKET = """
     CASE
@@ -109,16 +110,9 @@ def _galleries(conn) -> dict:
     audited = conn.execute(
         "SELECT max(computed_at)::date, max(gallery_count) FROM performer_lookalike_audits"
     ).fetchone()
-    staleness = conn.execute(
-        "WITH a AS (SELECT max(computed_at) AS t FROM performer_lookalike_audits)"
-        " SELECT count(*) FILTER (WHERE g.built_at > a.t),"
-        "        count(*) FILTER (WHERE g.reference_set_updated_at > a.t),"
-        "        a.t"
-        " FROM performer_reference_galleries g, a WHERE g.status = 'ready'"
-        " GROUP BY a.t").fetchone()
-    audited_at = staleness[2] if staleness and staleness[2] else None
-    built_after = int(staleness[0] or 0) if staleness else 0
-    refs_after = int(staleness[1] or 0) if staleness else 0
+    # The same answer the decision layer refuses to act without; one function, so
+    # the report and the rule that gates on it cannot disagree.
+    freshness = audit_freshness(conn)
     return {"by_status": {str(name): int(count) for name, count in statuses},
             "accepted_embeddings": int(embeddings),
             "last_lookalike_audit": str(audited[0]) if audited and audited[0] else None,
@@ -126,9 +120,9 @@ def _galleries(conn) -> dict:
             # A gallery built after the audit was never compared with its peers, so
             # the exclusions cannot cover it; rebuild the audit before trusting a
             # decision on either side of that pair.
-            "galleries_built_after_audit": built_after,
-            "galleries_updated_after_audit": refs_after,
-            "audit_is_stale": bool(audited_at and (built_after or refs_after))}
+            "galleries_built_after_audit": freshness["galleries_built_after_audit"],
+            "galleries_updated_after_audit": freshness["galleries_updated_after_audit"],
+            "audit_is_stale": freshness["audit_is_stale"]}
 
 
 def percentile(values: list[float], share: float) -> float | None:

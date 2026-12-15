@@ -117,9 +117,15 @@ def _cast_diverged(conn, item: dict) -> bool:
 
 def _restore_cast(conn, videos: list[dict], *, dry_run: bool,
                   force: bool = False) -> dict:
-    """Put each film's cast back, skipping films edited after the merge."""
+    """Put each film's cast back, skipping films edited after the merge.
+
+    ``skipped`` keeps the plain id list it always returned; ``conflicts`` says
+    what changed, so an operator can decide whether the later state is the one
+    worth keeping instead of guessing from an id.
+    """
     restored = 0
     skipped: list[str] = []
+    conflicts: list[dict] = []
     for item in videos:
         video_id = str(item.get("video_id") or "")
         cast = item.get("cast")
@@ -127,12 +133,18 @@ def _restore_cast(conn, videos: list[dict], *, dry_run: bool,
             continue
         if not force and _cast_diverged(conn, item):
             skipped.append(video_id)
+            conflicts.append({
+                "kind": "cast", "video_id": video_id, "reason": "changed_since_merge",
+                "would_restore": cast,
+                "applied_by_merge": item.get("applied"),
+                "now": _current_cast(conn, video_id),
+            })
             continue
         restored += 1
         if not dry_run:
             conn.execute("UPDATE videos SET performers = %s WHERE id = %s",
                          (json.dumps(cast, ensure_ascii=False), video_id))
-    return {"restored": restored, "skipped": skipped}
+    return {"restored": restored, "skipped": skipped, "conflicts": conflicts}
 
 
 def _rows_now(conn, table: str, names: list[str]) -> list[dict]:
@@ -144,26 +156,39 @@ def _rows_now(conn, table: str, names: list[str]) -> list[dict]:
     return [dict(zip(columns, row)) for row in rows]
 
 
-def _profiles_diverged(conn, table: str, applied: list[dict], names: list[str]) -> bool:
-    """True when a row the merge wrote was changed afterwards."""
-    if not applied:
-        return False
-    wanted = sorted((item.get("name"), str(item.get("thumb") if "thumb" in item
-                                            else item.get("bio"))) for item in applied)
-    current = sorted((row.get("name"), str(row.get("thumb") if table.endswith("photos")
-                                           else row.get("bio")))
-                     for row in _rows_now(conn, table, names))
-    return wanted != current
+def _profile_conflicts(table: str, applied: list[dict], names: list[str],
+                       rows_now: list[dict]) -> list[dict]:
+    """Which of the rows the merge wrote were changed afterwards, name by name."""
+    value_key = "thumb" if table.endswith("photos") else "bio"
+    wanted = {str(item.get("name")): str(item.get(value_key)) for item in applied}
+    current = {str(row.get("name")): str(row.get(value_key)) for row in rows_now}
+    conflicts = []
+    for name in sorted(set(wanted) | set(current)):
+        if wanted.get(name) != current.get(name):
+            conflicts.append({"kind": table, "name": name, "reason": "changed_since_merge",
+                              "applied_by_merge": wanted.get(name),
+                              "now": current.get(name),
+                              "in_scope": name in names})
+    return conflicts
 
 
 def _restore_profiles(conn, table: str, rows: list[dict], names: list[str],
                       *, dry_run: bool, applied: list[dict] | None = None,
                       force: bool = False) -> dict:
-    """Replace the photo or biography rows of every name the merge touched."""
-    if not force and applied is not None and _profiles_diverged(conn, table, applied, names):
-        return {"restored": 0, "skipped": ["changed_since_merge"]}
+    """Replace the photo or biography rows of every name the merge touched.
+
+    A name whose row was written after the merge keeps its new value: replacing
+    the whole table for those names would throw that work away. ``skipped`` keeps
+    its historical shape (the reason), and ``conflicts`` names the rows.
+    """
+    conflicts: list[dict] = []
+    if applied is not None:
+        conflicts = _profile_conflicts(table, applied, names, _rows_now(conn, table, names))
+        if conflicts and not force:
+            return {"restored": 0, "skipped": ["changed_since_merge"],
+                    "conflicts": conflicts}
     if dry_run:
-        return {"restored": len(rows), "skipped": []}
+        return {"restored": len(rows), "skipped": [], "conflicts": conflicts}
     if names:
         conn.execute(f"DELETE FROM {table} WHERE name = ANY(%s)", (names,))
     for item in rows:
@@ -175,14 +200,56 @@ def _restore_profiles(conn, table: str, rows: list[dict], names: list[str],
             f" ON CONFLICT (name) DO UPDATE SET {updates}",
             (item.get("name"), *(item.get(column) for column in columns)),
         )
-    return {"restored": len(rows), "skipped": []}
+    return {"restored": len(rows), "skipped": [], "conflicts": conflicts}
 
 
-def _restore_aliases(conn, rows: list[dict], *, dry_run: bool) -> dict:
-    """Replace the alias rows the merge added or repointed."""
-    if dry_run or not rows:
-        return {"restored": len(rows), "skipped": []}
+def _aliases_now(conn, keys: list[str]) -> dict[str, str]:
+    """The alias rows for the affected spellings, as they are now."""
+    if not keys:
+        return {}
+    rows = conn.execute(
+        "SELECT lower(alias), canonical FROM performer_aliases WHERE lower(alias) = ANY(%s)",
+        (keys,)).fetchall()
+    return {str(row[0]): str(row[1]) for row in rows}
+
+
+def _alias_conflicts(applied: list[dict], current: dict[str, str],
+                     keys: list[str]) -> list[dict]:
+    """Alias rows a person repointed after the merge, among the ones an undo touches.
+
+    Only the spellings the undo will delete and rewrite are compared. An alias
+    somebody added under a different name is untouched by the restore, so it is not
+    a conflict - it is simply not part of what the merge replaced.
+    """
+    wanted = {str(item.get("alias")).lower(): str(item.get("canonical"))
+              for item in applied if item.get("alias")}
+    conflicts = []
+    for key in sorted(set(keys)):
+        if key in wanted and wanted.get(key) != current.get(key):
+            conflicts.append({"kind": "performer_aliases", "alias": key,
+                              "reason": "changed_since_merge",
+                              "applied_by_merge": wanted.get(key),
+                              "now": current.get(key)})
+    return conflicts
+
+
+def _restore_aliases(conn, rows: list[dict], *, dry_run: bool,
+                     applied: list[dict] | None = None, force: bool = False) -> dict:
+    """Replace the alias rows the merge added or repointed.
+
+    An alias somebody wrote after the merge is a later decision, not part of what
+    the merge replaced: restoring the recorded rows would delete it, so such a
+    case is reported as a conflict and nothing is touched.
+    """
     keys = sorted({str(item.get("alias")).lower() for item in rows if item.get("alias")})
+    conflicts: list[dict] = []
+    if applied is not None:
+        conflicts = _alias_conflicts(applied, _aliases_now(conn, keys), keys)
+        if conflicts and not force:
+            return {"restored": 0, "skipped": ["changed_since_merge"],
+                    "conflicts": conflicts}
+    if dry_run or not rows:
+        return {"restored": len(rows), "skipped": [], "conflicts": conflicts}
     if keys:
         conn.execute("DELETE FROM performer_aliases WHERE lower(alias) = ANY(%s)", (keys,))
     for item in rows:
@@ -193,7 +260,7 @@ def _restore_aliases(conn, rows: list[dict], *, dry_run: bool) -> dict:
             " ON CONFLICT (alias) DO UPDATE SET canonical = EXCLUDED.canonical",
             (item.get("alias"), item.get("canonical")),
         )
-    return {"restored": len(rows), "skipped": []}
+    return {"restored": len(rows), "skipped": [], "conflicts": conflicts}
 
 
 def undo_merge(conn, merge_id: str, *, dry_run: bool = True,
@@ -218,17 +285,25 @@ def undo_merge(conn, merge_id: str, *, dry_run: bool = True,
                                dry_run=dry_run, applied=applied.get("photos"), force=force)
     bios = _restore_profiles(conn, "performer_bios", payload.get("bios") or [], names,
                              dry_run=dry_run, applied=applied.get("bios"), force=force)
-    aliases = _restore_aliases(conn, payload.get("aliases") or [], dry_run=dry_run)
+    aliases = _restore_aliases(conn, payload.get("aliases") or [], dry_run=dry_run,
+                               applied=applied.get("aliases"), force=force)
     restored = {"videos": videos["restored"], "photos": photos["restored"],
                 "bios": bios["restored"], "aliases": aliases["restored"]}
     skipped = {"videos": videos["skipped"], "photos": photos["skipped"],
                "bios": bios["skipped"], "aliases": aliases["skipped"]}
+    conflicts = [*videos["conflicts"], *photos["conflicts"], *bios["conflicts"],
+                 *aliases["conflicts"]]
+    report = {"restored": restored, "skipped": skipped, "conflicts": conflicts}
     if not dry_run:
+        # The report is kept with the journal row: "what the undo touched, and what
+        # it refused to touch" must outlive the command that produced it.
         conn.execute(
-            "UPDATE performer_merge_journal SET undone_at = CURRENT_TIMESTAMP, undone_by = %s"
-            " WHERE merge_id = %s",
-            ((str(actor)[:120] if actor else None), str(merge_id)),
+            "UPDATE performer_merge_journal SET undone_at = CURRENT_TIMESTAMP, undone_by = %s,"
+            " undo_report = %s::jsonb WHERE merge_id = %s",
+            (str(actor)[:120] if actor else None, json.dumps(report, default=str),
+             str(merge_id)),
         )
     return {"ok": True, "merge_id": str(merge_id), "dry_run": bool(dry_run),
             "alias": alias, "canonical": canonical, "restored": restored,
-            "skipped": skipped, "force": bool(force), "names": names}
+            "skipped": skipped, "conflicts": conflicts,
+            "conflict_count": len(conflicts), "force": bool(force), "names": names}
