@@ -60,6 +60,9 @@ from common.migrations.m0040_face_match_evidence import migration as face_match_
 from common.migrations.m0041_cast_proposal_skipped import migration as cast_proposal_skipped
 from common.migrations.m0042_unified_proposals import migration as unified_proposals
 from common.migrations.m0043_face_analysis_queue import migration as face_analysis_queue
+from common.migrations.m0044_performer_merge_journal import (
+    migration as performer_merge_journal,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -109,6 +112,7 @@ MIGRATIONS: tuple[Migration, ...] = (
     cast_proposal_skipped,
     unified_proposals,
     face_analysis_queue,
+    performer_merge_journal,
 )
 
 
@@ -185,6 +189,7 @@ APPLICATION_TABLES: tuple[str, ...] = (
     "performer_reference_images",
     "performer_lookalike_audits",
     "performer_lookalike_exclusions",
+    "performer_merge_journal",
     "performer_reference_galleries",
     "performer_reference_embeddings",
     "performer_catalog",

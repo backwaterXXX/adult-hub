@@ -318,9 +318,9 @@ def _merge_performer_list(arr, resolved_merges: Dict[str, str], resolved_merges_
     return changed, new_list
 
 
-def _update_video_performers(conn, tables, resolved_merges: Dict[str, str], _core) -> List[Tuple[str, List[str]]]:
-    """Step 1: rewrite videos.performers to the canonical names; return the updates applied."""
-    video_updates: List[Tuple[str, List[str]]] = []
+def _update_video_performers(conn, tables, resolved_merges: Dict[str, str], _core) -> List[Tuple[str, List[str], List[str]]]:
+    """Step 1: rewrite videos.performers; return (video, previous cast, new cast)."""
+    video_updates: List[Tuple[str, List[str], List[str]]] = []
     if "videos" not in tables:
         return video_updates
     resolved_merges_lower = {k.lower(): v for k, v in resolved_merges.items()}
@@ -338,9 +338,11 @@ def _update_video_performers(conn, tables, resolved_merges: Dict[str, str], _cor
 
         changed, new_list = _merge_performer_list(arr, resolved_merges, resolved_merges_lower)
         if changed and new_list != arr:
-            video_updates.append((vid_id, new_list))
+            # The previous array is kept for the undo journal: the cast is the only
+            # copy of what this film credited before the merge.
+            video_updates.append((vid_id, list(arr), new_list))
 
-    for vid_id, new_list in video_updates:
+    for vid_id, _previous, new_list in video_updates:
         conn.execute(
             "UPDATE videos SET performers = %s WHERE id = %s",
             (_core["json"].dumps(new_list), vid_id),
@@ -439,6 +441,61 @@ def _migrate_aliases(conn, tables, resolved_merges: Dict[str, str], _core) -> in
     return aliases_added
 
 
+def _journal_before(conn, tables, resolved_merges: Dict[str, str]) -> Dict[str, list]:
+    """Read the rows a merge is about to replace, so an undo can put them back.
+
+    Only the names involved are read: a profile the merge never touches stays
+    outside the journal, which keeps one entry small enough to keep for months.
+    """
+    names = sorted({name for pair in resolved_merges.items() for name in pair})
+    lowered = [name.lower() for name in names]
+    before: Dict[str, list] = {"photos": [], "bios": [], "aliases": []}
+    if "performer_photos" in tables:
+        before["photos"] = [
+            {"name": row[0], "thumb": row[1]}
+            for row in conn.execute(
+                "SELECT name, thumb FROM performer_photos"
+                " WHERE lower(name) = ANY(%s)", (lowered,)).fetchall()]
+    if "performer_bios" in tables:
+        before["bios"] = [
+            {"name": row[0], "bio": row[1], "birth": row[2], "aliases": row[3],
+             "updated_at": row[4]}
+            for row in conn.execute(
+                "SELECT name, bio, birth, aliases, updated_at FROM performer_bios"
+                " WHERE lower(name) = ANY(%s)", (lowered,)).fetchall()]
+    if "performer_aliases" in tables:
+        before["aliases"] = [
+            {"alias": row[0], "canonical": row[1]}
+            for row in conn.execute(
+                "SELECT alias, canonical FROM performer_aliases"
+                " WHERE lower(alias) = ANY(%s) OR lower(canonical) = ANY(%s)",
+                (lowered, lowered)).fetchall()]
+    return before
+
+
+def _journal_record(conn, resolved_merges: Dict[str, str], before: Dict[str, list],
+                    video_updates: list) -> list[str]:
+    """Write one journal row per merged pair, inside the merge transaction."""
+    from common.performer_merge_journal import new_merge_id, record_merge
+
+    batch_id = new_merge_id()
+    merge_ids: list[str] = []
+    for alias, canonical in resolved_merges.items():
+        payload = {
+            "pairs": [{"alias": alias, "canonical": canonical}],
+            "videos": [{"video_id": video_id, "cast": previous}
+                       for video_id, previous, _new in video_updates],
+            "photos": before.get("photos") or [],
+            "bios": before.get("bios") or [],
+            "aliases": before.get("aliases") or [],
+        }
+        merge_ids.append(record_merge(
+            conn, alias=alias, canonical=canonical, payload=payload,
+            merge_id=f"{batch_id}-{len(merge_ids) + 1}",
+        ))
+    return merge_ids
+
+
 def execute_performer_merges(db_url, media_dir, merges, skip_backup=False, *, _core):
     """Merge alias and canonical pairs in the database.
 
@@ -467,17 +524,20 @@ def execute_performer_merges(db_url, media_dir, merges, skip_backup=False, *, _c
 
         _assert_no_profile_overrides(conn, tables, resolved_merges)
 
-        # Steps 1-4 share one transaction: a crash must not leave a half-merged
-        # identity with videos renamed but bios or aliases still on the old name.
+        # Steps 1-4 and the undo journal share one transaction: a crash must not
+        # leave a half-merged identity, nor a merge nobody can take back.
         with conn:
+            before = _journal_before(conn, tables, resolved_merges)
             video_updates = _update_video_performers(conn, tables, resolved_merges, _core)
             photos_migrated = _migrate_photos(conn, tables, resolved_merges, _core)
             bios_migrated = _migrate_bios(conn, tables, resolved_merges, _core)
             aliases_added = _migrate_aliases(conn, tables, resolved_merges, _core)
+            merge_ids = _journal_record(conn, resolved_merges, before, video_updates)
 
         return {
             "ok": True,
             "backup": backup_path,
+            "merge_ids": merge_ids,
             "videos_updated": len(video_updates),
             "photos_migrated": photos_migrated,
             "bios_migrated": bios_migrated,

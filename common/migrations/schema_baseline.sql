@@ -623,6 +623,19 @@ CREATE TABLE public.video_face_analysis_jobs (
     CONSTRAINT video_face_analysis_jobs_state_ck CHECK ((state = ANY (ARRAY['queued'::text, 'processing'::text, 'done'::text, 'failed'::text, 'skipped'::text])))
 );
 
+CREATE TABLE public.performer_merge_journal (
+    merge_id text NOT NULL,
+    plan_id text,
+    alias text NOT NULL,
+    canonical text NOT NULL,
+    actor text,
+    payload jsonb NOT NULL,
+    created_at timestamp with time zone DEFAULT CURRENT_TIMESTAMP NOT NULL,
+    undone_at timestamp with time zone,
+    undone_by text,
+    CONSTRAINT performer_merge_journal_payload_ck CHECK ((jsonb_typeof(payload) = 'object'::text))
+);
+
 CREATE TABLE public.video_face_decisions (
     job_id text NOT NULL,
     video_id text NOT NULL,
