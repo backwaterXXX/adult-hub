@@ -66,6 +66,10 @@ class BaseHttpApiTestCase(unittest.TestCase):
         ("POST", "/admin/api/v2/maintenance/sync"),
         ("POST", "/admin/api/v2/proposals/{proposal_id}/decision"),
         ("POST", "/admin/api/v2/proposals/apply"),
+        # The shared proposal queue decides, applies, and decides a whole claim.
+        ("POST", "/admin/api/v2/proposal-queue/{proposal_id}/decision"),
+        ("POST", "/admin/api/v2/proposal-queue/{proposal_id}/apply"),
+        ("POST", "/admin/api/v2/proposal-queue/groups/decision"),
         ("POST", "/admin/api/v2/performers/proposals/{proposal_id}"),
         ("POST", "/admin/api/v2/performers/proposals/reconcile"),
         ("POST", "/admin/api/v2/performers/proposal-groups/{reason}/{key}"),
