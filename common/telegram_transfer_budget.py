@@ -178,3 +178,43 @@ def _write_ledger_atomically(ledger_path: Path, state: dict) -> None:
                 os.unlink(temporary)
     except OSError as exc:
         raise DailyTelegramTransferBudgetUnavailable("Cannot update shared fingerprint transfer ledger") from exc
+
+
+def budget_usage(*, now: datetime | None = None) -> dict:
+    """Read today's shared transfer ledger without reserving or waiting.
+
+    The panel needs the number the pipeline is spending against, and the only
+    other way to see it was to read the ledger file by hand. This never charges,
+    never locks for long, and reports a damaged ledger as unavailable instead of
+    pretending nothing was spent.
+    """
+    current = now or datetime.now().astimezone()
+    day_key = current.date().isoformat()
+    try:
+        daily_limit = int(os.environ.get("TELEGRAM_FINGERPRINT_DAILY_BYTE_BUDGET",
+                                         str(DEFAULT_DAILY_BYTE_BUDGET)))
+        rate = int(os.environ.get("TELEGRAM_FINGERPRINT_MAX_BYTES_PER_SECOND",
+                                  str(DEFAULT_MAX_BYTES_PER_SECOND)))
+    except (TypeError, ValueError):
+        return {"available": False, "reason": "invalid_configuration"}
+    ledger_path = _resolve_ledger_path()
+    try:
+        previous_date, previous_bytes, next_allowed_at = _read_ledger(
+            ledger_path, day_key, current.timestamp())
+    except DailyTelegramTransferBudgetUnavailable:
+        return {"available": False, "reason": "ledger_unreadable", "day": day_key}
+    used = previous_bytes if previous_date == day_key else 0
+    remaining = max(0, daily_limit - used)
+    return {
+        "available": True,
+        "day": day_key,
+        "bytes_reserved": int(used),
+        "daily_limit": int(daily_limit),
+        "remaining_bytes": int(remaining),
+        "percent_used": round(100.0 * used / daily_limit, 2) if daily_limit else None,
+        "bytes_per_second": int(rate),
+        "next_allowed_at": (datetime.fromtimestamp(float(next_allowed_at), tz=current.tzinfo)
+                            .isoformat(timespec="seconds") if next_allowed_at else None),
+        "resets_at": datetime.fromtimestamp(next_daily_reset_timestamp(current),
+                                            tz=current.tzinfo).isoformat(timespec="seconds"),
+    }

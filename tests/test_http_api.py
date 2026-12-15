@@ -70,6 +70,9 @@ class BaseHttpApiTestCase(unittest.TestCase):
         ("POST", "/admin/api/v2/proposal-queue/{proposal_id}/decision"),
         ("POST", "/admin/api/v2/proposal-queue/{proposal_id}/apply"),
         ("POST", "/admin/api/v2/proposal-queue/groups/decision"),
+        # The catalog automation switches a rule and takes one decision back.
+        ("POST", "/admin/api/v2/automation/rules/{rule_id}/enabled"),
+        ("POST", "/admin/api/v2/automation/decisions/{decision_id}/revert"),
         ("POST", "/admin/api/v2/performers/proposals/{proposal_id}"),
         ("POST", "/admin/api/v2/performers/proposals/reconcile"),
         ("POST", "/admin/api/v2/performers/proposal-groups/{reason}/{key}"),
@@ -321,6 +324,8 @@ class TestResolverHttpApi(BaseHttpApiTestCase):
                         path.replace("{proposal_id}", "1")
                         .replace("{video_id}", "telegram:123")
                         .replace("{account_id}", "test_acc")
+                        .replace("{decision_id}", "1")
+                        .replace("{rule_id}", "defer.stale_audit")
                     )
                     response = self.request(method, request_path, base_url="http://localhost",
                                             content=b"invalid json",
@@ -336,6 +341,8 @@ class TestResolverHttpApi(BaseHttpApiTestCase):
                         path.replace("{proposal_id}", "1")
                         .replace("{video_id}", "telegram:123")
                         .replace("{account_id}", "test_acc")
+                        .replace("{decision_id}", "1")
+                        .replace("{rule_id}", "defer.stale_audit")
                     )
                     response = self.request(method, request_path, base_url="https://media.example.org")
                     self.assertEqual(response.status_code, 403, response.text)

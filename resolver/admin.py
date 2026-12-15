@@ -241,6 +241,7 @@ from resolver import admin_v2_jobs  # noqa: E402
 from resolver import admin_v2_operations  # noqa: E402
 from resolver import admin_v2_metadata  # noqa: E402
 from resolver import admin_v2_organize  # noqa: E402
+from resolver import admin_v2_automation  # noqa: E402
 from resolver import admin_v2_availability  # noqa: E402
 from resolver import admin_v2_backups  # noqa: E402
 from resolver import admin_v2_diagnostics  # noqa: E402
@@ -261,6 +262,7 @@ from resolver import admin_v2_telegram_auth  # noqa: E402
 _self = sys.modules[__name__]
 router.include_router(admin_library_v2.build_router(_self))
 router.include_router(admin_v2_issues.build_router(_self))
+router.include_router(admin_v2_automation.build_router(_self))
 router.include_router(admin_v2_jobs.build_router(_self))
 router.include_router(admin_v2_operations.build_router(_self))
 router.include_router(admin_v2_metadata.build_router(_self))
