@@ -67,6 +67,23 @@ services:
       - PHASH_ACCEPTED_DECODER_PROFILES=${PHASH_ACCEPTED_DECODER_PROFILES:-}
       - PHASH_SERVER_BYTE_BUDGET=${PHASH_SERVER_BYTE_BUDGET:-${TELEGRAM_PHASH_BYTE_BUDGET:-268435456}}
       - PHASH_SERVER_TIMEOUT_SECONDS=${PHASH_SERVER_TIMEOUT_SECONDS:-1200}
+      # Opt-in biometric shadow decision for pHash jobs. No cast is changed: one
+      # decision row per attempt goes to video_face_decisions (no face vectors)
+      # and the claim is mirrored into video_proposals for Stage 6.
+      - ADULT_HUB_BIOMETRIC_ENABLED=${ADULT_HUB_BIOMETRIC_ENABLED:-false}
+      - PHASH_FACE_SHADOW_ENABLED=${PHASH_FACE_SHADOW_ENABLED:-false}
+      # Face analysis runs in its own process after the fingerprint is stored, so a
+      # stalled model can no longer cost the pHash job.
+      - PHASH_FACE_ANALYSIS_SEPARATE=${PHASH_FACE_ANALYSIS_SEPARATE:-false}
+      # Analysis runs in a queue worker of its own, so pHash never waits for it.
+      - PHASH_FACE_ANALYSIS_QUEUE=${PHASH_FACE_ANALYSIS_QUEUE:-false}
+      - PHASH_FACE_ANALYSIS_TIMEOUT_SECONDS=${PHASH_FACE_ANALYSIS_TIMEOUT_SECONDS:-120}
+      # Reference galleries and the lookalike audit decay when nobody runs the
+      # tools, so the resolver takes a bounded slice of both on a timer.
+      - BIOMETRIC_MAINTENANCE_ENABLED=${BIOMETRIC_MAINTENANCE_ENABLED:-false}
+      - BIOMETRIC_MAINTENANCE_INTERVAL_SECONDS=${BIOMETRIC_MAINTENANCE_INTERVAL_SECONDS:-900}
+      - BIOMETRIC_MAINTENANCE_BATCH=${BIOMETRIC_MAINTENANCE_BATCH:-5}
+      - BIOMETRIC_MAINTENANCE_MINIMUM_VIDEOS=${BIOMETRIC_MAINTENANCE_MINIMUM_VIDEOS:-1}
       # Streaming performance tuning
       - TELEGRAM_PARALLEL_STREAM_ENABLED=${TELEGRAM_PARALLEL_STREAM_ENABLED:-true}
       - TELEGRAM_DOWNLOAD_WORKERS=${TELEGRAM_DOWNLOAD_WORKERS:-4}

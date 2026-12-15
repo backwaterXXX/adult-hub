@@ -333,9 +333,28 @@ async def _lifespan(_app: FastAPI):
     """Application lifespan: clean up resources on shutdown (H-7: replaces deprecated on_event)."""
     _enable_stall_dump()
     watchdog = _start_connection_watchdog()
+    maintenance = _start_biometric_maintenance()
     yield
+    await _stop_biometric_maintenance(maintenance)
     await _stop_connection_watchdog(watchdog)
     await _on_shutdown()
+
+
+def _start_biometric_maintenance():
+    """Start the gallery/audit slice loop, or None when it is switched off."""
+    try:
+        from resolver.biometric_maintenance import start_maintenance
+
+        return start_maintenance()
+    except Exception:
+        logger.debug("Biometric maintenance could not start", exc_info=True)
+        return None
+
+
+async def _stop_biometric_maintenance(task) -> None:
+    from resolver.biometric_maintenance import stop_maintenance
+
+    await stop_maintenance(task)
 
 
 def _start_connection_watchdog():

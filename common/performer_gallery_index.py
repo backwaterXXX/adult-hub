@@ -94,6 +94,12 @@ def _pairs(performer_ids: list[str], centroids: np.ndarray,
             }
 
 
+def scored_pairs(performer_ids: list[str], centroids: np.ndarray,
+                 photos: dict[str, np.ndarray]):
+    """Public name for the streamed pair scoring the audit reuses."""
+    return _pairs(performer_ids, centroids, photos)
+
+
 def lookalike_exclusions(performer_ids: list[str], centroids: np.ndarray,
                          photos: dict[str, np.ndarray]) -> set[str]:
     """Performers whose galleries overlap enough that an automatic match must abstain."""

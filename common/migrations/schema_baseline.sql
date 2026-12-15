@@ -666,6 +666,7 @@ CREATE TABLE public.video_face_decisions (
 
 CREATE TABLE public.performer_lookalike_audits (
     audit_key text DEFAULT 'latest'::text NOT NULL,
+    CONSTRAINT performer_lookalike_audits_pkey PRIMARY KEY (audit_key),
     computed_at timestamp with time zone DEFAULT CURRENT_TIMESTAMP NOT NULL,
     gallery_count integer NOT NULL,
     group_count integer NOT NULL,
