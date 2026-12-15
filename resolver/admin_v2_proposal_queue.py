@@ -279,6 +279,91 @@ def _route_queue(router, admin):
                                       status_code=503)
 
 
+QUEUE_TARGET_SQL = """
+    SELECT p.video_id, p.performer_id,
+           COALESCE(p.payload->>'decision_job_id', p.evidence->>'job_id')
+    FROM video_proposals p WHERE p.proposal_id = %s
+"""
+
+
+def _route_queue_evidence(router, admin):
+    """The two pictures a cast claim is reviewed against, read from the queue.
+
+    A reviewer compares the performer's own photos with the face the matcher
+    compared, so the panel asks for one claim's evidence at a time instead of
+    shipping images with the list.
+    """
+
+    @router.get("/api/v2/proposal-queue/{proposal_id}/evidence")
+    async def proposal_evidence(proposal_id: str, request: Request):
+        if admin._admin_blocked(request):
+            return admin.JSONResponse({"ok": False, "error": "Admin is only available locally."},
+                                      status_code=403)
+        try:
+            import base64
+
+            from common import db
+            from common.video_face_evidence import load_evidence
+            from resolver.admin_v2_proposals import (POSTER_SQL, _reference_urls)
+
+            def build():
+                conn = db.connect(admin.HUB_DB_URL)
+                try:
+                    row = conn.execute(QUEUE_TARGET_SQL, (str(proposal_id),)).fetchone()
+                    if row is None:
+                        return None
+                    video_id, performer_id, job_id = row[0], row[1], row[2]
+                    reference_urls, reference_source = _reference_urls(conn, performer_id)
+                    evidence = load_evidence(conn, job_id) if job_id else None
+                    poster = None
+                    if evidence is None:
+                        # A claim made before the crop was kept still needs a picture
+                        # of the film: the poster frame costs no transfer.
+                        poster_row = conn.execute(POSTER_SQL, (video_id,)).fetchone()
+                        poster = (None if poster_row is None or not poster_row[0]
+                                  else bytes(poster_row[0]))
+                    conn.rollback()
+                finally:
+                    conn.close()
+                frame = None
+                if evidence is not None:
+                    frame = {
+                        "source": "match",
+                        "job_id": evidence["job_id"],
+                        "timestamp_seconds": evidence["timestamp_seconds"],
+                        "box_min_side": evidence["box_min_side"],
+                        "detector_score": evidence["detector_score"],
+                        "image_data_url": "data:image/jpeg;base64,"
+                                          + base64.b64encode(evidence["image_bytes"]).decode("ascii"),
+                    }
+                elif poster is not None:
+                    frame = {
+                        "source": "poster",
+                        "image_data_url": "data:image/jpeg;base64,"
+                                          + base64.b64encode(poster).decode("ascii"),
+                    }
+                return {
+                    "ok": True,
+                    "video_id": video_id,
+                    "performer_id": performer_id,
+                    "has_face_crop": evidence is not None,
+                    "frame": frame,
+                    "reference_urls": reference_urls,
+                    "reference_url": reference_urls[0] if reference_urls else None,
+                    "reference_source": reference_source,
+                }
+
+            payload = await admin.asyncio.to_thread(build)
+            if payload is None:
+                return admin.JSONResponse({"ok": False, "error": "Unknown proposal."},
+                                          status_code=404)
+            return admin.JSONResponse(payload)
+        except Exception:
+            logger.warning("Request failed in proposal queue evidence", exc_info=True)
+            return admin.JSONResponse({"ok": False, "error": "Evidence is unavailable."},
+                                      status_code=503)
+
+
 def _known_kinds() -> tuple[str, ...]:
     from common.proposals import KINDS
 
@@ -293,6 +378,7 @@ def build_router(admin):
     # would otherwise be read as a proposal whose id is "groups".
     _route_groups(router, admin)
     _route_group_decision(router, admin)
+    _route_queue_evidence(router, admin)
     _route_decision(router, admin)
     _route_apply(router, admin)
     return router

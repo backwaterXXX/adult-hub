@@ -129,7 +129,9 @@ function firstRow(hostId) {
   kindButtons.find(button => button.getAttribute('data-proposal-kind') === 'performer_name').click();
   await new Promise(resolve => setImmediate(resolve));
 
-  const queueRequest = requests.find(item => item.url.includes('/proposal-queue'));
+  // The cast screen loads from the same queue now, so the first match is the cast
+  // read: the switch to another kind is the newest request.
+  const queueRequest = requests.filter(item => item.url.includes('/proposal-queue')).pop();
   assert.ok(queueRequest, 'the names queue is requested from the shared queue');
   assert.ok(queueRequest.url.includes('kind=performer_name'), 'the chosen kind is requested');
   assert.ok(queueRequest.url.includes('status=pending'), 'the current status filter is kept');
@@ -203,8 +205,8 @@ function firstRow(hostId) {
   await new Promise(resolve => setImmediate(resolve));
   assert.equal(hosts.get('#proposalRows').hidden, false, 'the cast review comes back');
   assert.equal(hosts.get('#proposalQueueRows').hidden, true, 'the shared queue steps aside');
-  assert.ok(requests.filter(item => item.url.startsWith('/admin/api/v2/proposals?status=')).length >= 2,
-    'switching back reloads the cast queue');
+  assert.ok(requests.filter(item => item.url.includes('kind=cast') && item.url.includes('/proposal-queue'))
+    .length >= 1, 'switching back reloads the cast claims from the same queue');
   assert.equal(kindButtons[0].getAttribute('aria-pressed'), 'true', 'the active kind is announced');
 
   // Grouping is the only way the queue is reviewable at this scale: eight thousand

@@ -80,13 +80,11 @@ vm.runInContext(source, sandbox);
 function overview() {
   return {
     ok: true,
-    analyses: 12,
-    errors: 2,
-    analysed_jobs: 30,
     since_hours: 168,
-    totals: { pending: 3, approved: 1, rejected: 4, withdrawn: 0, skipped: 2, videos: 8 },
-    by_source: [{ source: 'phash', status: 'pending', proposals: 3 }],
+    totals: { pending: 3, approved: 1, rejected: 4, skipped: 2, superseded: 5, videos: 8 },
+    by_kind: [{ kind: 'cast', status: 'pending', proposals: 3 }],
     history: [{ action: 'approved', events: 1 }, { action: 'rejected', events: 4 }],
+    kinds: ['cast', 'performer_name', 'metadata'],
   };
 }
 
@@ -103,13 +101,16 @@ function queue(status) {
     ok: true,
     proposals: [{
       proposal_id: 'prop-1',
+      kind: 'cast',
       video_id: 'telegram:1:2:3',
       video_title: 'Brother Crush 8',
-      performer_name: 'Adam Awbride',
+      performer_id: 'stashdb:adam',
+      payload: { performer_name: 'Adam Awbride' },
       source: 'phash',
       status,
       confidence: 0.81,
       evidence: { score: 0.812, margin: 0.29, support: 2, reason: 'unambiguous' },
+      applied_at: null,
     }],
   };
 }
@@ -133,13 +134,16 @@ function queue(status) {
   await AdminV2.loadProposals();
 
   const gets = requests.filter(item => item.method === 'GET').map(item => item.url);
-  assert.ok(gets.some(url => url.startsWith('/admin/api/v2/proposals/overview')), 'overview is loaded');
-  assert.ok(gets.some(url => url.includes('status=pending')), 'the queue asks for pending work');
+  assert.ok(gets.some(url => url.startsWith('/admin/api/v2/proposal-queue/overview')),
+    'the summary comes from the shared queue');
+  assert.ok(gets.some(url => url.includes('kind=cast') && url.includes('status=pending')),
+    'the cast claims are read from the shared queue, not the old table');
+  assert.ok(!gets.some(url => url.startsWith('/admin/api/v2/proposals?')),
+    'nothing is read from the retired cast queue');
 
   const summary = hosts.get('#proposalSummary').children.map(child => child.textContent).join(' | ');
   assert.ok(summary.includes('Waiting for review'), 'summary shows the pending count');
-  assert.ok(summary.includes('12'), 'summary shows how many analyses ran');
-  assert.ok(summary.includes('2 pHash failures'), 'summary names the failures');
+  assert.ok(summary.includes('Replaced'), 'summary accounts for a claim a newer one replaced');
 
   assert.ok(AdminV2.feedback.some(entry => /updated \d{2}:\d{2}:\d{2}/.test(entry.message)),
     'the footer says when the queue was loaded');
@@ -226,7 +230,7 @@ function queue(status) {
   assert.ok(rows.includes('pHash'), 'the source is human-readable');
 
   const sources = hosts.get('#proposalSourceRows').textContent;
-  assert.ok(sources.includes('StashDB') || sources.includes('pHash'), 'source breakdown rendered');
+  assert.ok(sources.includes('Cast'), 'the breakdown names the claim kinds in words');
   assert.ok(hosts.get('#proposalHistoryRows').textContent.includes('approved'), 'history rendered');
 
   // Approving sends the decision and reloads the queue.
@@ -238,7 +242,7 @@ function queue(status) {
 
   const post = requests.find(item => item.method === 'POST');
   assert.ok(post, 'a decision is posted');
-  assert.strictEqual(post.url, '/admin/api/v2/proposals/prop-1/decision');
+  assert.strictEqual(post.url, '/admin/api/v2/proposal-queue/prop-1/decision');
   assert.strictEqual(post.payload.status, 'approved');
   assert.ok(requests.some(item => item.method === 'GET'), 'the queue is reloaded after a decision');
   assert.ok(AdminV2.feedback.some(entry => /approved/i.test(entry.message)), 'the reviewer is told what happened');
@@ -298,8 +302,8 @@ function queue(status) {
 
   // An approved claim can be written to the cast, and the panel says what changed.
   queuePayload = queue('approved');
-  decisionPayload = { ok: true, changed: true, mode: 'apply', added: ['Adam Awbride'],
-    already_in_cast: [], skipped: [], cast: ['Adam Awbride'] };
+  decisionPayload = { ok: true, changed: true, reason: 'applied',
+    performer_name: 'Adam Awbride', cast: ['Adam Awbride'] };
   AdminV2.feedback.length = 0;
   await AdminV2.loadProposals('approved');
   const castRow = firstRow();
@@ -310,14 +314,15 @@ function queue(status) {
 
   const applyPost = requests.find(item => item.method === 'POST');
   assert.ok(applyPost, 'the application is posted');
-  assert.strictEqual(applyPost.url, '/admin/api/v2/proposals/apply');
-  assert.strictEqual(applyPost.payload.video_id, 'telegram:1:2:3');
+  assert.strictEqual(applyPost.url, '/admin/api/v2/proposal-queue/prop-1/apply');
+  assert.strictEqual(applyPost.payload.actor, 'admin',
+    'the claim is applied by the queue writer, one claim at a time');
   assert.ok(AdminV2.feedback.some(entry => /added to the cast/.test(entry.message)),
     'the reviewer is told what reached the cast');
 
   // A claim already written to the cast says so and offers no second write.
   queuePayload = queue('approved');
-  queuePayload.proposals[0].applied = true;
+  queuePayload.proposals[0].applied_at = 1797325000;
   AdminV2.feedback.length = 0;
   await AdminV2.loadProposals('approved');
   const storedRow = firstRow();

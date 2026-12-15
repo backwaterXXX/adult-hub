@@ -4,12 +4,12 @@
 // the approved names to the film and never removes anything.
 (() => {
   'use strict';
-  const endpoint = '/admin/api/v2/proposals';
-  const overviewEndpoint = '/admin/api/v2/proposals/overview';
-  // The same claims are copied into one shared queue (Stage 6), where a name
-  // proposal and a metadata change look nothing like a biometric claim. The cast
-  // view stays as it is; the other kinds are read from there.
+  // Every kind is read from one queue (Stage 6.4): a cast claim, a name and a
+  // metadata change differ in their payload and their writer, not in where they
+  // live or how they are decided. Only the presentation differs.
   const queueEndpoint = '/admin/api/v2/proposal-queue';
+  const endpoint = queueEndpoint;
+  const overviewEndpoint = '/admin/api/v2/proposal-queue/overview';
   const STATUS_LABELS = {
     pending: 'Waiting for review',
     approved: 'Approved',
@@ -381,21 +381,25 @@
   async function applyToCast(proposal, button) {
     const feedback = $('#proposalFeedback');
     button.disabled = true;
-    window.AdminV2.setFeedback(feedback, `Writing the approved cast of ${proposal.video_id}…`);
+    window.AdminV2.setFeedback(feedback,
+      `Writing ${proposal.performer_name} into the cast of ${proposal.video_id}…`);
     try {
-      const result = await window.AdminV2.postJson(`${endpoint}/apply`,
-        { video_id: proposal.video_id, actor: 'admin' });
-      const added = (result && result.added) || [];
-      const skipped = (result && result.skipped) || [];
-      if (added.length) {
+      const result = await window.AdminV2.postJson(
+        `${queueEndpoint}/${encodeURIComponent(proposal.proposal_id)}/apply`,
+        { actor: 'admin' });
+      const reason = (result && result.reason) || '';
+      if (result && result.changed) {
         window.AdminV2.setFeedback(feedback,
-          `${added.join(', ')} added to the cast of ${proposal.video_id}.`);
-      } else if (skipped.length) {
+          `${result.performer_name || proposal.performer_name} added to the cast.`);
+      } else if (reason === 'already_in_cast') {
         window.AdminV2.setFeedback(feedback,
-          `Nothing was written: ${skipped.length} claim(s) could not be applied.`, 'error');
+          'Nothing was written: that name is already in the cast.');
+      } else if (reason === 'unknown_performer') {
+        window.AdminV2.setFeedback(feedback,
+          'Nothing was written: the catalogue does not know that performer.', 'error');
       } else {
         window.AdminV2.setFeedback(feedback,
-          'Nothing was written: the approved claims are already in the cast.');
+          `Nothing was written (${reason || 'no reason reported'}).`, 'error');
       }
     } catch (error) {
       window.AdminV2.setFeedback(feedback, error.message || 'The cast was not written.', 'error');
@@ -417,21 +421,21 @@
         metricCard('Waiting for review', count(totals.pending), `${count(totals.videos)} films in the window`),
         metricCard('Approved', count(totals.approved), 'decided by a reviewer'),
         metricCard('Rejected', count(totals.rejected), 'kept out of the cast'),
-        metricCard('Analyses', count(data.analyses), `${count(data.errors)} pHash failures · ${count(data.analysed_jobs)} jobs done`),
+        metricCard('Replaced', count(totals.superseded), 'a newer claim took over'),
       );
     }
-    const sources = (data.by_source || []).map(item => {
+    const sources = (data.by_kind || []).map(item => {
       const row = el('tr');
       row.append(
-        cell(sourceName(item.source), false, 'Source'),
+        cell(KIND_LABELS[item.kind] || item.kind, false, 'Kind'),
         cell(statusName(item.status), false, 'Status'),
         cell(count(item.proposals), true, 'Proposals'),
       );
       return row;
     });
     $('#proposalSourceRows')?.replaceChildren(table(
-      [['Source', false], ['Status', false], ['Proposals', true]],
-      sources, 'No source has proposed anything in this window.',
+      [['Kind', false], ['Status', false], ['Proposals', true]],
+      sources, 'Nothing has been proposed in this window.',
     ));
     const history = (data.history || []).map(item => {
       const row = el('tr');
@@ -468,6 +472,16 @@
     ));
     proposals.forEach(proposal => { loadEvidence(proposal); });
   }
+
+  // A cast claim keeps the field names the cast screen already used: the queue
+  // stores the performer name in the payload and stamps `applied_at` rather than
+  // a boolean. Adapting here keeps one renderer instead of two.
+  const asCastRow = row => ({
+    ...row,
+    performer_name: (row.payload && row.payload.performer_name) || row.performer_id || '—',
+    applied: Boolean(row.applied_at),
+    confidence: row.confidence,
+  });
 
   // What the source claims, in the words the reviewer needs: a name proposal
   // carries the text it matched, a metadata proposal carries the fields it would
@@ -788,11 +802,12 @@
     try {
       const [overview, queue] = await Promise.all([
         window.AdminV2.getJson(`${overviewEndpoint}?hours=168`),
-        window.AdminV2.getJson(`${endpoint}?status=${encodeURIComponent(statusFilter)}&limit=100`),
+        window.AdminV2.getJson(`${queueEndpoint}?kind=cast`
+          + `&status=${encodeURIComponent(statusFilter)}&limit=100`),
       ]);
       if (seq !== requestSeq) return;
       renderOverview(overview || {});
-      const proposals = (queue && queue.proposals) || [];
+      const proposals = ((queue && queue.proposals) || []).map(asCastRow);
       renderQueue(proposals);
       const pending = (overview && overview.totals && overview.totals.pending) || 0;
       window.AdminV2.setFeedback(
