@@ -1690,6 +1690,8 @@ def query_catalog_videos(  # noqa: C901 - central catalog query entry point
     hidden_only: bool = False,
     unwatched_only: bool = False,
     watched_only: bool = False,
+    in_progress_only: bool = False,
+    include_total: bool = True,
     exclude_video_id: str | None = None,
     seed: str | None = None,
     refresh: bool = False,
@@ -1773,24 +1775,44 @@ def query_catalog_videos(  # noqa: C901 - central catalog query entry point
         if not user_id or progress_table not in tables:
             return PaginatedVideos(items=[], total_count=0, offset=offset, limit=limit, has_more=False)
         targets, owner_params = user_video_targets(progress_table, user_id, tables)
-        watch_join = f""" JOIN (
-            SELECT target_id, max(wp.last_watched_at) AS last_watched_at
-            FROM ({targets}) watched
-            JOIN {progress_table} wp ON wp.user_id = %s AND wp.video_id = watched.video_id
-            WHERE wp.duration_seconds > 0 OR wp.position_seconds > 0
-            GROUP BY target_id
-        ) history ON history.target_id = v.id"""
+        if in_progress_only:
+            watch_join = f""" JOIN (
+                SELECT target_id, last_watched_at FROM (
+                    SELECT DISTINCT ON (target_id)
+                        target_id,
+                        wp.last_watched_at,
+                        wp.is_played,
+                        wp.played_percentage,
+                        wp.position_seconds
+                    FROM ({targets}) watched
+                    JOIN {progress_table} wp ON wp.user_id = %s AND wp.video_id = watched.video_id
+                    ORDER BY target_id, wp.last_watched_at DESC, wp.played_percentage DESC
+                ) latest
+                WHERE NOT is_played
+                  AND played_percentage < 90.0
+                  AND (position_seconds >= 30 OR played_percentage >= 2.0)
+            ) history ON history.target_id = v.id"""
+        else:
+            watch_join = f""" JOIN (
+                SELECT target_id, max(wp.last_watched_at) AS last_watched_at
+                FROM ({targets}) watched
+                JOIN {progress_table} wp ON wp.user_id = %s AND wp.video_id = watched.video_id
+                WHERE wp.duration_seconds > 0 OR wp.position_seconds > 0
+                GROUP BY target_id
+            ) history ON history.target_id = v.id"""
         params = [*owner_params, user_id, *params]
 
     # WHERE and JOIN clauses
     where_sql = (" WHERE " + " AND ".join(conditions)) if conditions else ""
     join_overrides = " LEFT JOIN video_metadata_overrides mo ON mo.video_id = v.id" if has_overrides else ""
 
-    # Count Query for exact total
-    count_sql = f"SELECT count(*) FROM videos v{join_overrides}{watch_join}{where_sql}"
-    # A catalog-wide count stays shareable when no account filter is active.
-    personal = is_favorite is not None or has_hidden or hidden_only
-    total_count = _catalog_total(conn, count_sql, params, cache=not (personal or unwatched_only or watch_history))
+    # Count Query for exact total (skipped when caller only needs the page items, e.g. Discover rows)
+    total_count: int | None = None
+    if include_total:
+        count_sql = f"SELECT count(*) FROM videos v{join_overrides}{watch_join}{where_sql}"
+        # A catalog-wide count stays shareable when no account filter is active.
+        personal = is_favorite is not None or has_hidden or hidden_only
+        total_count = _catalog_total(conn, count_sql, params, cache=not (personal or unwatched_only or watch_history))
 
     # Deterministic seeded shuffle supports stable pagination and manual refresh.
     effective_title_expr = _effective_value("title", columns, has_overrides)
@@ -1854,7 +1876,7 @@ def query_catalog_videos(  # noqa: C901 - central catalog query entry point
 
     return PaginatedVideos(
         items=items,
-        total_count=total_count,
+        total_count=len(items) if total_count is None else total_count,
         offset=safe_offset,
         limit=safe_limit,
         has_more=has_more,
@@ -2023,38 +2045,30 @@ def _recent_recommendation_ids(conn: Any, tables: set[str], user_id: str, table:
 _SIMILAR_CANDIDATE_LIMIT = 3000
 
 
+def _fetch_similar_pool(
+    conn: Any,
+    join: str,
+    base_conditions: list[str],
+    base_params: list[Any],
+    fields: list[str],
+    pool_clauses: list[str],
+    pool_params: list[Any],
+    order_by: str,
+    limit: int,
+) -> list[Any]:
+    conds = [*base_conditions, "(" + " OR ".join(pool_clauses) + ")"]
+    where = " WHERE " + " AND ".join(conds)
+    return conn.execute(
+        f"SELECT {', '.join(fields)} FROM videos v{join}{where} ORDER BY {order_by} LIMIT %s",
+        [*base_params, *pool_params, limit],
+    ).fetchall()
+
+
 def _similar_candidate_items(conn: Any, tables: set[str], columns: set[str], target: VideoItem, target_id: str, favorites: list[str], watched: list[str]) -> dict | None:  # noqa: C901
     disabled = _extract_disabled_channel_ids()
     conditions, params = _build_visibility_conditions(tables, columns, disabled_channel_ids=disabled, table_alias="v", conn=conn)
     overrides = "video_metadata_overrides" in tables
-    matches: list[str] = []
-    match_params: list[Any] = []
-    for category in target.categories:
-        _append_exact_filters(matches, match_params, category, None, None, tables, columns, overrides, conn)
-    for tag in target.tags:
-        _append_exact_filters(matches, match_params, None, tag, None, tables, columns, overrides, conn)
-    if target.studio:
-        _append_exact_filters(matches, match_params, None, None, target.studio, tables, columns, overrides, conn)
-    for performer in target.performers:
-        _append_performer_filter(matches, match_params, conn, tables, columns, overrides, performer.id)
-    if target.channel_name and "channel_name" in columns:
-        matches.append("lower(btrim(COALESCE(v.channel_name, ''))) = lower(%s)")
-        match_params.append(target.channel_name)
-    # For videos with sparse or missing editorial metadata, match meaningful title tokens.
-    title_tokens = sorted(tokenize_text(target.title), key=len, reverse=True)
-    if not matches and len(title_tokens) >= 2 and "title" in columns:
-        title_expr = _effective_value("title", columns, overrides)
-        for tok in title_tokens[:2]:
-            matches.append(f"{title_expr} ILIKE %s ESCAPE '\\'")
-            match_params.append(f"%{_escape_like_pattern(tok)}%")
-    if not matches:
-        return None
-    matches.append("v.id = ANY(%s)")
-    match_params.append([target_id, *favorites, *watched])
-    conditions.append("(" + " OR ".join(matches) + ")")
-    params.extend(match_params)
     join = " LEFT JOIN video_metadata_overrides mo ON mo.video_id = v.id" if overrides else ""
-    where = " WHERE " + " AND ".join(conditions)
     fields = ["v.id", "v.first_seen", "v.duration"]
     fields.extend(f"{_effective_value(field, columns, overrides)} AS {field}"
                   for field in ("title", "plot", "studio", "categories", "tags", "performers"))
@@ -2066,11 +2080,73 @@ def _similar_candidate_items(conn: Any, tables: set[str], columns: set[str], tar
         fields.append("v.source_filename")
     if "scene_match_external_id" in columns:
         fields.append("v.scene_match_external_id")
-    rows = conn.execute(
-        f"SELECT {', '.join(fields)} FROM videos v{join}{where} "
-        "ORDER BY v.first_seen DESC NULLS LAST, v.id ASC LIMIT %s",
-        [*params, _SIMILAR_CANDIDATE_LIMIT],
-    ).fetchall()
+
+    default_order = "v.first_seen DESC NULLS LAST, v.id ASC"
+    pools: list[tuple[list[str], list[Any], str, int]] = []
+
+    if target.performers:
+        p_clauses: list[str] = []
+        p_params: list[Any] = []
+        for performer in target.performers:
+            _append_performer_filter(p_clauses, p_params, conn, tables, columns, overrides, performer.id)
+        if p_clauses:
+            pools.append((p_clauses, p_params, default_order, 400))
+
+    if target.studio:
+        s_clauses: list[str] = []
+        s_params: list[Any] = []
+        _append_exact_filters(s_clauses, s_params, None, None, target.studio, tables, columns, overrides, conn)
+        if s_clauses:
+            pools.append((s_clauses, s_params, default_order, 400))
+
+    if target.categories or target.tags:
+        ct_clauses: list[str] = []
+        ct_params: list[Any] = []
+        for category in target.categories:
+            _append_exact_filters(ct_clauses, ct_params, category, None, None, tables, columns, overrides, conn)
+        for tag in target.tags:
+            _append_exact_filters(ct_clauses, ct_params, None, tag, None, tables, columns, overrides, conn)
+        if ct_clauses:
+            pools.append((ct_clauses, ct_params, default_order, 500))
+
+    title_tokens = sorted(tokenize_text(target.title), key=len, reverse=True)
+    if len(title_tokens) >= 2 and "title" in columns:
+        title_expr = _effective_value("title", columns, overrides)
+        t_clauses: list[str] = []
+        t_params: list[Any] = []
+        for tok in title_tokens[:2]:
+            t_clauses.append(f"{title_expr} ILIKE %s ESCAPE '\\'")
+            t_params.append(f"%{_escape_like_pattern(tok)}%")
+        pools.append((t_clauses, t_params, default_order, 300))
+
+    if target.channel_name and "channel_name" in columns:
+        ch_clause = ["lower(btrim(COALESCE(v.channel_name, ''))) = lower(%s)"]
+        pools.append((ch_clause, [target.channel_name], default_order, 200))
+        pools.append((ch_clause, [target.channel_name], "v.first_seen ASC NULLS LAST, v.id ASC", 100))
+
+    if not pools:
+        return None
+
+    rows_by_id: dict[str, Any] = {}
+    for pool_clauses, pool_params, order_by, pool_limit in pools:
+        pool_rows = _fetch_similar_pool(
+            conn, join, conditions, params, fields, pool_clauses, pool_params, order_by, pool_limit,
+        )
+        for row in pool_rows:
+            vid = str(_row_val(row, "id") or "")
+            if vid and vid not in rows_by_id:
+                rows_by_id[vid] = row
+
+    pref_ids = [vid for vid in dict.fromkeys([target_id, *favorites, *watched]) if vid and vid not in rows_by_id]
+    if pref_ids:
+        for row in _fetch_similar_pool(
+            conn, join, conditions, params, fields, ["v.id = ANY(%s)"], [pref_ids], default_order, len(pref_ids),
+        ):
+            vid = str(_row_val(row, "id") or "")
+            if vid and vid not in rows_by_id:
+                rows_by_id[vid] = row
+
+    rows = list(rows_by_id.values())
     names, ids = _performer_lookup_keys(rows)
     performers = _lookup_performers_catalog(conn, tables, names=list(names), raw_ids=list(ids))
     items = {}
@@ -2140,7 +2216,7 @@ def query_similar_videos(conn: Any, video_id: str, *, user_id: str, limit: int =
     items = _similar_candidate_items(conn, tables, columns, target, target_id, favorites, watched)
     if items is None:
         return []
-    if target_id not in items:
+    if not items:
         return None
     viewed = set()
     if "client_user_watch_progress" in tables:
@@ -2150,7 +2226,7 @@ def query_similar_videos(conn: Any, video_id: str, *, user_id: str, limit: int =
     watch_features = _recommendation_profile(watched, features)
     hidden = lookup_hidden_ids(conn, tables, user_id, list(items))
     scored = []
-    target_feat = features[target_id]
+    target_feat = features.get(target_id) or extract_video_features(target)
     for vid, (_, date_added) in items.items():
         if vid == target_id or vid in hidden:
             continue

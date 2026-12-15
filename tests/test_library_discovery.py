@@ -9,7 +9,12 @@ from unittest.mock import MagicMock, patch
 
 from fastapi.testclient import TestClient
 
-from resolver.catalog_discovery import query_discovery_sections
+from resolver.catalog_discovery import (
+    _section_seed,
+    clear_discovery_cache,
+    invalidate_discovery_cache,
+    query_discovery_sections,
+)
 from resolver.catalog_presentation import (
     neutral_video_placeholder_svg,
     resolve_display_title,
@@ -259,3 +264,129 @@ class DiscoveryAndSeededRandomTest(unittest.TestCase):
         client = TestClient(desktop_test_app)
         res = client.get("/api/v1/catalog/discover")
         self.assertEqual(res.status_code, 401)
+
+    def test_section_seed_stays_within_64_char_api_limit(self):
+        long_seed = "a" * 64
+        for suffix in ("discover", "library", "favorites", "short", "long"):
+            derived = _section_seed(long_seed, suffix)
+            self.assertLessEqual(len(derived), 64)
+            self.assertTrue(derived.endswith(f":{suffix}"))
+
+    def test_discover_cache_isolation_invalidation_and_fault_tolerance(self):
+        clear_discovery_cache()
+        calls = {"u1": 0, "u2": 0}
+
+        def fake_query(conn, **kwargs):
+            uid = kwargs.get("user_id")
+            if kwargs.get("max_duration") == 1200:
+                raise RuntimeError("simulated section failure")
+            calls[uid] = calls.get(uid, 0) + 1
+            item = VideoItem(id=f"{uid}-{kwargs.get('sort')}", title="Item", duration_seconds=900)
+            return SimpleNamespace(items=[item], total_count=1, offset=0, limit=12, has_more=False, seed="s")
+
+        with patch("resolver.catalog_discovery.query_catalog_videos", side_effect=fake_query), \
+             patch("resolver.catalog_discovery._extract_disabled_channel_ids", return_value=set()):
+            p1 = query_discovery_sections(object(), user_id="u1", limit_per_section=4, seed="s1")
+            self.assertGreater(len(p1["sections"]), 0)
+            # Warm cache hit for u1 does not re-query
+            before_warm = calls["u1"]
+            query_discovery_sections(object(), user_id="u1", limit_per_section=4, seed="s1")
+            self.assertEqual(calls["u1"], before_warm)
+
+            # u2 has isolated cache
+            query_discovery_sections(object(), user_id="u2", limit_per_section=4, seed="s1")
+            before_u2 = calls["u2"]
+
+            # Invalidating u1 drops u1 only, preserving u2
+            invalidate_discovery_cache("u1")
+            query_discovery_sections(object(), user_id="u2", limit_per_section=4, seed="s1")
+            self.assertEqual(calls["u2"], before_u2)
+            query_discovery_sections(object(), user_id="u1", limit_per_section=4, seed="s1")
+            self.assertGreater(calls["u1"], before_warm)
+
+    def test_continue_watching_passes_in_progress_only_flag(self):
+        clear_discovery_cache()
+        seen_kwargs = []
+
+        def fake_query(conn, **kwargs):
+            seen_kwargs.append(kwargs)
+            return SimpleNamespace(items=[], total_count=0, offset=0, limit=12, has_more=False, seed="s")
+
+        with patch("resolver.catalog_discovery.query_catalog_videos", side_effect=fake_query), \
+             patch("resolver.catalog_discovery._extract_disabled_channel_ids", return_value=set()):
+            query_discovery_sections(object(), user_id="u1", limit_per_section=4, seed="s1")
+
+        cw_calls = [k for k in seen_kwargs if k.get("sort") == "last_watched"]
+        self.assertEqual(len(cw_calls), 1)
+        self.assertTrue(cw_calls[0].get("in_progress_only"))
+
+    def test_similar_videos_handles_13424_channel_and_older_target_without_404(self):
+        # Simulate a library where 13,424 videos exist in one channel and both target
+        # and its best performer match are outside the newest 3,000 rows.
+        target_row = {
+            "id": "v-old-target",
+            "title": "Old Target Scene",
+            "duration": 1800,
+            "studio": "Indie",
+            "channel_name": "MegaChannel",
+            "performers": ["Anna Alpha"],
+            "categories": [],
+            "tags": [],
+        }
+        best_match_row = {
+            "id": "v-old-performer-match",
+            "title": "Older Performer Match",
+            "duration": 1800,
+            "studio": "Other",
+            "channel_name": "SmallChannel",
+            "performers": ["Anna Alpha"],
+            "categories": [],
+            "tags": [],
+        }
+        mega_channel_rows = [
+            {
+                "id": f"v-mega-{i}",
+                "title": f"Mega Video {i}",
+                "duration": 1800,
+                "studio": "MegaStudio",
+                "channel_name": "MegaChannel",
+                "performers": [],
+                "categories": [],
+                "tags": [],
+            }
+            for i in range(5)
+        ]
+
+        class FakeCursor:
+            def __init__(self, rows):
+                self._rows = rows
+
+            def fetchall(self):
+                return self._rows
+
+        class FakeConn:
+            def execute(self, sql, params=None):
+                if "performers" in sql or "performer_name" in sql:
+                    return FakeCursor([best_match_row])
+                if "channel_name" in sql:
+                    return FakeCursor(mega_channel_rows)
+                if "ANY" in sql and params and "v-old-target" in str(params):
+                    return FakeCursor([target_row, best_match_row])
+                return FakeCursor([])
+
+        with patch("resolver.client_catalog._tables_and_columns", return_value=({"videos"}, {"id", "title", "duration", "studio", "channel_name", "performers", "categories", "tags"})), \
+             patch("resolver.client_catalog._resolve_video_detail_target", return_value="v-old-target"), \
+             patch("resolver.client_catalog._fetch_video_detail_row", return_value=target_row), \
+             patch("resolver.client_catalog._lookup_video_performers_catalog", return_value={}), \
+             patch("resolver.client_catalog._recent_recommendation_ids", return_value=[]), \
+             patch("resolver.client_catalog._extract_disabled_channel_ids", return_value=set()), \
+             patch("resolver.client_catalog._build_visibility_conditions", return_value=([], [])), \
+             patch("resolver.client_catalog._lookup_performers_catalog", return_value={}), \
+             patch("resolver.client_catalog._lookup_user_states", return_value={}), \
+             patch("resolver.client_catalog.lookup_hidden_ids", return_value=set()):
+            from resolver.client_catalog import query_similar_videos
+            result = query_similar_videos(FakeConn(), "v-old-target", user_id="u1", limit=5)
+
+        self.assertIsNotNone(result)
+        self.assertEqual(result[0].id, "v-old-performer-match")
+        self.assertIn("Ten sam wykonawca", result[0].reasons or [])

@@ -65,6 +65,7 @@ from resolver.usage_stats import (
     record_stream_usage,
     record_usage_event,
 )
+from resolver.catalog_discovery import invalidate_discovery_cache
 from resolver.catalog_user_state import lookup_hidden_ids
 from resolver.desktop_streaming import (
     _build_playback_descriptor,
@@ -2632,6 +2633,7 @@ async def set_hidden_video(request: Request, video_id: str) -> JSONResponse:
                     (user_id, aliases),
                 )
             conn.commit()
+            invalidate_discovery_cache(user_id)
         finally:
             conn.close()
         return _api_response({"ok": True}, 200, "private, no-store")
@@ -2798,6 +2800,7 @@ def _upsert_user_watch_progress(
             (user_id, canonical_id, pos, dur, played_percentage, is_played, last_watched_at),
         )
         conn.commit()
+        invalidate_discovery_cache(user_id)
         return _api_response({"ok": True}, status_code=status.HTTP_200_OK, cache_control="private, no-store")
     finally:
         conn.close()
@@ -2898,6 +2901,7 @@ async def delete_user_watch_progress(request: Request, video_id: str) -> JSONRes
                 [user_id] + alias_ids,
             )
             conn.commit()
+            invalidate_discovery_cache(user_id)
             return _api_response({"deleted": True}, status_code=status.HTTP_200_OK, cache_control="private, no-store")
         finally:
             conn.close()
@@ -3092,6 +3096,7 @@ async def put_user_favorite(request: Request, video_id: str) -> JSONResponse:
                     (user_id, canonical_id),
                 )
                 conn.commit()
+            invalidate_discovery_cache(user_id)
             return {"video_id": canonical_id, "is_favorite": True}
         finally:
             conn.close()
@@ -3150,6 +3155,7 @@ async def delete_user_favorite(request: Request, video_id: str) -> JSONResponse:
                     [user_id] + alias_ids,
                 )
                 conn.commit()
+            invalidate_discovery_cache(user_id)
             return {"video_id": canonical_id, "is_favorite": False}
         finally:
             conn.close()
