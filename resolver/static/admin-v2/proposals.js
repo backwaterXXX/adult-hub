@@ -6,12 +6,22 @@
   'use strict';
   const endpoint = '/admin/api/v2/proposals';
   const overviewEndpoint = '/admin/api/v2/proposals/overview';
+  // The same claims are copied into one shared queue (Stage 6), where a name
+  // proposal and a metadata change look nothing like a biometric claim. The cast
+  // view stays as it is; the other kinds are read from there.
+  const queueEndpoint = '/admin/api/v2/proposal-queue';
   const STATUS_LABELS = {
     pending: 'Waiting for review',
     approved: 'Approved',
     rejected: 'Rejected',
     skipped: 'Skipped (not sure)',
     withdrawn: 'Withdrawn',
+    superseded: 'Replaced by a newer claim',
+  };
+  const KIND_LABELS = {
+    cast: 'Cast',
+    performer_name: 'Name',
+    metadata: 'Metadata',
   };
   const SOURCE_LABELS = {
     ocr: 'OCR',
@@ -28,6 +38,7 @@
   const REFRESH_MS = 60000;
   let requestSeq = 0;
   let statusFilter = 'pending';
+  let kindFilter = 'cast';
   let refreshTimer = null;
 
   const $ = selector => document.querySelector(selector);
@@ -46,6 +57,33 @@
     const label = statusName(proposal.status);
     return proposal.applied ? `${label} · ${STORED_LABEL}` : label;
   };
+
+  // Every kind keeps its difference in `payload`, so the queue shows the one
+  // field that identifies the claim instead of pretending they share a shape.
+  function subjectOf(proposal) {
+    const payload = (proposal && proposal.payload) || {};
+    if (payload.performer_name) return String(payload.performer_name);
+    if (payload.candidate) return String(payload.candidate);
+    if (payload.changes && typeof payload.changes === 'object') {
+      const keys = Object.keys(payload.changes);
+      if (keys.length) {
+        const first = payload.changes[keys[0]];
+        const shown = typeof first === 'string' ? first : JSON.stringify(first);
+        return `${keys.join(', ')}: ${String(shown).slice(0, 60)}`;
+      }
+    }
+    if (proposal && proposal.performer_id) return String(proposal.performer_id);
+    return '—';
+  }
+
+  // Timestamps arrive as epoch seconds when the row came through the database
+  // layer and as an ISO string when it came from a JSON fixture.
+  function moment(value) {
+    if (value === null || value === undefined || value === '') return '—';
+    const date = typeof value === 'number' ? new Date(value * 1000) : new Date(value);
+    if (Number.isNaN(date.getTime())) return '—';
+    return date.toLocaleDateString('en-CA');
+  }
 
   function metricCard(label, value, caption) {
     const card = el('article', 'metric-card');
@@ -421,8 +459,73 @@
     proposals.forEach(proposal => { loadEvidence(proposal); });
   }
 
+  function renderQueueKind(proposals) {
+    const rows = proposals.map(proposal => {
+      const row = el('tr');
+      row.append(
+        cell(KIND_LABELS[proposal.kind] || proposal.kind, false, 'Kind'),
+        cell(subjectOf(proposal), false, 'Claim'),
+        cell(proposal.video_title || 'untitled film', false, 'Film'),
+        cell(sourceName(proposal.source), false, 'Source'),
+        cell(percent(proposal.confidence), true, 'Confidence'),
+        cell(statusName(proposal.status), false, 'Status'),
+        cell(moment(proposal.created_at), false, 'Added'),
+      );
+      return row;
+    });
+    const host = $('#proposalQueueRows');
+    if (!host) return;
+    host.replaceChildren(table(
+      [['Kind', false], ['Claim', false], ['Film', false], ['Source', false],
+        ['Confidence', true], ['Status', false], ['Added', false]],
+      rows,
+      `Nothing in this queue has the "${statusName(statusFilter).toLowerCase()}" status.`,
+    ));
+  }
+
+  function showCastView(show) {
+    const castRows = $('#proposalRows');
+    const queueRows = $('#proposalQueueRows');
+    if (castRows) castRows.hidden = !show;
+    if (queueRows) queueRows.hidden = show;
+  }
+
+  async function loadSharedQueue(nextKind) {
+    if (typeof nextKind === 'string') kindFilter = nextKind;
+    paintKindButtons();
+    const feedback = $('#proposalFeedback');
+    if (!feedback) return;
+    if (kindFilter === 'cast') {
+      showCastView(true);
+      return loadProposals();
+    }
+    showCastView(false);
+    const seq = ++requestSeq;
+    window.AdminV2.setFeedback(feedback, `Loading the ${KIND_LABELS[kindFilter] || kindFilter} queue…`);
+    try {
+      const data = await window.AdminV2.getJson(
+        `${queueEndpoint}?kind=${encodeURIComponent(kindFilter)}`
+        + `&status=${encodeURIComponent(statusFilter)}&limit=100`,
+      );
+      if (seq !== requestSeq) return;
+      const proposals = (data && data.proposals) || [];
+      renderQueueKind(proposals);
+      window.AdminV2.setFeedback(
+        feedback,
+        `${proposals.length} ${statusName(statusFilter).toLowerCase()} `
+        + `${KIND_LABELS[kindFilter] || kindFilter} proposal${proposals.length === 1 ? '' : 's'} shown`
+        + ` · updated ${stamp()}. These are the same claims the cast queue records,`
+        + ' read from the shared queue; decisions still belong to the cast view.',
+      );
+    } catch (error) {
+      if (seq !== requestSeq) return;
+      window.AdminV2.setFeedback(feedback, error.message || 'Could not load that queue.', 'error');
+    }
+  }
+
   async function loadProposals(nextStatus) {
     if (typeof nextStatus === 'string') statusFilter = nextStatus;
+    if (kindFilter !== 'cast') return loadSharedQueue();
     const feedback = $('#proposalFeedback');
     if (!feedback) return;
     const seq = ++requestSeq;
@@ -464,9 +567,21 @@
     }, REFRESH_MS);
   }
 
-  Object.assign(window.AdminV2, { loadProposals });
+  function paintKindButtons() {
+    document.querySelectorAll('[data-proposal-kind]').forEach(button => {
+      const active = button.getAttribute('data-proposal-kind') === kindFilter;
+      button.setAttribute('aria-pressed', active ? 'true' : 'false');
+    });
+  }
+
+  Object.assign(window.AdminV2, { loadProposals, loadSharedQueue });
   document.querySelector('#proposalRefresh')?.addEventListener('click', () => loadProposals());
   document.querySelectorAll('[data-proposal-filter]').forEach(button => {
     button.addEventListener('click', () => loadProposals(button.getAttribute('data-proposal-filter')));
+  });
+  document.querySelectorAll('[data-proposal-kind]').forEach(button => {
+    button.addEventListener('click', () => {
+      loadSharedQueue(button.getAttribute('data-proposal-kind'));
+    });
   });
 })();

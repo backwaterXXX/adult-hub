@@ -43,7 +43,9 @@ class ProposalPanelWiringTest(unittest.TestCase):
         self.assertIn("'/admin/api/v2/proposals'", self.panel)
         self.assertIn("'/admin/api/v2/proposals/overview'", self.panel)
         self.assertIn("/decision", self.panel)
-        self.assertIn("Object.assign(window.AdminV2, { loadProposals });", self.panel)
+        self.assertIn("Object.assign(window.AdminV2, { loadProposals, loadSharedQueue });",
+                      self.panel)
+        self.assertIn("'/admin/api/v2/proposal-queue'", self.panel)
 
     def test_panel_separates_the_decision_from_the_cast_write(self):
         self.assertIn("records the decision", self.panel)

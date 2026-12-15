@@ -26,6 +26,9 @@ _COLUMNS = ("proposal_id", "kind", "video_id", "performer_id", "source", "source
             "payload", "evidence", "confidence", "status", "dedupe_key", "created_at",
             "updated_at", "decided_at", "decided_by", "applied_at", "applied_by",
             "superseded_by")
+# A reviewer recognises a film by its title; the provider id is an implementation
+# detail that the queue only carries to link back to the row.
+_QUEUE_COLUMNS = (*_COLUMNS, "video_title")
 
 
 # The kinds this queue understands, and what a source is allowed to claim with
@@ -83,8 +86,8 @@ def _record_event(conn, proposal_id: str, action: str, from_status: str | None,
     )
 
 
-def _row(conn_row) -> dict[str, Any]:
-    record = dict(zip(_COLUMNS, conn_row, strict=True))
+def _row(conn_row, columns: tuple[str, ...] = _COLUMNS) -> dict[str, Any]:
+    record = dict(zip(columns, conn_row, strict=True))
     for field in ("payload", "evidence"):
         if isinstance(record.get(field), (str, bytes)):
             try:
@@ -217,25 +220,26 @@ def list_proposals(conn, *, kind: str | None = None, status: str | None = None,
     """The queue, newest first, optionally narrowed to one kind, status or film."""
     clauses, params = [], []
     if kind:
-        clauses.append("kind = %s")
+        clauses.append("p.kind = %s")
         params.append(str(kind).strip().lower())
     if status:
         target = str(status).strip().lower()
         if target not in STATUSES:
             raise ValueError(f"Unknown proposal status: {target}")
-        clauses.append("status = %s")
+        clauses.append("p.status = %s")
         params.append(target)
     if video_id:
-        clauses.append("video_id = %s")
+        clauses.append("p.video_id = %s")
         params.append(str(video_id))
     where = f" WHERE {' AND '.join(clauses)}" if clauses else ""
     params.extend((max(1, min(int(limit), 500)), max(0, int(offset))))
     rows = conn.execute(
-        "SELECT " + ", ".join(_COLUMNS) + " FROM video_proposals"
-        + where + " ORDER BY created_at DESC LIMIT %s OFFSET %s",
+        "SELECT " + ", ".join(f"p.{column}" for column in _COLUMNS) + ", v.title"
+        " FROM video_proposals p LEFT JOIN videos v ON v.id = p.video_id"
+        + where + " ORDER BY p.created_at DESC LIMIT %s OFFSET %s",
         tuple(params),
     ).fetchall()
-    return [_row(row) for row in rows]
+    return [_row(row, _QUEUE_COLUMNS) for row in rows]
 
 
 def proposal_stats(conn, *, hours: int = 168) -> dict[str, Any]:

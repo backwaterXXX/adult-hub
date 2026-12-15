@@ -1,0 +1,174 @@
+// Contract for the shared proposal queue inside the cast proposal pane: the kind
+// switch reads /admin/api/v2/proposal-queue for names and metadata, renders the
+// claim each row is about, and switches back to the cast review untouched.
+'use strict';
+const assert = require('node:assert');
+const fs = require('node:fs');
+const path = require('node:path');
+const vm = require('node:vm');
+
+class Element {
+  constructor(tag) {
+    this.tagName = tag;
+    this.children = [];
+    this.className = '';
+    this.attributes = {};
+    this.disabled = false;
+    this.hidden = false;
+    this._text = '';
+    this.listeners = {};
+  }
+  append(...nodes) { this.children.push(...nodes); }
+  addEventListener(name, handler) { (this.listeners[name] = this.listeners[name] || []).push(handler); }
+  setAttribute(name, value) { this.attributes[name] = String(value); }
+  getAttribute(name) { return this.attributes[name]; }
+  replaceChildren(...nodes) { this.children = nodes; }
+  set textContent(value) { this._text = String(value); }
+  get textContent() { return this._text + this.children.map(child => child.textContent).join(' '); }
+  querySelectorAll() { return []; }
+  click() { (this.listeners.click || []).forEach(handler => handler({ preventDefault() {} })); }
+}
+
+const hosts = new Map();
+for (const id of ['#proposalFeedback', '#proposalSummary', '#proposalRows',
+  '#proposalQueueRows', '#proposalSourceRows', '#proposalHistoryRows', '#proposalRefresh']) {
+  hosts.set(id, new Element('div'));
+}
+const statusButtons = ['pending', 'approved', 'rejected', 'skipped'].map(status => {
+  const button = new Element('button');
+  button.setAttribute('data-proposal-filter', status);
+  return button;
+});
+const kindButtons = ['cast', 'performer_name', 'metadata'].map(kind => {
+  const button = new Element('button');
+  button.setAttribute('data-proposal-kind', kind);
+  return button;
+});
+
+const body = new Element('body');
+const document = {
+  querySelector: selector => hosts.get(selector) || null,
+  querySelectorAll: selector => {
+    if (selector === '[data-proposal-filter]') return statusButtons;
+    if (selector === '[data-proposal-kind]') return kindButtons;
+    return [];
+  },
+  createElement: tag => new Element(tag),
+  body,
+  listeners: {},
+  addEventListener(name, handler) { (this.listeners[name] = this.listeners[name] || []).push(handler); },
+};
+
+const requests = [];
+let overviewPayload = null;
+let castPayload = null;
+let kindPayload = null;
+const AdminV2 = {
+  feedback: [],
+  setFeedback(target, message, kind) { this.feedback.push({ message, kind: kind || 'status' }); },
+  async getJson(url) {
+    requests.push({ method: 'GET', url });
+    if (url.includes('/proposal-queue')) return kindPayload;
+    return url.includes('/overview') ? overviewPayload : castPayload;
+  },
+  async postJson(url, payload) {
+    requests.push({ method: 'POST', url, payload });
+    return { ok: true, changed: true };
+  },
+};
+const setInterval = () => 1;
+const sandbox = { window: { AdminV2 }, document, console, encodeURIComponent, Promise,
+  Number, String, Object, Date, JSON, setInterval };
+vm.createContext(sandbox);
+const source = fs.readFileSync(
+  path.join(__dirname, '..', 'resolver', 'static', 'admin-v2', 'proposals.js'), 'utf8');
+vm.runInContext(source, sandbox);
+
+function firstRow(hostId) {
+  const wrapper = hosts.get(hostId).children[0];
+  const table = wrapper.children.find(child => child.tagName === 'table');
+  const body = table.children[1];
+  return body.children[0];
+}
+
+(async () => {
+  overviewPayload = {
+    ok: true, analyses: 1, errors: 0, analysed_jobs: 2, since_hours: 168,
+    totals: { pending: 1, approved: 0, rejected: 0, skipped: 0, withdrawn: 0, videos: 1 },
+    by_source: [], history: [],
+  };
+  castPayload = { ok: true, proposals: [] };
+  kindPayload = {
+    ok: true,
+    offset: 0,
+    limit: 100,
+    proposals: [{
+      proposal_id: 'prop-9',
+      kind: 'performer_name',
+      video_id: 'telegram:-100:1:2',
+      performer_id: null,
+      video_title: 'Brother Crush 8',
+      source: 'title',
+      payload: { candidate: 'Woody Fox', normalized: 'woodyfox' },
+      evidence: { reason: 'uncatalogued_credit' },
+      confidence: null,
+      status: 'pending',
+      created_at: 1796119200,
+    }],
+  };
+
+  await AdminV2.loadProposals();
+
+  const before = requests.length;
+  kindButtons.find(button => button.getAttribute('data-proposal-kind') === 'performer_name').click();
+  await new Promise(resolve => setImmediate(resolve));
+
+  const queueRequest = requests.find(item => item.url.includes('/proposal-queue'));
+  assert.ok(queueRequest, 'the names queue is requested from the shared queue');
+  assert.ok(queueRequest.url.includes('kind=performer_name'), 'the chosen kind is requested');
+  assert.ok(queueRequest.url.includes('status=pending'), 'the current status filter is kept');
+  assert.ok(!requests.slice(before).some(item => item.url.includes('/proposals/overview')),
+    'the cast overview is not reloaded for another kind');
+
+  const row = firstRow('#proposalQueueRows');
+  assert.equal(row.children[0].textContent, 'Name', 'the kind column is labelled');
+  assert.equal(row.children[1].textContent, 'Woody Fox', 'the claim names the candidate');
+  assert.equal(row.children[2].textContent, 'Brother Crush 8', 'the film is named, not its id');
+  assert.equal(row.children[5].textContent, 'Waiting for review', 'the status is spelled out');
+  assert.equal(row.children[6].textContent, '2026-12-01', 'the import date is shown');
+
+  assert.equal(hosts.get('#proposalQueueRows').hidden, false, 'the shared queue is visible');
+  assert.equal(hosts.get('#proposalRows').hidden, true, 'the cast rows step aside');
+
+  kindPayload = {
+    ok: true, offset: 0, limit: 100,
+    proposals: [{
+      proposal_id: 'prop-10', kind: 'metadata', video_id: 'telegram:-100:1:3',
+      performer_id: null, video_title: 'Street Market Score', source: 'stashdb',
+      payload: { changes: { title: 'Street Market Score' }, expected_revision: 3 },
+      evidence: { confidence: 1.0 }, confidence: 1.0, status: 'approved',
+      created_at: '2026-12-04T10:00:00+00:00',
+    }],
+  };
+  kindButtons.find(button => button.getAttribute('data-proposal-kind') === 'metadata').click();
+  await new Promise(resolve => setImmediate(resolve));
+  const metaRow = firstRow('#proposalQueueRows');
+  assert.equal(metaRow.children[0].textContent, 'Metadata', 'metadata rows are labelled');
+  assert.ok(metaRow.children[1].textContent.includes('title: Street Market Score'),
+    'the change itself is the claim');
+  assert.equal(metaRow.children[5].textContent, 'Approved', 'the stored status is shown');
+  assert.equal(metaRow.children[6].textContent, '2026-12-04', 'an ISO timestamp is formatted too');
+
+  kindButtons.find(button => button.getAttribute('data-proposal-kind') === 'cast').click();
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(hosts.get('#proposalRows').hidden, false, 'the cast review comes back');
+  assert.equal(hosts.get('#proposalQueueRows').hidden, true, 'the shared queue steps aside');
+  assert.ok(requests.filter(item => item.url.startsWith('/admin/api/v2/proposals?status=')).length >= 2,
+    'switching back reloads the cast queue');
+  assert.equal(kindButtons[0].getAttribute('aria-pressed'), 'true', 'the active kind is announced');
+
+  process.stdout.write('proposal queue contract: ok\n');
+})().catch(error => {
+  process.stderr.write(`${error.stack || error}\n`);
+  process.exit(1);
+});
