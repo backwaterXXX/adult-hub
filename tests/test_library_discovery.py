@@ -32,6 +32,7 @@ from resolver.client_catalog import (
 from resolver.desktop_api import create_desktop_integration_app
 desktop_test_app = create_desktop_integration_app()
 from resolver.desktop_artwork import _resolve_video_artwork
+from tests.pg_helper import PgTestCase
 
 
 class MetadataFreePresentationTest(unittest.TestCase):
@@ -278,10 +279,8 @@ class DiscoveryAndSeededRandomTest(unittest.TestCase):
 
         def fake_query(conn, **kwargs):
             uid = kwargs.get("user_id")
-            if kwargs.get("max_duration") == 1200:
-                raise RuntimeError("simulated section failure")
             calls[uid] = calls.get(uid, 0) + 1
-            item = VideoItem(id=f"{uid}-{kwargs.get('sort')}", title="Item", duration_seconds=900)
+            item = VideoItem(id=f"{uid}-{kwargs.get('sort')}", title=f"Item {uid} {kwargs.get('sort')}", duration_seconds=900)
             return SimpleNamespace(items=[item], total_count=1, offset=0, limit=12, has_more=False, seed="s")
 
         with patch("resolver.catalog_discovery.query_catalog_videos", side_effect=fake_query), \
@@ -390,3 +389,62 @@ class DiscoveryAndSeededRandomTest(unittest.TestCase):
         self.assertIsNotNone(result)
         self.assertEqual(result[0].id, "v-old-performer-match")
         self.assertIn("Ten sam wykonawca", result[0].reasons or [])
+
+    def test_discover_does_not_cache_partial_response_when_section_fails(self):
+        clear_discovery_cache()
+        fail_short = {"fail": True}
+
+        def fake_query(conn, **kwargs):
+            if kwargs.get("max_duration") == 1200 and fail_short["fail"]:
+                raise RuntimeError("transient section sql failure")
+            item = VideoItem(
+                id=f"v-{kwargs.get('sort')}-{kwargs.get('max_duration') or 'all'}",
+                title=f"Item {kwargs.get('sort')} {kwargs.get('max_duration') or 'all'}",
+                duration_seconds=900,
+            )
+            return SimpleNamespace(items=[item], total_count=1, offset=0, limit=12, has_more=False, seed="s")
+
+        with patch("resolver.catalog_discovery.query_catalog_videos", side_effect=fake_query), \
+             patch("resolver.catalog_discovery._extract_disabled_channel_ids", return_value=set()):
+            partial = query_discovery_sections(object(), user_id=None, limit_per_section=4, seed="s-part")
+            self.assertNotIn("short_films", [s["id"] for s in partial["sections"]])
+
+            fail_short["fail"] = False
+            full = query_discovery_sections(object(), user_id=None, limit_per_section=4, seed="s-part")
+            self.assertIn("short_films", [s["id"] for s in full["sections"]])
+
+
+class TestLibraryDiscoveryPostgresResilience(PgTestCase):
+    def test_discover_savepoint_recovers_from_sql_error_without_aborting_transaction(self):
+        clear_discovery_cache()
+        with self.conn:
+            self.conn.execute("""
+                INSERT INTO videos (id, provider, title, duration, playable, first_seen)
+                SELECT
+                    'telegram:-1001:' || i || ':' || i,
+                    'telegram',
+                    CASE WHEN mod(i, 2) = 0 THEN 'Long Video ' || i ELSE 'Short Video ' || i END,
+                    CASE WHEN mod(i, 2) = 0 THEN 3600 ELSE 900 END,
+                    1,
+                    now() - make_interval(hours => i)
+                FROM generate_series(1, 30) AS s(i)
+                ON CONFLICT (id) DO NOTHING
+            """)
+
+        real_query = __import__("resolver.client_catalog", fromlist=["query_catalog_videos"]).query_catalog_videos
+        fail_once = {"flag": True}
+
+        def flaky_query(conn, **kwargs):
+            if kwargs.get("max_duration") == 1200 and fail_once["flag"]:
+                fail_once["flag"] = False
+                conn.execute("SELECT * FROM nonexistent_table_for_b14_savepoint_test")
+            return real_query(conn, **kwargs)
+
+        with patch("resolver.catalog_discovery.query_catalog_videos", side_effect=flaky_query):
+            res = query_discovery_sections(self.conn, user_id=None, limit_per_section=4, seed="pg-b14")
+
+        section_ids = [s["id"] for s in res["sections"]]
+        self.assertIn("recently_added", section_ids)
+        self.assertIn("long_films", section_ids)
+        # Connection must still be healthy and usable after SQL error inside section
+        self.assertEqual(self.conn.execute("SELECT 1").fetchone()[0], 1)

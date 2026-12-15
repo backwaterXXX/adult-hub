@@ -86,6 +86,48 @@ def _take_unique(
     return selected
 
 
+def _run_section_query(
+    conn: Any,
+    *,
+    can_savepoint: bool,
+    fetch_limit: int,
+    req_offset: int,
+    user_id: str | None,
+    disabled_channel_ids: set[str] | None,
+    config_sources: Any,
+    query_kwargs: dict[str, Any],
+) -> Any:
+    savepoint_active = False
+    if can_savepoint:
+        try:
+            conn.execute("SAVEPOINT discovery_sec")
+            savepoint_active = True
+        except Exception:
+            savepoint_active = False
+    try:
+        res = query_catalog_videos(
+            conn,
+            limit=fetch_limit,
+            offset=req_offset,
+            user_id=user_id,
+            disabled_channel_ids=disabled_channel_ids,
+            config_sources=config_sources,
+            include_total=False,
+            **query_kwargs,
+        )
+        if savepoint_active:
+            conn.execute("RELEASE SAVEPOINT discovery_sec")
+        return res
+    except Exception:
+        if savepoint_active:
+            try:
+                conn.execute("ROLLBACK TO SAVEPOINT discovery_sec")
+                conn.execute("RELEASE SAVEPOINT discovery_sec")
+            except Exception:
+                logger.debug("Failed rolling back discovery_sec savepoint", exc_info=True)
+        raise
+
+
 def query_discovery_sections(
     conn: Any,
     *,
@@ -115,6 +157,8 @@ def query_discovery_sections(
     seen_ids: set[str] = set()
     seen_scenes: set[str] = set()
     sections: list[dict[str, Any]] = []
+    had_section_error = False
+    can_savepoint = hasattr(conn, "execute") and not getattr(conn, "autocommit", False)
 
     def _fetch(
         *,
@@ -124,20 +168,22 @@ def query_discovery_sections(
         more_params: dict[str, Any],
         **query_kwargs: Any,
     ) -> None:
+        nonlocal had_section_error
         fetch_limit = min(80, safe_limit + min(48, len(seen_ids) + 4))
         req_offset = int(query_kwargs.pop("offset", 0) or 0)
         try:
-            res = query_catalog_videos(
+            res = _run_section_query(
                 conn,
-                limit=fetch_limit,
-                offset=req_offset,
+                can_savepoint=can_savepoint,
+                fetch_limit=fetch_limit,
+                req_offset=req_offset,
                 user_id=user_id,
                 disabled_channel_ids=disabled_channel_ids,
                 config_sources=config_sources,
-                include_total=False,
-                **query_kwargs,
+                query_kwargs=query_kwargs,
             )
         except Exception:
+            had_section_error = True
             logger.warning("Discovery section %s failed; degrading gracefully", section_id, exc_info=True)
             return
         picked = _take_unique(res.items, seen_ids, seen_scenes, safe_limit)
@@ -186,7 +232,6 @@ def query_discovery_sections(
     )
 
     # 4. From your library (surfaces older / less-seen catalog entries without extra full-table md5 sort)
-    library_offset = int(hashlib.sha256(f"{active_seed}:lib".encode("utf-8")).hexdigest()[:8], 16) % 200
     _fetch(
         section_id="from_library",
         title="Z Twojej biblioteki",
@@ -194,7 +239,6 @@ def query_discovery_sections(
         more_params={"sort": "latest", "direction": "asc"},
         sort="latest",
         direction="asc",
-        offset=library_offset,
     )
 
     # 5. Return to favorites (only when user has favorites)
@@ -210,7 +254,6 @@ def query_discovery_sections(
         )
 
     # 6. Short films (<= 20 min, using duration index)
-    short_offset = int(hashlib.sha256(f"{active_seed}:short".encode("utf-8")).hexdigest()[:8], 16) % 100
     _fetch(
         section_id="short_films",
         title="Krótsze filmy",
@@ -219,11 +262,9 @@ def query_discovery_sections(
         sort="latest",
         direction="desc",
         max_duration=1200,
-        offset=short_offset,
     )
 
     # 7. Long films (>= 40 min, using duration index)
-    long_offset = int(hashlib.sha256(f"{active_seed}:long".encode("utf-8")).hexdigest()[:8], 16) % 100
     _fetch(
         section_id="long_films",
         title="Dłuższe filmy",
@@ -232,17 +273,17 @@ def query_discovery_sections(
         sort="latest",
         direction="desc",
         min_duration=2400,
-        offset=long_offset,
     )
 
     payload = {
         "seed": active_seed,
         "sections": sections,
     }
-    now = time.monotonic()
-    with _DISCOVERY_CACHE_LOCK:
-        if len(_DISCOVERY_CACHE) >= _DISCOVERY_CACHE_MAX_ENTRIES:
-            oldest_key = min(_DISCOVERY_CACHE, key=lambda k: _DISCOVERY_CACHE[k][0])
-            _DISCOVERY_CACHE.pop(oldest_key, None)
-        _DISCOVERY_CACHE[cache_key] = (now, payload)
+    if not had_section_error:
+        now = time.monotonic()
+        with _DISCOVERY_CACHE_LOCK:
+            if len(_DISCOVERY_CACHE) >= _DISCOVERY_CACHE_MAX_ENTRIES:
+                oldest_key = min(_DISCOVERY_CACHE, key=lambda k: _DISCOVERY_CACHE[k][0])
+                _DISCOVERY_CACHE.pop(oldest_key, None)
+            _DISCOVERY_CACHE[cache_key] = (now, payload)
     return payload
