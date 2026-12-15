@@ -377,9 +377,15 @@ MINIMUM_PROPOSAL_SUPPORT = 2
 
 
 def _performer_name(conn: Any, performer_id: str) -> str | None:
+    """The catalogue name, in the spelling the merges settled on."""
+    from common.performer_alias_names import current_name
+
     row = conn.execute("SELECT name FROM performer_catalog WHERE id = %s",
                        (performer_id,)).fetchone()
-    return None if row is None else str(row[0])
+    if row is None:
+        return None
+    name = str(row[0])
+    return current_name(conn, name) if name else name
 
 
 def record_decision_proposal(db_url: str | None, job_id: str, shadow_payload: dict[str, Any],

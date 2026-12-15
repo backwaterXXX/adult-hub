@@ -392,12 +392,18 @@ def _catalog_names_for_claim(conn, performer_id: str | None, claim_text: str) ->
 
     Returns the name and how many distinct catalogue spellings answered the claim.
     The cast on a film is a list of names, so the catalogue is what makes a name
-    resolvable; a claim nobody there answers is reported instead of written.
+    resolvable; a claim nobody there answers is reported instead of written. A
+    name the merges renamed resolves to the spelling the cast uses now, otherwise
+    approving a claim would write back the spelling a merge replaced.
     """
+    from common.performer_alias_names import alias_map, canonical_name, canonical_names
+
     if performer_id:
         row = conn.execute("SELECT name FROM performer_catalog WHERE id = %s",
                            (str(performer_id),)).fetchone()
         name = str(row[0]).strip() if row else ""
+        if name:
+            name = canonical_name(name, alias_map(conn))
         return (name or None), (1 if name else 0)
     normalized = _flatten_name(claim_text)
     if not normalized:
@@ -412,7 +418,10 @@ def _catalog_names_for_claim(conn, performer_id: str | None, claim_text: str) ->
         " WHERE a.approved AND a.normalized = %s",
         (normalized, normalized),
     ).fetchall()
-    names = sorted({str(row[0]).strip() for row in rows if str(row[0] or "").strip()})
+    names = canonical_names(
+        sorted({str(row[0]).strip() for row in rows if str(row[0] or "").strip()}),
+        alias_map(conn))
+    names.sort()
     if len(names) == 1:
         return names[0], 1
     return None, len(names)
