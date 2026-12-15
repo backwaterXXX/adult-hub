@@ -1,0 +1,1206 @@
+"""Turn the proposal queue into four decisions, and only four.
+
+The queue is one table and one decision trail. What it lacked was a rule that
+says what kind of attention a proposal deserves *before* a person looks at it:
+
+``auto_apply``
+    the claim is already true, or it is a published fact about a material the
+    catalog has proven to be the same scene. Nothing a human must confirm, and
+    nothing that overwrites an earlier decision.
+``defer``
+    no match, no data at the source, a source that is temporarily unavailable,
+    nothing new since the last look. Waiting is the answer: this must never
+    become work in a queue somebody has to clear.
+``review``
+    credible sources disagree, a merge is ambiguous, a claim would replace a
+    manual edit, or the claim assigns a person to a film. A human decides.
+``reject``
+    the same claim was already rejected, the film no longer exists, or the claim
+    is not a claim at all.
+
+Three deliberate constraints:
+
+* a person's identity is never assigned automatically. Cast and name claims are
+  ``human_only`` in the registry and end at ``review`` here, whatever the
+  evidence says, because a wrong credit is worse than a waiting proposal;
+* the stale-audit gate: a rule that would lean on the stored lookalike audit
+  refuses to decide while that audit no longer describes the catalog;
+* every evaluation is remembered with the hash of its inputs and the version of
+  the rule, so the same analysis is not repeated on every pass.
+
+The engine is a plain function over a connection, not a rules interpreter: the
+rules are the functions in this module, each with a stable id, a reason a person
+can read, an on/off switch and a version that invalidates earlier outcomes.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import time
+from dataclasses import dataclass
+from typing import Any, Iterable
+
+DECISION_AUTO_APPLY = "auto_apply"
+DECISION_DEFER = "defer"
+DECISION_REVIEW = "review"
+DECISION_REJECT = "reject"
+DECISIONS = (DECISION_AUTO_APPLY, DECISION_DEFER, DECISION_REVIEW, DECISION_REJECT)
+
+OUTCOME_APPLIED = "applied"
+OUTCOME_CLOSED = "closed"
+OUTCOME_DEFERRED = "deferred"
+OUTCOME_QUEUED = "queued_for_review"
+OUTCOME_REJECTED = "rejected"
+OUTCOME_REVERTED = "reverted"
+OUTCOME_FAILED = "failed"
+OUTCOMES = (OUTCOME_APPLIED, OUTCOME_CLOSED, OUTCOME_DEFERRED, OUTCOME_QUEUED,
+            OUTCOME_REJECTED, OUTCOME_REVERTED, OUTCOME_FAILED)
+
+# A deferral is not a failure; it waits, and waits longer each time it is
+# repeated, so a source that is out of reach costs one query an hour, not one per
+# pass.
+DEFER_BACKOFF_BASE_SECONDS = 3600
+DEFER_BACKOFF_MAX_SECONDS = 7 * 24 * 3600
+DEFAULT_BATCH = 200
+MAX_BATCH = 1000
+
+
+@dataclass(frozen=True)
+class Rule:
+    """One reason to decide, with the id, the wording and the switch it needs."""
+
+    rule_id: str
+    decision: str
+    title: str
+    reason: str
+    version: int = 1
+    default_enabled: bool = True
+    audit_dependent: bool = False
+
+
+RULES: tuple[Rule, ...] = (
+    Rule("reject.unknown_video", DECISION_REJECT, "Claim about a film that is gone",
+         "The film the claim was filed against no longer exists in the catalog, so "
+         "there is nothing to write and nobody to ask."),
+    Rule("reject.invalid_claim", DECISION_REJECT, "Claim without a claim",
+         "The payload carries no performer, no name and no field to change. A row "
+         "without a claim cannot be approved into anything."),
+    Rule("reject.repeated_rejection", DECISION_REJECT, "Already rejected by a person",
+         "A person rejected this exact claim for this film before. Filing it again "
+         "must not reopen the question."),
+    Rule("defer.source_unavailable", DECISION_DEFER, "Source temporarily unavailable",
+         "The source reported that it could not answer (unavailable, rate limited or "
+         "a retry time in the future). Waiting costs nothing; asking a person now "
+         "would be work without an answer."),
+    Rule("auto_apply.already_satisfied", DECISION_AUTO_APPLY, "Claim already true",
+         "The film already holds the value this claim would write, allowing for "
+         "formatting only. Approving it changes nothing, so it is closed instead of "
+         "queueing."),
+    Rule("auto_apply.formatting_only", DECISION_AUTO_APPLY, "Formatting-only difference",
+         "The only difference between the claim and the stored value is spacing, "
+         "case or punctuation. A deterministic cleanup, not a decision."),
+    Rule("review.manual_override", DECISION_REVIEW, "Would replace a manual edit",
+         "A person set this field by hand after the source was read. Automation does "
+         "not overwrite manual data; the conflict is reported instead."),
+    Rule("defer.stale_audit", DECISION_DEFER, "Gallery audit no longer describes the catalog",
+         "The claim leans on the stored lookalike audit, and that audit was computed "
+         "before galleries were built or changed. Using a stale result as proof of "
+         "safety is not allowed, so the decision waits for a refreshed audit.",
+         audit_dependent=True),
+    Rule("auto_apply.published_metadata", DECISION_AUTO_APPLY, "Published metadata of the same material",
+         "The claim comes from a catalogue record that the catalog has proven to be "
+         "the same scene as this film, the field is empty, and the proposal was filed "
+         "against the current revision. This is the published data of the material, "
+         "not an inference about it."),
+    Rule("defer.name_unknown_in_catalog", DECISION_DEFER, "Name the catalog does not know",
+         "The claimed name answers to no performer and no approved alias. Nobody can "
+         "decide this yet; the claim waits for the catalog to learn the name."),
+    Rule("review.name_alias_confirmed", DECISION_REVIEW, "Name resolved through an approved alias",
+         "The claim resolves to exactly one performer through an alias a person "
+         "approved earlier. The name is known; attributing it to this film is still "
+         "a person's decision."),
+    Rule("review.name_ambiguous", DECISION_REVIEW, "Name answers to several performers",
+         "The claimed name matches more than one catalog spelling, so writing either "
+         "of them would be a guess."),
+    Rule("review.identity_assignment", DECISION_REVIEW, "Assigns a person to a film",
+         "Naming a performer on a film is an identity decision, kept for a person "
+         "even when the evidence is strong. The rule records why it stopped here."),
+    Rule("review.metadata_decision", DECISION_REVIEW, "Metadata change a person should read",
+         "The change is not provably the published data of this exact material, and "
+         "not already true. A person decides."),
+    Rule("review.unclassified", DECISION_REVIEW, "No rule covers this claim",
+         "The claim matches no rule, which is a gap in the automation, not permission "
+         "to act. It stays for a person until a rule describes it."),
+    # Not a rule the engine decides with: the recovery tool records its writes in
+    # the same history, and this entry is what explains those rows to a reader.
+    Rule("recovery.lost_cast", DECISION_REVIEW, "Cast recovered from a rebuild backup",
+         "A name a historical rebuild dropped was added back by "
+         "tools/report_lost_cast.py. The write is additive, skips names a person "
+         "rejected and refuses films edited after the rebuild, and is listed here so "
+         "the history has no unexplained rows.", default_enabled=False),
+)
+
+RULE_INDEX = {rule.rule_id: rule for rule in RULES}
+
+
+def rule(rule_id: str) -> Rule:
+    try:
+        return RULE_INDEX[rule_id]
+    except KeyError as exc:  # pragma: no cover - a typo in this module
+        raise ValueError(f"Unknown automation rule: {rule_id!r}") from exc
+
+
+# --------------------------------------------------------------------------- #
+# Registry persistence
+# --------------------------------------------------------------------------- #
+
+
+def ensure_rules(conn) -> None:
+    """Write the registry without touching an operator's on/off choice."""
+    for entry in RULES:
+        conn.execute(
+            "INSERT INTO automation_rules (rule_id, decision, title, reason, rule_version,"
+            " enabled) VALUES (%s, %s, %s, %s, %s, %s)"
+            " ON CONFLICT (rule_id) DO UPDATE SET decision = EXCLUDED.decision,"
+            " title = EXCLUDED.title, reason = EXCLUDED.reason,"
+            " rule_version = EXCLUDED.rule_version, updated_at = CURRENT_TIMESTAMP",
+            (entry.rule_id, entry.decision, entry.title, entry.reason, entry.version,
+             entry.default_enabled),
+        )
+
+
+def load_rules(conn) -> dict[str, dict[str, Any]]:
+    """The registry as it is stored: enabled flags and versions, per rule."""
+    rows = conn.execute(
+        "SELECT rule_id, decision, rule_version, enabled, title, reason"
+        " FROM automation_rules ORDER BY rule_id").fetchall()
+    return {str(row[0]): {"rule_id": str(row[0]), "decision": str(row[1]),
+                          "rule_version": int(row[2]), "enabled": bool(row[3]),
+                          "title": row[4], "reason": row[5]} for row in rows}
+
+
+def set_rule_enabled(conn, rule_id: str, enabled: bool) -> dict[str, Any]:
+    """Switch one rule on or off; returns the stored state or ``found: False``."""
+    entry = RULE_INDEX.get(str(rule_id))
+    if entry is None:
+        return {"found": False}
+    cursor = conn.execute(
+        "UPDATE automation_rules SET enabled = %s, updated_at = CURRENT_TIMESTAMP"
+        " WHERE rule_id = %s", (bool(enabled), str(rule_id)))
+    if not int(getattr(cursor, "rowcount", 0) or 0):
+        return {"found": False}
+    return {"found": True, "rule_id": str(rule_id), "enabled": bool(enabled),
+            "decision": entry.decision, "title": entry.title}
+
+
+# --------------------------------------------------------------------------- #
+# Reading the claim
+# --------------------------------------------------------------------------- #
+
+PROPOSAL_COLUMNS = ("proposal_id", "kind", "video_id", "performer_id", "source",
+                    "source_ref", "payload", "evidence", "confidence", "status",
+                    "dedupe_key", "created_at", "updated_at", "decided_at", "decided_by",
+                    "applied_at", "applied_by", "superseded_by")
+
+
+def _json(value: Any) -> dict[str, Any]:
+    if isinstance(value, dict):
+        return value
+    if isinstance(value, (str, bytes, bytearray)):
+        try:
+            loaded = json.loads(value)
+        except ValueError:
+            return {}
+        return loaded if isinstance(loaded, dict) else {}
+    return {}
+
+
+def _as_record(row, columns: Iterable[str] = PROPOSAL_COLUMNS) -> dict[str, Any]:
+    record = dict(zip(tuple(columns), row, strict=True))
+    record["payload"] = _json(record.get("payload"))
+    record["evidence"] = _json(record.get("evidence"))
+    return record
+
+
+def _payload_hash(record: dict[str, Any], rule_version: int) -> str:
+    body = json.dumps({"payload": record.get("payload"), "evidence": record.get("evidence"),
+                       "confidence": record.get("confidence"), "source": record.get("source"),
+                       "source_ref": record.get("source_ref"), "rule_version": rule_version},
+                      sort_keys=True, default=str)
+    return hashlib.sha256(body.encode("utf-8")).hexdigest()
+
+
+def _text_equal(left: Any, right: Any) -> bool:
+    """Equal after the formatting a cleanup would apply anyway."""
+    import re
+
+    def normalize(value: Any) -> str:
+        text = str(value if value is not None else "").casefold()
+        return re.sub(r"[\s_\-–—.,;:/'\"]+", " ", text).strip()
+
+    return normalize(left) == normalize(right)
+
+
+def _cast_names(raw: Any) -> list[str]:
+    from common.video_cast_proposals import _cast_names as parse
+
+    return [str(name) for name in parse(raw)]
+
+
+MOVIE_COLUMNS = ("id", "title", "performers", "studio", "date_released", "plot",
+                 "duration", "source_text", "source_filename", "scene_match_source",
+                 "scene_match_external_id")
+
+
+def _movie(conn, video_id: str) -> dict[str, Any] | None:
+    """The columns a rule reasons about, read once per proposal."""
+    row = conn.execute(
+        "SELECT " + ", ".join(MOVIE_COLUMNS) + " FROM videos WHERE id = %s",
+        (str(video_id),)).fetchone()
+    if row is None:
+        return None
+    return dict(zip(MOVIE_COLUMNS, row))
+
+
+def _video_exists(conn, video_id: str) -> bool:
+    return conn.execute("SELECT 1 FROM videos WHERE id = %s",
+                        (str(video_id),)).fetchone() is not None
+
+
+def _claim_present(record: dict[str, Any]) -> bool:
+    kind = str(record.get("kind") or "")
+    payload = record.get("payload") or {}
+    if kind == "cast":
+        return bool(record.get("performer_id")) or bool(
+            str(payload.get("performer_name") or "").strip())
+    if kind == "performer_name":
+        return bool(str(payload.get("candidate") or payload.get("normalized") or "").strip())
+    if kind == "metadata":
+        changes = payload.get("changes") or {}
+        return bool(changes) or bool(payload.get("reset_fields"))
+    return bool(payload)
+
+
+def _already_rejected(conn, record: dict[str, Any]) -> bool:
+    row = conn.execute(
+        "SELECT decided_by FROM video_proposals WHERE dedupe_key = %s AND status = 'rejected'"
+        " AND proposal_id <> %s ORDER BY updated_at DESC LIMIT 1",
+        (str(record.get("dedupe_key")), str(record.get("proposal_id")))).fetchone()
+    if row is None:
+        return False
+    # A rejection by a person covers the claim; an automatic rejection of the same
+    # claim is already recorded and does not need a second decision.
+    return not str(row[0] or "").startswith("automation:")
+
+
+def _source_unavailable(record: dict[str, Any], now: float) -> dict[str, Any] | None:
+    evidence = record.get("evidence") or {}
+    for flag in ("provider_unavailable", "source_unavailable", "rate_limited"):
+        if evidence.get(flag):
+            return {"flag": flag, "detail": evidence.get(flag)}
+    outcome = str(evidence.get("outcome") or "").lower()
+    if outcome in ("error", "unavailable", "timeout", "rate_limited"):
+        return {"flag": "outcome", "detail": outcome}
+    retry = evidence.get("retry_after") or evidence.get("next_attempt_at")
+    if retry:
+        try:
+            if float(retry) > now:
+                return {"flag": "retry_after", "detail": retry}
+        except (TypeError, ValueError):
+            return {"flag": "retry_after", "detail": retry}
+    return None
+
+
+def _satisfied_cast(conn, record: dict[str, Any], movie: dict[str, Any]) -> dict[str, Any] | None:
+    from common.video_cast_proposals import _catalog_name
+
+    payload = record.get("payload") or {}
+    name = _catalog_name(conn, record.get("performer_id"),
+                         payload.get("performer_name") or "")
+    if name is None:
+        claims = _name_answers(conn, record)
+        if len(claims) != 1:
+            return None
+        name = claims[0]
+    present = {_flatten(existing) for existing in _cast_names(movie.get("performers"))}
+    if _flatten(name) in present:
+        return {"performer_name": name}
+    return None
+
+
+def _flatten(value: Any) -> str:
+    import re
+    import unicodedata
+
+    decomposed = unicodedata.normalize("NFKD", str(value or ""))
+    ascii_only = "".join(char for char in decomposed if not unicodedata.combining(char))
+    return re.sub(r"[^a-z0-9]", "", ascii_only.lower())
+
+
+def _name_answers(conn, record: dict[str, Any]) -> list[str]:
+    """The catalog spellings one name claim resolves to (through approved aliases).
+
+    The answer is the whole point of the rule: no spelling means the catalog does
+    not know the name yet, one spelling means somebody still has to say yes, and
+    several spellings mean writing either would be a guess - so the candidates are
+    returned rather than hidden.
+    """
+    from common.performer_alias_names import alias_map, canonical_names
+
+    payload = record.get("payload") or {}
+    performer_id = record.get("performer_id")
+    if performer_id:
+        row = conn.execute("SELECT name FROM performer_catalog WHERE id = %s",
+                           (str(performer_id),)).fetchone()
+        return [str(row[0]).strip()] if row and str(row[0]).strip() else []
+    normalized = _flatten(payload.get("candidate") or payload.get("normalized") or "")
+    if not normalized:
+        return []
+    rows = conn.execute(
+        "SELECT DISTINCT c.name FROM performer_catalog AS c"
+        " WHERE regexp_replace(public.unaccent('public.unaccent'::regdictionary, lower(c.name)),"
+        "                      '[^[:alnum:]]', '', 'g') = %s"
+        " UNION"
+        " SELECT DISTINCT c.name FROM performer_catalog_aliases AS a"
+        " JOIN performer_catalog AS c ON c.id = a.performer_id"
+        " WHERE a.approved AND a.normalized = %s",
+        (normalized, normalized),
+    ).fetchall()
+    names = canonical_names(sorted({str(row[0]).strip() for row in rows
+                                    if str(row[0] or "").strip()}), alias_map(conn))
+    return sorted(names)
+
+
+def _satisfied_metadata(conn, record: dict[str, Any], movie: dict[str, Any]) -> dict[str, Any] | None:
+    from common.video_metadata import (MetadataValidationError, load_metadata_state,
+                                       resolve_metadata, validate_override_patch)
+
+    payload = record.get("payload") or {}
+    try:
+        normalized, resets = validate_override_patch(payload.get("changes") or {},
+                                                     payload.get("reset_fields") or ())
+    except MetadataValidationError:
+        return None
+    if not normalized and not resets:
+        return None
+    state = load_metadata_state(conn, str(record.get("video_id")))
+    if state is None:
+        return None
+    current = state["metadata"]
+    next_overrides = dict(state["overrides"])
+    next_overrides.update(normalized)
+    for field in resets:
+        next_overrides.pop(field, None)
+    after = resolve_metadata(state["source"], next_overrides)
+    fields = {field: {"before": current.get(field), "after": after.get(field)}
+              for field in (*normalized.keys(), *resets)}
+    if all(_text_equal(entry["before"], entry["after"]) for entry in fields.values()):
+        return {"fields": fields, "revision": int(state["revision"])}
+    return None
+
+
+def _manual_override_fields(conn, video_id: str) -> set[str]:
+    row = conn.execute(
+        "SELECT fields FROM video_metadata_overrides WHERE video_id = %s",
+        (str(video_id),)).fetchone()
+    if row is None:
+        return set()
+    return {str(field) for field in (_json(row[0]) or {})}
+
+
+def _proven_material(conn, record: dict[str, Any], movie: dict[str, Any]) -> dict[str, Any] | None:
+    """Whether this claim describes the same material the catalog already knows.
+
+    A claim carries the proof its source had: a scene id, or a relation computed
+    between the two rows. Anything less - a similar title, a nearby fingerprint -
+    is not proof and is reported instead.
+    """
+    from common.material_relation import IDENTICAL, classify
+
+    payload = record.get("payload") or {}
+    evidence = record.get("evidence") or {}
+    relation = str(evidence.get("relation") or payload.get("relation") or "").lower()
+    if relation and relation != IDENTICAL:
+        return None
+    if relation == IDENTICAL:
+        return {"relation": IDENTICAL, "reason": str(evidence.get("relation_reason") or "evidence")}
+    source_scene = str(evidence.get("scene_match_source") or payload.get("scene_match_source")
+                       or "").strip()
+    source_id = str(evidence.get("scene_match_external_id")
+                    or payload.get("scene_match_external_id") or "").strip()
+    if source_scene and source_id:
+        film_scene = (movie.get("scene_match_source"), movie.get("scene_match_external_id"))
+        if tuple(str(part or "") for part in film_scene) == (source_scene, source_id):
+            return {"relation": IDENTICAL, "reason": "same_scene_id"}
+    referenced = str(evidence.get("identical_video_id") or payload.get("identical_video_id") or "")
+    if referenced:
+        other = conn.execute(
+            "SELECT id, duration, title, source_text, source_filename, scene_match_source,"
+            " scene_match_external_id FROM videos WHERE id = %s", (referenced,)).fetchone()
+        film = conn.execute(
+            "SELECT id, duration, title, source_text, source_filename, scene_match_source,"
+            " scene_match_external_id FROM videos WHERE id = %s",
+            (str(record.get("video_id")),)).fetchone()
+        if other is not None and film is not None:
+            columns = ("id", "duration", "title", "source_text", "source_filename",
+                       "scene_match_source", "scene_match_external_id")
+            verdict = classify(dict(zip(columns, film)), dict(zip(columns, other)))
+            if verdict["relation"] == IDENTICAL:
+                return {"relation": IDENTICAL, "reason": verdict["reason"]}
+    return None
+
+
+def _manual_removal(conn, record: dict[str, Any], movie: dict[str, Any]) -> bool:
+    """A person took this name off this film after it was claimed."""
+    payload = record.get("payload") or {}
+    name = _flatten(payload.get("performer_name") or payload.get("candidate")
+                    or payload.get("normalized") or "")
+    if not name:
+        return False
+    row = conn.execute(
+        "SELECT changes FROM admin_audit_events WHERE object_type = 'video'"
+        " AND object_id = %s AND event_type = 'metadata_update'"
+        " ORDER BY created_at DESC, id DESC LIMIT 1",
+        (str(record.get("video_id")),)).fetchone()
+    if row is None:
+        return False
+    changes = _json(row[0])
+    performers = changes.get("performers") or {}
+    if not isinstance(performers, dict):
+        return False
+    before = {_flatten(item) for item in _cast_names(performers.get("before"))}
+    after = {_flatten(item) for item in _cast_names(performers.get("after"))}
+    return name in before and name not in after
+
+
+# --------------------------------------------------------------------------- #
+# Evaluation
+# --------------------------------------------------------------------------- #
+
+
+@dataclass(frozen=True)
+class Evaluation:
+    rule_id: str
+    decision: str
+    reason: str
+    details: dict[str, Any]
+
+    @property
+    def audit_dependent(self) -> bool:
+        return rule(self.rule_id).audit_dependent
+
+
+def _audit_is_stale(conn) -> dict[str, Any]:
+    from common.performer_lookalikes import audit_freshness
+
+    try:
+        return audit_freshness(conn)
+    except Exception:  # an unreadable audit is not proof of anything
+        return {"audit_is_stale": True, "reason": "unreadable"}
+
+
+def _leans_on_audit(record: dict[str, Any]) -> bool:
+    """Whether this claim is a decision the stored lookalike audit feeds."""
+    evidence = record.get("evidence") or {}
+    blob = " ".join(str(value) for value in (record.get("source"), evidence.get("from"),
+                                             evidence.get("basis"), evidence.get("policy")))
+    return any(word in blob.lower() for word in ("audit", "lookalike", "exclusion"))
+
+
+def _decide(rule_id: str, details: dict[str, Any] | None = None) -> Evaluation:
+    """One evaluation, built from the registry entry so the wording cannot drift."""
+    entry = rule(rule_id)
+    return Evaluation(rule_id=entry.rule_id, decision=entry.decision,
+                      reason=entry.title, details=dict(details or {}))
+
+
+def _reject_if_unusable(conn, record: dict[str, Any], enabled: set[str]) -> Evaluation | None:
+    """The three ways a row cannot be a claim at all."""
+    video_id = str(record.get("video_id") or "")
+    if not video_id:
+        return _decide("reject.invalid_claim", {"problem": "no_film"})
+    if _movie(conn, video_id) is None:
+        return _decide("reject.unknown_video", {"video_id": video_id})
+    if not _claim_present(record):
+        return _decide("reject.invalid_claim",
+                       {"problem": "empty_payload", "kind": record.get("kind")})
+    if _already_rejected(conn, record):
+        return _decide("reject.repeated_rejection",
+                       {"dedupe_key": record.get("dedupe_key")})
+    return None
+
+
+def _defer_if_source_silent(record: dict[str, Any], now: float,
+                            enabled: set[str]) -> Evaluation | None:
+    """A source that could not answer is a reason to wait, not to ask a person."""
+    unavailable = _source_unavailable(record, now)
+    if unavailable and "defer.source_unavailable" in enabled:
+        return _decide("defer.source_unavailable", unavailable)
+    return None
+
+
+def _defer_if_audit_stale(conn, record: dict[str, Any],
+                          enabled: set[str]) -> Evaluation | None:
+    """A claim leaning on the stored audit may not use a stale result as proof."""
+    if "defer.stale_audit" not in enabled or not _leans_on_audit(record):
+        return None
+    freshness = _audit_is_stale(conn)
+    if freshness.get("audit_is_stale"):
+        return _decide("defer.stale_audit", freshness)
+    return None
+
+
+def _evaluate_metadata(conn, record: dict[str, Any], movie: dict[str, Any],
+                       enabled: set[str]) -> Evaluation | None:
+    """Metadata: close what is already true, fill only empty fields of proof."""
+    satisfied = _satisfied_metadata(conn, record, movie)
+    if satisfied and "auto_apply.already_satisfied" in enabled:
+        rule_id = ("auto_apply.formatting_only" if "auto_apply.formatting_only" in enabled
+                   else "auto_apply.already_satisfied")
+        return _decide(rule_id, satisfied)
+    payload = record.get("payload") or {}
+    changed = {str(field) for field in (payload.get("changes") or {})}
+    overridden = changed & _manual_override_fields(conn, str(record.get("video_id")))
+    if overridden and "review.manual_override" in enabled:
+        return _decide("review.manual_override", {"fields": sorted(overridden),
+                                                  "conflict": True})
+    proven = _proven_material(conn, record, movie)
+    if proven and "auto_apply.published_metadata" in enabled:
+        empty_only = _only_fills_empty_fields(conn, record)
+        if empty_only.get("ok"):
+            return _decide("auto_apply.published_metadata", {**proven, **empty_only["details"]})
+    if "review.metadata_decision" in enabled:
+        return _decide("review.metadata_decision",
+                       {"relation": (record.get("evidence") or {}).get("relation")})
+    return None
+
+
+def _evaluate_name(conn, record: dict[str, Any], movie: dict[str, Any],
+                   enabled: set[str]) -> Evaluation | None:
+    """Names: close what is true, wait for what is unknown, ask about the rest."""
+    satisfied = _satisfied_cast(conn, record, movie)
+    if satisfied and "auto_apply.already_satisfied" in enabled:
+        return _decide("auto_apply.already_satisfied", satisfied)
+    if _manual_removal(conn, record, movie) and "review.manual_override" in enabled:
+        return _decide("review.manual_override", {"conflict": True, "removed_by_hand": True})
+    answers = _name_answers(conn, record)
+    if not answers:
+        if "defer.name_unknown_in_catalog" in enabled:
+            return _decide("defer.name_unknown_in_catalog", {"claim": _claim_text(record)})
+        return None
+    if len(answers) > 1:
+        if "review.name_ambiguous" in enabled:
+            return _decide("review.name_ambiguous", {"candidates": answers,
+                                                     "conflict": True})
+        return None
+    evidence = record.get("evidence") or {}
+    if evidence.get("resolved_by_alias") and "review.name_alias_confirmed" in enabled:
+        return _decide("review.name_alias_confirmed", {"performer_name": answers[0]})
+    if "review.identity_assignment" in enabled:
+        return _decide("review.identity_assignment", {"performer_name": answers[0]})
+    return None
+
+
+NAME_KINDS = ("cast", "performer_name", "alias")
+
+
+def evaluate(conn, record: dict[str, Any], *, rules: dict[str, dict[str, Any]],
+             now: float | None = None) -> Evaluation:
+    """Decide what kind of attention one pending proposal deserves.
+
+    The order is the contract: a row that cannot be a claim is rejected first, a
+    silent source and a stale audit defer next, and only then does the claim's own
+    kind matter. Every branch answers with a registry rule, so an operator can read
+    the reason and switch the rule off.
+    """
+    current = float(now) if now is not None else time.time()
+    enabled = {rule_id for rule_id, state in rules.items() if state.get("enabled")}
+    for early in (_reject_if_unusable(conn, record, enabled),
+                  _defer_if_source_silent(record, current, enabled),
+                  _defer_if_audit_stale(conn, record, enabled)):
+        if early is not None:
+            return early
+    kind = str(record.get("kind") or "")
+    video_id = str(record.get("video_id") or "")
+    movie = _movie(conn, video_id)
+    if movie is None:  # the film vanished between the two reads
+        return _decide("reject.unknown_video", {"video_id": video_id})
+    if kind in NAME_KINDS:
+        verdict = _evaluate_name(conn, record, movie, enabled)
+    elif kind == "metadata":
+        verdict = _evaluate_metadata(conn, record, movie, enabled)
+    else:
+        verdict = None
+    if verdict is not None:
+        return verdict
+    return _decide("review.unclassified", {"kind": kind})
+
+def _claim_text(record: dict[str, Any]) -> str:
+    payload = record.get("payload") or {}
+    return str(payload.get("candidate") or payload.get("normalized")
+               or payload.get("performer_name") or "").strip()
+
+
+def _only_fills_empty_fields(conn, record: dict[str, Any]) -> dict[str, Any]:
+    """AUTO_APPLY may fill an empty field, never replace a value somebody chose."""
+    from common.video_metadata import (MetadataValidationError, load_metadata_state,
+                                       resolve_metadata, validate_override_patch)
+
+    payload = record.get("payload") or {}
+    try:
+        normalized, resets = validate_override_patch(payload.get("changes") or {},
+                                                     payload.get("reset_fields") or ())
+    except MetadataValidationError as exc:
+        return {"ok": False, "details": {"problem": str(exc)}}
+    if resets:
+        return {"ok": False, "details": {"problem": "reset_clears_a_value"}}
+    state = load_metadata_state(conn, str(record.get("video_id")))
+    if state is None:
+        return {"ok": False, "details": {"problem": "unknown_video"}}
+    expected = payload.get("expected_revision")
+    if not isinstance(expected, int) or int(expected) != int(state["revision"]):
+        return {"ok": False, "details": {"problem": "stale_revision",
+                                         "revision": int(state["revision"])}}
+    current = state["metadata"]
+    next_overrides = dict(state["overrides"])
+    next_overrides.update(normalized)
+    after = resolve_metadata(state["source"], next_overrides)
+    filled, replaced = [], []
+    for field in normalized:
+        before = current.get(field)
+        if before in (None, "", [], {}):
+            filled.append(field)
+        elif not _text_equal(before, after.get(field)):
+            replaced.append(field)
+    if replaced:
+        return {"ok": False, "details": {"problem": "replaces_a_value",
+                                         "fields": sorted(replaced)}}
+    return {"ok": True, "details": {"filled_fields": sorted(filled),
+                                    "revision": int(state["revision"])}}
+
+
+# --------------------------------------------------------------------------- #
+# Running the rules
+# --------------------------------------------------------------------------- #
+
+
+def _defer_seconds(count: int) -> int:
+    step = max(0, min(int(count), 20))
+    return min(DEFER_BACKOFF_BASE_SECONDS * (2 ** step), DEFER_BACKOFF_MAX_SECONDS)
+
+
+def _state_matches(conn, record: dict[str, Any], rule_version: int,
+                   now: float) -> bool:
+    """Whether the same inputs already reached the same conclusion.
+
+    A changed claim is evaluated again immediately. An unchanged one is not,
+    except a deferral whose retry came due: waiting is a decision with a time on
+    it, so it is revisited on that schedule rather than on every pass.
+    """
+    row = conn.execute(
+        "SELECT decision, evaluated_hash, next_attempt_at FROM automation_proposal_state"
+        " WHERE proposal_id = %s", (str(record.get("proposal_id")),)).fetchone()
+    if row is None:
+        return False
+    if str(row[1]) != _payload_hash(record, rule_version):
+        return False
+    if str(row[0]) == DECISION_DEFER:
+        due = _seconds(row[2])
+        if due is None or due <= now:
+            return False
+    return True
+
+
+def _seconds(value: Any) -> float | None:
+    if value is None:
+        return None
+    if isinstance(value, (int, float)):
+        return float(value)
+    try:
+        return value.timestamp()
+    except AttributeError:
+        return None
+
+
+def _record_state(conn, record: dict[str, Any], evaluation: Evaluation,
+                  rule_version: int, *, defer_count: int, next_attempt_at: int | None) -> None:
+    retry_sql = "NULL" if not next_attempt_at else \
+        "CURRENT_TIMESTAMP + make_interval(secs => %s)"
+    params: tuple = () if not next_attempt_at else (int(next_attempt_at),)
+    conn.execute(
+        "INSERT INTO automation_proposal_state (proposal_id, rule_id, decision,"
+        " evaluated_hash, evaluated_at, defer_count, next_attempt_at, details)"
+        f" VALUES (%s, %s, %s, %s, CURRENT_TIMESTAMP, %s, {retry_sql}, %s::jsonb)"
+        " ON CONFLICT (proposal_id) DO UPDATE SET rule_id = EXCLUDED.rule_id,"
+        " decision = EXCLUDED.decision, evaluated_hash = EXCLUDED.evaluated_hash,"
+        " evaluated_at = CURRENT_TIMESTAMP, defer_count = EXCLUDED.defer_count,"
+        " next_attempt_at = EXCLUDED.next_attempt_at, details = EXCLUDED.details",
+        (str(record.get("proposal_id")), evaluation.rule_id, evaluation.decision,
+         _payload_hash(record, rule_version), int(defer_count), *params,
+         json.dumps(evaluation.details, default=str)),
+    )
+
+
+def _record_decision(conn, record: dict[str, Any], evaluation: Evaluation, *,
+                     rule_version: int, outcome: str, changed: bool, actor: str,
+                     details: dict[str, Any] | None = None,
+                     cast_before: list[str] | None = None,
+                     cast_after: list[str] | None = None,
+                     reason: str | None = None) -> int:
+    cast_first = bool(cast_before is not None and cast_after is not None
+                      and not cast_before and cast_after)
+    cast_widened = bool(cast_before is not None and cast_after is not None
+                        and cast_before and len(cast_after) > len(cast_before))
+    row = conn.execute(
+        "INSERT INTO automation_decisions (proposal_id, video_id, kind, rule_id, rule_version,"
+        " decision, outcome, reason, changed, cast_first, cast_widened, details, actor)"
+        " VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s::jsonb, %s)"
+        " RETURNING decision_id",
+        (str(record.get("proposal_id")), record.get("video_id"), str(record.get("kind") or ""),
+         evaluation.rule_id, int(rule_version), evaluation.decision, outcome,
+         reason or evaluation.reason, bool(changed), cast_first, cast_widened,
+         json.dumps({**evaluation.details, **(details or {})}, default=str), str(actor)),
+    ).fetchone()
+    return int(row[0])
+
+
+def _apply(conn, record: dict[str, Any], evaluation: Evaluation, *,
+           actor: str, rule_version: int) -> dict[str, Any]:
+    """Approve and write one claim, in the caller's transaction."""
+    from common.proposals import apply_proposal, decide_proposal
+
+    stamp = f"{actor}:{evaluation.rule_id}"
+    cast_before = _cast_names(record.get("_cast_before"))
+    decided = decide_proposal(conn, str(record["proposal_id"]), status="approved", actor=stamp,
+                              note=evaluation.reason)
+    if not decided:
+        return {"outcome": OUTCOME_FAILED, "reason": "not_pending"}
+    result = apply_proposal(conn, str(record["proposal_id"]), actor=stamp, dry_run=False)
+    changed = bool(result.get("changed"))
+    reason = str(result.get("reason") or "")
+    movie = _movie(conn, str(record.get("video_id") or ""))
+    cast_after = _cast_names(movie.get("performers")) if movie else []
+    details = {"write": {key: value for key, value in result.items()
+                         if key in ("reason", "fields", "job_id", "cast", "performer_name")}}
+    if result.get("cast") is not None:
+        details["cast"] = {"before": cast_before, "after": cast_after}
+    outcome = OUTCOME_APPLIED if changed else OUTCOME_CLOSED
+    decision_id = _record_decision(
+        conn, record, evaluation, rule_version=rule_version, outcome=outcome,
+        changed=changed, actor=stamp, details=details, cast_before=cast_before,
+        cast_after=cast_after, reason=f"{evaluation.reason} ({reason})")
+    return {"outcome": outcome, "changed": changed, "reason": reason,
+            "decision_id": decision_id, "cast_before": cast_before, "cast_after": cast_after}
+
+
+def _apply_auto(conn, record: dict[str, Any], evaluation: Evaluation, *,
+                actor: str, rule_version: int) -> dict[str, Any]:
+    """Write what an ``auto_apply`` decision promised and count what changed."""
+    outcome = _apply(conn, record, evaluation, actor=actor, rule_version=rule_version)
+    cast_before, cast_after = outcome.get("cast_before"), outcome.get("cast_after")
+    outcome["cast_first"] = bool(cast_before is not None and cast_after
+                                 and not cast_before)
+    outcome["cast_widened"] = bool(cast_before and cast_after
+                                   and len(cast_after) > len(cast_before))
+    _record_state(conn, record, evaluation, rule_version, defer_count=0,
+                  next_attempt_at=None)
+    return outcome
+
+
+def _reflect(report: dict[str, Any], evaluation: Evaluation,
+             outcome: dict[str, Any] | None = None) -> None:
+    """Count one handled proposal into the report."""
+    if evaluation.decision == DECISION_AUTO_APPLY:
+        if outcome and outcome.get("outcome") == OUTCOME_APPLIED:
+            report["auto_applied"] += 1
+            report["changes"] += 1
+        else:
+            report["closed"] += 1
+        if outcome and outcome.get("cast_first"):
+            report["cast_first"] += 1
+        elif outcome and outcome.get("cast_widened"):
+            report["cast_widened"] += 1
+    elif evaluation.decision == DECISION_REJECT:
+        report["rejected"] += 1
+    elif evaluation.decision == DECISION_DEFER:
+        report["deferred"] += 1
+    else:
+        report["review"] += 1
+
+
+def _handle(conn, record: dict[str, Any], evaluation: Evaluation, *,
+            actor: str, rule_version: int, defer_count: int) -> dict[str, Any] | None:
+    """Apply one evaluation, inside the caller's row savepoint."""
+    if evaluation.decision == DECISION_AUTO_APPLY:
+        return _apply_auto(conn, record, evaluation, actor=actor,
+                           rule_version=rule_version)
+    if evaluation.decision == DECISION_REJECT:
+        from common.proposals import decide_proposal
+
+        decided = decide_proposal(conn, str(record["proposal_id"]), status="rejected",
+                                  actor=f"{actor}:{evaluation.rule_id}",
+                                  note=evaluation.reason)
+        if not decided:
+            raise RuntimeError("reject_lost_the_race")
+        _record_decision(conn, record, evaluation, rule_version=rule_version,
+                         outcome=OUTCOME_REJECTED, changed=False, actor=actor)
+        _record_state(conn, record, evaluation, rule_version, defer_count=0,
+                      next_attempt_at=None)
+        return None
+    if evaluation.decision == DECISION_DEFER:
+        delay = _defer_seconds(defer_count)
+        _record_decision(conn, record, evaluation, rule_version=rule_version,
+                         outcome=OUTCOME_DEFERRED, changed=False, actor=actor,
+                         details={"retry_in_seconds": delay})
+        _record_state(conn, record, evaluation, rule_version,
+                      defer_count=defer_count + 1, next_attempt_at=delay)
+        return None
+    _record_decision(conn, record, evaluation, rule_version=rule_version,
+                     outcome=OUTCOME_QUEUED, changed=False, actor=actor)
+    _record_state(conn, record, evaluation, rule_version, defer_count=0,
+                  next_attempt_at=None)
+    return None
+
+
+def run(conn, *, dry_run: bool = False, limit: int = DEFAULT_BATCH,
+        actor: str = "automation", rule_ids: Iterable[str] | None = None,
+        now: float | None = None) -> dict[str, Any]:
+    """Evaluate the waiting queue and act on what the rules allow.
+
+    Runs in the caller's transaction: either the whole batch is committed by the
+    caller, or nothing is. Proposals are locked with ``SKIP LOCKED`` so two
+    workers split the queue instead of both deciding the same row. A failing
+    proposal is rolled back to its own savepoint and reported, so one bad row
+    cannot stop the rest.
+    """
+    current = float(now) if now is not None else time.time()
+    batch = max(1, min(int(limit), MAX_BATCH))
+    wanted = {str(rule_id) for rule_id in rule_ids} if rule_ids else None
+    ensure_rules(conn)
+    rules = load_rules(conn)
+    rows = conn.execute(
+        "SELECT " + ", ".join(PROPOSAL_COLUMNS) + ", v.performers FROM video_proposals p"
+        " LEFT JOIN videos v ON v.id = p.video_id"
+        " WHERE p.status = 'pending'"
+        " ORDER BY p.created_at, p.proposal_id LIMIT %s"
+        + ("" if dry_run else " FOR UPDATE OF p SKIP LOCKED"),
+        (batch,),
+    ).fetchall()
+
+    report: dict[str, Any] = {"dry_run": bool(dry_run), "considered": 0, "unchanged": 0,
+                              "auto_applied": 0, "closed": 0, "deferred": 0,
+                              "review": 0, "rejected": 0, "failed": 0, "changes": 0,
+                              "cast_first": 0, "cast_widened": 0, "samples": [],
+                              "rules": {}, "truncated": len(rows) >= batch}
+    for raw in rows:
+        record = _as_record(raw[:-1])
+        record["_cast_before"] = raw[-1]
+        report["considered"] += 1
+        evaluation = None
+        try:
+            evaluation = evaluate(conn, record, rules=rules, now=current)
+            version = int((rules.get(evaluation.rule_id) or {}).get("rule_version") or 1)
+            if wanted and evaluation.rule_id not in wanted:
+                report["unchanged"] += 1
+                continue
+            if _state_matches(conn, record, version, current):
+                report["unchanged"] += 1
+                continue
+            defer_count = _defer_count(conn, str(record["proposal_id"]))
+            if dry_run:
+                _count_dry_run(report, evaluation)
+                continue
+            outcome = _with_row_savepoint(
+                conn, _handle, conn, record, evaluation, actor=actor,
+                rule_version=version, defer_count=defer_count)
+            _reflect(report, evaluation, outcome)
+        except Exception as exc:
+            report["failed"] += 1
+            _add_sample(report, {"proposal_id": record.get("proposal_id"),
+                                 "rule_id": getattr(evaluation, "rule_id", None),
+                                 "error": type(exc).__name__, "detail": str(exc)[:200]})
+            continue
+        bucket = report["rules"].setdefault(evaluation.rule_id, {})
+        bucket[evaluation.decision] = bucket.get(evaluation.decision, 0) + 1
+        _add_sample(report, {"proposal_id": record.get("proposal_id"),
+                             "kind": record.get("kind"), "rule_id": evaluation.rule_id,
+                             "decision": evaluation.decision,
+                             "details": evaluation.details})
+    return report
+
+
+def _add_sample(report: dict[str, Any], entry: dict[str, Any]) -> None:
+    if len(report["samples"]) < 20:
+        report["samples"].append(entry)
+
+
+def _defer_count(conn, proposal_id: str) -> int:
+    row = conn.execute(
+        "SELECT defer_count FROM automation_proposal_state WHERE proposal_id = %s",
+        (proposal_id,)).fetchone()
+    return int(row[0] or 0) if row else 0
+
+
+def _with_row_savepoint(conn, operation, *args, **kwargs):
+    """Run one proposal's writes so a failure cannot abort the whole batch."""
+    conn.execute("SAVEPOINT automation_row")
+    try:
+        result = operation(*args, **kwargs)
+    except Exception:
+        conn.execute("ROLLBACK TO SAVEPOINT automation_row")
+        conn.execute("RELEASE SAVEPOINT automation_row")
+        raise
+    conn.execute("RELEASE SAVEPOINT automation_row")
+    return result
+
+
+def _count_dry_run(report: dict[str, Any], evaluation: Evaluation) -> None:
+    if evaluation.decision == DECISION_AUTO_APPLY:
+        report["auto_applied"] += 1
+    elif evaluation.decision == DECISION_REJECT:
+        report["rejected"] += 1
+    elif evaluation.decision == DECISION_DEFER:
+        report["deferred"] += 1
+    else:
+        report["review"] += 1
+
+
+# --------------------------------------------------------------------------- #
+# Undo
+# --------------------------------------------------------------------------- #
+
+
+def revert_decision(conn, decision_id: int, *, dry_run: bool = True,
+                    actor: str = "automation", force: bool = False) -> dict[str, Any]:
+    """Take back what one automatic decision wrote, unless somebody edited since.
+
+    The write is restored only when the film still holds exactly what the
+    automation left there. A later manual edit is a conflict: restoring the old
+    value would destroy it, so the report says what changed and nothing is
+    touched (``force`` is the deliberate exception).
+    """
+    row = conn.execute(
+        "SELECT decision_id, proposal_id, video_id, rule_id, outcome, changed, details,"
+        "       reverted_at FROM automation_decisions WHERE decision_id = %s"
+        + ("" if dry_run else " FOR UPDATE"),
+        (int(decision_id),),
+    ).fetchone()
+    if row is None:
+        return {"ok": False, "reason": "unknown_decision"}
+    if row[7] is not None:
+        return {"ok": False, "reason": "already_reverted", "decision_id": int(decision_id)}
+    if str(row[4]) not in (OUTCOME_APPLIED, OUTCOME_CLOSED):
+        return {"ok": False, "reason": "not_revertible", "outcome": str(row[4]),
+                "decision_id": int(decision_id)}
+    if not bool(row[5]):
+        return {"ok": False, "reason": "nothing_was_written", "decision_id": int(decision_id)}
+
+    details = _json(row[6])
+    video_id = str(row[2] or "")
+    cast = details.get("cast") or {}
+    before = [str(name) for name in (cast.get("before") or details.get("before") or [])]
+    after = [str(name) for name in (cast.get("after") or details.get("after") or [])]
+    if not before and not after:
+        # A metadata write goes through the revision-checked override and its own
+        # audit trail, so it is reverted there, with the revision check that
+        # produced it - not by writing a field back from here.
+        return {"ok": False, "reason": "revert_through_metadata_history",
+                "detail": "The change is an override with its own revision; revert it in"
+                          " the metadata history.",
+                "decision_id": int(decision_id)}
+
+    movie = conn.execute("SELECT performers FROM videos WHERE id = %s",
+                         (video_id,)).fetchone()
+    if movie is None:
+        return {"ok": False, "reason": "unknown_video", "decision_id": int(decision_id)}
+    current = _cast_names(movie[0])
+    conflict = current != after
+    report: dict[str, Any] = {"ok": True, "decision_id": int(decision_id), "dry_run": bool(dry_run),
+                              "video_id": video_id, "rule_id": str(row[3]),
+                              "cast_before": before, "cast_after": after,
+                              "cast_now": current, "conflict": conflict, "changed": False}
+    if conflict and not force:
+        report.update({"ok": False, "reason": "changed_since_automation",
+                       "detail": "the cast no longer holds what the automation wrote"})
+        return report
+    if dry_run:
+        report["would_restore"] = before
+        return report
+
+    if current != before:
+        conn.execute("UPDATE videos SET performers = %s WHERE id = %s",
+                     (json.dumps(before, ensure_ascii=False), video_id))
+        report["changed"] = True
+    conn.execute(
+        "UPDATE automation_decisions SET reverted_at = CURRENT_TIMESTAMP, reverted_by = %s"
+        " WHERE decision_id = %s", (str(actor)[:120], int(decision_id)))
+    conn.execute(
+        "INSERT INTO video_proposal_events (proposal_id, action, from_status, to_status,"
+        " actor, note) SELECT proposal_id, 'reverted', status, 'skipped', %s, %s"
+        " FROM video_proposals WHERE proposal_id = %s",
+        (str(actor)[:120], f"automation revert of decision {int(decision_id)}", str(row[1])))
+    conn.execute(
+        "UPDATE video_proposals SET status = 'skipped', decided_at = CURRENT_TIMESTAMP,"
+        " decided_by = %s, applied_at = NULL, applied_by = NULL,"
+        " updated_at = CURRENT_TIMESTAMP WHERE proposal_id = %s",
+        (str(actor)[:120], str(row[1])))
+    _record_revert_decision(conn, row, actor=actor)
+    return report
+
+
+def _record_revert_decision(conn, row, *, actor: str) -> None:
+    conn.execute(
+        "INSERT INTO automation_decisions (proposal_id, video_id, kind, rule_id, rule_version,"
+        " decision, outcome, reason, changed, details, actor)"
+        " SELECT proposal_id, video_id, kind, rule_id, rule_version, 'review', 'reverted',"
+        "        %s, true, jsonb_build_object('reverts', %s), %s"
+        " FROM automation_decisions WHERE decision_id = %s",
+        (f"reverted by {actor}", int(row[0]), str(actor)[:120], int(row[0])),
+    )
+
+
+# --------------------------------------------------------------------------- #
+# Reporting
+# --------------------------------------------------------------------------- #
+
+
+def automation_stats(conn, *, hours: int = 168) -> dict[str, Any]:
+    """What the automation did, and what it refused to do, in one window."""
+    window = max(1, min(int(hours), 8760))
+    totals = conn.execute(
+        "SELECT count(*) FILTER (WHERE outcome = 'applied'),"
+        "       count(*) FILTER (WHERE outcome = 'closed'),"
+        "       count(*) FILTER (WHERE outcome = 'deferred'),"
+        "       count(*) FILTER (WHERE outcome = 'queued_for_review'),"
+        "       count(*) FILTER (WHERE outcome = 'rejected'),"
+        "       count(*) FILTER (WHERE outcome = 'failed'),"
+        "       count(*) FILTER (WHERE outcome = 'reverted'),"
+        "       count(*) FILTER (WHERE changed),"
+        "       count(*) FILTER (WHERE cast_first),"
+        "       count(*) FILTER (WHERE cast_widened),"
+        "       count(DISTINCT video_id) FILTER (WHERE changed),"
+        "       count(*) FILTER (WHERE decision = 'review'"
+        "                        AND details->>'conflict' = 'true')"
+        " FROM automation_decisions"
+        " WHERE at > CURRENT_TIMESTAMP - make_interval(hours => %s)",
+        (window,),
+    ).fetchone()
+    by_rule = conn.execute(
+        "SELECT rule_id, decision, count(*), count(*) FILTER (WHERE changed)"
+        " FROM automation_decisions"
+        " WHERE at > CURRENT_TIMESTAMP - make_interval(hours => %s)"
+        " GROUP BY rule_id, decision ORDER BY count(*) DESC, rule_id",
+        (window,),
+    ).fetchall()
+    waiting = conn.execute(
+        "SELECT decision, count(*), count(*) FILTER (WHERE next_attempt_at IS NOT NULL"
+        "       AND next_attempt_at > CURRENT_TIMESTAMP)"
+        " FROM automation_proposal_state GROUP BY decision ORDER BY decision").fetchall()
+    return {
+        "since_hours": window,
+        "applied": int(totals[0]), "closed_without_change": int(totals[1]),
+        "deferred": int(totals[2]), "queued_for_review": int(totals[3]),
+        "rejected": int(totals[4]), "failed": int(totals[5]), "reverted": int(totals[6]),
+        "changes": int(totals[7]), "cast_first": int(totals[8]),
+        "cast_widened": int(totals[9]), "videos_changed": int(totals[10]),
+        "conflicts": int(totals[11]),
+        "by_rule": [{"rule_id": str(row[0]), "decision": str(row[1]),
+                     "decisions": int(row[2]), "changes": int(row[3])} for row in by_rule],
+        "state": [{"decision": str(row[0]), "proposals": int(row[1]),
+                   "waiting": int(row[2])} for row in waiting],
+    }
+
+
+def rule_catalog() -> list[dict[str, Any]]:
+    """The rules as this module defines them, for the panel's rule list."""
+    return [{"rule_id": entry.rule_id, "decision": entry.decision, "title": entry.title,
+             "reason": entry.reason, "rule_version": entry.version,
+             "default_enabled": entry.default_enabled,
+             "audit_dependent": entry.audit_dependent} for entry in RULES]
+
+
+DECISION_COLUMNS = ("decision_id", "proposal_id", "video_id", "kind", "rule_id",
+                    "rule_version", "decision", "outcome", "reason", "changed",
+                    "cast_first", "cast_widened", "details", "actor", "at",
+                    "reverted_at", "reverted_by")
+
+
+def list_decisions(conn, *, decision: str | None = None, rule_id: str | None = None,
+                   outcome: str | None = None, video_id: str | None = None,
+                   changed_only: bool = False, conflicts_only: bool = False,
+                   offset: int = 0, limit: int = 50) -> list[dict[str, Any]]:
+    """The decision history, newest first, narrowed by the usual questions."""
+    clauses, params = [], []
+    if decision:
+        target = str(decision).strip().lower()
+        if target not in DECISIONS:
+            raise ValueError(f"Unknown decision: {decision!r}")
+        clauses.append("decision = %s")
+        params.append(target)
+    if outcome:
+        target = str(outcome).strip().lower()
+        if target not in OUTCOMES:
+            raise ValueError(f"Unknown outcome: {outcome!r}")
+        clauses.append("outcome = %s")
+        params.append(target)
+    if rule_id:
+        clauses.append("rule_id = %s")
+        params.append(str(rule_id).strip())
+    if video_id:
+        clauses.append("video_id = %s")
+        params.append(str(video_id))
+    if changed_only:
+        clauses.append("changed")
+    if conflicts_only:
+        clauses.append("details->>'conflict' = 'true'")
+    where = f" WHERE {' AND '.join(clauses)}" if clauses else ""
+    params.extend((max(1, min(int(limit), 500)), max(0, int(offset))))
+    rows = conn.execute(
+        "SELECT " + ", ".join(DECISION_COLUMNS) + " FROM automation_decisions" + where +
+        " ORDER BY at DESC, decision_id DESC LIMIT %s OFFSET %s", tuple(params)).fetchall()
+    records = []
+    for row in rows:
+        record = dict(zip(DECISION_COLUMNS, row, strict=True))
+        record["details"] = _json(record["details"])
+        records.append(record)
+    return records
+
+
+def attention_digest(conn, *, hours: int = 24, limit: int = 20) -> dict[str, Any]:
+    """Only what a person actually has to look at, grouped by the same problem.
+
+    Everything else - deferred claims, closed claims, applied writes - is work the
+    automation already did, and the panel shows it as a number instead of a row.
+    """
+    window = max(1, min(int(hours), 8760))
+    grouped = conn.execute(
+        "SELECT rule_id, decision, count(*), count(DISTINCT video_id),"
+        "       max(at), (array_agg(proposal_id ORDER BY at DESC))[1]"
+        " FROM automation_decisions"
+        " WHERE at > CURRENT_TIMESTAMP - make_interval(hours => %s)"
+        "   AND (decision = 'review' OR outcome = 'failed')"
+        "   AND reverted_at IS NULL"
+        " GROUP BY rule_id, decision ORDER BY count(*) DESC LIMIT %s",
+        (window, max(1, min(int(limit), 100))),
+    ).fetchall()
+    conflicts = conn.execute(
+        "SELECT count(*) FROM automation_decisions"
+        " WHERE at > CURRENT_TIMESTAMP - make_interval(hours => %s)"
+        "   AND details->>'conflict' = 'true' AND reverted_at IS NULL",
+        (window,),
+    ).fetchone()[0]
+    failed = conn.execute(
+        "SELECT count(*) FROM automation_decisions"
+        " WHERE at > CURRENT_TIMESTAMP - make_interval(hours => %s) AND outcome = 'failed'",
+        (window,),
+    ).fetchone()[0]
+    return {
+        "since_hours": window,
+        "items": [{"rule_id": str(row[0]), "decision": str(row[1]), "decisions": int(row[2]),
+                   "films": int(row[3] or 0), "last_at": row[4],
+                   "sample_proposal_id": row[5]} for row in grouped],
+        "conflicts": int(conflicts),
+        "failed": int(failed),
+        "needs_attention": bool(grouped),
+    }
