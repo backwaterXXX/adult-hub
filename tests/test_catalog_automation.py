@@ -160,7 +160,10 @@ class DeferTest(Fixture):
 
         again = self.run_automation()
 
-        self.assertEqual(again["unchanged"], 1)
+        # The row is not even selected: its conclusion still stands, so it is held
+        # back instead of being read and dismissed again.
+        self.assertEqual(again["considered"], 0)
+        self.assertEqual(again["held_back"], 1)
         self.assertEqual(again["deferred"], 0)
         self.assertEqual(len(self.decisions()), first)
 

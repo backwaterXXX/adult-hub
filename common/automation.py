@@ -236,6 +236,22 @@ def _payload_hash(record: dict[str, Any], rule_version: int) -> str:
     return hashlib.sha256(body.encode("utf-8")).hexdigest()
 
 
+# What a pass asks before it evaluates anything: a proposal whose inputs are the
+# ones the last conclusion was drawn from is not work. The fingerprint is computed
+# by PostgreSQL on both sides - when the state row is written and when the queue is
+# selected - so the two cannot drift apart the way two hand-written hashes do, and
+# a rule whose version changed invalidates its earlier conclusions without touching
+# a single state row.
+def payload_fingerprint(alias: str = "p") -> str:
+    """SQL for the fingerprint of one proposal's inputs."""
+    return ("md5(coalesce({a}.payload::text, '') || '|' || coalesce({a}.evidence::text, '')"
+            " || '|' || coalesce({a}.confidence::text, '') || '|'"
+            " || coalesce({a}.source, '') || '|' || coalesce({a}.source_ref, ''))").format(a=alias)
+
+
+RULES_EPOCH_SQL = "coalesce((SELECT sum(rule_version) FROM automation_rules), 0)"
+
+
 def _text_equal(left: Any, right: Any) -> bool:
     """Equal after the formatting a cleanup would apply anyway."""
     import re
@@ -747,20 +763,49 @@ def _seconds(value: Any) -> float | None:
 
 def _record_state(conn, record: dict[str, Any], evaluation: Evaluation,
                   rule_version: int, *, defer_count: int, next_attempt_at: int | None) -> None:
+    """Remember the conclusion and the inputs it was drawn from.
+
+    The row is inserted from the proposal itself, so the fingerprint and the rules
+    epoch are the database's own values rather than a copy that could disagree with
+    them by the time the queue is selected again.
+    """
     retry_sql = "NULL" if not next_attempt_at else \
         "CURRENT_TIMESTAMP + make_interval(secs => %s)"
-    params: tuple = () if not next_attempt_at else (int(next_attempt_at),)
+    params: list = [str(record.get("proposal_id")), evaluation.rule_id, evaluation.decision,
+                    _payload_hash(record, rule_version), int(defer_count)]
+    if next_attempt_at:
+        params.append(int(next_attempt_at))
+    params.extend([json.dumps(evaluation.details, default=str), str(record.get("proposal_id"))])
     conn.execute(
         "INSERT INTO automation_proposal_state (proposal_id, rule_id, decision,"
-        " evaluated_hash, evaluated_at, defer_count, next_attempt_at, details)"
-        f" VALUES (%s, %s, %s, %s, CURRENT_TIMESTAMP, %s, {retry_sql}, %s::jsonb)"
+        " evaluated_hash, payload_hash, rules_epoch, evaluated_at, defer_count,"
+        " next_attempt_at, details)"
+        f" SELECT %s, %s, %s, %s, {payload_fingerprint('p')}, {RULES_EPOCH_SQL},"
+        f" CURRENT_TIMESTAMP, %s, {retry_sql}, %s::jsonb"
+        " FROM video_proposals p WHERE p.proposal_id = %s"
         " ON CONFLICT (proposal_id) DO UPDATE SET rule_id = EXCLUDED.rule_id,"
         " decision = EXCLUDED.decision, evaluated_hash = EXCLUDED.evaluated_hash,"
+        " payload_hash = EXCLUDED.payload_hash, rules_epoch = EXCLUDED.rules_epoch,"
         " evaluated_at = CURRENT_TIMESTAMP, defer_count = EXCLUDED.defer_count,"
         " next_attempt_at = EXCLUDED.next_attempt_at, details = EXCLUDED.details",
-        (str(record.get("proposal_id")), evaluation.rule_id, evaluation.decision,
-         _payload_hash(record, rule_version), int(defer_count), *params,
-         json.dumps(evaluation.details, default=str)),
+        tuple(params),
+    )
+
+
+def _refresh_state_inputs(conn, record: dict[str, Any]) -> None:
+    """Record that the stored conclusion really was drawn from today's inputs.
+
+    A row selected only because a rule version moved is evaluated and found
+    unchanged; without this its state would keep the old epoch and be selected
+    again on every pass, which is the repeated work this whole mechanism exists to
+    avoid.
+    """
+    conn.execute(
+        "UPDATE automation_proposal_state s SET payload_hash = " + payload_fingerprint("p")
+        + f", rules_epoch = {RULES_EPOCH_SQL}"
+        + " FROM video_proposals p WHERE p.proposal_id = s.proposal_id"
+        + " AND s.proposal_id = %s",
+        (str(record.get("proposal_id")),),
     )
 
 
@@ -901,19 +946,36 @@ def run(conn, *, dry_run: bool = False, limit: int = DEFAULT_BATCH,
     wanted = {str(rule_id) for rule_id in rule_ids} if rule_ids else None
     ensure_rules(conn)
     rules = load_rules(conn)
+    # A proposal whose conclusion still holds is not selected at all. Without this
+    # the pass always read the oldest ``batch`` pending rows, so a queue holding more
+    # than one batch of review rows never reached the rows behind them: the same 200
+    # were re-read on every pass while the rest of the queue waited forever.
+    settled = (
+        " AND (s.proposal_id IS NULL"
+        f" OR s.payload_hash IS DISTINCT FROM {payload_fingerprint('p')}"
+        f" OR s.rules_epoch IS DISTINCT FROM {RULES_EPOCH_SQL}"
+        " OR (s.decision = 'defer' AND (s.next_attempt_at IS NULL"
+        "     OR s.next_attempt_at <= to_timestamp(%s))))"
+    )
     rows = conn.execute(
-        "SELECT " + ", ".join(PROPOSAL_COLUMNS) + ", v.performers FROM video_proposals p"
+        "SELECT " + ", ".join("p." + column for column in PROPOSAL_COLUMNS)
+        + ", v.performers FROM video_proposals p"
         " LEFT JOIN videos v ON v.id = p.video_id"
-        " WHERE p.status = 'pending'"
+        " LEFT JOIN automation_proposal_state s ON s.proposal_id = p.proposal_id"
+        " WHERE p.status = 'pending'" + settled +
         " ORDER BY p.created_at, p.proposal_id LIMIT %s"
         + ("" if dry_run else " FOR UPDATE OF p SKIP LOCKED"),
-        (batch,),
+        (current, batch),
     ).fetchall()
+    pending_total = int(conn.execute(
+        "SELECT count(*) FROM video_proposals WHERE status = 'pending'").fetchone()[0])
 
     report: dict[str, Any] = {"dry_run": bool(dry_run), "considered": 0, "unchanged": 0,
                               "auto_applied": 0, "closed": 0, "deferred": 0,
                               "review": 0, "rejected": 0, "failed": 0, "changes": 0,
                               "cast_first": 0, "cast_widened": 0, "samples": [],
+                              "pending": pending_total,
+                              "held_back": max(0, pending_total - len(rows)),
                               "rules": {}, "truncated": len(rows) >= batch}
     for raw in rows:
         record = _as_record(raw[:-1])
@@ -927,6 +989,8 @@ def run(conn, *, dry_run: bool = False, limit: int = DEFAULT_BATCH,
                 report["unchanged"] += 1
                 continue
             if _state_matches(conn, record, version, current):
+                if not dry_run:
+                    _refresh_state_inputs(conn, record)
                 report["unchanged"] += 1
                 continue
             defer_count = _defer_count(conn, str(record["proposal_id"]))

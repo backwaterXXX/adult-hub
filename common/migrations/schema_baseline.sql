@@ -1971,6 +1971,8 @@ CREATE TABLE public.automation_proposal_state (
     defer_count integer DEFAULT 0 NOT NULL,
     next_attempt_at timestamp with time zone,
     details jsonb DEFAULT '{}'::jsonb NOT NULL,
+    payload_hash text,
+    rules_epoch bigint,
     CONSTRAINT automation_proposal_state_decision_ck CHECK ((decision = ANY (ARRAY['auto_apply'::text, 'defer'::text, 'review'::text, 'reject'::text]))),
     CONSTRAINT automation_proposal_state_defer_ck CHECK ((defer_count >= 0)),
     CONSTRAINT automation_proposal_state_details_ck CHECK ((jsonb_typeof(details) = 'object'::text))

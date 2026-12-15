@@ -66,6 +66,9 @@ from common.migrations.m0044_performer_merge_journal import (
 from common.migrations.m0045_catalog_automation import (
     migration as catalog_automation,
 )
+from common.migrations.m0046_automation_settled_rows import (
+    migration as automation_settled_rows,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -117,6 +120,7 @@ MIGRATIONS: tuple[Migration, ...] = (
     face_analysis_queue,
     performer_merge_journal,
     catalog_automation,
+    automation_settled_rows,
 )
 
 
