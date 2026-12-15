@@ -186,6 +186,50 @@ class TestResolverReadiness(unittest.TestCase):
                 self.assertFalse(self.ready_with(error=error))
 
 
+class TestFaceAnalysisQueueHandoff(WorkerPatch):
+    """Stage 5.6: the frames can be handed to the analysis worker instead."""
+
+    def setUp(self):
+        super().setUp()
+        self.patch("PHASH_RANGE_CACHE_DIR", "/tmp/phash-ranges-under-test")
+        self.root = tempfile.mkdtemp(prefix="phash-ml-handoff-")
+
+    def tearDown(self):
+        shutil.rmtree(self.root, ignore_errors=True)
+
+    def _compute(self, *, queued: bool, inline: dict | None = None):
+        process = FakeProcess(stdout=json.dumps({"ok": True, "thumbnail": "AAAA"}))
+        popen = MagicMock(side_effect=lambda argv, **kwargs: process)
+        analysed = []
+        with patch.dict(os.environ, {
+            "PHASH_FACE_SHADOW_ENABLED": "true",
+            "PHASH_ML_FRAMES_ENABLED": "false",
+            "PHASH_ML_FRAMES_DIR": self.root,
+            "PHASH_FACE_ANALYSIS_SEPARATE": "true",
+            "PHASH_FACE_ANALYSIS_QUEUE": "true",
+        }), patch.object(phash_worker.subprocess, "Popen", popen), \
+                patch.object(phash_worker, "_enqueue_face_analysis", return_value=queued), \
+                patch.object(phash_worker, "_analyse_face_frames",
+                             side_effect=lambda *args: analysed.append(args) or inline):
+            result = phash_worker._compute(dict(JOB))
+        return result, analysed
+
+    def test_a_queued_analysis_leaves_the_frames_alone(self):
+        result, analysed = self._compute(queued=True)
+        self.assertTrue(result["face_analysis_queued"])
+        self.assertNotIn("face_shadow", result)
+        self.assertEqual(analysed, [], "a queued analysis is not also run here")
+        self.assertTrue(os.listdir(self.root), "the frames stay for the worker")
+
+    def test_a_failed_enqueue_still_scores_the_frames_inline(self):
+        payload = {"status": "ok", "frames": {"frames_in": 25}}
+        result, analysed = self._compute(queued=False, inline=payload)
+        self.assertEqual(result["face_shadow"], payload)
+        self.assertNotIn("face_analysis_queued", result)
+        self.assertEqual(len(analysed), 1)
+        self.assertEqual(os.listdir(self.root), [], "inline analysis still cleans up")
+
+
 class TestCompute(WorkerPatch):
     def setUp(self):
         super().setUp()

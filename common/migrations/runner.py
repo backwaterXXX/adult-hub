@@ -59,6 +59,7 @@ from common.migrations.m0039_cast_proposal_application import migration as cast_
 from common.migrations.m0040_face_match_evidence import migration as face_match_evidence
 from common.migrations.m0041_cast_proposal_skipped import migration as cast_proposal_skipped
 from common.migrations.m0042_unified_proposals import migration as unified_proposals
+from common.migrations.m0043_face_analysis_queue import migration as face_analysis_queue
 
 logger = logging.getLogger(__name__)
 
@@ -107,6 +108,7 @@ MIGRATIONS: tuple[Migration, ...] = (
     face_match_evidence,
     cast_proposal_skipped,
     unified_proposals,
+    face_analysis_queue,
 )
 
 
@@ -161,6 +163,7 @@ APPLICATION_TABLES: tuple[str, ...] = (
     "video_proposals",
     "video_proposal_events",
     "proposal_kinds",
+    "video_face_analysis_jobs",
     "video_visual_signatures",
     "video_visual_comparisons",
     "video_visual_jobs",

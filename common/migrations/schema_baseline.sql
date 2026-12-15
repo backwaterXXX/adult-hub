@@ -606,6 +606,23 @@ CREATE TABLE public.video_proposals (
     CONSTRAINT video_proposals_status_ck CHECK ((status = ANY (ARRAY['pending'::text, 'approved'::text, 'rejected'::text, 'skipped'::text, 'withdrawn'::text, 'superseded'::text])))
 );
 
+CREATE TABLE public.video_face_analysis_jobs (
+    job_id text NOT NULL,
+    video_id text NOT NULL,
+    frames_dir text NOT NULL,
+    state text DEFAULT 'queued'::text NOT NULL,
+    attempts integer DEFAULT 0 NOT NULL,
+    model_version text,
+    level text,
+    reason text,
+    error text,
+    created_at timestamp with time zone DEFAULT CURRENT_TIMESTAMP NOT NULL,
+    updated_at timestamp with time zone DEFAULT CURRENT_TIMESTAMP NOT NULL,
+    started_at timestamp with time zone,
+    finished_at timestamp with time zone,
+    CONSTRAINT video_face_analysis_jobs_state_ck CHECK ((state = ANY (ARRAY['queued'::text, 'processing'::text, 'done'::text, 'failed'::text, 'skipped'::text])))
+);
+
 CREATE TABLE public.video_face_decisions (
     job_id text NOT NULL,
     video_id text NOT NULL,
@@ -1877,6 +1894,14 @@ CREATE INDEX idx_video_face_decisions_video ON public.video_face_decisions USING
 
 ALTER TABLE ONLY public.video_face_decisions
     ADD CONSTRAINT video_face_decisions_pkey PRIMARY KEY (job_id);
+ALTER TABLE ONLY public.video_face_analysis_jobs
+    ADD CONSTRAINT video_face_analysis_jobs_pkey PRIMARY KEY (job_id);
+
+ALTER TABLE ONLY public.video_face_analysis_jobs
+    ADD CONSTRAINT video_face_analysis_jobs_video_id_fkey FOREIGN KEY (video_id) REFERENCES public.videos(id) ON DELETE CASCADE;
+
+CREATE INDEX video_face_analysis_jobs_queue ON public.video_face_analysis_jobs USING btree (state, created_at);
+
 ALTER TABLE ONLY public.video_face_decisions
     ADD CONSTRAINT video_face_decisions_job_fkey FOREIGN KEY (job_id) REFERENCES public.video_phash_jobs(id) ON DELETE CASCADE;
 

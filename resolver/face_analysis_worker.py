@@ -1,0 +1,207 @@
+"""One analysis job, one process: the detector never holds the pHash queue.
+
+The pHash worker leaves the frames of a film behind and files a row in
+``video_face_analysis_jobs``. This worker scores those frames with the real models
+and records the decision, so a film's fingerprint is finished before its face
+analysis begins and a slow detector costs the queue nothing.
+
+Two boundaries are deliberate: detection runs in a child process (``resolver.
+face_analysis_entry``), so a wedged model can be killed without touching the
+worker; and the decision is written by ``evaluate_face_shadow``, the same code the
+inline path used, so both paths produce identical decisions and rows.
+"""
+
+from __future__ import annotations
+
+import json
+import logging
+import os
+import shutil
+import signal
+import subprocess
+import sys
+import threading
+import time
+from typing import Any
+
+from common import db
+from common.face_analysis_jobs import (
+    abandon,
+    claim_next,
+    finish,
+    stale_dirs,
+)
+from resolver.face_shadow import evaluate_face_shadow, face_shadow_enabled
+
+LOGGER = logging.getLogger(__name__)
+
+DB_URL = os.getenv("DATABASE_URL")
+POLL_SECONDS = max(1.0, float(os.getenv("FACE_ANALYSIS_POLL_SECONDS", "5")))
+MAINTENANCE_SECONDS = 3600.0
+STALE_HOURS = max(1, int(os.getenv("FACE_ANALYSIS_STALE_HOURS", "24")))
+_stop = threading.Event()
+
+
+def queue_enabled() -> bool:
+    """The queue is opt-in: without the flag the pHash worker keeps analysing."""
+    return os.getenv("PHASH_FACE_ANALYSIS_QUEUE", "false").strip().lower() == "true"
+
+
+def analysis_timeout_seconds() -> float:
+    raw = os.getenv("PHASH_FACE_ANALYSIS_TIMEOUT_SECONDS")
+    try:
+        value = float(raw) if raw is not None else 120.0
+    except (TypeError, ValueError):
+        return 120.0
+    return max(5.0, min(value, 900.0))
+
+
+def _handle_stop(signum, _frame) -> None:
+    LOGGER.info("received signal %s; finishing the current analysis", signum)
+    _stop.set()
+
+
+def analyse_frames(frames_dir: str, video_id: str) -> dict[str, Any]:
+    """Score one directory of frames in its own process, JSON in and JSON out."""
+    payload = {"video_id": video_id, "frames_dir": frames_dir}
+    process = subprocess.Popen(
+        [sys.executable, "-m", "resolver.face_analysis_entry"],
+        stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+        text=True, start_new_session=True,
+    )
+    try:
+        raw, stderr = process.communicate(json.dumps(payload),
+                                          timeout=analysis_timeout_seconds())
+    except subprocess.TimeoutExpired:
+        try:
+            os.killpg(process.pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+        process.communicate()
+        return {"status": "skipped", "reason": "AnalysisTimeout", "video_id": video_id}
+    if process.returncode != 0:
+        detail = (stderr or "").strip().splitlines()
+        return {"status": "skipped", "reason": "AnalysisFailed", "video_id": video_id,
+                "error": (detail[-1] if detail else "")[:200]}
+    try:
+        result = json.loads(raw or "{}")
+    except ValueError:
+        return {"status": "skipped", "reason": "AnalysisUnreadable", "video_id": video_id}
+    return result if isinstance(result, dict) else {
+        "status": "skipped", "reason": "AnalysisUnreadable", "video_id": video_id}
+
+
+def _drop_frames(frames_dir: str) -> None:
+    """The frames belong to the row; once it is closed they are dead weight."""
+    if not frames_dir:
+        return
+    try:
+        shutil.rmtree(frames_dir, ignore_errors=True)
+    except Exception:
+        LOGGER.debug("Could not remove analysis frames", exc_info=True)
+
+
+def process_one(conn, job: dict[str, Any]) -> dict[str, Any]:
+    """Score one claimed row and close it, whatever happens."""
+    job_id = job["job_id"]
+    frames_dir = job["frames_dir"]
+    try:
+        payload = analyse_frames(frames_dir, job["video_id"])
+        if payload.get("status") != "ok":
+            reason = str(payload.get("reason") or "unavailable")
+            finish(conn, job_id, state="skipped", reason=reason,
+                   error=payload.get("error"))
+            LOGGER.info("Face analysis job %s skipped (%s)", job_id, reason)
+            return {"job_id": job_id, "state": "skipped", "reason": reason}
+        try:
+            decision = evaluate_face_shadow(DB_URL, job_id, payload, logger=LOGGER)
+        except Exception as exc:
+            finish(conn, job_id, state="failed",
+                   error=f"decision failed: {type(exc).__name__}")
+            LOGGER.warning("Face analysis job %s decision failed (%s)", job_id,
+                           type(exc).__name__)
+            return {"job_id": job_id, "state": "failed", "reason": type(exc).__name__}
+        level = str(decision.get("level") or "no_result")
+        reason = str(decision.get("reason") or "")
+        finish(conn, job_id, state="done", level=level, reason=reason)
+        LOGGER.info("Face analysis job %s done (%s/%s)", job_id, level, reason)
+        return {"job_id": job_id, "state": "done", "level": level, "reason": reason}
+    finally:
+        _drop_frames(frames_dir)
+
+
+def _purge_stale(conn) -> int:
+    removed = 0
+    for frames_dir in stale_dirs(conn, hours=STALE_HOURS):
+        if os.path.isdir(frames_dir):
+            _drop_frames(frames_dir)
+            removed += 1
+    return removed
+
+
+def run_cycle(conn) -> dict[str, Any] | None:
+    """Claim and finish one analysis, or return None when the queue is empty."""
+    job = claim_next(conn)
+    if job is None:
+        return None
+    conn.commit()
+    try:
+        return process_one(conn, job)
+    except Exception as exc:
+        conn.rollback()
+        abandon(conn, job["job_id"], error=type(exc).__name__)
+        LOGGER.warning("Face analysis job %s returned to the queue (%s)", job["job_id"],
+                       type(exc).__name__)
+        return {"job_id": job["job_id"], "state": "queued", "reason": type(exc).__name__}
+    finally:
+        conn.commit()
+
+
+def _maintain(conn, last: float) -> float:
+    """Reclaim frame directories nobody is going to score, once an hour."""
+    if time.monotonic() - last < MAINTENANCE_SECONDS:
+        return last
+    removed = _purge_stale(conn)
+    conn.commit()
+    if removed:
+        LOGGER.info("Removed %d stale analysis frame directories", removed)
+    return time.monotonic()
+
+
+def _connect(conn):
+    if conn is not None:
+        try:
+            conn.close()
+        except Exception:
+            LOGGER.debug("Could not close analysis queue connection", exc_info=True)
+    return None
+
+
+def main() -> int:
+    signal.signal(signal.SIGTERM, _handle_stop)
+    signal.signal(signal.SIGINT, _handle_stop)
+    if not queue_enabled():
+        LOGGER.warning("Face analysis queue is disabled (PHASH_FACE_ANALYSIS_QUEUE); exiting")
+        return 0
+    if not face_shadow_enabled():
+        LOGGER.warning("Biometric shadow is disabled; the analysis worker has nothing to do")
+    last_maintenance = 0.0
+    conn = None
+    while not _stop.is_set():
+        try:
+            conn = conn or db.connect(DB_URL)
+            last_maintenance = _maintain(conn, last_maintenance)
+            outcome = run_cycle(conn)
+            if outcome is None:
+                _stop.wait(POLL_SECONDS)
+        except Exception as exc:
+            LOGGER.warning("Face analysis worker cycle failed (%s)", type(exc).__name__)
+            conn = _connect(conn)
+            _stop.wait(POLL_SECONDS)
+    if conn is not None:
+        conn.close()
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

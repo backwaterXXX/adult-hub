@@ -36,6 +36,7 @@ UVICORN_COMMAND = [
     "--timeout-graceful-shutdown", "5",
 ]
 PHASH_WORKER_COMMAND = ["python3", "-m", "resolver.phash_worker"]
+FACE_ANALYSIS_WORKER_COMMAND = ["python3", "-m", "resolver.face_analysis_worker"]
 VISUAL_WORKER_COMMAND = ["python3", "-m", "resolver.video_visual_worker"]
 HEALTH_URL = "http://127.0.0.1:8090/admin/health/live"
 CHECK_INTERVAL = max(2.0, parse_float(os.getenv("RESOLVER_WATCHDOG_INTERVAL_SECONDS"), DEFAULT_RESOLVER_WATCHDOG_INTERVAL_SECONDS, name="RESOLVER_WATCHDOG_INTERVAL_SECONDS"))
@@ -149,10 +150,14 @@ def main() -> int:
     signal.signal(signal.SIGTERM, _request_stop)
     signal.signal(signal.SIGINT, _request_stop)
     restart_delay = 2.0
-    workers = (
+    workers = [
         _Worker("pHash worker", PHASH_WORKER_COMMAND),
         _Worker("visual duplicate worker", VISUAL_WORKER_COMMAND),
-    )
+    ]
+    if os.getenv("PHASH_FACE_ANALYSIS_QUEUE", "false").strip().lower() == "true":
+        # The analysis worker is opt-in: without the flag the pHash worker scores
+        # the frames itself and a second idle process would only take memory.
+        workers.append(_Worker("face analysis worker", FACE_ANALYSIS_WORKER_COMMAND))
 
     while not _stop_requested:
         now = time.monotonic()

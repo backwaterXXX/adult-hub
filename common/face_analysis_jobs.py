@@ -1,0 +1,136 @@
+"""The face analysis waiting room, so a slow detector cannot hold pHash open.
+
+Stage 5.5 moved detection out of the pHash subprocess, but the worker still waited
+for it: a film whose 25 frames take forty seconds to score kept the pHash queue
+busy for forty seconds after the fingerprint was already stored. This queue breaks
+that coupling. Extraction leaves its frames behind, one row says "these frames
+still need scoring", and a separate worker picks it up whenever it can.
+
+Three properties keep it honest:
+
+* one row per pHash job, so a retried job replaces its analysis instead of
+  stacking a second;
+* the frames directory is the row's, not the worker's: whoever finishes the row
+  deletes it, and a purge removes directories nobody claimed;
+* a finished row keeps the level and the reason, so the queue answers "how many
+  analyses ran, how many were skipped and why" without reading another table.
+"""
+
+from __future__ import annotations
+
+from typing import Any
+
+STATES = ("queued", "processing", "done", "failed", "skipped")
+TERMINAL_STATES = ("done", "failed", "skipped")
+
+
+class AnalysisQueueUnavailable(RuntimeError):
+    """The analysis queue refused work, usually because its schema is missing."""
+
+
+def enqueue(conn, *, job_id: str, video_id: str, frames_dir: str) -> dict[str, Any]:
+    """Say that this job's frames still need scoring.
+
+    A re-run of the same pHash job replaces the row: the frames of the previous
+    attempt were deleted with its directory, so keeping the old row would point at
+    a path that no longer exists.
+    """
+    row = conn.execute(
+        "INSERT INTO video_face_analysis_jobs (job_id, video_id, frames_dir, state)"
+        " VALUES (%s, %s, %s, 'queued')"
+        " ON CONFLICT (job_id) DO UPDATE SET frames_dir = EXCLUDED.frames_dir,"
+        " state = 'queued', attempts = 0, error = NULL, level = NULL, reason = NULL,"
+        " started_at = NULL, finished_at = NULL, updated_at = CURRENT_TIMESTAMP"
+        " RETURNING job_id, state",
+        (str(job_id), str(video_id), str(frames_dir)),
+    ).fetchone()
+    return {"job_id": str(row[0]), "state": str(row[1]), "queued": True}
+
+
+def claim_next(conn) -> dict[str, Any] | None:
+    """Take one queued analysis, or None when there is nothing waiting.
+
+    ``SKIP LOCKED`` keeps two workers from scoring the same frames: the second one
+    moves on to the next row instead of waiting for the first.
+    """
+    row = conn.execute(
+        "SELECT job_id, video_id, frames_dir, attempts FROM video_face_analysis_jobs"
+        " WHERE state = 'queued'"
+        " ORDER BY created_at"
+        " FOR UPDATE SKIP LOCKED"
+        " LIMIT 1"
+    ).fetchone()
+    if row is None:
+        return None
+    job_id = str(row[0])
+    conn.execute(
+        "UPDATE video_face_analysis_jobs SET state = 'processing', attempts = attempts + 1,"
+        " started_at = CURRENT_TIMESTAMP, updated_at = CURRENT_TIMESTAMP"
+        " WHERE job_id = %s",
+        (job_id,),
+    )
+    return {"job_id": job_id, "video_id": str(row[1]), "frames_dir": str(row[2]),
+            "attempts": int(row[3]) + 1}
+
+
+def finish(conn, job_id: str, *, state: str, level: str | None = None,
+           reason: str | None = None, error: str | None = None) -> bool:
+    """Close one row: what the analysis decided, or why it never got there."""
+    if state not in TERMINAL_STATES:
+        raise ValueError(f"An analysis job cannot finish as {state!r}")
+    row = conn.execute(
+        "UPDATE video_face_analysis_jobs SET state = %s, level = %s, reason = %s,"
+        " error = %s, finished_at = CURRENT_TIMESTAMP, updated_at = CURRENT_TIMESTAMP"
+        " WHERE job_id = %s AND state = 'processing' RETURNING job_id",
+        (state, level, reason, error, str(job_id)),
+    ).fetchone()
+    return row is not None
+
+
+def abandon(conn, job_id: str, *, error: str) -> None:
+    """Put a claimed row back in the queue after a worker-side failure."""
+    conn.execute(
+        "UPDATE video_face_analysis_jobs SET state = 'queued', error = %s,"
+        " updated_at = CURRENT_TIMESTAMP WHERE job_id = %s AND state = 'processing'",
+        (error, str(job_id)),
+    )
+
+
+def pending_rows(conn, *, limit: int = 10) -> list[dict[str, Any]]:
+    """The queue, oldest first - what a reviewer or a test wants to look at."""
+    rows = conn.execute(
+        "SELECT job_id, video_id, frames_dir, state, attempts, level, reason, error"
+        " FROM video_face_analysis_jobs WHERE state IN ('queued', 'processing')"
+        " ORDER BY created_at LIMIT %s",
+        (max(1, min(int(limit), 500)),),
+    ).fetchall()
+    return [{"job_id": str(row[0]), "video_id": str(row[1]), "frames_dir": str(row[2]),
+             "state": str(row[3]), "attempts": int(row[4]), "level": row[5],
+             "reason": row[6], "error": row[7]} for row in rows]
+
+
+def stale_dirs(conn, *, hours: int = 24, limit: int = 100) -> list[str]:
+    """Frames nobody is going to score any more.
+
+    A worker that dies between claiming and finishing leaves a row in
+    ``processing`` and a directory on disk. Past the grace period the directory is
+    worth reclaiming; the row keeps its state so the loss stays visible.
+    """
+    rows = conn.execute(
+        "SELECT frames_dir FROM video_face_analysis_jobs"
+        " WHERE state IN ('queued', 'processing', 'failed', 'skipped')"
+        "   AND updated_at < CURRENT_TIMESTAMP - make_interval(hours => %s)"
+        " ORDER BY updated_at LIMIT %s",
+        (max(1, int(hours)), max(1, min(int(limit), 1000))),
+    ).fetchall()
+    return [str(row[0]) for row in rows if row[0]]
+
+
+def queue_stats(conn) -> dict[str, int]:
+    rows = conn.execute(
+        "SELECT state, count(*) FROM video_face_analysis_jobs GROUP BY state"
+    ).fetchall()
+    stats = dict.fromkeys(STATES, 0)
+    for state, count in rows:
+        stats[str(state)] = int(count)
+    return stats

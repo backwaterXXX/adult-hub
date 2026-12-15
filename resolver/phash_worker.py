@@ -73,6 +73,11 @@ def face_analysis_separate() -> bool:
     return os.getenv("PHASH_FACE_ANALYSIS_SEPARATE", "false").strip().lower() == "true"
 
 
+def face_analysis_queue_enabled() -> bool:
+    """Leave the frames for a worker instead of scoring them here (stage 5.6)."""
+    return os.getenv("PHASH_FACE_ANALYSIS_QUEUE", "false").strip().lower() == "true"
+
+
 def face_analysis_timeout_seconds() -> float:
     raw = os.getenv("PHASH_FACE_ANALYSIS_TIMEOUT_SECONDS")
     try:
@@ -183,12 +188,39 @@ def _compute(job: dict) -> dict:
                 "error_detail": _safe_error_detail(stderr or f"Generator exited with status {process.returncode}")}
     result = _parse_worker_result(raw, job_kind)
     if keep_frames:
+        if result.get("ok") and face_analysis_queue_enabled() \
+                and _enqueue_face_analysis(job, job_ml_dir):
+            # The frames belong to the queued analysis now; deleting them here
+            # would hand the worker a directory that no longer exists.
+            result["face_analysis_queued"] = True
+            return result
         try:
             if result.get("ok"):
                 result["face_shadow"] = _analyse_face_frames(job, job_ml_dir)
         finally:
             shutil.rmtree(job_ml_dir, ignore_errors=True)
     return result
+
+
+def _enqueue_face_analysis(job: dict, frames_dir: str) -> bool:
+    """File the frames for the analysis worker; fall back to inline on failure."""
+    try:
+        from common import db
+        from common.face_analysis_jobs import enqueue
+
+        conn = db.connect(DB_URL)
+        try:
+            enqueue(conn, job_id=str(job["id"]), video_id=str(job["video_id"]),
+                    frames_dir=str(frames_dir))
+            conn.commit()
+        finally:
+            conn.close()
+        LOGGER.info("Face analysis for job %s queued", job.get("id"))
+        return True
+    except Exception as exc:
+        LOGGER.warning("Could not queue face analysis for job %s (%s); analysing inline",
+                       job.get("id"), type(exc).__name__)
+        return False
 
 
 def _analyse_face_frames(job: dict, frames_dir: str) -> dict | None:
