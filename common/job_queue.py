@@ -9,6 +9,7 @@ cannot run inside the jobs-only child that already holds the sync lock).
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import time
@@ -70,6 +71,9 @@ def _open(db_url: str | None) -> Connection | None:
         return None
 
 
+MAX_IDENTITY_BYTES = 1_800
+
+
 def job_identity(action: str, payload: dict) -> str:
     """Canonical semantics for pending requests; retain hide snapshot identity."""
     normalized = dict(payload)
@@ -85,7 +89,15 @@ def job_identity(action: str, payload: dict) -> str:
     elif action == SYNC_ACTION:
         normalized["source"] = (payload.get("source") or "").strip() or None
         normalized["sync_mode"] = payload.get("sync_mode") or "scheduled"
-    return json.dumps(normalized, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+    canonical = json.dumps(normalized, ensure_ascii=False, sort_keys=True,
+                           separators=(",", ":"))
+    # The identity is stored in an indexed column, and a metadata change can carry
+    # a plot of up to ten thousand characters: a long identity fails the insert with
+    # "index row size exceeds btree maximum". Hashing keeps the identity stable and
+    # comparable while staying short.
+    if len(canonical.encode("utf-8")) > MAX_IDENTITY_BYTES:
+        return "sha256:" + hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+    return canonical
 
 
 def _load_existing_jobs_by_action(conn, actions: list[str]) -> dict[str, dict[str, str]]:

@@ -7,8 +7,10 @@ from pg_helper import PgTestCase
 
 from resolver.video_duplicates import enqueue_job
 from common.job_queue import (
+    MAX_IDENTITY_BYTES,
     MAX_JOB_ATTEMPTS,
     claim_job,
+    job_identity,
     fail_exhausted_jobs,
     reclaim_stale_processing,
     requeue_processing,
@@ -154,3 +156,33 @@ class TestStageStalenessSignal(unittest.TestCase):
         now = time.time()
         self.assertFalse(is_stage_stale("processing", None, now=now))
         self.assertFalse(is_stage_stale("processing", "not-a-number", now=now))
+
+
+class JobIdentityTest(unittest.TestCase):
+    """The identity is indexed, so it has to stay short whatever the payload holds."""
+
+    def test_a_long_payload_is_identified_by_its_hash(self):
+        long_plot = "a" * 9_000
+        ident = job_identity("metadata_update", {"video_id": "telegram:1:2:3",
+                                                "expected_revision": 4,
+                                                "changes": {"plot": long_plot},
+                                                "reset_fields": []})
+        self.assertLessEqual(len(ident.encode("utf-8")), MAX_IDENTITY_BYTES)
+        self.assertTrue(ident.startswith("sha256:"))
+        same = job_identity("metadata_update", {"changes": {"plot": long_plot},
+                                               "reset_fields": [],
+                                               "expected_revision": 4,
+                                               "video_id": "telegram:1:2:3"})
+        self.assertEqual(ident, same, "the same change keeps one identity")
+        other = job_identity("metadata_update", {"video_id": "telegram:1:2:3",
+                                                "expected_revision": 4,
+                                                "changes": {"plot": "b" * 9_000},
+                                                "reset_fields": []})
+        self.assertNotEqual(ident, other)
+
+    def test_a_short_payload_keeps_a_readable_identity(self):
+        ident = job_identity("metadata_update", {"video_id": "telegram:1:2:3",
+                                                "expected_revision": 0,
+                                                "changes": {"title": "A film"},
+                                                "reset_fields": []})
+        self.assertIn("A film", ident)
