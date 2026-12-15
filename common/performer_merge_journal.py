@@ -108,11 +108,19 @@ def _current_cast(conn, video_id: str) -> list:
 
 
 def _cast_diverged(conn, item: dict) -> bool:
-    """True when somebody changed this film after the merge wrote its cast."""
+    """True when somebody changed this film after the merge wrote its cast.
+
+    A cast that already holds the pre-merge value is not a conflict: that is what a
+    retried undo sees after an earlier attempt restored part of the merge, and
+    calling it a conflict would make the retry impossible.
+    """
     applied = item.get("applied")
     if not isinstance(applied, list):
         return False
-    return _current_cast(conn, str(item.get("video_id") or "")) != applied
+    now = _current_cast(conn, str(item.get("video_id") or ""))
+    if now == item.get("cast"):
+        return False
+    return now != applied
 
 
 def _restore_cast(conn, videos: list[dict], *, dry_run: bool,
@@ -157,13 +165,20 @@ def _rows_now(conn, table: str, names: list[str]) -> list[dict]:
 
 
 def _profile_conflicts(table: str, applied: list[dict], names: list[str],
-                       rows_now: list[dict]) -> list[dict]:
-    """Which of the rows the merge wrote were changed afterwards, name by name."""
+                       rows_now: list[dict], target: list[dict] | None = None) -> list[dict]:
+    """Which of the rows the merge wrote were changed afterwards, name by name.
+
+    A row that already holds the pre-merge value is left out: a retried undo meets
+    its own earlier work there, and that is not a later decision to respect.
+    """
     value_key = "thumb" if table.endswith("photos") else "bio"
     wanted = {str(item.get("name")): str(item.get(value_key)) for item in applied}
+    restored = {str(item.get("name")): str(item.get(value_key)) for item in (target or [])}
     current = {str(row.get("name")): str(row.get(value_key)) for row in rows_now}
     conflicts = []
     for name in sorted(set(wanted) | set(current)):
+        if current.get(name) == restored.get(name):
+            continue
         if wanted.get(name) != current.get(name):
             conflicts.append({"kind": table, "name": name, "reason": "changed_since_merge",
                               "applied_by_merge": wanted.get(name),
@@ -183,7 +198,8 @@ def _restore_profiles(conn, table: str, rows: list[dict], names: list[str],
     """
     conflicts: list[dict] = []
     if applied is not None:
-        conflicts = _profile_conflicts(table, applied, names, _rows_now(conn, table, names))
+        conflicts = _profile_conflicts(table, applied, names,
+                                       _rows_now(conn, table, names), rows)
         if conflicts and not force:
             return {"restored": 0, "skipped": ["changed_since_merge"],
                     "conflicts": conflicts}
@@ -214,7 +230,7 @@ def _aliases_now(conn, keys: list[str]) -> dict[str, str]:
 
 
 def _alias_conflicts(applied: list[dict], current: dict[str, str],
-                     keys: list[str]) -> list[dict]:
+                     keys: list[str], target: dict[str, str] | None = None) -> list[dict]:
     """Alias rows a person repointed after the merge, among the ones an undo touches.
 
     Only the spellings the undo will delete and rewrite are compared. An alias
@@ -223,8 +239,11 @@ def _alias_conflicts(applied: list[dict], current: dict[str, str],
     """
     wanted = {str(item.get("alias")).lower(): str(item.get("canonical"))
               for item in applied if item.get("alias")}
+    restored = {str(key): str(value) for key, value in (target or {}).items()}
     conflicts = []
     for key in sorted(set(keys)):
+        if current.get(key) == restored.get(key):
+            continue
         if key in wanted and wanted.get(key) != current.get(key):
             conflicts.append({"kind": "performer_aliases", "alias": key,
                               "reason": "changed_since_merge",
@@ -244,7 +263,9 @@ def _restore_aliases(conn, rows: list[dict], *, dry_run: bool,
     keys = sorted({str(item.get("alias")).lower() for item in rows if item.get("alias")})
     conflicts: list[dict] = []
     if applied is not None:
-        conflicts = _alias_conflicts(applied, _aliases_now(conn, keys), keys)
+        target = {str(item.get("alias")).lower(): str(item.get("canonical"))
+                  for item in rows if item.get("alias")}
+        conflicts = _alias_conflicts(applied, _aliases_now(conn, keys), keys, target)
         if conflicts and not force:
             return {"restored": 0, "skipped": ["changed_since_merge"],
                     "conflicts": conflicts}
@@ -293,17 +314,31 @@ def undo_merge(conn, merge_id: str, *, dry_run: bool = True,
                "bios": bios["skipped"], "aliases": aliases["skipped"]}
     conflicts = [*videos["conflicts"], *photos["conflicts"], *bios["conflicts"],
                  *aliases["conflicts"]]
-    report = {"restored": restored, "skipped": skipped, "conflicts": conflicts}
+    # An undo is only "done" when nothing was refused. Stamping a partial restore as
+    # undone would take away the only way to finish it: the casts would be back, the
+    # alias would still point at the survivor, and a second attempt would answer
+    # ``already_undone`` while the journal claimed the merge had been reversed.
+    complete = not conflicts and not any(skipped.values())
+    report = {"restored": restored, "skipped": skipped, "conflicts": conflicts,
+              "complete": complete}
     if not dry_run:
-        # The report is kept with the journal row: "what the undo touched, and what
-        # it refused to touch" must outlive the command that produced it.
-        conn.execute(
-            "UPDATE performer_merge_journal SET undone_at = CURRENT_TIMESTAMP, undone_by = %s,"
-            " undo_report = %s::jsonb WHERE merge_id = %s",
-            (str(actor)[:120] if actor else None, json.dumps(report, default=str),
-             str(merge_id)),
-        )
+        # The report is kept with the journal row either way: "what the undo touched,
+        # and what it refused to touch" must outlive the command that produced it.
+        if complete:
+            conn.execute(
+                "UPDATE performer_merge_journal SET undone_at = CURRENT_TIMESTAMP,"
+                " undone_by = %s, undo_report = %s::jsonb WHERE merge_id = %s",
+                (str(actor)[:120] if actor else None, json.dumps(report, default=str),
+                 str(merge_id)),
+            )
+        else:
+            conn.execute(
+                "UPDATE performer_merge_journal SET undo_report = %s::jsonb"
+                " WHERE merge_id = %s",
+                (json.dumps(report, default=str), str(merge_id)),
+            )
     return {"ok": True, "merge_id": str(merge_id), "dry_run": bool(dry_run),
             "alias": alias, "canonical": canonical, "restored": restored,
             "skipped": skipped, "conflicts": conflicts,
-            "conflict_count": len(conflicts), "force": bool(force), "names": names}
+            "conflict_count": len(conflicts), "complete": complete,
+            "retryable": not complete, "force": bool(force), "names": names}
