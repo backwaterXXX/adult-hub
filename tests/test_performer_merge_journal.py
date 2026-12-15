@@ -118,6 +118,66 @@ class MergeJournalTest(PgTestCase):
         self.assertEqual(len(list_merges(self.conn)), 2)
 
 
+class LaterEditsTest(PgTestCase):
+    """An undo must not overwrite what somebody changed after the merge."""
+
+    def _seed_and_merge(self) -> str:
+        with self.conn:
+            self.conn.execute(
+                "INSERT INTO videos (id, provider, title, performers)"
+                " VALUES ('test:e1', 'test', 'Film One', %s)",
+                (json.dumps(["BostonJock"]),))
+            self.conn.execute(
+                "INSERT INTO performer_photos (name, thumb, updated_at)"
+                " VALUES ('BostonJock', 'http://img/bj.jpg', 123)")
+        result = execute_performer_merges(TEST_URL, None, MERGE, skip_backup=True)
+        self.assertTrue(result["ok"], result)
+        return result["merge_ids"][0]
+
+    def test_a_film_edited_after_the_merge_is_left_alone(self):
+        merge_id = self._seed_and_merge()
+        with self.conn:
+            self.conn.execute(
+                "UPDATE videos SET performers = %s WHERE id = 'test:e1'",
+                (json.dumps(["Boston Jock", "Somebody New"]),))
+
+        report = undo_merge(self.conn, merge_id, dry_run=False)
+
+        self.assertEqual(report["skipped"]["videos"], ["test:e1"])
+        self.assertEqual(report["restored"]["videos"], 0)
+        cast = self.conn.execute(
+            "SELECT performers FROM videos WHERE id = 'test:e1'").fetchone()[0]
+        self.assertEqual(json.loads(cast), ["Boston Jock", "Somebody New"])
+
+    def test_force_restores_the_film_anyway(self):
+        merge_id = self._seed_and_merge()
+        with self.conn:
+            self.conn.execute(
+                "UPDATE videos SET performers = %s WHERE id = 'test:e1'",
+                (json.dumps(["Boston Jock", "Somebody New"]),))
+
+        report = undo_merge(self.conn, merge_id, dry_run=False, force=True)
+
+        self.assertEqual(report["restored"]["videos"], 1)
+        cast = self.conn.execute(
+            "SELECT performers FROM videos WHERE id = 'test:e1'").fetchone()[0]
+        self.assertEqual(json.loads(cast), ["BostonJock"])
+
+    def test_a_photo_replaced_after_the_merge_keeps_its_new_value(self):
+        merge_id = self._seed_and_merge()
+        with self.conn:
+            self.conn.execute(
+                "UPDATE performer_photos SET thumb = 'http://img/new.jpg'"
+                " WHERE name = 'Boston Jock'")
+
+        report = undo_merge(self.conn, merge_id, dry_run=False)
+
+        self.assertEqual(report["skipped"]["photos"], ["changed_since_merge"])
+        thumb = self.conn.execute(
+            "SELECT thumb FROM performer_photos WHERE name = 'Boston Jock'").fetchone()[0]
+        self.assertEqual(thumb, "http://img/new.jpg")
+
+
 class SchemaTest(unittest.TestCase):
     def test_the_journal_table_is_part_of_the_migrated_schema(self):
         conn = db.connect(TEST_URL)

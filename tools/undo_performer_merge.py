@@ -14,6 +14,10 @@ would also discard every analysis, decision and proposal stored since the dump.
 The undo writes the recorded rows back in one transaction and marks the journal
 entry as undone, so it cannot run twice. ``--dry-run`` is the default: it prints
 how many films and profile rows the entry would restore and changes nothing.
+
+A film or profile row that somebody edited after the merge is reported as skipped
+and left alone, because putting the old value back would destroy that later work;
+``--force`` is the deliberate exception.
 """
 
 from __future__ import annotations
@@ -42,6 +46,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--include-undone", action="store_true",
                         help="List entries that were already undone")
     parser.add_argument("--limit", type=int, default=20, help="Rows for --list")
+    parser.add_argument("--force", action="store_true",
+                        help="Restore even where somebody edited the film afterwards")
     parser.add_argument("--actor", default="cli")
     args = parser.parse_args(argv)
 
@@ -57,7 +63,8 @@ def main(argv: list[str] | None = None) -> int:
                               "count": len(entries)}, indent=2, sort_keys=True))
             return 0
 
-        results = [undo_merge(conn, merge_id, dry_run=not args.apply, actor=args.actor)
+        results = [undo_merge(conn, merge_id, dry_run=not args.apply, actor=args.actor,
+                              force=bool(args.force))
                    for merge_id in args.merge_id]
         if args.apply:
             conn.commit()

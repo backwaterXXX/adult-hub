@@ -473,21 +473,77 @@ def _journal_before(conn, tables, resolved_merges: Dict[str, str]) -> Dict[str, 
     return before
 
 
+def _journal_after(conn, tables, resolved_merges: Dict[str, str],
+                   video_updates: list) -> Dict[str, list]:
+    """Read what the merge left behind, so an undo can tell later edits apart."""
+    names = sorted({name for pair in resolved_merges.items() for name in pair})
+    lowered = [name.lower() for name in names]
+    after: Dict[str, list] = {"videos": [], "photos": [], "bios": [], "aliases": []}
+    for video_id, _previous, _new in video_updates:
+        row = conn.execute("SELECT performers FROM videos WHERE id = %s",
+                           (video_id,)).fetchone()
+        after["videos"].append({"video_id": video_id,
+                                "cast": _core_json_list(row[0]) if row else []})
+    if "performer_photos" in tables:
+        after["photos"] = [
+            {"name": row[0], "thumb": row[1]}
+            for row in conn.execute(
+                "SELECT name, thumb FROM performer_photos"
+                " WHERE lower(name) = ANY(%s)", (lowered,)).fetchall()]
+    if "performer_bios" in tables:
+        after["bios"] = [
+            {"name": row[0], "bio": row[1], "birth": row[2], "aliases": row[3],
+             "updated_at": row[4]}
+            for row in conn.execute(
+                "SELECT name, bio, birth, aliases, updated_at FROM performer_bios"
+                " WHERE lower(name) = ANY(%s)", (lowered,)).fetchall()]
+    if "performer_aliases" in tables:
+        after["aliases"] = [
+            {"alias": row[0], "canonical": row[1]}
+            for row in conn.execute(
+                "SELECT alias, canonical FROM performer_aliases"
+                " WHERE lower(alias) = ANY(%s) OR lower(canonical) = ANY(%s)",
+                (lowered, lowered)).fetchall()]
+    return after
+
+
+def _core_json_list(raw) -> list:
+    """Read a performers column whatever the driver returned for it."""
+    import json as _json
+
+    if isinstance(raw, list):
+        return raw
+    if isinstance(raw, (bytes, bytearray)):
+        raw = raw.decode("utf-8")
+    if isinstance(raw, str):
+        try:
+            value = _json.loads(raw)
+        except ValueError:
+            return []
+        return value if isinstance(value, list) else []
+    return []
+
+
 def _journal_record(conn, resolved_merges: Dict[str, str], before: Dict[str, list],
-                    video_updates: list) -> list[str]:
+                    after: Dict[str, list], video_updates: list) -> list[str]:
     """Write one journal row per merged pair, inside the merge transaction."""
     from common.performer_merge_journal import new_merge_id, record_merge
 
     batch_id = new_merge_id()
     merge_ids: list[str] = []
+    applied = {item["video_id"]: item["cast"] for item in after.get("videos") or []}
     for alias, canonical in resolved_merges.items():
         payload = {
             "pairs": [{"alias": alias, "canonical": canonical}],
-            "videos": [{"video_id": video_id, "cast": previous}
+            "videos": [{"video_id": video_id, "cast": previous,
+                        "applied": applied.get(video_id)}
                        for video_id, previous, _new in video_updates],
             "photos": before.get("photos") or [],
             "bios": before.get("bios") or [],
             "aliases": before.get("aliases") or [],
+            "applied": {"photos": after.get("photos") or [],
+                        "bios": after.get("bios") or [],
+                        "aliases": after.get("aliases") or []},
         }
         merge_ids.append(record_merge(
             conn, alias=alias, canonical=canonical, payload=payload,
@@ -532,7 +588,8 @@ def execute_performer_merges(db_url, media_dir, merges, skip_backup=False, *, _c
             photos_migrated = _migrate_photos(conn, tables, resolved_merges, _core)
             bios_migrated = _migrate_bios(conn, tables, resolved_merges, _core)
             aliases_added = _migrate_aliases(conn, tables, resolved_merges, _core)
-            merge_ids = _journal_record(conn, resolved_merges, before, video_updates)
+            after = _journal_after(conn, tables, resolved_merges, video_updates)
+            merge_ids = _journal_record(conn, resolved_merges, before, after, video_updates)
 
         return {
             "ok": True,

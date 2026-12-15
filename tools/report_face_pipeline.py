@@ -109,10 +109,26 @@ def _galleries(conn) -> dict:
     audited = conn.execute(
         "SELECT max(computed_at)::date, max(gallery_count) FROM performer_lookalike_audits"
     ).fetchone()
+    staleness = conn.execute(
+        "WITH a AS (SELECT max(computed_at) AS t FROM performer_lookalike_audits)"
+        " SELECT count(*) FILTER (WHERE g.built_at > a.t),"
+        "        count(*) FILTER (WHERE g.reference_set_updated_at > a.t),"
+        "        a.t"
+        " FROM performer_reference_galleries g, a WHERE g.status = 'ready'"
+        " GROUP BY a.t").fetchone()
+    audited_at = staleness[2] if staleness and staleness[2] else None
+    built_after = int(staleness[0] or 0) if staleness else 0
+    refs_after = int(staleness[1] or 0) if staleness else 0
     return {"by_status": {str(name): int(count) for name, count in statuses},
             "accepted_embeddings": int(embeddings),
             "last_lookalike_audit": str(audited[0]) if audited and audited[0] else None,
-            "galleries_in_last_audit": int(audited[1]) if audited and audited[1] else None}
+            "galleries_in_last_audit": int(audited[1]) if audited and audited[1] else None,
+            # A gallery built after the audit was never compared with its peers, so
+            # the exclusions cannot cover it; rebuild the audit before trusting a
+            # decision on either side of that pair.
+            "galleries_built_after_audit": built_after,
+            "galleries_updated_after_audit": refs_after,
+            "audit_is_stale": bool(audited_at and (built_after or refs_after))}
 
 
 def percentile(values: list[float], share: float) -> float | None:
