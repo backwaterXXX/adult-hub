@@ -259,7 +259,16 @@ def payload_fingerprint(alias: str = "p") -> str:
             " || coalesce({a}.source, '') || '|' || coalesce({a}.source_ref, ''))").format(a=alias)
 
 
-RULES_EPOCH_SQL = "coalesce((SELECT sum(rule_version) FROM automation_rules), 0)"
+# What makes an earlier conclusion out of date. A rule's *version* says the rule
+# itself changed; a rule's *switch* says the operator stopped it from deciding, which
+# invalidates every conclusion that rule drew just as thoroughly. Without the second
+# term a switched-off rule kept its settled rows: they were reported as "unchanged"
+# on every pass, so the claim they described never reached the rules that still had
+# something to say about it. The switch term is large enough not to collide with a
+# realistic sum of versions, and it moves the epoch in both directions.
+RULES_EPOCH_SQL = ("coalesce((SELECT sum(rule_version)"
+                   " + 1000000 * count(*) FILTER (WHERE NOT enabled)"
+                   " FROM automation_rules), 0)")
 
 
 def _text_equal(left: Any, right: Any) -> bool:
@@ -318,11 +327,20 @@ def _already_rejected(conn, record: dict[str, Any]) -> bool:
         "SELECT decided_by FROM video_proposals WHERE dedupe_key = %s AND status = 'rejected'"
         " AND proposal_id <> %s ORDER BY updated_at DESC LIMIT 1",
         (str(record.get("dedupe_key")), str(record.get("proposal_id")))).fetchone()
-    if row is None:
-        return False
-    # A rejection by a person covers the claim; an automatic rejection of the same
-    # claim is already recorded and does not need a second decision.
-    return not str(row[0] or "").startswith("automation:")
+    if row is not None:
+        # A rejection by a person covers the claim; an automatic rejection of the same
+        # claim is already recorded and does not need a second decision.
+        if not str(row[0] or "").startswith("automation:"):
+            return True
+    # The same claim, spelled differently by a later run of the same source, is the
+    # same question - and the answer a person gave still holds. Rows filed before the
+    # queue compared spelling are covered by this too, without rewriting their keys.
+    from common.proposals import rejected_claim
+    return rejected_claim(
+        conn, kind=str(record.get("kind") or ""),
+        video_id=record.get("video_id"), performer_id=record.get("performer_id"),
+        payload=record.get("payload") or {},
+    ) is not None
 
 
 def _source_unavailable(record: dict[str, Any], now: float) -> dict[str, Any] | None:
@@ -385,7 +403,10 @@ def _name_answers(conn, record: dict[str, Any]) -> list[str]:
         row = conn.execute("SELECT name FROM performer_catalog WHERE id = %s",
                            (str(performer_id),)).fetchone()
         return [str(row[0]).strip()] if row and str(row[0]).strip() else []
-    normalized = _flatten(payload.get("candidate") or payload.get("normalized") or "")
+    # ``performer_name`` is the last resort: a cast claim that arrived without a
+    # catalogue id still names somebody, and the name is what the catalog can know.
+    normalized = _flatten(payload.get("candidate") or payload.get("normalized")
+                          or payload.get("performer_name") or "")
     if not normalized:
         return []
     rows = conn.execute(
@@ -738,28 +759,55 @@ def _only_fills_empty_fields(conn, record: dict[str, Any]) -> dict[str, Any]:
 # --------------------------------------------------------------------------- #
 
 
+def names_marker(conn) -> str:
+    """What the catalog currently knows about names, as one comparable value.
+
+    A claim waiting for a name can only change its answer when the catalog learns
+    something: a performer row, an alias, or an approved spelling of one. Retrying it on a timer while nothing
+    changed re-evaluates the same claim to the same conclusion, pass after pass -
+    the most expensive kind of "no news". This marker moves when a name arrives, so
+    the queue can skip the claim until then.
+    """
+    row = conn.execute(
+        "SELECT (SELECT count(*)::text || ':' || coalesce(sum(hashtext(lower(name))), 0)"
+        "               FROM performer_catalog)"
+        "    || '/' ||"
+        "       (SELECT count(*)::text || ':' || coalesce(sum(hashtext(lower(alias))), 0)"
+        "               FROM performer_aliases)"
+        "    || '/' ||"
+        "       (SELECT count(*)::text || ':' || coalesce(sum(hashtext(lower(alias))), 0)"
+        "               FROM performer_catalog_aliases WHERE approved)").fetchone()
+    return str(row[0]) if row else ""
+
+
 def _defer_seconds(count: int) -> int:
     step = max(0, min(int(count), 20))
     return min(DEFER_BACKOFF_BASE_SECONDS * (2 ** step), DEFER_BACKOFF_MAX_SECONDS)
 
 
 def _state_matches(conn, record: dict[str, Any], rule_version: int,
-                   now: float) -> bool:
+                   now: float, rule_id: str | None = None) -> bool:
     """Whether the same inputs already reached the same conclusion.
 
     A changed claim is evaluated again immediately. An unchanged one is not,
-    except a deferral whose retry came due: waiting is a decision with a time on
-    it, so it is revisited on that schedule rather than on every pass.
+    except when the rule that would answer it is no longer the rule that answered
+    it - a switch flipped, so the stored conclusion describes a rule that is not
+    deciding any more - and except a deferral whose retry came due: waiting is a
+    decision with a time on it, so it is revisited on that schedule rather than on
+    every pass.
     """
     row = conn.execute(
-        "SELECT decision, evaluated_hash, next_attempt_at FROM automation_proposal_state"
-        " WHERE proposal_id = %s", (str(record.get("proposal_id")),)).fetchone()
+        "SELECT rule_id, decision, evaluated_hash, next_attempt_at"
+        " FROM automation_proposal_state WHERE proposal_id = %s",
+        (str(record.get("proposal_id")),)).fetchone()
     if row is None:
         return False
-    if str(row[1]) != _payload_hash(record, rule_version):
+    if rule_id is not None and str(row[0]) != str(rule_id):
         return False
-    if str(row[0]) == DECISION_DEFER:
-        due = _seconds(row[2])
+    if str(row[2]) != _payload_hash(record, rule_version):
+        return False
+    if str(row[1]) == DECISION_DEFER:
+        due = _seconds(row[3])
         if due is None or due <= now:
             return False
     return True
@@ -777,7 +825,8 @@ def _seconds(value: Any) -> float | None:
 
 
 def _record_state(conn, record: dict[str, Any], evaluation: Evaluation,
-                  rule_version: int, *, defer_count: int, next_attempt_at: int | None) -> None:
+                  rule_version: int, *, defer_count: int, next_attempt_at: int | None,
+                  details: dict[str, Any] | None = None) -> None:
     """Remember the conclusion and the inputs it was drawn from.
 
     The row is inserted from the proposal itself, so the fingerprint and the rules
@@ -790,7 +839,8 @@ def _record_state(conn, record: dict[str, Any], evaluation: Evaluation,
                     _payload_hash(record, rule_version), int(defer_count)]
     if next_attempt_at:
         params.append(int(next_attempt_at))
-    params.extend([json.dumps(evaluation.details, default=str), str(record.get("proposal_id"))])
+    params.extend([json.dumps({**evaluation.details, **(details or {})}, default=str),
+                   str(record.get("proposal_id"))])
     conn.execute(
         "INSERT INTO automation_proposal_state (proposal_id, rule_id, decision,"
         " evaluated_hash, payload_hash, rules_epoch, evaluated_at, defer_count,"
@@ -932,11 +982,16 @@ def _handle(conn, record: dict[str, Any], evaluation: Evaluation, *,
         return None
     if evaluation.decision == DECISION_DEFER:
         delay = _defer_seconds(defer_count)
+        details: dict[str, Any] = {"retry_in_seconds": delay}
+        if evaluation.rule_id == "defer.name_unknown_in_catalog":
+            # Remember what the catalog knew, so the next attempt can tell whether
+            # anything that could change this answer has happened since.
+            details["names_version"] = names_marker(conn)
         _record_decision(conn, record, evaluation, rule_version=rule_version,
                          outcome=OUTCOME_DEFERRED, changed=False, actor=actor,
-                         details={"retry_in_seconds": delay})
+                         details=details)
         _record_state(conn, record, evaluation, rule_version,
-                      defer_count=defer_count + 1, next_attempt_at=delay)
+                      defer_count=defer_count + 1, next_attempt_at=delay, details=details)
         return None
     _record_decision(conn, record, evaluation, rule_version=rule_version,
                      outcome=OUTCOME_QUEUED, changed=False, actor=actor)
@@ -965,12 +1020,18 @@ def run(conn, *, dry_run: bool = False, limit: int = DEFAULT_BATCH,
     # the pass always read the oldest ``batch`` pending rows, so a queue holding more
     # than one batch of review rows never reached the rows behind them: the same 200
     # were re-read on every pass while the rest of the queue waited forever.
+    names_now = names_marker(conn)
     settled = (
         " AND (s.proposal_id IS NULL"
         f" OR s.payload_hash IS DISTINCT FROM {payload_fingerprint('p')}"
         f" OR s.rules_epoch IS DISTINCT FROM {RULES_EPOCH_SQL}"
         " OR (s.decision = 'defer' AND (s.next_attempt_at IS NULL"
-        "     OR s.next_attempt_at <= to_timestamp(%s))))"
+        "     OR s.next_attempt_at <= to_timestamp(%s))"
+        # Waiting for a name is only worth another look when a name arrived. The
+        # marker lives in the state row's details, so an older deferral without one
+        # is compared as different and re-decided exactly once.
+        "     AND NOT (s.rule_id = 'defer.name_unknown_in_catalog'"
+        "              AND s.details->>'names_version' = %s)))"
     )
     rows = conn.execute(
         "SELECT " + ", ".join("p." + column for column in PROPOSAL_COLUMNS)
@@ -980,7 +1041,7 @@ def run(conn, *, dry_run: bool = False, limit: int = DEFAULT_BATCH,
         " WHERE p.status = 'pending'" + settled +
         " ORDER BY p.created_at, p.proposal_id LIMIT %s"
         + ("" if dry_run else " FOR UPDATE OF p SKIP LOCKED"),
-        (current, batch),
+        (current, names_now, batch),
     ).fetchall()
     pending_total = int(conn.execute(
         "SELECT count(*) FROM video_proposals WHERE status = 'pending'").fetchone()[0])
@@ -1003,7 +1064,8 @@ def run(conn, *, dry_run: bool = False, limit: int = DEFAULT_BATCH,
             if wanted and evaluation.rule_id not in wanted:
                 report["unchanged"] += 1
                 continue
-            if _state_matches(conn, record, version, current):
+            if _state_matches(conn, record, version, current,
+                             rule_id=evaluation.rule_id):
                 if not dry_run:
                     _refresh_state_inputs(conn, record)
                 report["unchanged"] += 1
