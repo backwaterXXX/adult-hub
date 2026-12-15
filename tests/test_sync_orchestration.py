@@ -28,6 +28,12 @@ class _Connection:
     def close(self):
         self.closed = True
 
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc_info):
+        return False
+
 
 CONN = _Connection()
 
@@ -48,6 +54,7 @@ CORE_CALLS = (
     "expire_dead_streams",
     "flush_collected",
     "backfill_performers_from_titles",
+    "run_catalog_automation",
     "cleanup_retention",
 )
 

@@ -25,6 +25,12 @@ sync:
   tpdb_backfill_per_run: 50
   # Scene and performer source queues: ~20 daily syncs per 10k videos / 1k actors.
   scene_backfill_per_run: 500
+  # Automatic review of the waiting proposal queue (library-sync). It closes claims
+  # the film already satisfies, defers the ones with no answer yet and applies
+  # published metadata of material the catalog has proven to be the same scene. It
+  # never assigns a performer to a film: naming a person stays a human decision.
+  catalog_automation_enabled: true
+  catalog_automation_per_run: 200
 
 sources:
   - provider: telegram

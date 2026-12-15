@@ -97,6 +97,13 @@ STAGES: tuple[Stage, ...] = (
         "telegram_title_cleanup", None,
     ),
     Stage(
+        "catalog-automation", "library-sync", "Catalog automation",
+        "Reviews the waiting proposal queue: closes claims the film already satisfies,"
+        " defers the ones with no answer yet and applies published metadata of proven"
+        " identical material. Never assigns a cast. Bounded per pass.",
+        None, "Runs inside the sync pass, after enrichment and duplicate upkeep.",
+    ),
+    Stage(
         "library-maintenance", "library-sync", "Library maintenance",
         "Retention, orphan cleanup and stream maintenance depend on source success and safety guards.",
         None, "Needs the per-source success signal that only a scan pass produces.",

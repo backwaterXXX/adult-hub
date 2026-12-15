@@ -77,6 +77,12 @@ class SyncConfig:
     pbc_backfill_per_run: int = 50
     tpdb_backfill_per_run: int = 50
     scene_backfill_per_run: int = 500
+    # Automatic review of the proposal queue: how many waiting claims one pass
+    # looks at, and whether the pass runs at all. Automation never assigns a
+    # performer to a film - that stays a decision a person makes - so switching
+    # this off only stops the queue from being sorted and closed.
+    catalog_automation_enabled: bool = True
+    catalog_automation_per_run: int = 200
     # How long the runner waits for a sync child to reach its next channel
     # boundary after a shutdown signal, before it ends the child. Docker gives
     # the container this long plus the stop_grace_period margin in compose.
@@ -166,6 +172,8 @@ ALLOWED_SYNC_KEYS = {
     "pbc_backfill_per_run",
     "tpdb_backfill_per_run",
     "scene_backfill_per_run",
+    "catalog_automation_enabled",
+    "catalog_automation_per_run",
     "shutdown_grace_seconds",
 }
 
@@ -228,6 +236,8 @@ def _parse_fetch_delay(k: str, v: Any) -> float:
 
 def _apply_sync_setting(sync_cfg: SyncConfig, k: str, v: Any) -> None:
     if k == "run_on_startup":
+        setattr(sync_cfg, k, _validate_bool(v, k, "sync"))
+    elif k == "catalog_automation_enabled":
         setattr(sync_cfg, k, _validate_bool(v, k, "sync"))
     elif k == "daily_at":
         setattr(sync_cfg, k, _parse_sync_daily_at(v))

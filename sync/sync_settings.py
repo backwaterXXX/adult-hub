@@ -81,3 +81,7 @@ DEAD_STREAM_DENYLIST_DAYS = 90
 PBC_BACKFILL_PER_RUN = CONFIG.sync.pbc_backfill_per_run
 TPDB_BACKFILL_PER_RUN = getattr(CONFIG.sync, "tpdb_backfill_per_run", 50)
 SCENE_BACKFILL_PER_RUN = getattr(CONFIG.sync, "scene_backfill_per_run", 500)
+# Automatic review of the waiting proposal queue. The pass is bounded and runs
+# after enrichment, so a large backlog is sorted in slices instead of one burst.
+CATALOG_AUTOMATION_ENABLED = getattr(CONFIG.sync, "catalog_automation_enabled", True)
+CATALOG_AUTOMATION_PER_RUN = getattr(CONFIG.sync, "catalog_automation_per_run", 200)

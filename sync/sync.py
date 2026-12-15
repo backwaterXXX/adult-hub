@@ -160,6 +160,8 @@ from sync.sync_settings import (
     PBC_BACKFILL_PER_RUN,
     TPDB_BACKFILL_PER_RUN,
     SCENE_BACKFILL_PER_RUN,
+    CATALOG_AUTOMATION_ENABLED,
+    CATALOG_AUTOMATION_PER_RUN,
     RETENTION_DAYS,
     SYNC_TELEGRAM,
     TELEGRAM_CHANNELS,
@@ -821,6 +823,19 @@ def _performer_enrichment_services():
         stable_media_basename=stable_media_basename,
         logger=logger,
     )
+
+
+def run_catalog_automation(conn: db.Connection, limit: int = 200) -> dict:
+    """Review the waiting proposal queue, in its own transaction.
+
+    The rules and the history live in ``common.automation``; this wrapper exists so
+    the sync pass calls the facade like every other stage, and so the pass tests
+    can stub the whole thing without a database.
+    """
+    from common.automation import run as _run_automation
+
+    with conn:
+        return _run_automation(conn, limit=limit)
 
 
 def backfill_performers_from_titles(conn: db.Connection, media_dir: Path) -> int:
