@@ -12,7 +12,9 @@ from common.proposals import (
     apply_proposal,
     UnknownKind,
     decide_proposal,
+    decide_proposal_group,
     dedupe_key,
+    list_proposal_groups,
     list_proposals,
     proposal_stats,
     revert_proposal,
@@ -280,6 +282,101 @@ class ProposalQueueTest(PgTestCase):
         kinds = {(row["kind"], row["status"]): row["proposals"] for row in stats["by_kind"]}
         self.assertEqual(kinds[("cast", "pending")], 1)
         self.assertEqual(kinds[("cast", "rejected")], 1)
+
+
+class ProposalGroupTest(PgTestCase):
+    """One claim, many films: the reviewer decides the claim, not each film."""
+
+    def _film(self, video_id: str) -> None:
+        self.conn.execute(
+            "INSERT INTO videos (id, provider, title, source_filename)"
+            " VALUES (%s, 'telegram', 'A Film', 'a-film.mp4')"
+            " ON CONFLICT (id) DO NOTHING", (video_id,))
+
+    def _name_claim(self, video_id: str, candidate: str, normalized: str,
+                    source: str = "caption"):
+        self._film(video_id)
+        return upsert_proposal(
+            self.conn, kind="performer_name", source=source, video_id=video_id,
+            payload={"candidate": candidate, "normalized": normalized,
+                     "matched_text": candidate, "source_field": source,
+                     "reason": "name in media"},
+            evidence={"source_field": source, "matched_text": candidate},
+            claim={"normalized": normalized},
+        )
+
+    def test_one_name_across_many_films_is_one_group(self):
+        for index in range(3):
+            self._name_claim(f"telegram:-100:1:{index}", "Kink", "kink")
+        self._name_claim("telegram:-100:1:9", "Adam", "adam")
+        self.conn.commit()
+
+        groups = list_proposal_groups(self.conn, kind="performer_name", status="pending")
+        self.assertEqual([group["claim"] for group in groups], ["kink", "adam"])
+        largest = groups[0]
+        self.assertEqual(largest["proposals"], 3)
+        self.assertEqual(largest["videos"], 3)
+        self.assertEqual(largest["sources"], ["caption"])
+
+    def test_a_group_decision_records_an_event_per_film(self):
+        for index in range(2):
+            self._name_claim(f"telegram:-100:1:{index}", "Kink", "kink")
+        self.conn.commit()
+
+        outcome = decide_proposal_group(self.conn, kind="performer_name", claim="kink",
+                                       status="rejected", actor="reviewer")
+        self.conn.commit()
+
+        self.assertEqual(outcome["changed"], 2)
+        self.assertFalse(outcome["truncated"])
+        self.assertEqual(list_proposals(self.conn, kind="performer_name", status="pending"), [])
+        rejected = list_proposals(self.conn, kind="performer_name", status="rejected")
+        self.assertEqual(len(rejected), 2)
+        self.assertEqual({row["decided_by"] for row in rejected}, {"reviewer"})
+
+    def test_a_group_decision_leaves_a_different_claim_pending(self):
+        self._name_claim("telegram:-100:1:1", "Kink", "kink")
+        self._name_claim("telegram:-100:1:2", "Adam", "adam")
+        self.conn.commit()
+
+        decide_proposal_group(self.conn, kind="performer_name", claim="kink",
+                             status="approved", actor="reviewer")
+        self.conn.commit()
+
+        remaining = list_proposals(self.conn, kind="performer_name", status="pending")
+        self.assertEqual([row["payload"]["normalized"] for row in remaining], ["adam"])
+
+    def test_a_group_can_be_withdrawn_back_to_the_queue(self):
+        self._name_claim("telegram:-100:1:1", "Kink", "kink")
+        self._name_claim("telegram:-100:1:2", "Kink", "kink")
+        self.conn.commit()
+        decide_proposal_group(self.conn, kind="performer_name", claim="kink",
+                             status="skipped", actor="reviewer")
+        self.conn.commit()
+
+        outcome = decide_proposal_group(self.conn, kind="performer_name", claim="kink",
+                                       status="pending", actor="reviewer")
+        self.conn.commit()
+
+        self.assertEqual(outcome["changed"], 2)
+        self.assertEqual(len(list_proposals(self.conn, kind="performer_name",
+                                            status="pending")), 2)
+        self.assertEqual(list_proposals(self.conn, kind="performer_name", status="skipped"), [])
+
+    def test_the_queue_can_be_narrowed_to_one_source(self):
+        self._name_claim("telegram:-100:1:1", "Kink", "kink", source="caption")
+        self._name_claim("telegram:-100:1:2", "Adam", "adam", source="filename")
+        self.conn.commit()
+
+        rows = list_proposals(self.conn, kind="performer_name", source="filename")
+        self.assertEqual([row["payload"]["normalized"] for row in rows], ["adam"])
+        groups = list_proposal_groups(self.conn, kind="performer_name", source="caption")
+        self.assertEqual([group["claim"] for group in groups], ["kink"])
+
+    def test_a_group_is_refused_for_a_kind_without_a_claim_expression(self):
+        with self.assertRaises(ValueError):
+            list_proposal_groups(self.conn, kind="astrology")
+
 
 
 if __name__ == "__main__":

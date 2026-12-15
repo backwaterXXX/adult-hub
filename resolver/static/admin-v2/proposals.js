@@ -29,6 +29,9 @@
     stashdb: 'StashDB',
     duplicate: 'Duplicates',
     title: 'Title',
+    // A name is read out of the media it appears in, so the source says which one.
+    caption: 'Caption',
+    filename: 'Filename',
     experiment: 'Experiment',
     manual: 'Manual',
   };
@@ -566,11 +569,135 @@
     if (queueRows) queueRows.hidden = show;
   }
 
+  // Eight thousand waiting names are two thousand distinct claims, and one claim
+  // can cover two thousand films: a caption that names a studio proposes that
+  // "performer" for every film of the studio. The grouped view decides the claim,
+  // while every film in it keeps its own event and its own history.
+  let grouped = false;
+  let groupRows = [];
+  let activeGroup = 0;
+
+  function groupActionButton(label, className, group, status) {
+    const button = el('button', className, label);
+    button.type = 'button';
+    button.setAttribute('data-group-status', status);
+    button.addEventListener('click', event => {
+      if (event && typeof event.stopPropagation === 'function') event.stopPropagation();
+      decideGroup(group, status, button);
+    });
+    return button;
+  }
+
+  function groupActions(group) {
+    const actions = el('td');
+    if (statusFilter === 'pending') {
+      actions.append(
+        groupActionButton('Approve all', 'button button-primary', group, 'approved'),
+        groupActionButton('Reject all', 'button button-quiet', group, 'rejected'),
+        groupActionButton('Not sure', 'button button-quiet', group, 'skipped'),
+      );
+    } else if (statusFilter !== 'superseded') {
+      actions.append(groupActionButton('Revert all', 'button button-quiet', group, 'pending'));
+    }
+    return actions;
+  }
+
+  function renderGroups(groups) {
+    groupRows = groups;
+    activeGroup = 0;
+    const rows = groups.map((group, position) => {
+      const row = el('tr');
+      row.setAttribute('data-group-row', String(position));
+      row.append(
+        cell(group.claim || '(empty claim)', false, 'Claim'),
+        cell(count(group.videos), true, 'Films'),
+        cell(count(group.proposals), true, 'Proposals'),
+        cell((group.sources || []).map(sourceName).join(', ') || '—', false, 'Sources'),
+        cell(`${moment(group.first_created)} → ${moment(group.last_created)}`, false, 'Span'),
+        groupActions(group),
+      );
+      row.addEventListener('click', () => { activeGroup = position; paintActiveGroup(); });
+      return row;
+    });
+    const host = $('#proposalQueueRows');
+    if (!host) return;
+    host.replaceChildren(table(
+      [['Claim', false], ['Films', true], ['Proposals', true], ['Sources', false],
+        ['First seen', false], ['', false]],
+      rows,
+      'No claim in this queue has that status.',
+    ));
+    paintActiveGroup();
+  }
+
+  function paintActiveGroup() {
+    const host = $('#proposalQueueRows');
+    if (!host) return;
+    host.querySelectorAll('[data-group-row]').forEach(row => {
+      const position = Number(row.getAttribute('data-group-row'));
+      row.classList.toggle('is-active', position === activeGroup);
+      row.setAttribute('aria-selected', position === activeGroup ? 'true' : 'false');
+    });
+  }
+
+  async function decideGroup(group, status, button) {
+    const feedback = $('#proposalFeedback');
+    const label = group.claim || '(empty claim)';
+    const films = group.proposals === 1 ? '1 proposal' : `${count(group.proposals)} proposals`;
+    button.disabled = true;
+    window.AdminV2.setFeedback(feedback, `${labelFor(status)} “${label}” across ${films}…`);
+    try {
+      const result = await window.AdminV2.postJson(
+        `${queueEndpoint}/groups/decision`,
+        { kind: group.kind, claim: group.claim, status, actor: 'admin', note: null },
+      );
+      const changed = (result && result.changed) || 0;
+      window.AdminV2.setFeedback(feedback,
+        `“${label}”: ${labelFor(status).toLowerCase()} → ${statusName(status).toLowerCase()}`
+        + ` on ${count(changed)} proposal${changed === 1 ? '' : 's'}`
+        + `${result && result.truncated ? ' (the group was capped; reload to continue)' : ''}.`);
+    } catch (error) {
+      window.AdminV2.setFeedback(feedback, error.message || 'The decision was not stored.', 'error');
+    } finally {
+      button.disabled = false;
+      loadSharedQueue();
+    }
+  }
+
+  async function loadGroups() {
+    const feedback = $('#proposalFeedback');
+    if (!feedback) return;
+    const seq = ++requestSeq;
+    window.AdminV2.setFeedback(feedback, `Loading the grouped ${KIND_LABELS[kindFilter] || kindFilter} queue…`);
+    try {
+      const data = await window.AdminV2.getJson(
+        `${queueEndpoint}/groups?kind=${encodeURIComponent(kindFilter)}`
+        + `&status=${encodeURIComponent(statusFilter)}&limit=200`,
+      );
+      if (seq !== requestSeq) return;
+      const groups = (data && data.groups) || [];
+      renderGroups(groups);
+      const total = groups.reduce((sum, group) => sum + (group.proposals || 0), 0);
+      window.AdminV2.setFeedback(feedback,
+        `${count(groups.length)} claim${groups.length === 1 ? '' : 's'} covering ${count(total)} `
+        + `${statusName(statusFilter).toLowerCase()} proposals · updated ${stamp()}. `
+        + 'A key decides the highlighted claim: a approve, r reject, s not sure, and j/k move.');
+    } catch (error) {
+      if (seq !== requestSeq) return;
+      window.AdminV2.setFeedback(feedback, error.message || 'Could not load those claims.', 'error');
+    }
+  }
+
   async function loadSharedQueue(nextKind) {
     if (typeof nextKind === 'string') kindFilter = nextKind;
     paintKindButtons();
     const feedback = $('#proposalFeedback');
     if (!feedback) return;
+    // Grouping is a view of the shared queue, so it wins over the cast screen.
+    if (grouped) {
+      showCastView(false);
+      return loadGroups();
+    }
     if (kindFilter === 'cast') {
       showCastView(true);
       return loadProposals();
@@ -639,7 +766,7 @@
     refreshTimer = setInterval(() => {
       const pane = $('#libraryProposalsPane');
       if (document.hidden || (pane && pane.hidden)) return;
-      loadProposals();
+      loadSharedQueue();
     }, REFRESH_MS);
   }
 
@@ -648,6 +775,31 @@
       const active = button.getAttribute('data-proposal-kind') === kindFilter;
       button.setAttribute('aria-pressed', active ? 'true' : 'false');
     });
+    const toggle = $('#proposalGroupToggle');
+    if (toggle) toggle.setAttribute('aria-pressed', grouped ? 'true' : 'false');
+  }
+
+  // Reviewing two thousand identical claims is keyboard work, so the highlighted
+  // claim answers to a, r and s, and j/k move between claims without leaving the
+  // row the reviewer is looking at.
+  function groupShortcuts(event) {
+    if (!grouped || !groupRows.length || !event || event.metaKey || event.ctrlKey
+      || event.altKey) return;
+    const typing = event.target && /^(INPUT|TEXTAREA|SELECT)$/.test(event.target.tagName || '');
+    if (typing || (preview && !preview.overlay.hidden)) return;
+    const group = groupRows[activeGroup];
+    if (!group) return;
+    const step = delta => {
+      activeGroup = Math.max(0, Math.min(groupRows.length - 1, activeGroup + delta));
+      paintActiveGroup();
+    };
+    if (event.key === 'j' || event.key === 'ArrowDown') step(1);
+    else if (event.key === 'k' || event.key === 'ArrowUp') step(-1);
+    else if (statusFilter === 'pending' && (event.key === 'a' || event.key === 'r' || event.key === 's')) {
+      const status = { a: 'approved', r: 'rejected', s: 'skipped' }[event.key];
+      decideGroup(group, status, el('button'));
+    } else return;
+    event.preventDefault();
   }
 
   Object.assign(window.AdminV2, { loadProposals, loadSharedQueue });
@@ -660,4 +812,12 @@
       loadSharedQueue(button.getAttribute('data-proposal-kind'));
     });
   });
+  document.querySelector('#proposalGroupToggle')?.addEventListener('click', () => {
+    grouped = !grouped;
+    paintKindButtons();
+    loadSharedQueue();
+  });
+  if (typeof document.addEventListener === 'function') {
+    document.addEventListener('keydown', groupShortcuts);
+  }
 })();

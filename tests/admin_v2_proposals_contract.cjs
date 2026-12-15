@@ -207,7 +207,9 @@ function queue(status) {
   assert.strictEqual(counter.textContent, '3 / 3', 'and the first wraps back to the last');
 
   // Escape and the close button both dismiss it; so does the backdrop, not the photo.
-  document.listeners.keydown[0]({ key: 'Escape' });
+  // The panel registers other document key handlers (queue shortcuts), so the
+  // window's own handler is the last one registered, not the first.
+  document.listeners.keydown[document.listeners.keydown.length - 1]({ key: 'Escape' });
   assert.strictEqual(overlay.hidden, true, 'Escape closes the window');
   referenceImages[0].click();
   overlay.listeners.click[0]({ target: overlay });

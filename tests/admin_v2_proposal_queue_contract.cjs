@@ -31,7 +31,8 @@ class Element {
 
 const hosts = new Map();
 for (const id of ['#proposalFeedback', '#proposalSummary', '#proposalRows',
-  '#proposalQueueRows', '#proposalSourceRows', '#proposalHistoryRows', '#proposalRefresh']) {
+  '#proposalQueueRows', '#proposalSourceRows', '#proposalHistoryRows', '#proposalRefresh',
+  '#proposalGroupToggle']) {
   hosts.set(id, new Element('div'));
 }
 const statusButtons = ['pending', 'approved', 'rejected', 'skipped'].map(status => {
@@ -63,11 +64,13 @@ const requests = [];
 let overviewPayload = null;
 let castPayload = null;
 let kindPayload = null;
+let groupsPayload = null;
 const AdminV2 = {
   feedback: [],
   setFeedback(target, message, kind) { this.feedback.push({ message, kind: kind || 'status' }); },
   async getJson(url) {
     requests.push({ method: 'GET', url });
+    if (url.includes('/proposal-queue/groups')) return groupsPayload;
     if (url.includes('/proposal-queue')) return kindPayload;
     return url.includes('/overview') ? overviewPayload : castPayload;
   },
@@ -195,6 +198,55 @@ function firstRow(hostId) {
   assert.ok(requests.filter(item => item.url.startsWith('/admin/api/v2/proposals?status=')).length >= 2,
     'switching back reloads the cast queue');
   assert.equal(kindButtons[0].getAttribute('aria-pressed'), 'true', 'the active kind is announced');
+
+  // Grouping is the only way the queue is reviewable at this scale: eight thousand
+  // names are two thousand claims, and one claim can cover two thousand films.
+  kindButtons.find(button => button.getAttribute('data-proposal-kind') === 'performer_name').click();
+  await new Promise(resolve => setImmediate(resolve));
+  groupsPayload = {
+    ok: true,
+    kind: 'performer_name',
+    status: 'pending',
+    limit: 200,
+    groups: [{
+      kind: 'performer_name',
+      claim: 'kink',
+      proposals: 2040,
+      videos: 2040,
+      sources: ['caption'],
+      first_created: 1797200000,
+      last_created: 1797280000,
+      sample_proposal_id: 'prop-1',
+    }],
+  };
+  const toggle = hosts.get('#proposalGroupToggle');
+  toggle.click();
+  await new Promise(resolve => setImmediate(resolve));
+
+  const groupedRequest = requests.filter(item => item.url.includes('/proposal-queue/groups')).pop();
+  assert.ok(groupedRequest, 'grouping asks for claims, not rows');
+  assert.ok(groupedRequest.url.includes('kind=performer_name'), 'the grouped view keeps the kind');
+  assert.ok(groupedRequest.url.includes('status=pending'), 'the grouped view keeps the status');
+  assert.equal(toggle.getAttribute('aria-pressed'), 'true', 'the grouped view is announced');
+
+  const groupRow = firstRow('#proposalQueueRows');
+  assert.equal(groupRow.children[0].textContent, 'kink', 'the claim itself heads the row');
+  assert.equal(groupRow.children[1].textContent, '2,040', 'the row counts the films it covers');
+  assert.equal(groupRow.children[2].textContent, '2,040', 'the row counts the proposals');
+  assert.equal(groupRow.children[3].textContent, 'Caption', 'the sources are named, not coded');
+
+  const rejectAll = groupRow.children[5].children
+    .find(button => button.getAttribute('data-group-status') === 'rejected');
+  assert.ok(rejectAll, 'a claim can be decided as a whole');
+  rejectAll.click();
+  await new Promise(resolve => setImmediate(resolve));
+
+  const groupPost = requests.filter(item => item.method === 'POST').pop();
+  assert.ok(groupPost.url.endsWith('/proposal-queue/groups/decision'),
+    'the group decision has its own route');
+  assert.equal(groupPost.payload.kind, 'performer_name', 'the kind travels with the decision');
+  assert.equal(groupPost.payload.claim, 'kink', 'the claim travels with the decision');
+  assert.equal(groupPost.payload.status, 'rejected', 'the chosen status is sent');
 
   process.stdout.write('proposal queue contract: ok\n');
 })().catch(error => {

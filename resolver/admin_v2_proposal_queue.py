@@ -51,6 +51,108 @@ def _route_overview(router, admin):
                 status_code=503)
 
 
+def _group_decision_payload(payload) -> tuple[str, str, str] | None:
+    """The three fields a group decision carries: kind, claim and target status."""
+    kind = str(payload.get("kind") or "").strip().lower()
+    claim = payload.get("claim")
+    status = str(payload.get("status") or "").strip().lower()
+    if kind not in _known_kinds() or not isinstance(claim, str):
+        return None
+    if status != "pending" and status not in DECISION_STATUSES:
+        return None
+    return kind, claim, status
+
+
+def _route_groups(router, admin):
+    """The queue collapsed to one row per repeated claim.
+
+    At this scale the queue is not reviewable row by row: 8 420 waiting names are
+    2 239 claims and one of them covers two thousand films. Grouping is a decision
+    aid, not an automation - every film in the group still gets its own event.
+    """
+
+    @router.get("/api/v2/proposal-queue/groups")
+    async def groups(request: Request, kind: str = Query("performer_name", max_length=40),
+                     status: str = Query("pending", max_length=20),
+                     source: str | None = Query(None, max_length=80),
+                     limit: int = Query(100, ge=1, le=500)):
+        if admin._admin_blocked(request):
+            return admin.JSONResponse({"ok": False, "error": "Admin is only available locally."},
+                                      status_code=403)
+        try:
+            from common import db
+            from common.proposals import list_proposal_groups
+
+            def build():
+                conn = db.connect(admin.HUB_DB_URL)
+                try:
+                    rows = list_proposal_groups(conn, kind=kind, status=status,
+                                                source=source, limit=limit)
+                    conn.rollback()
+                finally:
+                    conn.close()
+                return {"ok": True, "groups": rows, "kind": kind.strip().lower(),
+                        "status": status.strip().lower(), "limit": limit}
+
+            return admin.JSONResponse(await admin.asyncio.to_thread(build))
+        except ValueError as exc:
+            return admin.JSONResponse({"ok": False, "error": str(exc)}, status_code=400)
+        except Exception:
+            logger.warning("Request failed in proposal queue groups", exc_info=True)
+            return admin.JSONResponse({"ok": False, "error": "Proposal groups are unavailable."},
+                                      status_code=503)
+
+
+def _route_group_decision(router, admin):
+    """Decide the whole claim, one event per film."""
+
+    @router.post("/api/v2/proposal-queue/groups/decision")
+    async def decide_group(request: Request):
+        denied = admin._write_denied(request)
+        if denied is not None:
+            return denied
+        # The body is read after authorization: a malformed payload is not answered
+        # before the origin check, like every other mutation.
+        from resolver.admin_v2_proposals import _json_body
+
+        payload = await _json_body(request)
+        if payload is None:
+            return admin.JSONResponse({"ok": False, "error": "A JSON body is required."},
+                                      status_code=400)
+        fields = _group_decision_payload(payload)
+        if fields is None:
+            return admin.JSONResponse(
+                {"ok": False,
+                 "error": "A known kind, a claim and a status of approved, rejected, skipped"
+                          " or pending are required."},
+                status_code=400)
+        kind, claim, status = fields
+        actor = str(payload.get("actor") or "reviewer").strip()[:120] or "reviewer"
+        note = payload.get("note")
+        try:
+            from common import db
+            from common.proposals import decide_proposal_group
+
+            def apply():
+                conn = db.connect(admin.HUB_DB_URL)
+                try:
+                    outcome = decide_proposal_group(conn, kind=kind, claim=claim, status=status,
+                                                    actor=actor, note=note)
+                    conn.commit()
+                finally:
+                    conn.close()
+                return outcome
+
+            outcome = await admin.asyncio.to_thread(apply)
+        except ValueError as exc:
+            return admin.JSONResponse({"ok": False, "error": str(exc)}, status_code=400)
+        except Exception:
+            logger.warning("Request failed in proposal group decision", exc_info=True)
+            return admin.JSONResponse({"ok": False, "error": "The decision was not stored."},
+                                      status_code=503)
+        return admin.JSONResponse({"ok": True, **outcome})
+
+
 DECISION_STATUSES = ("approved", "rejected", "skipped", "withdrawn")
 
 
@@ -147,6 +249,7 @@ def _route_queue(router, admin):
     async def queue(request: Request, kind: str | None = Query(None, max_length=40),
                     status: str | None = Query(None, max_length=20),
                     video_id: str | None = Query(None, max_length=200),
+                    source: str | None = Query(None, max_length=80),
                     offset: int = Query(0, ge=0, le=2_147_483_647),
                     limit: int = Query(50, ge=1, le=MAX_LIMIT)):
         if admin._admin_blocked(request):
@@ -160,7 +263,8 @@ def _route_queue(router, admin):
                 conn = db.connect(admin.HUB_DB_URL)
                 try:
                     rows = list_proposals(conn, kind=kind, status=status,
-                                          video_id=video_id, offset=offset, limit=limit)
+                                          video_id=video_id, source=source,
+                                          offset=offset, limit=limit)
                     conn.rollback()
                 finally:
                     conn.close()
@@ -185,6 +289,10 @@ def build_router(admin):
     router = APIRouter(route_class=V2ErrorRoute)
     _route_overview(router, admin)
     _route_queue(router, admin)
+    # The group routes are registered before the per-proposal ones: "/groups/decision"
+    # would otherwise be read as a proposal whose id is "groups".
+    _route_groups(router, admin)
+    _route_group_decision(router, admin)
     _route_decision(router, admin)
     _route_apply(router, admin)
     return router

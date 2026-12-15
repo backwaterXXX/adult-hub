@@ -217,6 +217,7 @@ h2 { margin-bottom: 0; font-size: 17px; letter-spacing: -.4px; }
 .table-sort-indicator { color: var(--accent); font-size: 11px; letter-spacing: 0; }
 .video-table td { padding: 12px 14px; border-top: 1px solid var(--border); color: var(--muted); font-size: 11px; }
 .video-table tbody tr:hover { background: color-mix(in srgb, var(--accent) 4%, var(--surface)); }
+.video-table tbody tr.is-active { background: color-mix(in srgb, var(--accent) 12%, var(--surface)); box-shadow: inset 2px 0 0 var(--accent-strong); }
 .table-title-button { max-width: min(35vw,420px); overflow: hidden; padding: 0; border: 0; color: var(--text); background: transparent; font: 600 11px Manrope, sans-serif; text-overflow: ellipsis; white-space: nowrap; text-align: left; }
 .table-title-button:hover { color: var(--accent-strong); }
 .status-pill { display: inline-flex; align-items: center; gap: 6px; padding: 5px 8px; border: 1px solid transparent; border-radius: 99px; font-size: 9px; line-height: 1; font-weight: 700; white-space: nowrap; }

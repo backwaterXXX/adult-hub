@@ -302,10 +302,102 @@ def apply_proposal(conn, proposal_id: str, *, actor: str = "reviewer",
     return result
 
 
+# The claim a proposal repeats across films, as a SQL expression per kind: a
+# caption that names a studio proposes the same "performer" for every film of that
+# studio, so the reviewer has to be able to reject the name once instead of a few
+# thousand times. A kind without an expression here is not grouped.
+GROUP_EXPRESSIONS = {
+    "performer_name": ("coalesce(nullif(p.payload->>'normalized', ''),"
+                       " nullif(p.payload->>'candidate', ''), '')"),
+    "cast": "coalesce(nullif(p.payload->>'performer_name', ''), p.performer_id, '')",
+    # A metadata claim is identified by the record it came from, not by the diff:
+    # one external record proposes the same change to one film.
+    "metadata": "coalesce(nullif(p.evidence->>'external_id', ''), p.proposal_id)",
+}
+GROUP_LIMIT = 10_000
+
+
+def _group_expression(kind: str) -> str:
+    key = str(kind or "").strip().lower()
+    expression = GROUP_EXPRESSIONS.get(key)
+    if expression is None:
+        raise ValueError(f"Proposals of kind {kind!r} are not grouped")
+    return expression
+
+
+def list_proposal_groups(conn, *, kind: str = "performer_name", status: str = "pending",
+                         source: str | None = None, limit: int = 100) -> list[dict[str, Any]]:
+    """The queue collapsed to one row per repeated claim, largest first.
+
+    The count is what makes the queue reviewable at this scale: 8 420 waiting
+    names are 2 239 claims, and one of them covers two thousand films.
+    """
+    target = str(status or "pending").strip().lower()
+    if target not in STATUSES:
+        raise ValueError(f"Unknown proposal status: {target}")
+    expression = _group_expression(kind)
+    clauses = ["p.kind = %s", "p.status = %s"]
+    params: list[Any] = [str(kind).strip().lower(), target]
+    if source:
+        clauses.append("p.source = %s")
+        params.append(str(source).strip())
+    params.append(max(1, min(int(limit), 500)))
+    rows = conn.execute(
+        f"SELECT {expression} AS claim, count(*) AS proposals,"
+        " count(DISTINCT p.video_id) AS videos, array_agg(DISTINCT p.source) AS sources,"
+        " min(p.created_at) AS first_created, max(p.created_at) AS last_created,"
+        " min(p.proposal_id) AS sample_proposal_id"
+        " FROM video_proposals p WHERE " + " AND ".join(clauses) +
+        " GROUP BY 1 ORDER BY count(*) DESC, 1 LIMIT %s",
+        tuple(params),
+    ).fetchall()
+    return [{"kind": str(kind).strip().lower(), "claim": str(row[0]), "proposals": int(row[1]),
+             "videos": int(row[2]), "sources": [str(value) for value in (row[3] or [])],
+             "first_created": row[4], "last_created": row[5],
+             "sample_proposal_id": str(row[6])} for row in rows]
+
+
+def decide_proposal_group(conn, *, kind: str, claim: str, status: str,
+                          actor: str = "reviewer", note: str | None = None) -> dict[str, Any]:
+    """Decide every waiting proposal that makes the same claim, in one step.
+
+    The rows are locked and decided one by one through ``decide_proposal``, so each
+    film keeps its own event and its own history: a bulk decision is faster to
+    make, not less accountable. ``status="pending"`` withdraws the decision from
+    every decided proposal in the group.
+    """
+    expression = _group_expression(kind)
+    target = str(status or "").strip().lower()
+    key = str(claim or "")
+    name = str(kind).strip().lower()
+    if target == "pending":
+        selected = conn.execute(
+            f"SELECT p.proposal_id FROM video_proposals p WHERE p.kind = %s AND p.status IN"
+            f" ('approved', 'rejected', 'skipped') AND {expression} = %s LIMIT %s FOR UPDATE",
+            (name, key, GROUP_LIMIT),
+        ).fetchall()
+        changed = sum(1 for (proposal_id,) in selected
+                      if revert_proposal(conn, str(proposal_id), actor=actor, note=note))
+    else:
+        if target not in ("approved", "rejected", "skipped"):
+            raise ValueError("A group decision is approved, rejected, skipped or pending")
+        selected = conn.execute(
+            f"SELECT p.proposal_id FROM video_proposals p WHERE p.kind = %s AND p.status = 'pending'"
+            f" AND {expression} = %s LIMIT %s FOR UPDATE",
+            (name, key, GROUP_LIMIT),
+        ).fetchall()
+        changed = sum(1 for (proposal_id,) in selected
+                      if decide_proposal(conn, str(proposal_id), status=target,
+                                         actor=actor, note=note))
+    return {"kind": name, "claim": key, "status": target,
+            "proposals": len(selected), "changed": int(changed),
+            "truncated": len(selected) >= GROUP_LIMIT}
+
+
 def list_proposals(conn, *, kind: str | None = None, status: str | None = None,
-                   video_id: str | None = None, offset: int = 0,
+                   video_id: str | None = None, source: str | None = None, offset: int = 0,
                    limit: int = 50) -> list[dict[str, Any]]:
-    """The queue, newest first, optionally narrowed to one kind, status or film."""
+    """The queue, newest first, optionally narrowed to one kind, status, film or source."""
     clauses, params = [], []
     if kind:
         clauses.append("p.kind = %s")
@@ -319,6 +411,9 @@ def list_proposals(conn, *, kind: str | None = None, status: str | None = None,
     if video_id:
         clauses.append("p.video_id = %s")
         params.append(str(video_id))
+    if source:
+        clauses.append("p.source = %s")
+        params.append(str(source).strip())
     where = f" WHERE {' AND '.join(clauses)}" if clauses else ""
     params.extend((max(1, min(int(limit), 500)), max(0, int(offset))))
     rows = conn.execute(
