@@ -137,6 +137,10 @@ RULES: tuple[Rule, ...] = (
     Rule("review.unclassified", DECISION_REVIEW, "No rule covers this claim",
          "The claim matches no rule, which is a gap in the automation, not permission "
          "to act. It stays for a person until a rule describes it."),
+    Rule("defer.rules_disabled", DECISION_DEFER, "Every rule that could decide this is off",
+         "The rules that would have decided this claim are switched off by an operator. "
+         "Nothing is written and nobody is asked: the claim waits with a backoff, so a "
+         "switch really stops the work instead of moving it into a review queue."),
     # Not a rule the engine decides with: the recovery tool records its writes in
     # the same history, and this entry is what explains those rows to a reader.
     Rule("recovery.lost_cast", DECISION_REVIEW, "Cast recovered from a rebuild backup",
@@ -186,10 +190,16 @@ def load_rules(conn) -> dict[str, dict[str, Any]]:
 
 
 def set_rule_enabled(conn, rule_id: str, enabled: bool) -> dict[str, Any]:
-    """Switch one rule on or off; returns the stored state or ``found: False``."""
+    """Switch one rule on or off; returns the stored state or ``found: False``.
+
+    The registry is written first: a switch that arrives before any pass has run
+    must still find its row, or the panel would report a rule as switched off while
+    the next pass quietly restores the default.
+    """
     entry = RULE_INDEX.get(str(rule_id))
     if entry is None:
         return {"found": False}
+    ensure_rules(conn)
     cursor = conn.execute(
         "UPDATE automation_rules SET enabled = %s, updated_at = CURRENT_TIMESTAMP"
         " WHERE rule_id = %s", (bool(enabled), str(rule_id)))
@@ -672,7 +682,12 @@ def evaluate(conn, record: dict[str, Any], *, rules: dict[str, dict[str, Any]],
         verdict = None
     if verdict is not None:
         return verdict
-    return _decide("review.unclassified", {"kind": kind})
+    # A claim has to land somewhere. Asking a person is the default, but an
+    # operator who switched that off must get what the switch promises: no queue
+    # for a person, so the claim waits on a backoff instead.
+    if "review.unclassified" in enabled:
+        return _decide("review.unclassified", {"kind": kind})
+    return _decide("defer.rules_disabled", {"kind": kind})
 
 def _claim_text(record: dict[str, Any]) -> str:
     payload = record.get("payload") or {}
