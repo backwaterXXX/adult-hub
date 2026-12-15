@@ -556,6 +556,56 @@ CREATE SEQUENCE public.video_cast_proposal_events_event_id_seq
 
 ALTER SEQUENCE public.video_cast_proposal_events_event_id_seq OWNED BY public.video_cast_proposal_events.event_id;
 
+CREATE TABLE public.proposal_kinds (
+    kind text NOT NULL,
+    subject text NOT NULL,
+    apply_path text NOT NULL,
+    human_only boolean DEFAULT true NOT NULL,
+    payload_version integer DEFAULT 1 NOT NULL
+);
+
+CREATE TABLE public.video_proposal_events (
+    event_id bigint NOT NULL,
+    proposal_id text NOT NULL,
+    action text NOT NULL,
+    from_status text,
+    to_status text NOT NULL,
+    actor text,
+    note text,
+    at timestamp with time zone DEFAULT CURRENT_TIMESTAMP NOT NULL
+);
+
+CREATE SEQUENCE public.video_proposal_events_event_id_seq
+    START WITH 1
+    INCREMENT BY 1
+    NO MINVALUE
+    NO MAXVALUE
+    CACHE 1;
+
+ALTER SEQUENCE public.video_proposal_events_event_id_seq OWNED BY public.video_proposal_events.event_id;
+
+CREATE TABLE public.video_proposals (
+    proposal_id text NOT NULL,
+    kind text NOT NULL,
+    video_id text,
+    performer_id text,
+    source text NOT NULL,
+    source_ref text,
+    payload jsonb DEFAULT '{}'::jsonb NOT NULL,
+    evidence jsonb DEFAULT '{}'::jsonb NOT NULL,
+    confidence real,
+    status text DEFAULT 'pending'::text NOT NULL,
+    dedupe_key text NOT NULL,
+    created_at timestamp with time zone DEFAULT CURRENT_TIMESTAMP NOT NULL,
+    updated_at timestamp with time zone DEFAULT CURRENT_TIMESTAMP NOT NULL,
+    decided_at timestamp with time zone,
+    decided_by text,
+    applied_at timestamp with time zone,
+    applied_by text,
+    superseded_by text,
+    CONSTRAINT video_proposals_status_ck CHECK ((status = ANY (ARRAY['pending'::text, 'approved'::text, 'rejected'::text, 'skipped'::text, 'withdrawn'::text, 'superseded'::text])))
+);
+
 CREATE TABLE public.video_face_decisions (
     job_id text NOT NULL,
     video_id text NOT NULL,
@@ -1205,6 +1255,8 @@ ALTER TABLE ONLY public.performer_catalog_aliases ALTER COLUMN id SET DEFAULT ne
 
 ALTER TABLE ONLY public.video_cast_proposal_events ALTER COLUMN event_id SET DEFAULT nextval('public.video_cast_proposal_events_event_id_seq'::regclass);
 
+ALTER TABLE ONLY public.video_proposal_events ALTER COLUMN event_id SET DEFAULT nextval('public.video_proposal_events_event_id_seq'::regclass);
+
 ALTER TABLE ONLY public.resolver_usage_events ALTER COLUMN id SET DEFAULT nextval('public.resolver_usage_events_id_seq'::regclass);
 
 ALTER TABLE ONLY public.telegram_performer_proposals ALTER COLUMN id SET DEFAULT nextval('public.telegram_performer_proposals_id_seq'::regclass);
@@ -1827,3 +1879,29 @@ ALTER TABLE ONLY public.video_face_decisions
     ADD CONSTRAINT video_face_decisions_pkey PRIMARY KEY (job_id);
 ALTER TABLE ONLY public.video_face_decisions
     ADD CONSTRAINT video_face_decisions_job_fkey FOREIGN KEY (job_id) REFERENCES public.video_phash_jobs(id) ON DELETE CASCADE;
+
+ALTER TABLE ONLY public.proposal_kinds
+    ADD CONSTRAINT proposal_kinds_pkey PRIMARY KEY (kind);
+
+ALTER TABLE ONLY public.video_proposals
+    ADD CONSTRAINT video_proposals_pkey PRIMARY KEY (proposal_id);
+
+ALTER TABLE ONLY public.video_proposals
+    ADD CONSTRAINT video_proposals_video_id_fkey FOREIGN KEY (video_id) REFERENCES public.videos(id) ON DELETE CASCADE;
+
+ALTER TABLE ONLY public.video_proposals
+    ADD CONSTRAINT video_proposals_superseded_by_fkey FOREIGN KEY (superseded_by) REFERENCES public.video_proposals(proposal_id);
+
+ALTER TABLE ONLY public.video_proposal_events
+    ADD CONSTRAINT video_proposal_events_pkey PRIMARY KEY (event_id);
+
+ALTER TABLE ONLY public.video_proposal_events
+    ADD CONSTRAINT video_proposal_events_proposal_id_fkey FOREIGN KEY (proposal_id) REFERENCES public.video_proposals(proposal_id) ON DELETE CASCADE;
+
+CREATE UNIQUE INDEX video_proposals_live_claim ON public.video_proposals USING btree (dedupe_key) WHERE (status = 'pending'::text);
+
+CREATE INDEX video_proposals_queue ON public.video_proposals USING btree (kind, status, created_at DESC);
+
+CREATE INDEX video_proposals_video ON public.video_proposals USING btree (video_id, created_at DESC);
+
+CREATE INDEX video_proposal_events_proposal ON public.video_proposal_events USING btree (proposal_id, event_id);

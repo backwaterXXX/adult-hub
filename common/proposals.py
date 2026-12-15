@@ -1,0 +1,272 @@
+"""The shared proposal queue: one claim, one row, one decision trail.
+
+Sources disagree about what a proposal *is* - a cast claim has a performer, a scene
+match has a diff of metadata, a duplicate pair has two films - so the shape stays the
+same and the difference lives in ``payload``. Three rules make it usable as one queue:
+
+* one live proposal per claim (``dedupe_key``), so a re-run refreshes instead of
+  stacking a second row beside the first;
+* a new claim about the same subject supersedes the pending claim it contradicts, and
+  the superseded row stays in history;
+* every status change writes an event with the actor and the time, because the queue
+  is only trustworthy if it can answer "who decided this, and when".
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+from typing import Any
+from uuid import uuid4
+
+STATUSES = ("pending", "approved", "rejected", "skipped", "withdrawn", "superseded")
+LIVE_STATUSES = ("pending",)
+
+_COLUMNS = ("proposal_id", "kind", "video_id", "performer_id", "source", "source_ref",
+            "payload", "evidence", "confidence", "status", "dedupe_key", "created_at",
+            "updated_at", "decided_at", "decided_by", "applied_at", "applied_by",
+            "superseded_by")
+
+
+# The kinds this queue understands, and what a source is allowed to claim with
+# each: a cast claim names a performer, a scene match points at a diff. The
+# registry is seeded by migration 0042 and re-seeded on demand, so a truncated or
+# half-restored database cannot turn every claim into an unknown kind.
+KINDS = (
+    {"kind": "cast", "subject": "video", "apply_path": "apply_approved_cast",
+     "human_only": True},
+    {"kind": "performer_name", "subject": "video", "apply_path": "apply_performer_name",
+     "human_only": True},
+)
+
+
+class UnknownKind(ValueError):
+    """A proposal kind that the registry does not know."""
+
+
+def ensure_kinds(conn) -> None:
+    """Make the registry rows exist without overwriting an edited one."""
+    for entry in KINDS:
+        conn.execute(
+            "INSERT INTO proposal_kinds (kind, subject, apply_path, human_only)"
+            " VALUES (%s, %s, %s, %s) ON CONFLICT (kind) DO NOTHING",
+            (entry["kind"], entry["subject"], entry["apply_path"], entry["human_only"]),
+        )
+
+
+def dedupe_key(kind: str, *, video_id: str | None, performer_id: str | None,
+               claim: dict[str, Any] | None = None) -> str:
+    """A stable identity for one claim, so the same claim cannot appear twice."""
+    body = json.dumps({"kind": kind, "video": video_id or "", "performer": performer_id or "",
+                       "claim": claim or {}}, sort_keys=True, default=str)
+    return hashlib.sha256(body.encode("utf-8")).hexdigest()
+
+
+def _knowledge(conn, kind: str) -> tuple:
+    row = conn.execute(
+        "SELECT subject, human_only FROM proposal_kinds WHERE kind = %s", (kind,)
+    ).fetchone()
+    if row is None:
+        raise UnknownKind(f"Unknown proposal kind: {kind}")
+    return str(row[0]), bool(row[1])
+
+
+def _record_event(conn, proposal_id: str, action: str, from_status: str | None,
+                  to_status: str, actor: str | None, note: str | None) -> None:
+    conn.execute(
+        "INSERT INTO video_proposal_events"
+        " (proposal_id, action, from_status, to_status, actor, note)"
+        " VALUES (%s, %s, %s, %s, %s, %s)",
+        (proposal_id, action, from_status, to_status, actor, note),
+    )
+
+
+def _row(conn_row) -> dict[str, Any]:
+    record = dict(zip(_COLUMNS, conn_row, strict=True))
+    for field in ("payload", "evidence"):
+        if isinstance(record.get(field), (str, bytes)):
+            try:
+                record[field] = json.loads(record[field])
+            except ValueError:
+                record[field] = {}
+    return record
+
+
+def upsert_proposal(conn, *, kind: str, source: str, video_id: str | None = None,
+                    performer_id: str | None = None, payload: dict[str, Any] | None = None,
+                    evidence: dict[str, Any] | None = None,
+                    confidence: float | None = None, source_ref: str | None = None,
+                    claim: dict[str, Any] | None = None, exclusive: bool = False,
+                    actor: str = "pipeline") -> dict[str, Any]:
+    """File a claim, refreshing the live row for it or superseding a rival one.
+
+    ``exclusive`` says the source names at most one winner for this film, so a new
+    claim from it replaces the pending one it contradicts. Sources that name
+    several people - a film with three cast members - leave the flag off: their
+    claims are different claims and have to wait side by side.
+    """
+    ensure_kinds(conn)
+    subject, _human_only = _knowledge(conn, kind)
+    if subject == "video" and not video_id:
+        raise ValueError("A video-scoped proposal needs a video")
+    if confidence is not None and not 0.0 <= float(confidence) <= 1.0:
+        raise ValueError("Confidence must be between 0 and 1")
+    key = dedupe_key(kind, video_id=video_id, performer_id=performer_id, claim=claim)
+    payload = dict(payload or {})
+    evidence = dict(evidence or {})
+
+    # A source that names one winner cannot leave its earlier winner pending too:
+    # two live proposals from the same source contradict each other, and the
+    # reviewer would have to guess which one the run still believes.
+    rivals = []
+    if exclusive:
+        rivals = conn.execute(
+            "SELECT proposal_id FROM video_proposals"
+            " WHERE kind = %s AND source = %s AND status = 'pending' AND dedupe_key <> %s"
+            "   AND video_id IS NOT DISTINCT FROM %s",
+            (kind, source, key, video_id),
+        ).fetchall()
+    for (rival_id,) in rivals:
+        conn.execute(
+            "UPDATE video_proposals SET status = 'superseded',"
+            " updated_at = CURRENT_TIMESTAMP WHERE proposal_id = %s AND status = 'pending'",
+            (str(rival_id),),
+        )
+        _record_event(conn, str(rival_id), "superseded", "pending", "superseded",
+                      actor, f"replaced by a new {source} claim")
+
+    existing = conn.execute(
+        "SELECT proposal_id, status, payload, evidence FROM video_proposals"
+        " WHERE dedupe_key = %s AND status = 'pending'",
+        (key,),
+    ).fetchone()
+    if existing is not None:
+        proposal_id = str(existing[0])
+        conn.execute(
+            "UPDATE video_proposals SET payload = %s::jsonb, evidence = %s::jsonb,"
+            " confidence = %s, source = %s, source_ref = %s, updated_at = CURRENT_TIMESTAMP"
+            " WHERE proposal_id = %s",
+            (json.dumps(payload), json.dumps(evidence), confidence, source, source_ref,
+             proposal_id),
+        )
+        return {"proposal_id": proposal_id, "status": "pending", "created": False,
+                "superseded": [str(rival[0]) for rival in rivals]}
+
+    proposal_id = uuid4().hex
+    conn.execute(
+        "INSERT INTO video_proposals"
+        " (proposal_id, kind, video_id, performer_id, source, source_ref, payload, evidence,"
+        "  confidence, status, dedupe_key)"
+        " VALUES (%s, %s, %s, %s, %s, %s, %s::jsonb, %s::jsonb, %s, 'pending', %s)",
+        (proposal_id, kind, video_id, performer_id, source, source_ref, json.dumps(payload),
+         json.dumps(evidence), confidence, key),
+    )
+    _record_event(conn, proposal_id, "created", None, "pending", actor, None)
+    return {"proposal_id": proposal_id, "status": "pending", "created": True,
+            "superseded": [str(rival[0]) for rival in rivals]}
+
+
+def decide_proposal(conn, proposal_id: str, *, status: str, actor: str = "reviewer",
+                    note: str | None = None) -> bool:
+    """Move a pending proposal to a decision; returns False when it was not pending."""
+    target = str(status or "").strip().lower()
+    if target not in ("approved", "rejected", "skipped", "withdrawn"):
+        raise ValueError("A decision is approved, rejected, skipped or withdrawn")
+    row = conn.execute(
+        "SELECT status FROM video_proposals WHERE proposal_id = %s FOR UPDATE",
+        (proposal_id,),
+    ).fetchone()
+    if row is None or str(row[0]) != "pending":
+        return False
+    conn.execute(
+        "UPDATE video_proposals SET status = %s, decided_at = CURRENT_TIMESTAMP,"
+        " decided_by = %s, updated_at = CURRENT_TIMESTAMP WHERE proposal_id = %s",
+        (target, actor, proposal_id),
+    )
+    _record_event(conn, proposal_id, target, "pending", target, actor, note)
+    return True
+
+
+def revert_proposal(conn, proposal_id: str, *, actor: str = "reviewer",
+                    note: str | None = None) -> str | None:
+    """Return a decided proposal to the queue; returns the status it came back from."""
+    row = conn.execute(
+        "SELECT status FROM video_proposals WHERE proposal_id = %s FOR UPDATE",
+        (proposal_id,),
+    ).fetchone()
+    if row is None:
+        return None
+    previous = str(row[0])
+    if previous in ("pending", "superseded"):
+        return None
+    conn.execute(
+        "UPDATE video_proposals SET status = 'pending', decided_at = NULL, decided_by = NULL,"
+        " applied_at = NULL, applied_by = NULL, updated_at = CURRENT_TIMESTAMP"
+        " WHERE proposal_id = %s",
+        (proposal_id,),
+    )
+    _record_event(conn, proposal_id, "reverted", previous, "pending", actor, note)
+    return previous
+
+
+def list_proposals(conn, *, kind: str | None = None, status: str | None = None,
+                   video_id: str | None = None, limit: int = 50) -> list[dict[str, Any]]:
+    """The queue, newest first, optionally narrowed to one kind, status or film."""
+    clauses, params = [], []
+    if kind:
+        clauses.append("kind = %s")
+        params.append(str(kind).strip().lower())
+    if status:
+        target = str(status).strip().lower()
+        if target not in STATUSES:
+            raise ValueError(f"Unknown proposal status: {target}")
+        clauses.append("status = %s")
+        params.append(target)
+    if video_id:
+        clauses.append("video_id = %s")
+        params.append(str(video_id))
+    where = f" WHERE {' AND '.join(clauses)}" if clauses else ""
+    params.append(max(1, min(int(limit), 500)))
+    rows = conn.execute(
+        "SELECT " + ", ".join(_COLUMNS) + " FROM video_proposals"
+        + where + " ORDER BY created_at DESC LIMIT %s",
+        tuple(params),
+    ).fetchall()
+    return [_row(row) for row in rows]
+
+
+def proposal_stats(conn, *, hours: int = 168) -> dict[str, Any]:
+    """How much is waiting, per kind and status, in the last ``hours``."""
+    window = max(1, min(int(hours), 8760))
+    totals = conn.execute(
+        "SELECT count(*) FILTER (WHERE status = 'pending'),"
+        "       count(*) FILTER (WHERE status = 'approved'),"
+        "       count(*) FILTER (WHERE status = 'rejected'),"
+        "       count(*) FILTER (WHERE status = 'skipped'),"
+        "       count(*) FILTER (WHERE status = 'superseded'),"
+        "       count(DISTINCT video_id)"
+        " FROM video_proposals"
+        " WHERE created_at > CURRENT_TIMESTAMP - make_interval(hours => %s)",
+        (window,),
+    ).fetchone()
+    by_kind = conn.execute(
+        "SELECT kind, status, count(*) FROM video_proposals"
+        " WHERE created_at > CURRENT_TIMESTAMP - make_interval(hours => %s)"
+        " GROUP BY kind, status ORDER BY kind, status",
+        (window,),
+    ).fetchall()
+    history = conn.execute(
+        "SELECT action, count(*) FROM video_proposal_events"
+        " WHERE at > CURRENT_TIMESTAMP - make_interval(hours => %s)"
+        " GROUP BY action ORDER BY count(*) DESC",
+        (window,),
+    ).fetchall()
+    return {
+        "since_hours": window,
+        "totals": {"pending": int(totals[0]), "approved": int(totals[1]),
+                   "rejected": int(totals[2]), "skipped": int(totals[3]),
+                   "superseded": int(totals[4]), "videos": int(totals[5])},
+        "by_kind": [{"kind": row[0], "status": row[1], "proposals": int(row[2])}
+                    for row in by_kind],
+        "history": [{"action": row[0], "events": int(row[1])} for row in history],
+    }

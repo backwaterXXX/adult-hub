@@ -16,6 +16,11 @@ stored; observations live only in the child process and in the JSON that
 crosses the boundary for the duration of one job.  Rows are kept until an
 operator deletes them and cascade away with their pHash job, and they never fail
 the job that produced them.
+
+The same claim is mirrored into the shared proposal queue (``video_proposals``,
+migration 0042) so Stage 6 can read one queue instead of four; the panel keeps
+reading ``video_cast_proposals`` until then, and a failed mirror never costs the
+decision it copied.
 """
 
 from __future__ import annotations
@@ -333,6 +338,33 @@ def store_decision(db_url: str | None, job_id: str, shadow_payload: dict[str, An
     return stored
 
 
+def _mirror_to_shared_queue(conn, log, *, video_id: str, job_id: str, performer_id: str,
+                            name: str, summary: dict[str, Any]) -> None:
+    """File the same claim in the shared queue, without depending on it.
+
+    The panel still reads ``video_cast_proposals``; this writes the row the shared
+    model would serve after Stage 6.2, so the migration can be verified on live
+    traffic instead of a replay. A failure here must never cost the decision.
+    """
+    try:
+        from common.proposals import upsert_proposal
+
+        upsert_proposal(
+            conn, kind="cast", source="phash", video_id=video_id,
+            performer_id=performer_id, source_ref=job_id,
+            payload={"performer_name": name, "decision_job_id": job_id},
+            evidence={"level": summary.get("level"), "reason": summary.get("reason"),
+                      "score": summary.get("score"), "margin": summary.get("margin"),
+                      "support": summary.get("support"),
+                      "frames": summary.get("frames") or {}},
+            confidence=None if summary.get("score") is None else float(summary["score"]),
+            claim={"performer_id": performer_id}, actor="phash-shadow",
+            exclusive=True,
+        )
+    except Exception as exc:
+        log.debug("Shared queue mirror skipped (%s)", type(exc).__name__)
+
+
 # A decision that names somebody becomes a row in the shared proposal queue, where
 # a reviewer approves or rejects it. Nothing here writes cast: the proposal is a
 # claim, and approving it is a separate, human step.
@@ -390,6 +422,9 @@ def record_decision_proposal(db_url: str | None, job_id: str, shadow_payload: di
                 actor="phash-shadow",
                 decision_job_id=job_id,
             )
+            _mirror_to_shared_queue(conn, log, video_id=video_id, job_id=job_id,
+                                    performer_id=str(performer_id), name=name,
+                                    summary=summary)
             conn.commit()
         finally:
             conn.close()
