@@ -169,14 +169,14 @@ const metadataDialog = elements.get('metadataDialog');
 const detailOverlay = elements.get('detailOverlay');
 const openDialogs = [operationDialog, metadataDialog, detailOverlay];
 let detailDrawer = null;
-const expectedRoutes = ['start', 'library', 'sources', 'performers', 'jobs', 'schedules', 'usage', 'system'];
+const expectedRoutes = ['start', 'library', 'sources', 'performers', 'jobs', 'schedules', 'usage', 'automation', 'system'];
 assert.deepEqual(navLinks.map(link => link.dataset.route),
-  ['start', 'library', 'performers', 'sources', 'jobs', 'schedules', 'usage', 'system'],
-  'the primary navigation must expose exactly the eight Stage 2 destinations in order');
+  ['start', 'library', 'performers', 'sources', 'jobs', 'schedules', 'usage', 'automation', 'system'],
+  'the primary navigation must expose exactly the nine Stage 2 destinations in order');
 const primaryLabels = [...html.matchAll(/<a\b[^>]*data-route="[^"]+"[^>]*>([\s\S]*?)<\/a>/g)]
   .map(([, contents]) => contents.replace(/<span\b[^>]*aria-hidden="true"[^>]*>[\s\S]*?<\/span>/g, '')
     .replace(/<[^>]*>/g, '').replace(/&amp;/g, '&').trim());
-assert.deepEqual(primaryLabels, ['Overview', 'Library', 'Performers', 'Sources', 'Tasks', 'Schedules', 'Usage', 'System'],
+assert.deepEqual(primaryLabels, ['Overview', 'Library', 'Performers', 'Sources', 'Tasks', 'Schedules', 'Usage', 'Automation', 'System'],
   'the primary navigation uses the Stage 2 section names');
 
 const detailRenderer = routerSource.slice(routerSource.indexOf('async function loadAvailabilityHistory'), routerSource.indexOf('function duration(value)'));
@@ -669,11 +669,11 @@ const context = {
   await refresh();
 
   const routeTitles = {
-    start: 'Overview', library: 'Library', sources: 'Sources', performers: 'Performers', jobs: 'Tasks', schedules: 'Schedules', usage: 'Usage', system: 'System',
+    start: 'Overview', library: 'Library', sources: 'Sources', performers: 'Performers', jobs: 'Tasks', schedules: 'Schedules', usage: 'Usage', automation: 'Automation', system: 'System',
   };
   const navOwners = {
     start: 'start', library: 'library', performers: 'performers',
-    sources: 'sources', jobs: 'jobs', schedules: 'schedules', usage: 'usage', system: 'system',
+    sources: 'sources', jobs: 'jobs', schedules: 'schedules', usage: 'usage', automation: 'automation', system: 'system',
   };
   const onHashChange = windowListeners.get('hashchange');
   assert.equal(typeof onHashChange, 'function', 'The router must listen for direct hash navigation');
@@ -687,7 +687,7 @@ const context = {
     assert.deepEqual(navLinks.filter(link => link.getAttribute('aria-current') === 'page').map(link => link.dataset.route), [navOwners[route]],
       `${route} must activate the Stage 2 section that owns it`);
     assert.equal(elements.get('crumbCurrent').textContent, routeTitles[route], `${route} must update the breadcrumb`);
-    if (['sources', 'jobs', 'schedules', 'usage', 'system'].includes(route)) {
+    if (['sources', 'jobs', 'schedules', 'usage', 'automation', 'system'].includes(route)) {
       assert.equal(elements.get('operationalTitle').textContent, routeTitles[route],
         `${route} must name the shared operational view after navigation`);
     }

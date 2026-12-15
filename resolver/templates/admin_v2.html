@@ -17,6 +17,7 @@
   <script defer src="/admin/assets-v2/matching.js"></script>
   <script defer src="/admin/assets-v2/proposals.js"></script>
   <script defer src="/admin/assets-v2/devices.js"></script>
+  <script defer src="/admin/assets-v2/automation.js"></script>
   <script defer src="/admin/assets-v2/admin-v2-main.js"></script>
   <script defer src="/admin/assets-v2/section-tabs.js"></script>
   <script defer src="/admin/assets-v2/jobs.js"></script>
@@ -52,6 +53,7 @@
         <a href="#jobs" data-route="jobs"><span class="nav-icon" aria-hidden="true">◷</span>Tasks</a>
         <a href="#schedules" data-route="schedules"><span class="nav-icon" aria-hidden="true">◷</span>Schedules</a>
         <a href="#usage" data-route="usage"><span class="nav-icon" aria-hidden="true">▮</span>Usage</a>
+        <a href="#automation" data-route="automation"><span class="nav-icon" aria-hidden="true">◎</span>Automation</a>
         <a href="#system" data-route="system"><span class="nav-icon" aria-hidden="true">⚙</span>System</a>
       </nav>
       <div class="sidebar-bottom">
@@ -262,6 +264,42 @@
             <a href="#system?tab=maintenance" data-system-tab="maintenance">Maintenance</a>
             <a href="#system?tab=devices" data-system-tab="devices">Devices</a>
           </nav>
+          <section id="automationView" class="panel operation-history-panel" hidden aria-labelledby="automationTitle">
+            <div class="panel-heading"><div><p class="eyebrow">CATALOG AUTOMATION</p><h2 id="automationTitle">What the rules did, and what needs you</h2><p class="page-intro">Applied, approved and changed are three different numbers: a claim that was already true is closed without writing anything. Waiting claims are counted, not listed, because they need nobody.</p></div><div class="jobs-filter-actions"><button class="button button-quiet" type="button" id="automationRefresh">Refresh</button></div></div>
+            <div id="automationFeedback" class="catalog-feedback" role="status" aria-live="polite">Loading the automation summary…</div>
+            <dl class="automation-summary" id="automationNumbers"></dl>
+            <p id="automationStatus" class="panel-footnote" aria-live="polite"></p>
+            <section class="automation-attention" aria-labelledby="automationAttentionTitle">
+              <div class="panel-heading"><div><h3 id="automationAttentionTitle">Needs attention</h3><p class="page-intro">Grouped by the rule that stopped. One row per rule, with the number of films behind it, so a repeated problem is one decision and not a thousand.</p></div></div>
+              <div id="automationAttentionRows" class="operation-history-list" aria-live="polite"></div>
+            </section>
+            <section class="automation-rules" aria-labelledby="automationRulesTitle">
+              <div class="panel-heading"><div><h3 id="automationRulesTitle">Rules</h3><p class="page-intro">Every rule has a stable id, the reason it exists and a switch. Switching one off takes effect on the next pass and is recorded in the rule row.</p></div></div>
+              <div class="table-wrap">
+                <table class="video-table automation-rules-table">
+                  <thead><tr><th>Rule</th><th>Decides</th><th>Decisions</th><th>Changes</th><th>Enabled</th></tr></thead>
+                  <tbody id="automationRuleRows"></tbody>
+                </table>
+              </div>
+            </section>
+            <section class="automation-history" aria-labelledby="automationHistoryTitle">
+              <div class="panel-heading"><div><h3 id="automationHistoryTitle">History</h3><p class="page-intro">Exceptions only by default. A revert is prepared first and written only when it is confirmed; a conflict means somebody edited the film after the automation did.</p></div></div>
+              <div class="filter-bar">
+                <div class="filter-field"><label for="automationDecisionFilter">Decision</label><select id="automationDecisionFilter"><option value="review" selected>Exceptions (review)</option><option value="">Every decision</option><option value="auto_apply">Applied automatically</option><option value="defer">Waiting</option><option value="reject">Rejected</option></select></div>
+                <div class="filter-field"><label for="automationOutcomeFilter">Outcome</label><select id="automationOutcomeFilter"><option value="" selected>Any outcome</option><option value="applied">Data changed</option><option value="closed">Already true</option><option value="queued_for_review">Queued for review</option><option value="failed">Failed</option><option value="reverted">Reverted</option></select></div>
+                <div class="filter-field automation-check"><input type="checkbox" id="automationChangedOnly"><label for="automationChangedOnly">Only rows that changed data</label></div>
+                <div class="filter-field automation-check"><input type="checkbox" id="automationConflictsOnly"><label for="automationConflictsOnly">Only source conflicts</label></div>
+                <button class="button button-quiet" type="button" id="automationAdvancedToggle" aria-expanded="false" aria-controls="automationHistoryWrap">Show the full queue</button>
+              </div>
+              <div class="table-wrap" id="automationHistoryWrap">
+                <table class="video-table automation-history-table">
+                  <thead><tr><th>When</th><th>Rule</th><th>Film</th><th>Decision</th><th>Outcome</th><th>Change</th><th><span class="sr-only">Actions</span></th></tr></thead>
+                  <tbody id="automationHistoryRows"></tbody>
+                </table>
+              </div>
+              <div class="pagination" id="automationHistoryPagination" hidden><button class="button button-quiet" type="button" id="automationHistoryPrev">← Previous</button><span id="automationHistoryPageInfo">Page 1</span><button class="button button-quiet" type="button" id="automationHistoryNext">Next →</button></div>
+            </section>
+          </section>
           <section id="systemStatusView" class="panel operation-history-panel" hidden aria-labelledby="systemStatusTitle">
             <div class="panel-heading"><div><h2 id="systemStatusTitle">Service status</h2><p class="page-intro">Current checks for the database, the resolver and the workers.</p></div></div>
             <div id="writeAccessNotice" class="state-banner" hidden role="status"></div>
