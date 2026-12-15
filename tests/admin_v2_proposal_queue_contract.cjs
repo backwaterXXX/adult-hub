@@ -73,7 +73,10 @@ const AdminV2 = {
   },
   async postJson(url, payload) {
     requests.push({ method: 'POST', url, payload });
-    return { ok: true, changed: true };
+    // The queue the panel reloads afterwards shows the decision it just made.
+    const target = (kindPayload.proposals || []).find(item => url.includes(item.proposal_id));
+    if (target) target.status = payload.status === 'pending' ? 'pending' : payload.status;
+    return { ok: true, changed: true, status: payload.status, previous: 'pending' };
   },
 };
 const setInterval = () => 1;
@@ -133,9 +136,11 @@ function firstRow(hostId) {
   const row = firstRow('#proposalQueueRows');
   assert.equal(row.children[0].textContent, 'Name', 'the kind column is labelled');
   assert.equal(row.children[1].textContent, 'Woody Fox', 'the claim names the candidate');
-  assert.equal(row.children[2].textContent, 'Brother Crush 8', 'the film is named, not its id');
-  assert.equal(row.children[5].textContent, 'Waiting for review', 'the status is spelled out');
-  assert.equal(row.children[6].textContent, '2026-12-01', 'the import date is shown');
+  assert.equal(row.children[3].textContent, 'Brother Crush 8', 'the film is named, not its id');
+  assert.ok(row.children[2].textContent.includes('uncatalogued_credit'),
+    'the evidence says why the name was proposed');
+  assert.equal(row.children[6].textContent, 'Waiting for review', 'the status is spelled out');
+  assert.equal(row.children[7].textContent, '2026-12-01', 'the import date is shown');
 
   assert.equal(hosts.get('#proposalQueueRows').hidden, false, 'the shared queue is visible');
   assert.equal(hosts.get('#proposalRows').hidden, true, 'the cast rows step aside');
@@ -146,7 +151,7 @@ function firstRow(hostId) {
       proposal_id: 'prop-10', kind: 'metadata', video_id: 'telegram:-100:1:3',
       performer_id: null, video_title: 'Street Market Score', source: 'stashdb',
       payload: { changes: { title: 'Street Market Score' }, expected_revision: 3 },
-      evidence: { confidence: 1.0 }, confidence: 1.0, status: 'approved',
+      evidence: { confidence: 1.0 }, confidence: 1.0, status: 'pending',
       created_at: '2026-12-04T10:00:00+00:00',
     }],
   };
@@ -156,8 +161,32 @@ function firstRow(hostId) {
   assert.equal(metaRow.children[0].textContent, 'Metadata', 'metadata rows are labelled');
   assert.ok(metaRow.children[1].textContent.includes('title: Street Market Score'),
     'the change itself is the claim');
-  assert.equal(metaRow.children[5].textContent, 'Approved', 'the stored status is shown');
-  assert.equal(metaRow.children[6].textContent, '2026-12-04', 'an ISO timestamp is formatted too');
+  assert.equal(metaRow.children[6].textContent, 'Waiting for review', 'the stored status is shown');
+  assert.equal(metaRow.children[7].textContent, '2026-12-04', 'an ISO timestamp is formatted too');
+  assert.ok(metaRow.children[2].textContent.includes('field(s)'),
+    'metadata evidence counts the fields it would change');
+
+  const pendingRow = firstRow('#proposalQueueRows');
+  const approveButton = pendingRow.children[8].children
+    .find(button => button.getAttribute('data-queue-status') === 'approved');
+  assert.ok(approveButton, 'a pending claim offers a decision');
+  approveButton.click();
+  await new Promise(resolve => setImmediate(resolve));
+
+  const posted = requests.filter(item => item.method === 'POST');
+  assert.equal(posted.length, 1, 'exactly one decision is sent');
+  assert.ok(posted[0].url.startsWith('/admin/api/v2/proposal-queue/prop-10/decision'),
+    'the decision goes to the shared queue');
+  assert.equal(posted[0].payload.status, 'approved', 'the chosen status is sent');
+  assert.ok(requests.filter(item => item.url.includes('kind=metadata')).length >= 2,
+    'the queue is reloaded for the same kind after a decision');
+
+  const approvedRow = firstRow('#proposalQueueRows');
+  const revertButton = approvedRow.children[8].children
+    .find(button => button.getAttribute('data-queue-status') === 'pending');
+  assert.ok(revertButton, 'a decided claim offers a revert');
+  assert.equal(approvedRow.children[8].children.length, 1,
+    'a decided claim offers nothing else');
 
   kindButtons.find(button => button.getAttribute('data-proposal-kind') === 'cast').click();
   await new Promise(resolve => setImmediate(resolve));

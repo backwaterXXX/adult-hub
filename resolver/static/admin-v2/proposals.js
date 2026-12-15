@@ -459,25 +459,97 @@
     proposals.forEach(proposal => { loadEvidence(proposal); });
   }
 
+  // What the source claims, in the words the reviewer needs: a name proposal
+  // carries the text it matched, a metadata proposal carries the fields it would
+  // change. Neither carries vectors or images, so this is the whole evidence.
+  function evidenceOf(proposal) {
+    const evidence = (proposal && proposal.evidence) || {};
+    const payload = (proposal && proposal.payload) || {};
+    const parts = [];
+    if (evidence.matched_text) parts.push(`matched “${String(evidence.matched_text)}”`);
+    if (evidence.source_field) parts.push(`from ${String(evidence.source_field)}`);
+    if (evidence.reason) parts.push(String(evidence.reason));
+    if (payload.expected_revision) parts.push(`revision ${String(payload.expected_revision)}`);
+    if (payload.changes && typeof payload.changes === 'object') {
+      parts.push(`${Object.keys(payload.changes).length} field(s)`);
+    }
+    return parts.length ? parts.join(' · ') : '—';
+  }
+
+  function queueDecisionButton(label, className, proposal, status) {
+    const button = el('button', className, label);
+    button.type = 'button';
+    button.setAttribute('data-queue-proposal', proposal.proposal_id);
+    button.setAttribute('data-queue-status', status);
+    button.addEventListener('click', () => queueDecide(proposal, status, button));
+    return button;
+  }
+
+  function queueActions(proposal) {
+    const actions = el('td');
+    if (proposal.status === 'pending') {
+      actions.append(
+        queueDecisionButton('Approve', 'button button-primary', proposal, 'approved'),
+        queueDecisionButton('Reject', 'button button-quiet', proposal, 'rejected'),
+        // A name that could belong to two people is not a wrong name: skipping
+        // keeps it out of the way without calling the source mistaken.
+        queueDecisionButton('Not sure', 'button button-quiet', proposal, 'skipped'),
+      );
+    } else if (proposal.status !== 'superseded') {
+      actions.append(queueDecisionButton('Revert', 'button button-quiet', proposal, 'pending'));
+    }
+    return actions;
+  }
+
+  async function queueDecide(proposal, status, button) {
+    const feedback = $('#proposalFeedback');
+    const label = subjectOf(proposal);
+    button.disabled = true;
+    window.AdminV2.setFeedback(feedback, `${labelFor(status)} ${label}…`);
+    try {
+      const result = await window.AdminV2.postJson(
+        `${queueEndpoint}/${encodeURIComponent(proposal.proposal_id)}/decision`,
+        { status, actor: 'admin', note: null },
+      );
+      if (result && result.changed === false) {
+        window.AdminV2.setFeedback(feedback,
+          'That proposal had already been decided; the queue is being reloaded.', 'error');
+      } else if (status === 'pending') {
+        window.AdminV2.setFeedback(feedback,
+          `${label}: decision withdrawn${result && result.previous ? ` (was ${statusName(result.previous).toLowerCase()})` : ''}.`);
+      } else {
+        window.AdminV2.setFeedback(feedback, `${label}: ${statusName(status).toLowerCase()}.`);
+      }
+    } catch (error) {
+      window.AdminV2.setFeedback(feedback, error.message || 'The decision was not stored.', 'error');
+    } finally {
+      button.disabled = false;
+      loadSharedQueue();
+    }
+  }
+
   function renderQueueKind(proposals) {
     const rows = proposals.map(proposal => {
       const row = el('tr');
       row.append(
         cell(KIND_LABELS[proposal.kind] || proposal.kind, false, 'Kind'),
         cell(subjectOf(proposal), false, 'Claim'),
+        cell(evidenceOf(proposal), false, 'Evidence'),
         cell(proposal.video_title || 'untitled film', false, 'Film'),
         cell(sourceName(proposal.source), false, 'Source'),
         cell(percent(proposal.confidence), true, 'Confidence'),
         cell(statusName(proposal.status), false, 'Status'),
         cell(moment(proposal.created_at), false, 'Added'),
+        queueActions(proposal),
       );
       return row;
     });
     const host = $('#proposalQueueRows');
     if (!host) return;
     host.replaceChildren(table(
-      [['Kind', false], ['Claim', false], ['Film', false], ['Source', false],
-        ['Confidence', true], ['Status', false], ['Added', false]],
+      [['Kind', false], ['Claim', false], ['Evidence', false], ['Film', false],
+        ['Source', false], ['Confidence', true], ['Status', false], ['Added', false],
+        ['', false]],
       rows,
       `Nothing in this queue has the "${statusName(statusFilter).toLowerCase()}" status.`,
     ));
@@ -514,8 +586,8 @@
         feedback,
         `${proposals.length} ${statusName(statusFilter).toLowerCase()} `
         + `${KIND_LABELS[kindFilter] || kindFilter} proposal${proposals.length === 1 ? '' : 's'} shown`
-        + ` · updated ${stamp()}. These are the same claims the cast queue records,`
-        + ' read from the shared queue; decisions still belong to the cast view.',
+        + ` · updated ${stamp()}. Approving records the decision on this claim;`
+        + ' it never writes cast entries.',
       );
     } catch (error) {
       if (seq !== requestSeq) return;
