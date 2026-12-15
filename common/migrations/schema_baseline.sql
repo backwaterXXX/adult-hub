@@ -1840,6 +1840,12 @@ CREATE OR REPLACE FUNCTION public.catalog_search_normalize(value text)
 RETURNS text LANGUAGE sql IMMUTABLE STRICT PARALLEL SAFE AS $$
     SELECT lower(public.unaccent('public.unaccent'::regdictionary, normalize(value)))
 $$;
+CREATE INDEX IF NOT EXISTS idx_videos_source_text_trgm ON public.videos USING gin (source_text gin_trgm_ops);
+
+CREATE INDEX IF NOT EXISTS idx_videos_source_filename_trgm ON public.videos USING gin (source_filename gin_trgm_ops);
+
+CREATE INDEX IF NOT EXISTS idx_videos_channel_name_trgm ON public.videos USING gin (channel_name gin_trgm_ops);
+
 CREATE INDEX IF NOT EXISTS idx_videos_normalized_title_trgm
     ON public.videos USING gin (public.catalog_search_normalize(title) gin_trgm_ops);
 
