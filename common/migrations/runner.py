@@ -63,6 +63,9 @@ from common.migrations.m0043_face_analysis_queue import migration as face_analys
 from common.migrations.m0044_performer_merge_journal import (
     migration as performer_merge_journal,
 )
+from common.migrations.m0045_catalog_automation import (
+    migration as catalog_automation,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -113,6 +116,7 @@ MIGRATIONS: tuple[Migration, ...] = (
     unified_proposals,
     face_analysis_queue,
     performer_merge_journal,
+    catalog_automation,
 )
 
 
@@ -190,6 +194,10 @@ APPLICATION_TABLES: tuple[str, ...] = (
     "performer_lookalike_audits",
     "performer_lookalike_exclusions",
     "performer_merge_journal",
+    "automation_rules",
+    "automation_proposal_state",
+    "automation_decisions",
+    "processing_state",
     "performer_reference_galleries",
     "performer_reference_embeddings",
     "performer_catalog",

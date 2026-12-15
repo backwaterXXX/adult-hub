@@ -633,6 +633,7 @@ CREATE TABLE public.performer_merge_journal (
     created_at timestamp with time zone DEFAULT CURRENT_TIMESTAMP NOT NULL,
     undone_at timestamp with time zone,
     undone_by text,
+    undo_report jsonb,
     CONSTRAINT performer_merge_journal_payload_ck CHECK ((jsonb_typeof(payload) = 'object'::text))
 );
 
@@ -1944,3 +1945,116 @@ CREATE INDEX video_proposals_queue ON public.video_proposals USING btree (kind, 
 CREATE INDEX video_proposals_video ON public.video_proposals USING btree (video_id, created_at DESC);
 
 CREATE INDEX video_proposal_events_proposal ON public.video_proposal_events USING btree (proposal_id, event_id);
+
+-- Catalog automation (migration 0045): rules, decision history, evaluation
+-- memory and the incremental per-film processing ledger.
+CREATE TABLE public.automation_rules (
+    rule_id text NOT NULL,
+    decision text NOT NULL,
+    title text NOT NULL,
+    reason text NOT NULL,
+    rule_version integer DEFAULT 1 NOT NULL,
+    enabled boolean DEFAULT true NOT NULL,
+    created_at timestamp with time zone DEFAULT CURRENT_TIMESTAMP NOT NULL,
+    updated_at timestamp with time zone DEFAULT CURRENT_TIMESTAMP NOT NULL,
+    CONSTRAINT automation_rules_decision_ck CHECK ((decision = ANY (ARRAY['auto_apply'::text, 'defer'::text, 'review'::text, 'reject'::text]))),
+    CONSTRAINT automation_rules_rule_id_ck CHECK ((btrim(rule_id) <> ''::text)),
+    CONSTRAINT automation_rules_version_ck CHECK ((rule_version >= 1))
+);
+
+CREATE TABLE public.automation_proposal_state (
+    proposal_id text NOT NULL,
+    rule_id text NOT NULL,
+    decision text NOT NULL,
+    evaluated_hash text NOT NULL,
+    evaluated_at timestamp with time zone DEFAULT CURRENT_TIMESTAMP NOT NULL,
+    defer_count integer DEFAULT 0 NOT NULL,
+    next_attempt_at timestamp with time zone,
+    details jsonb DEFAULT '{}'::jsonb NOT NULL,
+    CONSTRAINT automation_proposal_state_decision_ck CHECK ((decision = ANY (ARRAY['auto_apply'::text, 'defer'::text, 'review'::text, 'reject'::text]))),
+    CONSTRAINT automation_proposal_state_defer_ck CHECK ((defer_count >= 0)),
+    CONSTRAINT automation_proposal_state_details_ck CHECK ((jsonb_typeof(details) = 'object'::text))
+);
+
+CREATE TABLE public.automation_decisions (
+    decision_id bigint NOT NULL,
+    proposal_id text,
+    video_id text,
+    kind text NOT NULL,
+    rule_id text NOT NULL,
+    rule_version integer DEFAULT 1 NOT NULL,
+    decision text NOT NULL,
+    outcome text NOT NULL,
+    reason text NOT NULL,
+    changed boolean DEFAULT false NOT NULL,
+    cast_first boolean DEFAULT false NOT NULL,
+    cast_widened boolean DEFAULT false NOT NULL,
+    details jsonb DEFAULT '{}'::jsonb NOT NULL,
+    actor text NOT NULL,
+    at timestamp with time zone DEFAULT CURRENT_TIMESTAMP NOT NULL,
+    reverted_at timestamp with time zone,
+    reverted_by text,
+    CONSTRAINT automation_decisions_decision_ck CHECK ((decision = ANY (ARRAY['auto_apply'::text, 'defer'::text, 'review'::text, 'reject'::text]))),
+    CONSTRAINT automation_decisions_details_ck CHECK ((jsonb_typeof(details) = 'object'::text)),
+    CONSTRAINT automation_decisions_outcome_ck CHECK ((outcome = ANY (ARRAY['applied'::text, 'closed'::text, 'deferred'::text, 'queued_for_review'::text, 'rejected'::text, 'reverted'::text, 'failed'::text])))
+);
+
+ALTER TABLE public.automation_decisions ALTER COLUMN decision_id ADD GENERATED ALWAYS AS IDENTITY (
+    SEQUENCE NAME public.automation_decisions_decision_id_seq
+    START WITH 1
+    INCREMENT BY 1
+    NO MINVALUE
+    NO MAXVALUE
+    CACHE 1
+);
+
+CREATE TABLE public.processing_state (
+    video_id text NOT NULL,
+    stage text NOT NULL,
+    input_version text NOT NULL,
+    algorithm_version text NOT NULL,
+    outcome text NOT NULL,
+    reason text,
+    attempt_count integer DEFAULT 0 NOT NULL,
+    error_streak integer DEFAULT 0 NOT NULL,
+    last_attempt_at timestamp with time zone DEFAULT CURRENT_TIMESTAMP NOT NULL,
+    next_attempt_at timestamp with time zone,
+    updated_at timestamp with time zone DEFAULT CURRENT_TIMESTAMP NOT NULL,
+    CONSTRAINT processing_state_attempts_ck CHECK (((attempt_count >= 0) AND (error_streak >= 0))),
+    CONSTRAINT processing_state_outcome_ck CHECK ((outcome = ANY (ARRAY['done'::text, 'no_match'::text, 'error'::text, 'skipped'::text])))
+);
+
+ALTER TABLE ONLY public.automation_decisions
+    ADD CONSTRAINT automation_decisions_pkey PRIMARY KEY (decision_id);
+
+ALTER TABLE ONLY public.automation_proposal_state
+    ADD CONSTRAINT automation_proposal_state_pkey PRIMARY KEY (proposal_id);
+
+ALTER TABLE ONLY public.automation_rules
+    ADD CONSTRAINT automation_rules_pkey PRIMARY KEY (rule_id);
+
+ALTER TABLE ONLY public.processing_state
+    ADD CONSTRAINT processing_state_pkey PRIMARY KEY (video_id, stage);
+
+ALTER TABLE ONLY public.automation_decisions
+    ADD CONSTRAINT automation_decisions_proposal_id_fkey FOREIGN KEY (proposal_id) REFERENCES public.video_proposals(proposal_id) ON DELETE CASCADE;
+
+ALTER TABLE ONLY public.automation_proposal_state
+    ADD CONSTRAINT automation_proposal_state_proposal_id_fkey FOREIGN KEY (proposal_id) REFERENCES public.video_proposals(proposal_id) ON DELETE CASCADE;
+
+ALTER TABLE ONLY public.processing_state
+    ADD CONSTRAINT processing_state_video_id_fkey FOREIGN KEY (video_id) REFERENCES public.videos(id) ON DELETE CASCADE;
+
+CREATE INDEX automation_decisions_open_reverts ON public.automation_decisions USING btree (at DESC) WHERE (changed AND (reverted_at IS NULL));
+
+CREATE INDEX automation_decisions_recent ON public.automation_decisions USING btree (at DESC, decision_id DESC);
+
+CREATE INDEX automation_decisions_rule ON public.automation_decisions USING btree (rule_id, at DESC);
+
+CREATE INDEX automation_decisions_video ON public.automation_decisions USING btree (video_id, at DESC);
+
+CREATE INDEX automation_proposal_state_due ON public.automation_proposal_state USING btree (decision, next_attempt_at);
+
+CREATE INDEX processing_state_due ON public.processing_state USING btree (stage, next_attempt_at);
+
+CREATE INDEX processing_state_outcome ON public.processing_state USING btree (stage, outcome);
