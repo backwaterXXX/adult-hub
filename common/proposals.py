@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import unicodedata
 from typing import Any
 from uuid import uuid4
 
@@ -64,6 +65,58 @@ def ensure_kinds(conn) -> None:
             " VALUES (%s, %s, %s, %s) ON CONFLICT (kind) DO NOTHING",
             (entry["kind"], entry["subject"], entry["apply_path"], entry["human_only"]),
         )
+
+
+def claim_text(kind: str, payload: dict[str, Any] | None) -> str:
+    """One spelling for a claim, so spacing and case are not a new question.
+
+    A claim filed by two runs of the same source often differs only in whitespace or
+    capitalisation. Hashing the raw text made those look like different claims: the
+    queue asked a person the same question again, and the rejection they had already
+    given no longer covered it. The *name* is what they decided; its spelling is not.
+    """
+    body = payload or {}
+    if kind in ("cast", "performer_name", "alias"):
+        text = str(body.get("performer_name") or body.get("candidate")
+                   or body.get("normalized") or "")
+    elif kind == "metadata":
+        text = json.dumps(body.get("changes") or {}, sort_keys=True, default=str)
+    else:
+        text = json.dumps(body, sort_keys=True, default=str)
+    return " ".join(unicodedata.normalize("NFC", text).casefold().split())
+
+
+def rejected_claim(conn, *, kind: str, video_id: str | None, performer_id: str | None,
+                   payload: dict[str, Any] | None) -> dict[str, Any] | None:
+    """A person's rejection of the same claim, whatever its spelling.
+
+    Looks past ``dedupe_key`` on purpose: the key hashes the text as it arrived, so a
+    re-worded claim has a different one. A decision a person made is about the film
+    and the name, and it must survive the source's formatting.
+    """
+    rows = conn.execute(
+        "SELECT proposal_id, status, decided_by, payload FROM video_proposals"
+        " WHERE kind = %s AND video_id IS NOT DISTINCT FROM %s"
+        "   AND performer_id IS NOT DISTINCT FROM %s AND status IN ('rejected', 'skipped')"
+        " ORDER BY updated_at DESC, proposal_id LIMIT 25",
+        (kind, video_id, performer_id),
+    ).fetchall()
+    wanted = claim_text(kind, payload)
+    for proposal_id, status, decided_by, stored in rows:
+        if str(decided_by or "").startswith("automation:"):
+            # Automation rejecting the same claim again is its own business; only a
+            # person's decision is the answer a re-run must not ask for again.
+            continue
+        body = stored
+        if isinstance(body, (str, bytes)):
+            try:
+                body = json.loads(body)
+            except ValueError:
+                body = {}
+        if claim_text(kind, body if isinstance(body, dict) else {}) == wanted:
+            return {"proposal_id": str(proposal_id), "status": str(status),
+                    "decided_by": decided_by}
+    return None
 
 
 def dedupe_key(kind: str, *, video_id: str | None, performer_id: str | None,
@@ -180,6 +233,14 @@ def upsert_proposal(conn, *, kind: str, source: str, video_id: str | None = None
     if decided is not None:
         return {"proposal_id": str(decided[0]), "status": str(decided[1]), "created": False,
                 "suppressed": True, "superseded": [str(rival[0]) for rival in rivals]}
+    # The same claim, spelled differently by the next run of the same source, is the
+    # same question: a person's rejection already covers it.
+    refused = rejected_claim(conn, kind=kind, video_id=video_id,
+                             performer_id=performer_id, payload=payload)
+    if refused is not None:
+        return {"proposal_id": refused["proposal_id"], "status": refused["status"],
+                "created": False, "suppressed": True,
+                "superseded": [str(rival[0]) for rival in rivals]}
 
     proposal_id = uuid4().hex
     conn.execute(
