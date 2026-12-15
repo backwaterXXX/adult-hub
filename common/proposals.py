@@ -37,6 +37,8 @@ KINDS = (
      "human_only": True},
     {"kind": "performer_name", "subject": "video", "apply_path": "apply_performer_name",
      "human_only": True},
+    {"kind": "metadata", "subject": "video", "apply_path": "apply_metadata",
+     "human_only": True},
 )
 
 
