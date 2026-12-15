@@ -481,6 +481,7 @@ h2 { margin-bottom: 0; font-size: 17px; letter-spacing: -.4px; }
 .operation-history-items span { color: var(--muted); }
 .jobs-filter-bar { grid-template-columns: repeat(4,minmax(0,1fr)); align-items: end; }
 .jobs-filter-actions { display: flex; align-items: flex-end; gap: 8px; }
+.jobs-filter-label { display: flex; align-items: center; gap: 6px; color: var(--muted); font-size: 10px; }
 .state-banner.state-success { border-color: color-mix(in srgb, var(--mint) 35%, var(--border)); color: var(--mint); background: color-mix(in srgb, var(--mint) 6%, var(--surface)); }
 .state-banner.state-warning { border-color: color-mix(in srgb, var(--warning) 38%, var(--border)); color: var(--warning); background: color-mix(in srgb, var(--warning) 7%, var(--surface)); }
 .jobs-notice { margin-bottom: 15px; }

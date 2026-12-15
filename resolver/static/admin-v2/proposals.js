@@ -45,6 +45,13 @@
   let refreshTimer = null;
 
   const $ = selector => document.querySelector(selector);
+  // A name read from a caption and a name read from a filename are different
+  // claims about the same film, so the source is part of what the reviewer reads.
+  function sourceQuery() {
+    const select = $('#proposalSourceFilter');
+    const value = select && typeof select.value === 'string' ? select.value.trim() : '';
+    return value ? `&source=${encodeURIComponent(value)}` : '';
+  }
   const el = (tag, className, text) => {
     const node = document.createElement(tag);
     if (className) node.className = className;
@@ -672,7 +679,7 @@
     try {
       const data = await window.AdminV2.getJson(
         `${queueEndpoint}/groups?kind=${encodeURIComponent(kindFilter)}`
-        + `&status=${encodeURIComponent(statusFilter)}&limit=200`,
+        + `&status=${encodeURIComponent(statusFilter)}&limit=200` + sourceQuery(),
       );
       if (seq !== requestSeq) return;
       const groups = (data && data.groups) || [];
@@ -708,7 +715,7 @@
     try {
       const data = await window.AdminV2.getJson(
         `${queueEndpoint}?kind=${encodeURIComponent(kindFilter)}`
-        + `&status=${encodeURIComponent(statusFilter)}&limit=100`,
+        + `&status=${encodeURIComponent(statusFilter)}&limit=100` + sourceQuery(),
       );
       if (seq !== requestSeq) return;
       const proposals = (data && data.proposals) || [];
@@ -811,6 +818,9 @@
     button.addEventListener('click', () => {
       loadSharedQueue(button.getAttribute('data-proposal-kind'));
     });
+  });
+  document.querySelector('#proposalSourceFilter')?.addEventListener('change', () => {
+    loadSharedQueue();
   });
   document.querySelector('#proposalGroupToggle')?.addEventListener('click', () => {
     grouped = !grouped;

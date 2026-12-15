@@ -32,7 +32,7 @@ class Element {
 const hosts = new Map();
 for (const id of ['#proposalFeedback', '#proposalSummary', '#proposalRows',
   '#proposalQueueRows', '#proposalSourceRows', '#proposalHistoryRows', '#proposalRefresh',
-  '#proposalGroupToggle']) {
+  '#proposalGroupToggle', '#proposalSourceFilter']) {
   hosts.set(id, new Element('div'));
 }
 const statusButtons = ['pending', 'approved', 'rejected', 'skipped'].map(status => {
@@ -240,6 +240,15 @@ function firstRow(hostId) {
   assert.ok(rejectAll, 'a claim can be decided as a whole');
   rejectAll.click();
   await new Promise(resolve => setImmediate(resolve));
+
+  // The source is part of the claim: a name read from a caption is not the same
+  // claim as a name read from a filename, so the filter travels with the request.
+  const sourceFilter = hosts.get('#proposalSourceFilter');
+  sourceFilter.value = 'filename';
+  (sourceFilter.listeners.change || []).forEach(handler => handler({}));
+  await new Promise(resolve => setImmediate(resolve));
+  const filtered = requests.filter(item => item.url.includes('/proposal-queue/groups')).pop();
+  assert.ok(filtered.url.includes('source=filename'), 'the chosen source narrows the queue');
 
   const groupPost = requests.filter(item => item.method === 'POST').pop();
   assert.ok(groupPost.url.endsWith('/proposal-queue/groups/decision'),
