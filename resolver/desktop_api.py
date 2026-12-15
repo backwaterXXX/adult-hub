@@ -811,6 +811,12 @@ async def get_catalog_videos(
     is_favorite: bool | None = Query(None),
     hidden_only: bool = False,
     unwatched_only: bool = False,
+    watched_only: bool = False,
+    year: int | None = Query(None, ge=1900, le=2100),
+    min_height: int | None = Query(None, ge=1, le=8640),
+    recent_days: int | None = Query(None, ge=1, le=3650),
+    seed: str | None = Query(None, max_length=64),
+    refresh: bool = False,
     exclude_video_id: str | None = None,
 ) -> JSONResponse:
     """Browse and search canonical catalog videos with deterministic sorting and filtering."""
@@ -831,8 +837,6 @@ async def get_catalog_videos(
 
             if sort not in {"latest", "title", "duration", "random", "last_watched"}:
                 raise BoundedValidationError("Invalid sort parameter. Must be 'latest', 'title', 'duration', 'random', or 'last_watched'.")
-            if sort == "random" and offset:
-                raise BoundedValidationError("Random sampling requires offset 0.")
 
             clean_direction = direction.lower().strip() if direction is not None else None
             if clean_direction is not None and clean_direction not in {"asc", "desc"}:
@@ -868,6 +872,9 @@ async def get_catalog_videos(
                 min_duration=min_duration,
                 max_duration=max_duration,
                 quality=quality,
+                year=year,
+                min_height=min_height,
+                recent_days=recent_days,
                 sort=sort,
                 direction=clean_direction,
                 offset=offset,
@@ -876,6 +883,9 @@ async def get_catalog_videos(
                 is_favorite=is_favorite,
                 hidden_only=hidden_only,
                 unwatched_only=unwatched_only,
+                watched_only=watched_only,
+                seed=_clean_str_filter(seed, "seed"),
+                refresh=refresh,
                 exclude_video_id=(
                     _resolve_canonical_video_id(conn, _validate_progress_video_id(exclude_video_id))
                     if exclude_video_id is not None else None
@@ -905,6 +915,54 @@ async def get_catalog_videos(
         logger.exception("Unexpected error querying catalog videos: %s", exc)
         return _api_response(
             {"error": "Failed to query catalog videos"},
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            cache_control="private, no-store",
+        )
+
+
+@router.get("/api/v1/catalog/discover")
+async def get_catalog_discover(
+    request: Request,
+    limit_per_section: int = Query(12, ge=4, le=24),
+    seed: str | None = Query(None, max_length=64),
+    refresh: bool = False,
+) -> JSONResponse:
+    """Return curated, cross-deduplicated home discovery sections."""
+    try:
+        token = _extract_bearer_token(request)
+    except AuthenticationFailed as exc:
+        return _api_response(
+            {"error": str(exc)},
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            cache_control="private, no-store",
+        )
+
+    def _execute():
+        from resolver.catalog_discovery import query_discovery_sections
+
+        conn = _db_connection(request)
+        try:
+            session = _verify_client_session(conn, token)
+            user_id = session.get("user_id") if isinstance(session, dict) else None
+            return query_discovery_sections(
+                conn,
+                user_id=user_id,
+                limit_per_section=limit_per_section,
+                seed=_clean_str_filter(seed, "seed"),
+                refresh=refresh,
+            )
+        finally:
+            conn.close()
+
+    try:
+        data = await _run_in_thread(_execute)
+        return _api_response(data, status_code=status.HTTP_200_OK, cache_control="private, no-store")
+    except (AuthenticationFailed, BoundedValidationError, HTTPException) as exc:
+        return _auth_validation_error_response(exc)
+    except Exception as exc:
+        logger.exception("Unexpected error querying discovery sections: %s", exc)
+        return _api_response(
+            {"error": "Failed to query discovery sections"},
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
             cache_control="private, no-store",
         )
@@ -1484,12 +1542,13 @@ def _artwork_lookup_error_response(err: str | None, entity_type: str, kind: str 
     return None
 
 
-async def _handle_artwork_request(
+async def _handle_artwork_request(  # noqa: C901 - auth, 304 ETag, placeholder, and derivative pipeline
     request: Request,
     entity_type: str,
     raw_id: str,
     kind: str | None,
     width: int | None = None,
+    fallback: str | None = None,
 ) -> Response:
     # 1. Bearer token extraction and authentication ALWAYS FIRST
     try:
@@ -1515,6 +1574,9 @@ async def _handle_artwork_request(
         if not_modified_etag is not None:
             return _artwork_not_modified_response(not_modified_etag)
         if not raw_bytes:
+            if entity_type == "video" and fallback == "placeholder":
+                from resolver.catalog_presentation import neutral_video_placeholder_svg
+                return _artwork_success_response(request, neutral_video_placeholder_svg())
             return _artwork_error_response(
                 "Artwork Not Found",
                 status.HTTP_404_NOT_FOUND,
@@ -1522,7 +1584,7 @@ async def _handle_artwork_request(
                 "ARTWORK_NOT_FOUND",
             )
 
-        if width is not None:
+        if width is not None and not raw_bytes.lstrip().startswith(b"<svg"):
             # Derivative generation is CPU-bound and cached on disk; it runs off
             # the event loop and falls back to the original on any failure.
             derivative = await _run_in_thread(
@@ -1567,8 +1629,9 @@ async def get_video_artwork(
     video_id: str,
     kind: str,
     w: int | None = Query(None),
+    fallback: str | None = Query(None),
 ) -> Response:
-    return await _handle_artwork_request(request, "video", video_id, kind, width=w)
+    return await _handle_artwork_request(request, "video", video_id, kind, width=w, fallback=fallback)
 
 
 @router.api_route(
