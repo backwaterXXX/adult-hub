@@ -573,6 +573,50 @@ class StatisticsTest(Fixture):
         self.assertEqual(digest["failed"], 0)
 
 
+class DecisionListTest(Fixture):
+    """The rows the Automation panel renders, with the fields it renders them from."""
+
+    def test_a_widened_cast_is_counted_apart_from_a_first_cast(self):
+        self.performer("perf-1", "Jane Doe")
+        self.video(performers=cast("Ada Lovelace"))
+        self.cast_proposal(performer_id="perf-1")
+        # The automation would only close a claim that is already true, so this row
+        # is a person's decision - and the panel needs the history either way.
+        self.run_automation()
+        with self.conn:
+            decision_id = int(self.conn.execute(
+                "SELECT decision_id FROM automation_decisions").fetchone()[0])
+            self.conn.execute(
+                "UPDATE automation_decisions SET outcome = 'applied', changed = true,"
+                " cast_widened = true, cast_first = false WHERE decision_id = %s",
+                (decision_id,))
+
+        records = automation.list_decisions(self.conn, limit=10)
+
+        self.assertEqual(len(records), 1)
+        record = records[0]
+        for field in ("decision_id", "rule_id", "video_id", "decision", "outcome",
+                      "changed", "cast_first", "cast_widened", "at", "reverted_at"):
+            self.assertIn(field, record)
+        self.assertTrue(record["changed"])
+        self.assertTrue(record["cast_widened"])
+        self.assertFalse(record["cast_first"])
+        self.assertIsNone(record["reverted_at"])
+
+    def test_the_history_can_be_narrowed_the_way_the_panel_narrows_it(self):
+        self.video()
+        self.name_proposal(name="Nobody Known")
+        self.run_automation()
+
+        deferred = automation.list_decisions(self.conn, decision="defer", limit=10)
+        conflicts = automation.list_decisions(self.conn, conflicts_only=True, limit=10)
+        changed = automation.list_decisions(self.conn, changed_only=True, limit=10)
+
+        self.assertEqual(len(deferred), 1)
+        self.assertEqual(conflicts, [])
+        self.assertEqual(changed, [])
+
+
 class UndoTest(Fixture):
     def _lost_cast(self) -> str:
         """A film whose rebuild dropped a name, recovered, then undone."""
