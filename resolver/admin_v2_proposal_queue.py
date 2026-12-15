@@ -106,6 +106,42 @@ def _route_decision(router, admin):
                                    "previous": previous})
 
 
+def _route_apply(router, admin):
+    @router.post("/api/v2/proposal-queue/{proposal_id}/apply")
+    async def apply_decision(proposal_id: str, request: Request):
+        denied = admin._write_denied(request)
+        if denied is not None:
+            return denied
+        from resolver.admin_v2_proposals import _json_body
+
+        payload = await _json_body(request) or {}
+        actor = str(payload.get("actor") or "reviewer").strip()[:120] or "reviewer"
+        dry_run = bool(payload.get("dry_run"))
+        try:
+            from common import db
+            from common.proposals import NotApplicable, apply_proposal
+
+            def write():
+                conn = db.connect(admin.HUB_DB_URL)
+                try:
+                    outcome = apply_proposal(conn, proposal_id, actor=actor, dry_run=dry_run)
+                    conn.commit()
+                finally:
+                    conn.close()
+                return outcome
+
+            outcome = await admin.asyncio.to_thread(write)
+        except NotApplicable as exc:
+            return admin.JSONResponse({"ok": False, "error": str(exc)}, status_code=409)
+        except ValueError as exc:
+            return admin.JSONResponse({"ok": False, "error": str(exc)}, status_code=400)
+        except Exception:
+            logger.warning("Request failed in proposal queue apply", exc_info=True)
+            return admin.JSONResponse({"ok": False, "error": "The proposal was not applied."},
+                                      status_code=503)
+        return admin.JSONResponse({"ok": True, **outcome})
+
+
 def _route_queue(router, admin):
     @router.get("/api/v2/proposal-queue")
     async def queue(request: Request, kind: str | None = Query(None, max_length=40),
@@ -150,4 +186,5 @@ def build_router(admin):
     _route_overview(router, admin)
     _route_queue(router, admin)
     _route_decision(router, admin)
+    _route_apply(router, admin)
     return router

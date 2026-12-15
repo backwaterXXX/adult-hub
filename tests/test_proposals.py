@@ -2,11 +2,14 @@
 
 from __future__ import annotations
 
+import json
 import unittest
 
 from common.proposals import (
     KINDS,
     STATUSES,
+    NotApplicable,
+    apply_proposal,
     UnknownKind,
     decide_proposal,
     dedupe_key,
@@ -141,6 +144,122 @@ class ProposalQueueTest(PgTestCase):
         self.assertTrue(result["created"])
         kinds = {row[0] for row in self.conn.execute("SELECT kind FROM proposal_kinds")}
         self.assertEqual(kinds, {entry["kind"] for entry in KINDS})
+
+    def _cast(self, video_id: str = VIDEO):
+        value = self.conn.execute("SELECT performers FROM videos WHERE id = %s",
+                                  (video_id,)).fetchone()[0]
+        return None if value is None else json.loads(value)
+
+    def _performer(self, performer_id: str = "stashdb:a", name: str = "Adam Awbride") -> None:
+        self.conn.execute(
+            "INSERT INTO performer_catalog (id, source, source_id, name)"
+            " VALUES (%s, 'stashdb', %s, %s) ON CONFLICT (id) DO NOTHING",
+            (performer_id, performer_id.partition(":")[2] or performer_id, name))
+
+    def _approved_cast(self, performer_id: str = "stashdb:a",
+                       name: str = "Adam Awbride") -> str:
+        self._video()
+        self._performer(performer_id, name)
+        proposal_id = upsert_proposal(self.conn, **self._claim(performer_id))["proposal_id"]
+        decide_proposal(self.conn, proposal_id, status="approved", actor="konrad")
+        self.conn.commit()
+        return proposal_id
+
+    def test_an_approved_claim_becomes_one_cast_entry(self):
+        proposal_id = self._approved_cast()
+
+        result = apply_proposal(self.conn, proposal_id, actor="konrad")
+        self.conn.commit()
+
+        self.assertTrue(result["changed"])
+        self.assertEqual(result["reason"], "applied")
+        self.assertEqual(result["cast"], ["Adam Awbride"])
+        self.assertEqual(self._cast(), ["Adam Awbride"])
+        row = self.conn.execute(
+            "SELECT applied_at IS NOT NULL, applied_by FROM video_proposals"
+            " WHERE proposal_id = %s", (proposal_id,)).fetchone()
+        self.assertEqual(tuple(row), (True, "konrad"))
+        actions = [r[0] for r in self.conn.execute(
+            "SELECT action FROM video_proposal_events WHERE proposal_id = %s ORDER BY event_id",
+            (proposal_id,)).fetchall()]
+        self.assertEqual(actions, ["created", "approved", "applied"])
+
+    def test_applying_twice_writes_once(self):
+        proposal_id = self._approved_cast()
+        apply_proposal(self.conn, proposal_id, actor="konrad")
+        self.conn.commit()
+
+        again = apply_proposal(self.conn, proposal_id, actor="konrad")
+        self.conn.commit()
+        self.assertFalse(again["changed"])
+        self.assertEqual(again["reason"], "already_applied")
+        self.assertEqual(self._cast(), ["Adam Awbride"], "the film keeps one entry")
+
+    def test_a_pending_claim_is_not_applied(self):
+        self._video()
+        self._performer()
+        proposal_id = upsert_proposal(self.conn, **self._claim("stashdb:a"))["proposal_id"]
+        self.conn.commit()
+
+        result = apply_proposal(self.conn, proposal_id)
+        self.conn.commit()
+        self.assertFalse(result["changed"])
+        self.assertEqual(result["reason"], "not_approved")
+        self.assertIsNone(self._cast())
+
+    def test_a_dry_run_reports_the_cast_and_writes_nothing(self):
+        proposal_id = self._approved_cast()
+
+        result = apply_proposal(self.conn, proposal_id, dry_run=True)
+        self.conn.commit()
+
+        self.assertTrue(result["changed"])
+        self.assertEqual(result["mode"], "dry_run")
+        self.assertEqual(result["cast"], ["Adam Awbride"])
+        self.assertIsNone(self._cast())
+        applied = self.conn.execute(
+            "SELECT applied_at FROM video_proposals WHERE proposal_id = %s",
+            (proposal_id,)).fetchone()[0]
+        self.assertIsNone(applied)
+
+    def test_a_name_already_in_the_cast_is_marked_applied_and_not_duplicated(self):
+        proposal_id = self._approved_cast()
+        self.conn.execute("UPDATE videos SET performers = %s WHERE id = %s",
+                          (json.dumps(["Adam Awbride", "Woody Fox"]), VIDEO))
+        self.conn.commit()
+
+        result = apply_proposal(self.conn, proposal_id)
+        self.conn.commit()
+
+        self.assertFalse(result["changed"])
+        self.assertEqual(result["reason"], "already_in_cast")
+        self.assertEqual(self._cast(), ["Adam Awbride", "Woody Fox"])
+        self.assertIsNotNone(
+            self.conn.execute("SELECT applied_at FROM video_proposals WHERE proposal_id = %s",
+                              (proposal_id,)).fetchone()[0],
+            "the claim is satisfied, so it is not offered again")
+
+    def test_a_name_the_catalogue_does_not_know_is_reported_not_written(self):
+        self._video()
+        proposal_id = upsert_proposal(self.conn, **self._claim("stashdb:ghost"))["proposal_id"]
+        decide_proposal(self.conn, proposal_id, status="approved")
+        self.conn.commit()
+
+        result = apply_proposal(self.conn, proposal_id)
+        self.conn.commit()
+        self.assertEqual(result["reason"], "unknown_performer")
+        self.assertIsNone(self._cast())
+
+    def test_a_kind_without_a_writer_says_so_instead_of_guessing(self):
+        self._video()
+        proposal_id = upsert_proposal(self.conn, kind="metadata", source="stashdb",
+                                      video_id=VIDEO, payload={"changes": {}},
+                                      claim={"candidate_fingerprint": "x"})["proposal_id"]
+        decide_proposal(self.conn, proposal_id, status="approved")
+        self.conn.commit()
+
+        with self.assertRaises(NotApplicable):
+            apply_proposal(self.conn, proposal_id)
 
     def test_an_unknown_kind_is_refused(self):
         self._video()

@@ -214,6 +214,94 @@ def revert_proposal(conn, proposal_id: str, *, actor: str = "reviewer",
     return previous
 
 
+class NotApplicable(ValueError):
+    """This kind has no writer yet, so approving it changes nothing."""
+
+
+def _cast_writer(*, conn, row: dict[str, Any], actor: str,
+                 dry_run: bool) -> dict[str, Any]:
+    """Add one approved cast claim to the film, and only ever add.
+
+    The cast is a list of names a person can read and edit by hand; this writes
+    through the same parser and the same catalogue lookup the cast queue uses, so
+    a claim from either queue lands identically. A name the catalogue does not
+    know is reported instead of written: an unresolvable performer on a film is
+    worse than a proposal still waiting.
+    """
+    import json as _json
+
+    from common.video_cast_proposals import _cast_names, _catalog_name
+
+    video_id = row.get("video_id")
+    if not video_id:
+        raise ValueError("A cast proposal without a film cannot be applied")
+    payload = row.get("payload") or {}
+    name = _catalog_name(conn, row.get("performer_id"), payload.get("performer_name") or "")
+    if name is None:
+        return {"changed": False, "reason": "unknown_performer", "video_id": video_id}
+    video = conn.execute(
+        "SELECT performers FROM videos WHERE id = %s" + ("" if dry_run else " FOR UPDATE"),
+        (video_id,),
+    ).fetchone()
+    if video is None:
+        return {"changed": False, "reason": "unknown_video", "video_id": video_id}
+    current = _cast_names(video[0])
+    present = {existing.casefold() for existing in current}
+    in_cast = name.casefold() in present
+    cast = current if in_cast else current + [name]
+    if not dry_run:
+        if not in_cast:
+            conn.execute("UPDATE videos SET performers = %s WHERE id = %s",
+                         (_json.dumps(cast, ensure_ascii=False), video_id))
+        conn.execute(
+            "UPDATE video_proposals SET applied_at = clock_timestamp(), applied_by = %s,"
+            " updated_at = clock_timestamp() WHERE proposal_id = %s",
+            (actor, row["proposal_id"]),
+        )
+        _record_event(conn, row["proposal_id"], "applied", "approved", "approved", actor,
+                      "already in cast" if in_cast else f"added {name} to the cast")
+    return {"changed": not in_cast, "reason": "already_in_cast" if in_cast else "applied",
+            "video_id": video_id, "cast": cast, "performer_name": name}
+
+
+_WRITERS = {"apply_approved_cast": _cast_writer}
+
+
+def apply_proposal(conn, proposal_id: str, *, actor: str = "reviewer",
+                   dry_run: bool = False) -> dict[str, Any]:
+    """Turn an approval into the change it promised - the deliberate step.
+
+    Approving says a person believes the claim; this is the only function that
+    writes the consequence. It refuses anything that is not approved, does nothing
+    twice, and reports a kind whose writer does not exist yet instead of guessing
+    at one.
+    """
+    row = conn.execute(
+        "SELECT " + ", ".join(_COLUMNS) + " FROM video_proposals"
+        " WHERE proposal_id = %s" + ("" if dry_run else " FOR UPDATE"),
+        (str(proposal_id),),
+    ).fetchone()
+    if row is None:
+        return {"changed": False, "reason": "not_found"}
+    record = _row(row)
+    if record.get("applied_at") is not None:
+        return {"changed": False, "reason": "already_applied", "video_id": record["video_id"]}
+    if str(record.get("status")) != "approved":
+        return {"changed": False, "reason": "not_approved", "video_id": record["video_id"]}
+    registry = conn.execute("SELECT apply_path FROM proposal_kinds WHERE kind = %s",
+                            (str(record["kind"]),)).fetchone()
+    writer = _WRITERS.get(str(registry[0])) if registry else None
+    if writer is None:
+        raise NotApplicable(
+            f"No writer for proposal kind {record['kind']!r} yet; approving it changes nothing")
+    result = writer(conn=conn, row=record, actor=str(actor)[:120] or "reviewer",
+                    dry_run=dry_run)
+    result["proposal_id"] = str(proposal_id)
+    result["kind"] = str(record["kind"])
+    result["mode"] = "dry_run" if dry_run else "apply"
+    return result
+
+
 def list_proposals(conn, *, kind: str | None = None, status: str | None = None,
                    video_id: str | None = None, offset: int = 0,
                    limit: int = 50) -> list[dict[str, Any]]:

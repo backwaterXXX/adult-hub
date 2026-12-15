@@ -495,9 +495,13 @@
         // keeps it out of the way without calling the source mistaken.
         queueDecisionButton('Not sure', 'button button-quiet', proposal, 'skipped'),
       );
-    } else if (proposal.status !== 'superseded') {
-      actions.append(queueDecisionButton('Revert', 'button button-quiet', proposal, 'pending'));
+      return actions;
     }
+    if (proposal.status === 'superseded') return actions;
+    // Writing the cast stays where it is today: the cast review reads the queue
+    // that holds cast claims, and this view shows the kinds that have no screen
+    // there yet. The apply route exists for the sources that will need it.
+    actions.append(queueDecisionButton('Revert', 'button button-quiet', proposal, 'pending'));
     return actions;
   }
 

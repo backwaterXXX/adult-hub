@@ -186,7 +186,7 @@ function firstRow(hostId) {
     .find(button => button.getAttribute('data-queue-status') === 'pending');
   assert.ok(revertButton, 'a decided claim offers a revert');
   assert.equal(approvedRow.children[8].children.length, 1,
-    'a decided claim offers nothing else');
+    'writing the cast stays in the cast review; this view only withdraws decisions');
 
   kindButtons.find(button => button.getAttribute('data-proposal-kind') === 'cast').click();
   await new Promise(resolve => setImmediate(resolve));

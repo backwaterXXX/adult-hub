@@ -205,5 +205,69 @@ class ProposalQueueDecisionTests(unittest.TestCase):
         self.assertFalse(response.json()["ok"])
 
 
+class ProposalQueueApplyTests(unittest.TestCase):
+    """Applying a decision writes the consequence, and only after a decision."""
+
+    def setUp(self) -> None:
+        self.conn = mock.Mock()
+        patcher = mock.patch("common.db.connect", return_value=self.conn)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def _post(self, payload=None, *, denied: bool = False, outcome=None, error=None):
+        target = mock.Mock()
+        if error is not None:
+            target.side_effect = error
+        else:
+            target.return_value = outcome or {"changed": True, "reason": "applied",
+                                              "video_id": "telegram:1:2:3",
+                                              "cast": ["Adam Awbride"], "kind": "cast"}
+        with mock.patch("common.proposals.apply_proposal", target):
+            response = _client(denied=denied).post(
+                "/api/v2/proposal-queue/prop-1/apply", json=payload or {})
+        return response, target
+
+    def test_an_approved_claim_reaches_the_cast(self):
+        response, apply = self._post({"actor": "konrad"})
+        self.assertEqual(response.status_code, 200, response.text)
+        body = response.json()
+        self.assertTrue(body["ok"])
+        self.assertTrue(body["changed"])
+        self.assertEqual(body["cast"], ["Adam Awbride"])
+        _args, kwargs = apply.call_args
+        self.assertEqual(kwargs["actor"], "konrad")
+        self.assertFalse(kwargs["dry_run"])
+        self.assertTrue(self.conn.commit.called)
+
+    def test_a_dry_run_is_passed_through_and_still_commits_nothing(self):
+        response, apply = self._post({"dry_run": True})
+        self.assertEqual(response.status_code, 200, response.text)
+        _args, kwargs = apply.call_args
+        self.assertTrue(kwargs["dry_run"])
+
+    def test_a_kind_without_a_writer_is_a_conflict_not_a_success(self):
+        from common.proposals import NotApplicable
+
+        response, _apply = self._post(error=NotApplicable("no writer for metadata"))
+        self.assertEqual(response.status_code, 409)
+        self.assertFalse(response.json()["ok"])
+
+    def test_an_unapproved_claim_answers_with_the_reason(self):
+        response, _apply = self._post(outcome={"changed": False, "reason": "not_approved"})
+        self.assertEqual(response.status_code, 200, response.text)
+        self.assertEqual(response.json()["reason"], "not_approved")
+
+    def test_the_write_never_runs_without_authorization(self):
+        response, apply = self._post({"actor": "konrad"}, denied=True)
+        self.assertEqual(response.status_code, 403)
+        self.assertFalse(apply.called)
+        self.assertFalse(self.conn.commit.called)
+
+    def test_a_failing_database_is_not_reported_as_applied(self):
+        response, _apply = self._post(error=OSError("down"))
+        self.assertEqual(response.status_code, 503)
+        self.assertFalse(response.json()["ok"])
+
+
 if __name__ == "__main__":
     unittest.main()
