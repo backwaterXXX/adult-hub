@@ -343,5 +343,5 @@ function queue(status) {
   assert.ok(AdminV2.feedback.some(entry => entry.kind === 'error' && /backend down/.test(entry.message)),
     'a failed load is reported as an error');
 
-  console.log('admin_v2 proposals contract: ok');
+  console.log('admin_v2 proposals contract: passed');
 })();

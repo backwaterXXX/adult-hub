@@ -265,7 +265,7 @@ function firstRow(hostId) {
   assert.equal(groupPost.payload.claim, 'kink', 'the claim travels with the decision');
   assert.equal(groupPost.payload.status, 'rejected', 'the chosen status is sent');
 
-  process.stdout.write('proposal queue contract: ok\n');
+  process.stdout.write('proposal queue contract: passed\n');
 })().catch(error => {
   process.stderr.write(`${error.stack || error}\n`);
   process.exit(1);
