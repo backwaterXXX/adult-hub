@@ -87,13 +87,15 @@ class ProposalQueueApiTests(unittest.TestCase):
         self.conn.proposals = [("prop-1", "cast", "telegram:1:2:3", "stashdb:a", "phash",
                                 None, {"performer_name": "Adam"}, {"score": 0.7}, 0.7,
                                 "pending", "key-1", None, None, None, None, None, None,
-                                None, "Brother Crush 8")]
+                                None, "Brother Crush 8", None)]
         response = _client().get("/api/v2/proposal-queue?kind=cast&status=pending")
         self.assertEqual(response.status_code, 200, response.text)
         body = response.json()
         self.assertEqual(body["proposals"][0]["proposal_id"], "prop-1")
         self.assertEqual(body["proposals"][0]["payload"]["performer_name"], "Adam")
         self.assertEqual(body["proposals"][0]["video_title"], "Brother Crush 8")
+        self.assertFalse(body["proposals"][0]["has_writer"],
+                         "a kind with no apply path in the registry offers no apply")
         self.assertEqual(body["limit"], 50)
         self.assertTrue(self.conn.closed)
         self.assertTrue(self.conn.rolled_back, "reading must not leave a transaction open")

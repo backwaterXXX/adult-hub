@@ -120,31 +120,7 @@ def enqueue_jobs_batch(db_url: str | None, items: list[tuple[str, dict]]) -> lis
         return []
     conn = connect_queue(db_url)
     try:
-        actions = sorted({action for action, _ in items})
-        for action in actions:
-            advisory_xact_lock(conn, "enqueue_job:" + action)
-
-        # Lock equivalent rows so concurrent producers cannot double-enqueue.
-        existing_by_action = _load_existing_jobs_by_action(conn, actions)
-
-        job_ids = []
-        to_insert = []
-        now = int(time.time())
-        for action, payload in items:
-            ident = job_identity(action, payload)
-            if ident in existing_by_action[action]:
-                job_ids.append(existing_by_action[action][ident])
-            else:
-                job_id = generate_job_id()
-                job_ids.append(job_id)
-                existing_by_action[action][ident] = job_id
-                to_insert.append((job_id, action, "queued", json.dumps(payload, ensure_ascii=False), None, now, now, ident))
-
-        if to_insert:
-            conn.executemany(
-                "INSERT INTO video_duplicate_jobs "
-                "(id,action,state,payload,result,created_at,updated_at,dedupe_key) "
-                "VALUES (%s, %s, %s, %s, %s, %s, %s, %s)", to_insert)
+        job_ids = enqueue_jobs(conn, items)
         conn.commit()
         return job_ids
     except Exception:
@@ -152,6 +128,42 @@ def enqueue_jobs_batch(db_url: str | None, items: list[tuple[str, dict]]) -> lis
         raise
     finally:
         conn.close()
+
+
+def enqueue_jobs(conn, items: list[tuple[str, dict]]) -> list[str]:
+    """Enqueue on a connection the caller owns, so the job commits with its cause.
+
+    A decision that queues work has to commit both or neither: the caller stamps
+    the proposal it came from in the same transaction.
+    """
+    if not items:
+        return []
+    actions = sorted({action for action, _ in items})
+    for action in actions:
+        advisory_xact_lock(conn, "enqueue_job:" + action)
+
+    # Lock equivalent rows so concurrent producers cannot double-enqueue.
+    existing_by_action = _load_existing_jobs_by_action(conn, actions)
+
+    job_ids = []
+    to_insert = []
+    now = int(time.time())
+    for action, payload in items:
+        ident = job_identity(action, payload)
+        if ident in existing_by_action[action]:
+            job_ids.append(existing_by_action[action][ident])
+        else:
+            job_id = generate_job_id()
+            job_ids.append(job_id)
+            existing_by_action[action][ident] = job_id
+            to_insert.append((job_id, action, "queued", json.dumps(payload, ensure_ascii=False), None, now, now, ident))
+
+    if to_insert:
+        conn.executemany(
+            "INSERT INTO video_duplicate_jobs "
+            "(id,action,state,payload,result,created_at,updated_at,dedupe_key) "
+            "VALUES (%s, %s, %s, %s, %s, %s, %s, %s)", to_insert)
+    return job_ids
 
 
 def enqueue_job(db_url: str | None, action: str, payload: dict) -> str:

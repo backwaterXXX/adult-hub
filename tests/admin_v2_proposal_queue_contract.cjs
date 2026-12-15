@@ -155,7 +155,7 @@ function firstRow(hostId) {
       performer_id: null, video_title: 'Street Market Score', source: 'stashdb',
       payload: { changes: { title: 'Street Market Score' }, expected_revision: 3 },
       evidence: { confidence: 1.0 }, confidence: 1.0, status: 'pending',
-      created_at: '2026-12-04T10:00:00+00:00',
+      created_at: '2026-12-04T10:00:00+00:00', has_writer: true, applied_at: null,
     }],
   };
   kindButtons.find(button => button.getAttribute('data-proposal-kind') === 'metadata').click();
@@ -188,8 +188,16 @@ function firstRow(hostId) {
   const revertButton = approvedRow.children[8].children
     .find(button => button.getAttribute('data-queue-status') === 'pending');
   assert.ok(revertButton, 'a decided claim offers a revert');
-  assert.equal(approvedRow.children[8].children.length, 1,
-    'writing the cast stays in the cast review; this view only withdraws decisions');
+  const applyButton = approvedRow.children[8].children
+    .find(button => button.getAttribute('data-queue-apply'));
+  assert.ok(applyButton, 'a kind with a writer offers to apply the change it promised');
+
+  applyButton.click();
+  await new Promise(resolve => setImmediate(resolve));
+  const applied = requests.filter(item => item.method === 'POST').pop();
+  assert.ok(applied.url.endsWith('/proposal-queue/prop-10/apply'),
+    'applying goes through the proposal, not the metadata editor');
+  assert.equal(applied.payload.actor, 'admin', 'the reviewer travels with the apply');
 
   kindButtons.find(button => button.getAttribute('data-proposal-kind') === 'cast').click();
   await new Promise(resolve => setImmediate(resolve));

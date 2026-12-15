@@ -495,6 +495,51 @@
     return button;
   }
 
+  // Applying is the step that writes something: a metadata change goes through the
+  // same revision-checked writer the editor uses, and a cast claim adds a name.
+  // The queue says which kinds have a writer, so the button follows the registry
+  // instead of a list kept here.
+  function queueApplyButton(proposal) {
+    const button = el('button', 'button button-primary', 'Apply');
+    button.type = 'button';
+    button.setAttribute('data-queue-apply', proposal.proposal_id);
+    button.addEventListener('click', () => queueApply(proposal, button));
+    return button;
+  }
+
+  async function queueApply(proposal, button) {
+    const feedback = $('#proposalFeedback');
+    const label = subjectOf(proposal);
+    button.disabled = true;
+    window.AdminV2.setFeedback(feedback, `Applying ${label}…`);
+    try {
+      const result = await window.AdminV2.postJson(
+        `${queueEndpoint}/${encodeURIComponent(proposal.proposal_id)}/apply`,
+        { actor: 'admin', dry_run: false },
+      );
+      const reason = (result && result.reason) || '';
+      if (result && result.changed) {
+        window.AdminV2.setFeedback(feedback,
+          `${label}: ${reason === 'queued' ? 'queued for the metadata writer' : 'written'}.`);
+      } else if (reason === 'stale_revision') {
+        window.AdminV2.setFeedback(feedback,
+          `${label}: the film changed since this proposal (revision `
+          + `${result.revision} now), so nothing was written.`, 'error');
+      } else if (reason === 'already_current') {
+        window.AdminV2.setFeedback(feedback,
+          `${label}: the film already holds these values; nothing to write.`);
+      } else {
+        window.AdminV2.setFeedback(feedback,
+          `${label}: nothing was applied (${reason || 'no reason reported'}).`, 'error');
+      }
+    } catch (error) {
+      window.AdminV2.setFeedback(feedback, error.message || 'The change was not applied.', 'error');
+    } finally {
+      button.disabled = false;
+      loadSharedQueue();
+    }
+  }
+
   function queueActions(proposal) {
     const actions = el('td');
     if (proposal.status === 'pending') {
@@ -508,9 +553,9 @@
       return actions;
     }
     if (proposal.status === 'superseded') return actions;
-    // Writing the cast stays where it is today: the cast review reads the queue
-    // that holds cast claims, and this view shows the kinds that have no screen
-    // there yet. The apply route exists for the sources that will need it.
+    if (proposal.status === 'approved' && proposal.has_writer && !proposal.applied_at) {
+      actions.append(queueApplyButton(proposal));
+    }
     actions.append(queueDecisionButton('Revert', 'button button-quiet', proposal, 'pending'));
     return actions;
   }

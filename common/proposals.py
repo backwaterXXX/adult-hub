@@ -283,7 +283,101 @@ def _cast_writer(*, conn, row: dict[str, Any], actor: str,
             "video_id": video_id, "cast": cast, "performer_name": name}
 
 
-_WRITERS = {"apply_approved_cast": _cast_writer}
+def _metadata_writer(*, conn, row: dict[str, Any], actor: str,
+                     dry_run: bool) -> dict[str, Any]:
+    """Queue one approved metadata change through the revision-checked writer.
+
+    A metadata proposal carries the fields it would change and the revision it was
+    written against. The change therefore goes through the same queue and the same
+    check the metadata editor uses, instead of writing fields directly: a film
+    whose metadata moved on since the proposal was filed is reported as stale
+    rather than overwritten.
+
+    ``already_current`` is a fact about the film, not about the revision: when every
+    proposed field already holds the proposed value, the claim is true and nothing
+    is queued.
+    """
+    from common.video_metadata import (
+        MetadataValidationError,
+        load_metadata_state,
+        resolve_metadata,
+        validate_override_patch,
+    )
+
+    video_id = row.get("video_id")
+    if not video_id:
+        raise ValueError("A metadata proposal without a film cannot be applied")
+    payload = row.get("payload") or {}
+    try:
+        normalized, resets = validate_override_patch(payload.get("changes") or {},
+                                                     payload.get("reset_fields") or ())
+    except MetadataValidationError as exc:
+        return {"changed": False, "reason": "invalid_change", "detail": str(exc),
+                "video_id": video_id}
+    if not normalized and not resets:
+        return {"changed": False, "reason": "nothing_to_change", "video_id": video_id}
+
+    state = load_metadata_state(conn, video_id)
+    if state is None:
+        return {"changed": False, "reason": "unknown_video", "video_id": video_id}
+    next_overrides = dict(state["overrides"])
+    next_overrides.update(normalized)
+    for field in resets:
+        next_overrides.pop(field, None)
+    after = resolve_metadata(state["source"], next_overrides)
+    current = state["metadata"]
+    fields = {field: {"before": current.get(field), "after": after.get(field)}
+              for field in (*normalized.keys(), *resets)}
+    unchanged = all(entry["before"] == entry["after"] for entry in fields.values())
+
+    expected = payload.get("expected_revision")
+    stale = not isinstance(expected, int) or int(expected) != int(state["revision"])
+    if unchanged:
+        outcome = {"changed": False, "reason": "already_current", "video_id": video_id,
+                   "fields": fields}
+    elif stale:
+        outcome = {"changed": False, "reason": "stale_revision", "video_id": video_id,
+                   "revision": state["revision"], "expected_revision": expected,
+                   "fields": fields}
+    elif dry_run:
+        outcome = {"changed": True, "reason": "would_queue", "video_id": video_id,
+                   "fields": fields}
+    else:
+        from common.job_queue import enqueue_jobs
+
+        # The job and the stamp on the proposal commit together: a queued write
+        # whose proposal still looks untouched would be offered a second time.
+        [job_id] = enqueue_jobs(conn, [("metadata_update", {
+            "video_id": video_id,
+            "expected_revision": int(state["revision"]),
+            "changes": normalized,
+            "reset_fields": resets,
+        })])
+        conn.execute(
+            "UPDATE video_proposals SET applied_at = clock_timestamp(), applied_by = %s,"
+            " updated_at = clock_timestamp() WHERE proposal_id = %s",
+            (actor, row["proposal_id"]),
+        )
+        _record_event(conn, row["proposal_id"], "applied", "approved", "approved", actor,
+                      f"queued metadata_update {job_id}")
+        outcome = {"changed": True, "reason": "queued", "video_id": video_id,
+                   "job_id": job_id, "fields": fields}
+
+    # A claim about the film that the film already satisfies, or one the film has
+    # moved past, is decided: it is stamped so the queue stops offering it, without
+    # pretending anything was written.
+    if not dry_run and outcome["reason"] in {"already_current", "stale_revision"}:
+        conn.execute(
+            "UPDATE video_proposals SET applied_at = clock_timestamp(), applied_by = %s,"
+            " updated_at = clock_timestamp() WHERE proposal_id = %s",
+            (actor, row["proposal_id"]),
+        )
+        _record_event(conn, row["proposal_id"], "applied", "approved", "approved", actor,
+                      f"nothing queued: {outcome['reason']}")
+    return outcome
+
+
+_WRITERS = {"apply_approved_cast": _cast_writer, "apply_metadata": _metadata_writer}
 
 
 def apply_proposal(conn, proposal_id: str, *, actor: str = "reviewer",
@@ -436,12 +530,20 @@ def list_proposals(conn, *, kind: str | None = None, status: str | None = None,
     where = f" WHERE {' AND '.join(clauses)}" if clauses else ""
     params.extend((max(1, min(int(limit), 500)), max(0, int(offset))))
     rows = conn.execute(
-        "SELECT " + ", ".join(f"p.{column}" for column in _COLUMNS) + ", v.title"
+        "SELECT " + ", ".join(f"p.{column}" for column in _COLUMNS) + ", v.title, k.apply_path"
         " FROM video_proposals p LEFT JOIN videos v ON v.id = p.video_id"
+        " LEFT JOIN proposal_kinds k ON k.kind = p.kind"
         + where + " ORDER BY p.created_at DESC LIMIT %s OFFSET %s",
         tuple(params),
     ).fetchall()
-    return [_row(row, _QUEUE_COLUMNS) for row in rows]
+    proposals = []
+    for row in rows:
+        record = _row(row, (*_QUEUE_COLUMNS, "apply_path"))
+        # Whether applying this kind writes anything is a property of the registry,
+        # so the panel asks the queue instead of keeping its own list of kinds.
+        record["has_writer"] = str(record.pop("apply_path") or "") in _WRITERS
+        proposals.append(record)
+    return proposals
 
 
 def proposal_stats(conn, *, hours: int = 168) -> dict[str, Any]:

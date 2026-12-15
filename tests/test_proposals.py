@@ -254,9 +254,10 @@ class ProposalQueueTest(PgTestCase):
 
     def test_a_kind_without_a_writer_says_so_instead_of_guessing(self):
         self._video()
-        proposal_id = upsert_proposal(self.conn, kind="metadata", source="stashdb",
-                                      video_id=VIDEO, payload={"changes": {}},
-                                      claim={"candidate_fingerprint": "x"})["proposal_id"]
+        proposal_id = upsert_proposal(
+            self.conn, kind="performer_name", source="title", video_id=VIDEO,
+            payload={"candidate": "Woody Fox", "normalized": "woodyfox"},
+            claim={"normalized": "woodyfox"})["proposal_id"]
         decide_proposal(self.conn, proposal_id, status="approved")
         self.conn.commit()
 
@@ -406,6 +407,115 @@ class ProposalGroupTest(PgTestCase):
     def test_a_group_is_refused_for_a_kind_without_a_claim_expression(self):
         with self.assertRaises(ValueError):
             list_proposal_groups(self.conn, kind="astrology")
+
+
+
+class ProposalMetadataWriteTest(PgTestCase):
+    """An approved metadata change goes through the revision-checked writer."""
+
+    VIDEO = "telegram:-100:1:55"
+
+    def _film(self, title: str = "Source title", revision: int = 0):
+        """One film, and an override row only when a revision has been saved."""
+        self.conn.execute(
+            "INSERT INTO videos (id, provider, title, plot, performers, categories, tags)"
+            " VALUES (%s, 'telegram', %s, 'Source plot', '[]', '[]', '[]')"
+            " ON CONFLICT (id) DO NOTHING", (self.VIDEO, title))
+        if revision:
+            self.conn.execute(
+                "INSERT INTO video_metadata_overrides (video_id, fields, revision, updated_at)"
+                " VALUES (%s, '{}'::jsonb, %s, CURRENT_TIMESTAMP)"
+                " ON CONFLICT (video_id) DO UPDATE SET fields='{}'::jsonb,"
+                " revision=EXCLUDED.revision, updated_at=CURRENT_TIMESTAMP",
+                (self.VIDEO, revision))
+
+    def _approved(self, changes, expected_revision):
+        proposal = upsert_proposal(
+            self.conn, kind="metadata", source="stashdb", video_id=self.VIDEO,
+            payload={"changes": changes, "expected_revision": expected_revision},
+            evidence={"external_id": "scene-1"}, claim={"expected_revision": expected_revision})
+        decide_proposal(self.conn, proposal["proposal_id"], status="approved", actor="reviewer")
+        self.conn.commit()
+        return proposal["proposal_id"]
+
+    def test_a_current_revision_is_queued_for_the_metadata_writer(self):
+        self._film()
+        proposal_id = self._approved({"title": "Corrected title"}, 0)
+
+        outcome = apply_proposal(self.conn, proposal_id, actor="reviewer")
+        self.conn.commit()
+
+        self.assertTrue(outcome["changed"])
+        self.assertEqual(outcome["reason"], "queued")
+        self.assertTrue(outcome["job_id"])
+        payload = json.loads(self.conn.execute(
+            "SELECT payload FROM video_duplicate_jobs WHERE id = %s",
+            (outcome["job_id"],)).fetchone()[0])
+        self.assertEqual(payload["changes"], {"title": "Corrected title"})
+        self.assertEqual(payload["expected_revision"], 0)
+        applied = list_proposals(self.conn, kind="metadata")[0]
+        self.assertIsNotNone(applied["applied_at"])
+        self.assertEqual(applied["applied_by"], "reviewer")
+
+    def test_a_stale_revision_is_reported_and_closed_without_writing(self):
+        self._film(revision=3)
+        proposal_id = self._approved({"title": "Old proposal"}, 0)
+
+        outcome = apply_proposal(self.conn, proposal_id, actor="reviewer")
+        self.conn.commit()
+
+        self.assertFalse(outcome["changed"])
+        self.assertEqual(outcome["reason"], "stale_revision")
+        self.assertEqual(outcome["revision"], 3)
+        queued = self.conn.execute("SELECT count(*) FROM video_duplicate_jobs").fetchone()[0]
+        self.assertEqual(queued, 0, "nothing is queued against a stale revision")
+        self.assertIsNotNone(list_proposals(self.conn, kind="metadata")[0]["applied_at"],
+                             "the proposal stops being offered")
+
+    def test_a_change_the_film_already_holds_is_closed_as_current(self):
+        self._film(title="Corrected title")
+        proposal_id = self._approved({"title": "Corrected title"}, 0)
+
+        outcome = apply_proposal(self.conn, proposal_id, actor="reviewer")
+        self.conn.commit()
+
+        self.assertFalse(outcome["changed"])
+        self.assertEqual(outcome["reason"], "already_current")
+        self.assertEqual(self.conn.execute("SELECT count(*) FROM video_duplicate_jobs").fetchone()[0], 0)
+
+    def test_a_field_the_editor_cannot_change_is_refused(self):
+        self._film()
+        proposal_id = self._approved({"source_filename": "a.mp4"}, 0)
+
+        outcome = apply_proposal(self.conn, proposal_id, actor="reviewer")
+        self.conn.commit()
+
+        self.assertFalse(outcome["changed"])
+        self.assertEqual(outcome["reason"], "invalid_change")
+
+    def test_a_dry_run_reports_the_fields_without_queueing(self):
+        self._film()
+        proposal_id = self._approved({"title": "Corrected title"}, 0)
+
+        outcome = apply_proposal(self.conn, proposal_id, actor="reviewer", dry_run=True)
+
+        self.assertEqual(outcome["reason"], "would_queue")
+        self.assertEqual(outcome["fields"]["title"], {"before": "Source title",
+                                                      "after": "Corrected title"})
+        self.assertEqual(self.conn.execute("SELECT count(*) FROM video_duplicate_jobs").fetchone()[0], 0)
+
+    def test_the_queue_says_which_kinds_can_be_applied(self):
+        self._film()
+        self._approved({"title": "Corrected title"}, 0)
+        rows = list_proposals(self.conn, kind="metadata")
+        self.assertTrue(rows[0]["has_writer"], "a metadata change has a writer")
+        cast = upsert_proposal(self.conn, kind="cast", source="phash",
+                               video_id=self.VIDEO, performer_id="stashdb:a",
+                               payload={"performer_name": "Adam"}, claim={"performer_id": "stashdb:a"})
+        self.conn.commit()
+        rows = list_proposals(self.conn, kind="cast")
+        self.assertTrue(rows[0]["has_writer"], "a cast claim has a writer")
+        self.assertEqual(cast["status"], "pending")
 
 
 
