@@ -2,12 +2,19 @@
 
 import json
 from common import db
+from common import processing_state
 from dataclasses import dataclass
 from typing import Any, Callable
 import logging
 from pathlib import Path
 
 logger = logging.getLogger(__name__)
+
+# The stage id and the version of the parser, for the per-film ledger: a title
+# that did not change cannot produce a different cast, so a film whose title was
+# already parsed to nothing is not parsed again on every pass.
+TITLE_PERFORMERS_STAGE = "title_performers"
+TITLE_PERFORMERS_ALGORITHM = "title-performers-v1"
 
 
 @dataclass(frozen=True)
@@ -38,12 +45,41 @@ def backfill_performers_from_titles(conn: db.Connection, media_dir: Path, *, ser
         return 0
 
     updated = 0
+    unchanged = 0
+    # One read for the whole batch: a per-film lookup would cost a round trip per
+    # row on a catalog of tens of thousands of films.
+    ledger = processing_state.states_for(conn, [str(row[0]) for row in rows],
+                                        TITLE_PERFORMERS_STAGE)
     for row in rows:
-        if _apply_title_performers(conn, row, known_dict, services):
+        # The ledger decides, per film: same title and same parser version means
+        # the same answer, so a title that held no name is not parsed again.
+        version = processing_state.input_version(row[2], row[3], row[7], row[8])
+        verdict = processing_state.should_process(
+            conn, str(row[0]), TITLE_PERFORMERS_STAGE,
+            input_version=version, algorithm_version=TITLE_PERFORMERS_ALGORITHM,
+            state=ledger.get(str(row[0])))
+        if not verdict["process"]:
+            unchanged += 1
+            continue
+        changed = _apply_title_performers(conn, row, known_dict, services)
+        if changed:
             updated += 1
+        try:
+            processing_state.record_attempt(
+                conn, str(row[0]), TITLE_PERFORMERS_STAGE, input_version=version,
+                algorithm_version=TITLE_PERFORMERS_ALGORITHM,
+                outcome=processing_state.OUTCOME_DONE if changed
+                else processing_state.OUTCOME_NO_MATCH,
+                reason="cast_parsed" if changed else "no_name_in_title",
+                retry_seconds=0 if changed else None)
+            conn.commit()
+        except Exception as e:  # a ledger failure must not stop the enrichment
+            services.logger.debug("Title performer ledger write failed for %s: %s", row[0], e)
 
-    if updated:
-        services.logger.info("Title performer backfill: %s videos enriched from titles", updated)
+    if updated or unchanged:
+        services.logger.info(
+            "Title performer backfill: %s videos enriched from titles, %s skipped as unchanged",
+            updated, unchanged)
     return updated
 
 
