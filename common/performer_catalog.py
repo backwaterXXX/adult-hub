@@ -270,10 +270,7 @@ def _collect_exact_matches(
                 # Ambiguous names are suggestions only; never guess an identity.
                 resolved = _resolve_collisions(key, collisions)
                 if resolved is None:
-                    proposals.append({"candidate": text[span[0]:span[1]], "matched_text": text[span[0]:span[1]],
-                                      "source_field": field, "reason": "ambiguous_catalog_alias",
-                                      "performer_id": None})
-                    claimed[field].append(span)
+                    _file_ambiguity(text, span, field, key, proposals, claimed)
                     continue
                 record = resolved[0]
                 alias_parts = re.findall(r"\w+", record["alias"], re.UNICODE)
@@ -282,6 +279,26 @@ def _collect_exact_matches(
                 exact[record["id"]] = record
                 exact_order.setdefault(record["id"], (field_index, span[0]))
                 claimed[field].append(span)
+
+
+def _file_ambiguity(text: list, span: tuple[int, int], field: str, key: str,
+                    proposals: list, claimed: dict) -> None:
+    """Offer an ambiguous match for review, unless nobody could decide it.
+
+    One short word that several people could be is not a question a reviewer can
+    answer: a caption saying "Kink" or "Sean" is a brand or a first name, not a
+    decidable credit. Filing those per film buried the queue under thousands of
+    rows that were all rejected the same way, so only a name of two or more words
+    - or a long single token, which is usually a handle - is worth asking about.
+    """
+    span_text = text[span[0]:span[1]]
+    words = re.findall(r"\w+", span_text, re.UNICODE)
+    if len(words) < 2 and len(key) < 10:
+        return
+    proposals.append({"candidate": span_text, "matched_text": span_text,
+                      "source_field": field, "reason": "ambiguous_catalog_alias",
+                      "performer_id": None})
+    claimed[field].append(span)
 
 
 def _is_word_bounded(text: str, span: tuple[int, int]) -> bool:

@@ -60,7 +60,31 @@ class PerformerCatalogTests(unittest.TestCase):
         ]
         matched, proposals = match_catalog([("caption", "Alex")], records)
         self.assertEqual(matched, [])
-        self.assertEqual(proposals[0]["reason"], "ambiguous_catalog_alias")
+        self.assertEqual(proposals, [])
+
+    def test_a_short_word_shared_by_several_people_is_not_a_proposal(self):
+        """A caption saying "Kink" is a brand, and "Sean" is a first name.
+
+        Filing one proposal per film for a word no reviewer can decide buried the
+        queue: two thousand films of one channel were the same studio word.
+        """
+        records = [
+            {"id": "p1", "name": "Ismael Morles", "aliases": ["Kink"]},
+            {"id": "p2", "name": "Kevin Loaiza", "aliases": ["Kink"]},
+        ]
+        matched, proposals = match_catalog([("caption", "Gymrat KINK: locker room")], records)
+        self.assertEqual(matched, [])
+        self.assertEqual(proposals, [])
+
+    def test_an_ambiguous_full_name_is_still_a_proposal(self):
+        records = [
+            {"id": "p1", "name": "Dirk Wolf", "aliases": []},
+            {"id": "p2", "name": "Dirk Wolf", "aliases": []},
+        ]
+        matched, proposals = match_catalog([("caption", "Dirk Wolf in Berlin")], records)
+        self.assertEqual(matched, [])
+        self.assertEqual([p["reason"] for p in proposals], ["ambiguous_catalog_alias"])
+        self.assertEqual(proposals[0]["matched_text"], "Dirk Wolf")
 
     def test_short_unreviewed_alias_is_not_an_automatic_match(self):
         records = [{"id": "p1", "name": "Ryan Rose", "aliases": ["Pierce"]}]
