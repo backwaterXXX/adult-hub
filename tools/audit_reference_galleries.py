@@ -132,6 +132,77 @@ def _source_mix(conn) -> list[dict]:
     return [{"source": str(row[0]), "accepted_references": int(row[1])} for row in rows]
 
 
+def _coverage(conn) -> dict:
+    """How much of the catalogue the galleries actually cover.
+
+    A gallery row exists only for a profile somebody chose to build, so this is
+    the number that says whether the matcher can help at all - not the status
+    count, which is about the profiles that were built.
+    """
+    row = conn.execute("""
+        SELECT (SELECT count(*) FROM performer_catalog WHERE active),
+               (SELECT count(DISTINCT performer_id) FROM performer_reference_images
+                 WHERE active),
+               (SELECT count(*) FROM performer_reference_galleries),
+               (SELECT count(*) FROM performer_reference_galleries WHERE status='ready')
+    """).fetchone()
+    catalog, with_images, built, ready = (int(value or 0) for value in row)
+    return {
+        "catalog_performers": catalog,
+        "performers_with_reference_images": with_images,
+        "built_galleries": built,
+        "ready_galleries": ready,
+        "share_of_catalog_with_a_vector": _round(ready / catalog if catalog else None),
+        "share_of_profiles_with_images_built": _round(built / with_images if with_images else None),
+    }
+
+
+def _reference_images(conn) -> dict:
+    """The provider material, and how much of it has ever been looked at."""
+    rows = conn.execute("""
+        SELECT source,
+               count(*) AS active,
+               count(*) FILTER (WHERE processed_at IS NOT NULL) AS processed,
+               count(*) FILTER (WHERE processed_at IS NOT NULL AND face_count = 0) AS no_face,
+               count(*) FILTER (WHERE processed_at IS NOT NULL AND face_count > 1) AS many_faces,
+               count(*) FILTER (WHERE local_path IS NOT NULL) AS stored_locally
+        FROM performer_reference_images WHERE active
+        GROUP BY source ORDER BY active DESC
+    """).fetchall()
+    by_source = [{"source": str(row[0]), "active": int(row[1]), "processed": int(row[2]),
+                  "without_a_face": int(row[3]), "with_several_faces": int(row[4]),
+                  "stored_locally": int(row[5])} for row in rows]
+    active = sum(item["active"] for item in by_source)
+    processed = sum(item["processed"] for item in by_source)
+    return {"by_source": by_source, "active": active, "processed": processed,
+            "share_processed": _round(processed / active if active else None)}
+
+
+def _duplicate_names(conn, limit: int = 5) -> dict:
+    """The same name under two providers - a decision for a person, not a merge.
+
+    Short names collide honestly ("Romeo" is many people), so this counts the
+    candidates and shows the worst ones; only the embedding separation above
+    argues that two profiles are one person.
+    """
+    shared = conn.execute("""
+        SELECT count(*) FROM (
+            SELECT lower(name) FROM performer_catalog WHERE active GROUP BY 1
+            HAVING count(DISTINCT split_part(id, ':', 1)) > 1) AS shared
+    """).fetchone()[0]
+    examples = conn.execute("""
+        SELECT lower(name), count(*) AS ids, count(DISTINCT split_part(id, ':', 1)) AS sources
+        FROM performer_catalog c
+        WHERE active AND lower(name) IN (
+            SELECT lower(name) FROM performer_catalog WHERE active GROUP BY 1
+            HAVING count(DISTINCT split_part(id, ':', 1)) > 1)
+        GROUP BY 1 ORDER BY ids DESC, 1 LIMIT %s
+    """, (max(1, int(limit)),)).fetchall()
+    return {"names_under_two_providers": int(shared),
+            "worst_collisions": [{"name": str(row[0]), "catalog_ids": int(row[1]),
+                                  "providers": int(row[2])} for row in examples]}
+
+
 def _abstentions(conn) -> list[dict]:
     rows = conn.execute("""
         SELECT CASE WHEN single_face_count < 3 THEN 'too_few_single_face_images'
@@ -188,6 +259,9 @@ def main(argv: list[str] | None = None) -> int:
                                                args.alias_threshold),
             "accepted_references_by_source": _source_mix(conn),
             "abstentions": _abstentions(conn),
+            "coverage": _coverage(conn),
+            "reference_images": _reference_images(conn),
+            "duplicate_names": _duplicate_names(conn),
         }, sort_keys=True))
         return 0
     finally:
