@@ -17,7 +17,9 @@ from typing import Any
 from resolver.client_catalog import (
     VideoItem,
     _extract_disabled_channel_ids,
+    _hidden_channel_like_patterns,
     _resolve_random_seed,
+    _tables_and_columns,
     query_catalog_videos,
 )
 
@@ -113,6 +115,8 @@ def _run_section_query(
             disabled_channel_ids=disabled_channel_ids,
             config_sources=config_sources,
             include_total=False,
+            _precomputed_hidden_patterns=query_kwargs.pop("_precomputed_hidden_patterns", None),
+            _precomputed_has_hidden=query_kwargs.pop("_precomputed_has_hidden", None),
             **query_kwargs,
         )
         if savepoint_active:
@@ -128,7 +132,30 @@ def _run_section_query(
         raise
 
 
-def query_discovery_sections(
+def _precompute_visibility_state(conn: Any, user_id: str | None) -> tuple[list[str] | None, bool | None]:
+    if not hasattr(conn, "execute"):
+        return None, None
+    hidden_patterns: list[str] | None = None
+    has_hidden: bool | None = None
+    try:
+        tables, _ = _tables_and_columns(conn)
+        if "telegram_channel_access" in tables:
+            hidden_patterns = _hidden_channel_like_patterns(conn)
+        if user_id and "client_user_hidden_videos" in tables:
+            has_hidden = bool(
+                conn.execute(
+                    "SELECT 1 FROM client_user_hidden_videos WHERE user_id = %s LIMIT 1",
+                    (user_id,),
+                ).fetchone()
+            )
+        elif user_id:
+            has_hidden = False
+    except Exception:
+        logger.debug("Could not precompute discovery visibility state", exc_info=True)
+    return hidden_patterns, has_hidden
+
+
+def query_discovery_sections(  # noqa: C901 - curated section pipeline kept in one place
     conn: Any,
     *,
     user_id: str | None = None,
@@ -159,6 +186,7 @@ def query_discovery_sections(
     sections: list[dict[str, Any]] = []
     had_section_error = False
     can_savepoint = hasattr(conn, "execute") and not getattr(conn, "autocommit", False)
+    precomputed_hidden_patterns, precomputed_has_hidden = _precompute_visibility_state(conn, user_id)
 
     def _fetch(
         *,
@@ -171,6 +199,10 @@ def query_discovery_sections(
         nonlocal had_section_error
         fetch_limit = min(80, safe_limit + min(48, len(seen_ids) + 4))
         req_offset = int(query_kwargs.pop("offset", 0) or 0)
+        if precomputed_hidden_patterns is not None:
+            query_kwargs["_precomputed_hidden_patterns"] = precomputed_hidden_patterns
+        if precomputed_has_hidden is not None:
+            query_kwargs["_precomputed_has_hidden"] = precomputed_has_hidden
         try:
             res = _run_section_query(
                 conn,
