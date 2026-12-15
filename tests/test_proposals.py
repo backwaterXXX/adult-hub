@@ -263,6 +263,36 @@ class ProposalQueueTest(PgTestCase):
         with self.assertRaises(NotApplicable):
             apply_proposal(self.conn, proposal_id)
 
+    def test_a_rejected_claim_is_not_queued_again(self):
+        self._video()
+        first = upsert_proposal(self.conn, **self._claim("stashdb:a"))
+        decide_proposal(self.conn, first["proposal_id"], status="rejected", actor="reviewer")
+        self.conn.commit()
+
+        again = upsert_proposal(self.conn, **self._claim("stashdb:a"))
+        self.conn.commit()
+
+        self.assertFalse(again["created"], "the re-run does not create a second row")
+        self.assertTrue(again.get("suppressed"), "the decision is remembered")
+        self.assertEqual(again["proposal_id"], first["proposal_id"])
+        self.assertEqual(list_proposals(self.conn, status="pending"), [])
+        self.assertEqual(len(list_proposals(self.conn, status="rejected")), 1)
+
+    def test_withdrawing_a_decision_lets_the_claim_come_back(self):
+        self._video()
+        first = upsert_proposal(self.conn, **self._claim("stashdb:a"))
+        decide_proposal(self.conn, first["proposal_id"], status="skipped", actor="reviewer")
+        self.conn.commit()
+        revert_proposal(self.conn, first["proposal_id"], actor="reviewer")
+        self.conn.commit()
+
+        again = upsert_proposal(self.conn, **self._claim("stashdb:a"))
+        self.conn.commit()
+
+        self.assertFalse(again["created"], "the withdrawn row is reused")
+        pending = list_proposals(self.conn, status="pending")
+        self.assertEqual([row["proposal_id"] for row in pending], [first["proposal_id"]])
+
     def test_an_unknown_kind_is_refused(self):
         self._video()
         with self.assertRaises(UnknownKind):

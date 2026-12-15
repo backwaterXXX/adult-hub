@@ -8,6 +8,8 @@ same and the difference lives in ``payload``. Three rules make it usable as one 
   stacking a second row beside the first;
 * a new claim about the same subject supersedes the pending claim it contradicts, and
   the superseded row stays in history;
+* a claim a reviewer rejected or skipped is not queued again by a re-run - the
+  decision belongs to the person, so only withdrawing it re-opens the claim;
 * every status change writes an event with the actor and the time, because the queue
   is only trustworthy if it can answer "who decided this, and when".
 """
@@ -109,6 +111,10 @@ def upsert_proposal(conn, *, kind: str, source: str, video_id: str | None = None
     claim from it replaces the pending one it contradicts. Sources that name
     several people - a film with three cast members - leave the flag off: their
     claims are different claims and have to wait side by side.
+
+    Returns ``suppressed: True`` when the same claim was already rejected or
+    skipped for this film: the reviewer has answered it, and a re-run must not ask
+    again. ``revert_proposal`` re-opens the row, so nothing is lost by asking.
     """
     ensure_kinds(conn)
     subject, _human_only = _knowledge(conn, kind)
@@ -156,6 +162,19 @@ def upsert_proposal(conn, *, kind: str, source: str, video_id: str | None = None
         )
         return {"proposal_id": proposal_id, "status": "pending", "created": False,
                 "superseded": [str(rival[0]) for rival in rivals]}
+
+    # A decision is remembered: a re-run that makes the same claim about the same
+    # film must not put it back in the queue. Withdrawing the decision re-opens
+    # the row, so this remembers the reviewer, not the pipeline.
+    decided = conn.execute(
+        "SELECT proposal_id, status FROM video_proposals"
+        " WHERE dedupe_key = %s AND status IN ('rejected', 'skipped')"
+        " ORDER BY updated_at DESC LIMIT 1",
+        (key,),
+    ).fetchone()
+    if decided is not None:
+        return {"proposal_id": str(decided[0]), "status": str(decided[1]), "created": False,
+                "suppressed": True, "superseded": [str(rival[0]) for rival in rivals]}
 
     proposal_id = uuid4().hex
     conn.execute(
