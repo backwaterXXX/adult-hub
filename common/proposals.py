@@ -377,7 +377,99 @@ def _metadata_writer(*, conn, row: dict[str, Any], actor: str,
     return outcome
 
 
-_WRITERS = {"apply_approved_cast": _cast_writer, "apply_metadata": _metadata_writer}
+def _flatten_name(value: str) -> str:
+    """The catalogue's normalization: fold accents, then only letters and digits."""
+    import re
+    import unicodedata
+
+    decomposed = unicodedata.normalize("NFKD", str(value or ""))
+    ascii_only = "".join(char for char in decomposed if not unicodedata.combining(char))
+    return re.sub(r"[^a-z0-9]", "", ascii_only.lower())
+
+
+def _catalog_names_for_claim(conn, performer_id: str | None, claim_text: str) -> tuple[str | None, int]:
+    """Resolve one claimed name to the catalogue spelling, if the catalogue has it.
+
+    Returns the name and how many distinct catalogue spellings answered the claim.
+    The cast on a film is a list of names, so the catalogue is what makes a name
+    resolvable; a claim nobody there answers is reported instead of written.
+    """
+    if performer_id:
+        row = conn.execute("SELECT name FROM performer_catalog WHERE id = %s",
+                           (str(performer_id),)).fetchone()
+        name = str(row[0]).strip() if row else ""
+        return (name or None), (1 if name else 0)
+    normalized = _flatten_name(claim_text)
+    if not normalized:
+        return None, 0
+    rows = conn.execute(
+        "SELECT DISTINCT c.name FROM performer_catalog AS c"
+        " WHERE regexp_replace(public.unaccent('public.unaccent'::regdictionary, lower(c.name)),"
+        "                      '[^[:alnum:]]', '', 'g') = %s"
+        " UNION"
+        " SELECT DISTINCT c.name FROM performer_catalog_aliases AS a"
+        " JOIN performer_catalog AS c ON c.id = a.performer_id"
+        " WHERE a.approved AND a.normalized = %s",
+        (normalized, normalized),
+    ).fetchall()
+    names = sorted({str(row[0]).strip() for row in rows if str(row[0] or "").strip()})
+    if len(names) == 1:
+        return names[0], 1
+    return None, len(names)
+
+
+def _performer_name_writer(*, conn, row: dict[str, Any], actor: str,
+                           dry_run: bool) -> dict[str, Any]:
+    """Add one approved name claim to the film's cast - only when it resolves.
+
+    A name a caption claims is not a cast entry until the catalogue confirms it:
+    an unresolvable performer on a film is worse than a proposal still waiting, so
+    an unknown or ambiguous name is reported and stays in the queue. The write only
+    ever adds, and the same name in a different spelling is not added twice.
+    """
+    import json as _json
+
+    from common.video_cast_proposals import _cast_names
+
+    video_id = row.get("video_id")
+    if not video_id:
+        raise ValueError("A name proposal without a film cannot be applied")
+    payload = row.get("payload") or {}
+    claim_text = str(payload.get("candidate") or payload.get("normalized") or "").strip()
+    name, answers = _catalog_names_for_claim(conn, row.get("performer_id"), claim_text)
+    if not name:
+        return {"changed": False,
+                "reason": "unknown_performer" if not answers else "ambiguous_catalog_name",
+                "video_id": video_id, "claim": claim_text, "candidates": answers}
+
+    video = conn.execute(
+        "SELECT performers FROM videos WHERE id = %s" + ("" if dry_run else " FOR UPDATE"),
+        (video_id,),
+    ).fetchone()
+    if video is None:
+        return {"changed": False, "reason": "unknown_video", "video_id": video_id}
+    current = _cast_names(video[0])
+    present = {_flatten_name(existing) for existing in current}
+    already = _flatten_name(name) in present
+    cast = current if already else current + [name]
+    if not dry_run:
+        if not already:
+            conn.execute("UPDATE videos SET performers = %s WHERE id = %s",
+                         (_json.dumps(cast, ensure_ascii=False), video_id))
+        conn.execute(
+            "UPDATE video_proposals SET applied_at = clock_timestamp(), applied_by = %s,"
+            " updated_at = clock_timestamp() WHERE proposal_id = %s",
+            (actor, row["proposal_id"]),
+        )
+        _record_event(conn, row["proposal_id"], "applied", "approved", "approved", actor,
+                      "already in cast" if already else f"added {name} to the cast")
+    return {"changed": not already,
+            "reason": "already_in_cast" if already else "applied",
+            "video_id": video_id, "cast": cast, "performer_name": name}
+
+
+_WRITERS = {"apply_approved_cast": _cast_writer, "apply_metadata": _metadata_writer,
+            "apply_performer_name": _performer_name_writer}
 
 
 def apply_proposal(conn, proposal_id: str, *, actor: str = "reviewer",

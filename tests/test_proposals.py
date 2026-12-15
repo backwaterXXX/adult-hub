@@ -253,11 +253,15 @@ class ProposalQueueTest(PgTestCase):
         self.assertIsNone(self._cast())
 
     def test_a_kind_without_a_writer_says_so_instead_of_guessing(self):
+        """A source may declare a kind before anybody wrote the code that applies it."""
         self._video()
+        self.conn.execute(
+            "INSERT INTO proposal_kinds (kind, subject, apply_path, human_only)"
+            " VALUES ('duplicate', 'video', 'apply_duplicate_set', TRUE)"
+            " ON CONFLICT (kind) DO NOTHING")
         proposal_id = upsert_proposal(
-            self.conn, kind="performer_name", source="title", video_id=VIDEO,
-            payload={"candidate": "Woody Fox", "normalized": "woodyfox"},
-            claim={"normalized": "woodyfox"})["proposal_id"]
+            self.conn, kind="duplicate", source="phash", video_id=VIDEO,
+            payload={"candidate": "two films"}, claim={"pair": "a|b"})["proposal_id"]
         decide_proposal(self.conn, proposal_id, status="approved")
         self.conn.commit()
 
@@ -516,6 +520,99 @@ class ProposalMetadataWriteTest(PgTestCase):
         rows = list_proposals(self.conn, kind="cast")
         self.assertTrue(rows[0]["has_writer"], "a cast claim has a writer")
         self.assertEqual(cast["status"], "pending")
+
+
+class ProposalNameWriteTest(PgTestCase):
+    """An approved name claim adds a cast entry only when the catalogue confirms it."""
+
+    VIDEO = "telegram:-100:1:77"
+
+    def _film(self, performers=None):
+        self.conn.execute(
+            "INSERT INTO videos (id, provider, title, performers) VALUES (%s, 'telegram',"
+            " 'A Film', %s::jsonb) ON CONFLICT (id) DO NOTHING",
+            (self.VIDEO, json.dumps(performers or [])))
+        self.conn.execute(
+            "INSERT INTO performer_catalog (id, source, source_id, name, active)"
+            " VALUES ('stashdb:woody', 'stashdb', 'woody', 'Woody Fox', TRUE)"
+            " ON CONFLICT (id) DO NOTHING")
+
+    def _approved(self, candidate):
+        proposal = upsert_proposal(
+            self.conn, kind="performer_name", source="caption", video_id=self.VIDEO,
+            payload={"candidate": candidate, "normalized": candidate.lower().replace(" ", "")},
+            claim={"normalized": candidate.lower().replace(" ", "")})
+        decide_proposal(self.conn, proposal["proposal_id"], status="approved", actor="reviewer")
+        self.conn.commit()
+        return proposal["proposal_id"]
+
+    def _cast(self):
+        return json.loads(self.conn.execute(
+            "SELECT performers FROM videos WHERE id = %s", (self.VIDEO,)).fetchone()[0])
+
+    def test_a_name_the_catalogue_holds_is_added_in_its_spelling(self):
+        self._film()
+        proposal_id = self._approved("Woody Fox")
+
+        outcome = apply_proposal(self.conn, proposal_id, actor="reviewer")
+        self.conn.commit()
+
+        self.assertTrue(outcome["changed"])
+        self.assertEqual(outcome["reason"], "applied")
+        self.assertEqual(self._cast(), ["Woody Fox"])
+
+    def test_a_concatenated_claim_resolves_through_the_catalogue(self):
+        self._film()
+        proposal_id = self._approved("woodyfox")
+
+        outcome = apply_proposal(self.conn, proposal_id, actor="reviewer")
+        self.conn.commit()
+
+        self.assertEqual(outcome["performer_name"], "Woody Fox")
+        self.assertEqual(self._cast(), ["Woody Fox"])
+
+    def test_a_name_the_catalogue_does_not_know_is_reported_not_written(self):
+        self._film()
+        proposal_id = self._approved("Pigboy")
+
+        outcome = apply_proposal(self.conn, proposal_id, actor="reviewer")
+        self.conn.commit()
+
+        self.assertFalse(outcome["changed"])
+        self.assertEqual(outcome["reason"], "unknown_performer")
+        self.assertEqual(self._cast(), [])
+        pending = list_proposals(self.conn, kind="performer_name")[0]
+        self.assertIsNone(pending["applied_at"], "the claim stays available")
+
+    def test_the_same_person_under_another_spelling_is_not_added_twice(self):
+        self._film(["Woody  Fox"])
+        proposal_id = self._approved("Woody Fox")
+
+        outcome = apply_proposal(self.conn, proposal_id, actor="reviewer")
+        self.conn.commit()
+
+        self.assertFalse(outcome["changed"])
+        self.assertEqual(outcome["reason"], "already_in_cast")
+        self.assertEqual(self._cast(), ["Woody  Fox"], "the existing entry keeps its spelling")
+
+    def test_a_dry_run_writes_nothing(self):
+        self._film()
+        proposal_id = self._approved("Woody Fox")
+
+        outcome = apply_proposal(self.conn, proposal_id, actor="reviewer", dry_run=True)
+
+        self.assertEqual(outcome["reason"], "applied")
+        self.assertEqual(self._cast(), [], "a dry run only reports")
+        self.assertIsNone(list_proposals(self.conn, kind="performer_name")[0]["applied_at"])
+
+    def test_an_unknown_name_leaves_the_cast_untouched(self):
+        self._film(["Someone Else"])
+        proposal_id = self._approved("Nobody Known")
+
+        apply_proposal(self.conn, proposal_id, actor="reviewer")
+        self.conn.commit()
+
+        self.assertEqual(self._cast(), ["Someone Else"], "nothing is ever removed")
 
 
 
