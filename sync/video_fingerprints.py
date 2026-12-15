@@ -539,8 +539,13 @@ class _MlExtractionState:
         self.bytes_used = 0
         self.skipped = 0
         self.error: Optional[str] = None
+        # The single decode that produced two sizes can fail while the plain
+        # decode still works, so the first failure degrades the mode instead of
+        # ending the analysis: the pHash frame is fetched alone and the ML frame is
+        # fetched alone, which costs a decode and no extra transfer.
+        self.split = True
         # The fixed name says which stage gave up; the detail says why, because
-        # "ffmpeg_split_failed" alone cannot be acted on.
+        # "split_fallback" alone cannot be acted on.
         self.error_detail: Optional[str] = None
         self.frames: list[dict[str, Any]] = []
 
@@ -682,13 +687,18 @@ def _extract_sample_frame_dual(ffmpeg: str, video_url: str, timestamp: float, de
         _unlink_quietly(ml_temp_path)
         if getattr(server, "transfer_error", None):
             _raise_frame_failure(server, budget, result)
-        ml_state.active = False
-        ml_state.error = "ffmpeg_split_failed"
+        ml_state.split = False
+        ml_state.error = "split_fallback"
         ml_state.error_detail = _stderr_detail(result)
         logger.warning(
-            "Dual-scale ML extraction failed at frame %d (%s); falling back to 160px pHash",
+            "Dual-scale ML extraction failed at frame %d (%s); decoding the two sizes separately",
             index, ml_state.error_detail,
         )
+        # The ranges are already cached, so the separate decode costs CPU only. One
+        # failed graph used to cost the film its whole analysis: 13% of attempts
+        # ended as "skipped:ffmpeg_split_failed" with no face material at all.
+        _extract_ml_frame_only(ffmpeg, video_url, timestamp, deadline, budget, server,
+                               image_module, index, ml_state)
         return _extract_sample_frame(ffmpeg, video_url, timestamp, deadline, budget, server, image_module)
     image = image_module.open(BytesIO(result.stdout)).convert("RGBA")
     if image.width != 160:
@@ -780,6 +790,7 @@ def _collect_sample_frames(ffmpeg: str, video_url: str, server, budget: Fingerpr
         use_dual = (
             ml_state is not None
             and ml_state.active
+            and ml_state.split
             and len(ml_state.frames) < ml_state.max_frames
             and ml_state.bytes_used < ml_state.max_bytes
         )
@@ -789,8 +800,17 @@ def _collect_sample_frames(ffmpeg: str, video_url: str, server, budget: Fingerpr
             )
         else:
             if ml_state is not None and ml_state.active:
-                ml_state.skipped += 1
-            image = _extract_sample_frame(ffmpeg, video_url, timestamp, deadline, budget, server, deps.Image)
+                if ml_state.split:
+                    # Not splitting for another reason: the buffer or the budget is
+                    # full, so this frame is genuinely not kept.
+                    ml_state.skipped += 1
+            image = _extract_sample_frame(ffmpeg, video_url, timestamp, deadline, budget, server,
+                                          deps.Image)
+            if ml_state is not None and ml_state.active and not ml_state.split:
+                # The split graph failed earlier: keep the ML frame from its own
+                # decode, so one broken graph does not cost the film its faces.
+                _extract_ml_frame_only(ffmpeg, video_url, timestamp, deadline, budget, server,
+                                       deps.Image, index, ml_state)
         frames.append(image)
         if include_visual_signature:
             visual_samples.append(_visual_sample(image, timestamp, deps.compute_dhash))

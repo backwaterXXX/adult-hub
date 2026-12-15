@@ -291,22 +291,31 @@ class TestFaceShadowEndToEnd(unittest.TestCase):
             self.assertEqual(face_shadow.detection_budget_seconds(),
                              face_shadow.DEFAULT_DETECTION_BUDGET_SECONDS)
 
-    def test_a_cut_short_analysis_keeps_its_reason_in_the_payload(self):
+    def test_an_attempt_without_material_keeps_the_reason_it_was_cut_short(self):
         from resolver.phash_subprocess_entry import _final_shadow_state
 
-        state = {"status": "skipped", "reason": "no_frames_extracted",
-                 "_stats": {"frames": 25, "skipped": 0, "error": "MlTimeout"}}
-        final = _final_shadow_state(state)
-        payload = {"status": "ok", "reason": "", "frames": {"faces_usable": 3}}
+        final = _final_shadow_state({"status": "skipped", "reason": "no_frames_extracted",
+                                     "_stats": {"frames": 0, "skipped": 0,
+                                                "error": "MlTimeout"}})
 
-        folded = _final_shadow_state({**payload, "_stats": {"frames": 25, "error": "MlTimeout"}})
-
-        self.assertEqual(state["status"], "skipped")
+        self.assertEqual(final["status"], "skipped")
         self.assertEqual(final["reason"], "MlTimeout")
         self.assertNotIn("_stats", final)
-        self.assertEqual(folded["status"], "skipped")
-        self.assertEqual(folded["reason"], "MlTimeout")
+
+    def test_an_attempt_that_kept_frames_is_analysed_even_after_a_timeout(self):
+        """Twenty-five frames are material: a callback timeout must not discard it.
+
+        The frames are handed over before the stats are reported, so recording the
+        whole attempt as skipped threw away observations that had already arrived.
+        """
+        from resolver.phash_subprocess_entry import _final_shadow_state
+
+        folded = _final_shadow_state({"status": "ok", "reason": "", "frames": {"faces_usable": 3},
+                                      "_stats": {"frames": 25, "error": "MlTimeout"}})
+
+        self.assertEqual(folded["status"], "ok")
         self.assertEqual(folded["frames"]["faces_usable"], 3)
+        self.assertNotIn("_stats", folded)
 
     def test_separate_analysis_keeps_frames_instead_of_detecting_in_the_child(self):
         with tempfile.TemporaryDirectory() as ml_dir, \

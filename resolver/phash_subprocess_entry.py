@@ -66,7 +66,9 @@ def _final_shadow_state(shadow_state: dict | None) -> dict | None:
     state = {key: value for key, value in shadow_state.items() if not key.startswith("_")}
     stats = shadow_state.get("_stats") or {}
     error = stats.get("error")
-    if error:
+    # An analysis that kept frames can be decided even if a later step complained:
+    # only an attempt with nothing to look at is recorded as skipped.
+    if error and not int(stats.get("frames") or 0):
         state["status"] = "skipped"
         state["reason"] = str(error)
         state["frames"] = {

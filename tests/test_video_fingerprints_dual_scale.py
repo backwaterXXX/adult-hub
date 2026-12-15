@@ -235,7 +235,13 @@ class TestDualScaleHarness(FingerprintHarness):
         self.assertEqual(len(seen), 25, "a lost extra frame is counted, not fatal")
         self.assertEqual(list(ml_root.iterdir()), [])
 
-    def test_ffmpeg_split_failure_falls_back_to_160px_without_redownload(self):
+    def test_a_failed_split_graph_keeps_the_ml_frames(self):
+        """One broken graph must not cost the film its faces.
+
+        The ranges are already cached, so the pHash frame is decoded alone and the
+        ML frame is decoded alone: one extra decode, no extra transfer, and the
+        analysis still has material.
+        """
         ml_root = self.root / "ml-split-fail"
         ml_root.mkdir()
         call_modes: list[str] = []
@@ -245,17 +251,26 @@ class TestDualScaleHarness(FingerprintHarness):
                 call_modes.append("split")
                 Path(argv[-1]).write_bytes(b"partial")
                 return Completed(returncode=1, stderr=b"mjpeg write error")
-            call_modes.append("legacy")
-            return Completed(stdout=frame_payload())
+            if argv[-1] == "pipe:1":
+                call_modes.append("legacy")
+                return Completed(stdout=frame_payload())
+            call_modes.append("ml_only")
+            Path(argv[-1]).write_bytes(b"\xff\xd8frame\xff\xd9")
+            return Completed(stdout=b"")
 
         self.subprocess.run = fake_run
         stats_seen: list[dict] = []
-        digest = self.phash(ml_frames_dir=str(ml_root), ml_stats_sink=stats_seen.append)
+        frames_seen: list[list] = []
+        digest = self.phash(ml_frames_dir=str(ml_root), ml_stats_sink=stats_seen.append,
+                            ml_frame_callback=frames_seen.append)
 
         self.assertEqual(digest, ("1234567890abcdef", PREFETCH))
-        self.assertEqual(call_modes[0], "split")
-        self.assertEqual(call_modes[1:], ["legacy"] * 25)
-        self.assertEqual(stats_seen[0]["error"], "ffmpeg_split_failed")
+        self.assertEqual(call_modes[0], "split", "the split graph is tried first")
+        self.assertEqual(call_modes.count("split"), 1, "and only once")
+        self.assertEqual(call_modes.count("legacy"), 25, "every pHash frame is decoded alone")
+        self.assertEqual(call_modes.count("ml_only"), 25, "every ML frame is decoded alone")
+        self.assertEqual(len(frames_seen[0]), 25, "the analysis keeps its material")
+        self.assertEqual(stats_seen[0]["error"], "split_fallback")
         self.assertEqual(stats_seen[0]["error_detail"], "mjpeg write error")
         self.assertEqual(len(self.resolver.requests), 2)
         self.assertEqual(list(ml_root.iterdir()), [])

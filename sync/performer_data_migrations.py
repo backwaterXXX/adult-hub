@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import re
 import time
 from collections import defaultdict
 from pathlib import Path
@@ -219,6 +220,29 @@ def _restore_known_performers(conn: db.Connection, svc: Any, title_pattern: str,
         svc.logger.warning("Failed to fix performers for %s: %s", label, e)
 
 
+def _catalog_normalize(name: str) -> str:
+    """The catalogue's own normalization: fold accents, keep letters and digits."""
+    import unicodedata
+
+    decomposed = unicodedata.normalize("NFKD", str(name or ""))
+    ascii_only = "".join(char for char in decomposed if not unicodedata.combining(char))
+    return re.sub(r"[^a-z0-9]", "", ascii_only.lower())
+
+
+def _catalog_performer_names(conn: db.Connection, tables) -> set:
+    """Every person name the catalogue knows, normalized, plus its aliases."""
+    names: set = set()
+    for table, column in (("performer_catalog", "name"),
+                          ("performer_catalog_aliases", "alias")):
+        if table not in tables:
+            continue
+        for (value,) in conn.execute(f"SELECT {column} FROM {table}").fetchall():
+            normalized = _catalog_normalize(str(value or ""))
+            if normalized:
+                names.add(normalized)
+    return names
+
+
 def _apply_pruned_performers(conn: db.Connection, row, pruned) -> None:
     vid_id = row[0]
     with conn:
@@ -269,6 +293,11 @@ def migrate_redundant_performers(conn: db.Connection, media_dir: Path, *,
     alias_map = {str(a).strip().lower(): str(c).strip() for a, c in alias_rows if a and c}
 
     svc.logger.info("Checking database for redundant performer cleanup...")
+    # A name the catalogue holds is evidence that somebody is called that, and the
+    # validator is only a guess: it rejects "Jack XXL" for its capitals and "Pigboy"
+    # as a studio word. Without this, the cleanup emptied the cast of 85 films and
+    # dropped one name from 300 more, which is how a growing library loses casts.
+    catalog_names = _catalog_performer_names(conn, tables)
     rows = conn.execute(
         """SELECT id, provider, title, slug, duration, thumbnail,
                   performers, categories, tags, studio, first_seen
@@ -281,10 +310,17 @@ def migrate_redundant_performers(conn: db.Connection, media_dir: Path, *,
         if not perfs:
             continue
 
-        valid_perfs = [p for p in perfs if is_valid_performer_name(str(p))]
+        valid_perfs = [p for p in perfs
+                       if is_valid_performer_name(str(p))
+                       or _catalog_normalize(str(p)) in catalog_names]
         aliased_perfs = [alias_map.get(str(p).strip().lower(), p) for p in valid_perfs]
         pruned = svc.prune_redundant_performers(aliased_perfs)
         if pruned == perfs:
+            continue
+        if not pruned:
+            # Every name was rejected. Emptying a cast is not a cleanup: the names
+            # are at worst untidy, and the film would silently lose its cast.
+            svc.logger.debug("Skipped performer cleanup for %s: nothing would survive", row[0])
             continue
 
         try:

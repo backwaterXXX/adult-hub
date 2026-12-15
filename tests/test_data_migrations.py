@@ -149,6 +149,51 @@ class TestDataMigrations(PgTestCase):
         # Running again should skip due to meta version
         self.assertEqual(migrate_redundant_performers(self.conn, self.media, services=self.services, redundant_performers_version=REDUNDANT_PERFORMERS_VERSION), 0)
 
+    def test_performer_cleanup_never_empties_a_cast(self):
+        """A cast of untidy names is still a cast: the cleanup must not erase it."""
+        vid_id = "sample:only_junk"
+        with self.conn:
+            self.conn.execute(
+                """INSERT INTO videos (id, provider, title, slug, duration,
+                                      performers, categories, tags, first_seen)
+                   VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s)""",
+                (vid_id, "sample", "Andolini XXL", "slug", 600,
+                 json.dumps(["Andolini XXL"]), '["Solo"]', '["tag1"]', 1700000000),
+            )
+
+        migrate_redundant_performers(self.conn, self.media, services=self.services,
+                                     redundant_performers_version=REDUNDANT_PERFORMERS_VERSION)
+
+        row = self.conn.execute("SELECT performers FROM videos WHERE id = %s",
+                               (vid_id,)).fetchone()
+        self.assertEqual(json.loads(row[0]), ["Andolini XXL"],
+                          "the film keeps the name it had")
+
+    def test_performer_cleanup_keeps_a_name_the_catalogue_holds(self):
+        """The validator guessed wrong: the catalogue knows this person exists."""
+        vid_id = "sample:catalog_name"
+        with self.conn:
+            self.conn.execute(
+                "INSERT INTO performer_catalog (id, source, source_id, name, active)"
+                " VALUES ('stashdb:xxl', 'stashdb', 'xxl', 'Jack XXL', TRUE)"
+                " ON CONFLICT (id) DO NOTHING"
+            )
+            self.conn.execute(
+                """INSERT INTO videos (id, provider, title, slug, duration,
+                                      performers, categories, tags, first_seen)
+                   VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s)""",
+                (vid_id, "sample", "Some Scene", "slug", 600,
+                 json.dumps(["Jack XXL", "fucking"]), '["Solo"]', '["tag1"]', 1700000000),
+            )
+
+        migrate_redundant_performers(self.conn, self.media, services=self.services,
+                                     redundant_performers_version=REDUNDANT_PERFORMERS_VERSION)
+
+        row = self.conn.execute("SELECT performers FROM videos WHERE id = %s",
+                               (vid_id,)).fetchone()
+        self.assertEqual(json.loads(row[0]), ["Jack XXL"],
+                          "the catalogue name stays, the stopword goes")
+
     def test_break_alias_cycles_and_flatten(self):
         from sync.data_migrations import break_alias_cycles_and_flatten
 
