@@ -53,6 +53,20 @@ def unwatched_video_condition(tables: set[str], user_id: str):
     )""", [*params, user_id]
 
 
+def watched_video_condition(tables: set[str], user_id: str):
+    """Return SQL predicate matching videos marked played by the user."""
+    table = "client_user_watch_progress"
+    targets, params = user_video_targets(table, user_id, tables)
+    return f"""v.id IN (
+        SELECT target_id FROM (
+            SELECT DISTINCT ON (target_id) target_id, wp.is_played
+            FROM ({targets}) watched
+            JOIN {table} wp ON wp.user_id = %s AND wp.video_id = watched.video_id
+            ORDER BY target_id, wp.last_watched_at DESC, wp.played_percentage DESC
+        ) latest WHERE is_played
+    )""", [*params, user_id]
+
+
 def _lookup_favorited_canonical_ids(
     conn: Any,
     clean_u_id: str,

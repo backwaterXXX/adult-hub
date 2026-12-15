@@ -95,6 +95,8 @@ def _detect_image_media_type(data: bytes) -> str:
         return "image/png"
     if data.startswith(b"RIFF") and len(data) >= 12 and data[8:12] == b"WEBP":
         return "image/webp"
+    if data.lstrip().startswith(b"<svg"):
+        return "image/svg+xml"
     return "image/jpeg"
 
 
@@ -194,8 +196,34 @@ def _telegram_cached_thumb(ref: str) -> bytes | None:
     return None
 
 
+def _phash_video_artwork(conn: db.Connection, cand: str) -> bytes | None:
+    """Return an existing pHash thumbnail from ``video_phash_thumbnails`` without triggering extraction."""
+    from common.image_utils import is_black_image
+
+    tables = db.table_names(conn)
+    if "video_phash_thumbnails" not in tables:
+        return None
+    row = conn.execute(
+        "SELECT image_bytes FROM video_phash_thumbnails WHERE video_id = %s LIMIT 1",
+        (cand,),
+    ).fetchone()
+    if not row:
+        return None
+    raw = row[0] if not hasattr(row, "keys") else row["image_bytes"]
+    if not raw:
+        return None
+    data = bytes(raw)
+    if data and not is_black_image(data):
+        return data
+    return None
+
+
 def _resolve_video_artwork(conn: db.Connection, clean_id: str, db_url: str | None, media_root: Path) -> bytes | None:
-    """Find artwork for a video or one of its alias IDs, trying local files before the Telegram thumbnail cache."""
+    """Find artwork for a video or one of its alias IDs in B1 priority order:
+    1. Local cover file (synced_files)
+    2. Existing pHash thumbnail (video_phash_thumbnails)
+    3. Existing source thumbnail (Telegram in-memory cache)
+    """
     from resolver.desktop_api import _get_video_alias_ids
 
     canonical_id, alias_ids = _get_video_alias_ids(conn, clean_id)
@@ -211,7 +239,16 @@ def _resolve_video_artwork(conn: db.Connection, clean_id: str, db_url: str | Non
         if content:
             return content
 
-        # 2. Telegram provider in-memory thumbnail cache
+        # 2. Existing pHash thumbnail (never triggers frame extraction)
+        try:
+            content = _phash_video_artwork(conn, cand)
+        except Exception:
+            logger.debug("Failed reading pHash thumbnail for %s", cand, exc_info=True)
+            content = None
+        if content:
+            return content
+
+        # 3. Telegram provider in-memory thumbnail cache
         try:
             ref = _telegram_thumb_ref(conn, cand)
             if ref:
