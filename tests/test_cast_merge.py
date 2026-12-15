@@ -234,6 +234,73 @@ class CastMergeDatabaseTest(_Fixture):
         self.assertEqual(json.loads(stored), ["Jane Doe", "Mia Park"])
 
 
+class LaterEditTest(_Fixture):
+    """What happens when somebody edits the film after the merge wrote it."""
+
+    def test_the_writer_recomputes_the_cast_instead_of_replaying_the_payload(self):
+        self.video("test:keeper", ["Jane Doe"])
+        outcome = cast_merge.resolve_cast(
+            keeper_cast=cast("Jane Doe"), loser_casts=[cast("Mia Park")])
+        with self.conn:
+            created = cast_merge.file_exception(self.conn, "test:keeper",
+                                                loser_ids=["test:one"], outcome=outcome)
+            decide_proposal(self.conn, created["proposal_id"], status="approved", actor="konrad")
+        # Somebody adds a name while the exception is waiting to be applied.
+        with self.conn:
+            self.conn.execute(
+                "UPDATE videos SET performers = %s WHERE id = 'test:keeper'",
+                (cast("Jane Doe", "Zoe Kim"),))
+        with self.conn:
+            result = apply_proposal(self.conn, created["proposal_id"], actor="konrad")
+
+        stored = self.conn.execute(
+            "SELECT performers FROM videos WHERE id = 'test:keeper'").fetchone()[0]
+        self.assertEqual(json.loads(stored), ["Jane Doe", "Zoe Kim", "Mia Park"])
+        self.assertEqual(result["added"], ["Mia Park"])
+
+    def keeper_state(self, video_id: str = "test:keeper") -> dict:
+        from common import db as hub_db
+
+        row = self.conn.execute("SELECT * FROM videos WHERE id = %s", (video_id,)).fetchone()
+        columns = hub_db.table_columns(self.conn, "videos")
+        return hub_db.writable_row_dict(self.conn, "videos", row, columns)
+
+    def merge_snapshots(self, after_names: list[str]) -> tuple[dict, dict]:
+        after = dict(self.keeper_state())
+        after["performers"] = cast(*after_names)
+        before = dict(after)
+        before["performers"] = cast("Jane Doe")
+        return before, after
+
+    def test_the_merge_undo_leaves_a_later_manual_cast_alone(self):
+        from sync.duplicate_job_undo import _restore_keeper_video_fields
+
+        # The merge left Jane Doe and Mia Park; a person then removed Mia Park.
+        self.video("test:keeper", ["Jane Doe"])
+        before, after = self.merge_snapshots(["Jane Doe", "Mia Park"])
+        current = self.keeper_state()
+        with self.conn:
+            _restore_keeper_video_fields(self.conn, "test:keeper", current, before, after)
+
+        stored = self.conn.execute(
+            "SELECT performers FROM videos WHERE id = 'test:keeper'").fetchone()[0]
+        # The film no longer holds what the merge left, so the undo wrote nothing.
+        self.assertEqual(json.loads(stored), ["Jane Doe"])
+
+    def test_the_merge_undo_restores_the_cast_when_nothing_moved(self):
+        from sync.duplicate_job_undo import _restore_keeper_video_fields
+
+        self.video("test:keeper", ["Jane Doe", "Mia Park"])
+        before, after = self.merge_snapshots(["Jane Doe", "Mia Park"])
+        current = self.keeper_state()
+        with self.conn:
+            _restore_keeper_video_fields(self.conn, "test:keeper", current, before, after)
+
+        stored = self.conn.execute(
+            "SELECT performers FROM videos WHERE id = 'test:keeper'").fetchone()[0]
+        self.assertEqual(json.loads(stored), ["Jane Doe"])
+
+
 class MergeKeeperTest(_Fixture):
     """The duplicate merge itself: the keeper keeps its cast, the pair gets one exception."""
 
