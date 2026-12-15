@@ -14,6 +14,11 @@ Three properties keep it honest:
   deletes it, and a purge removes directories nobody claimed;
 * a finished row keeps the level and the reason, so the queue answers "how many
   analyses ran, how many were skipped and why" without reading another table.
+
+The stamps say ``clock_timestamp()``, not ``CURRENT_TIMESTAMP``: a worker holds one
+transaction open between polls, and ``CURRENT_TIMESTAMP`` is that transaction's
+start time - a claim made two minutes into a poll would look older than the row it
+claimed.
 """
 
 from __future__ import annotations
@@ -40,7 +45,7 @@ def enqueue(conn, *, job_id: str, video_id: str, frames_dir: str) -> dict[str, A
         " VALUES (%s, %s, %s, 'queued')"
         " ON CONFLICT (job_id) DO UPDATE SET frames_dir = EXCLUDED.frames_dir,"
         " state = 'queued', attempts = 0, error = NULL, level = NULL, reason = NULL,"
-        " started_at = NULL, finished_at = NULL, updated_at = CURRENT_TIMESTAMP"
+        " started_at = NULL, finished_at = NULL, updated_at = clock_timestamp()"
         " RETURNING job_id, state",
         (str(job_id), str(video_id), str(frames_dir)),
     ).fetchone()
@@ -65,7 +70,7 @@ def claim_next(conn) -> dict[str, Any] | None:
     job_id = str(row[0])
     conn.execute(
         "UPDATE video_face_analysis_jobs SET state = 'processing', attempts = attempts + 1,"
-        " started_at = CURRENT_TIMESTAMP, updated_at = CURRENT_TIMESTAMP"
+        " started_at = clock_timestamp(), updated_at = clock_timestamp()"
         " WHERE job_id = %s",
         (job_id,),
     )
@@ -80,7 +85,7 @@ def finish(conn, job_id: str, *, state: str, level: str | None = None,
         raise ValueError(f"An analysis job cannot finish as {state!r}")
     row = conn.execute(
         "UPDATE video_face_analysis_jobs SET state = %s, level = %s, reason = %s,"
-        " error = %s, finished_at = CURRENT_TIMESTAMP, updated_at = CURRENT_TIMESTAMP"
+        " error = %s, finished_at = clock_timestamp(), updated_at = clock_timestamp()"
         " WHERE job_id = %s AND state = 'processing' RETURNING job_id",
         (state, level, reason, error, str(job_id)),
     ).fetchone()
@@ -91,7 +96,7 @@ def abandon(conn, job_id: str, *, error: str) -> None:
     """Put a claimed row back in the queue after a worker-side failure."""
     conn.execute(
         "UPDATE video_face_analysis_jobs SET state = 'queued', error = %s,"
-        " updated_at = CURRENT_TIMESTAMP WHERE job_id = %s AND state = 'processing'",
+        " updated_at = clock_timestamp() WHERE job_id = %s AND state = 'processing'",
         (error, str(job_id)),
     )
 
@@ -119,7 +124,7 @@ def stale_dirs(conn, *, hours: int = 24, limit: int = 100) -> list[str]:
     rows = conn.execute(
         "SELECT frames_dir FROM video_face_analysis_jobs"
         " WHERE state IN ('queued', 'processing', 'failed', 'skipped')"
-        "   AND updated_at < CURRENT_TIMESTAMP - make_interval(hours => %s)"
+        "   AND updated_at < clock_timestamp() - make_interval(hours => %s)"
         " ORDER BY updated_at LIMIT %s",
         (max(1, int(hours)), max(1, min(int(limit), 1000))),
     ).fetchall()

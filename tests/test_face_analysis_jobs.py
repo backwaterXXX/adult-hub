@@ -62,6 +62,25 @@ class FaceAnalysisQueueTest(PgTestCase):
             " WHERE job_id = 'p-1'").fetchone()
         self.assertEqual((row[0], bool(row[1])), ("processing", True))
 
+    def test_a_claim_is_stamped_when_it_happens_not_when_the_poll_began(self):
+        """A worker holds one transaction open, so CURRENT_TIMESTAMP would lie.
+
+        The claim runs two seconds into a poll; its start must be that moment, or
+        a farmer-looking ``started_at`` in the past would make the queue's own
+        history unreadable.
+        """
+        self._job()
+        enqueue(self.conn, job_id="p-1", video_id=VIDEO, frames_dir="/tmp/frames")
+        self.conn.commit()
+
+        self.conn.execute("SELECT pg_sleep(2)")
+        claim_next(self.conn)
+        row = self.conn.execute(
+            "SELECT clock_timestamp() - started_at FROM video_face_analysis_jobs"
+            " WHERE job_id = 'p-1'").fetchone()
+        self.assertLess(row[0].total_seconds(), 0.5,
+                        "started_at is the statement's clock, not the poll's")
+
     def test_finishing_records_the_decision_and_is_terminal(self):
         self._job()
         enqueue(self.conn, job_id="p-1", video_id=VIDEO, frames_dir="/tmp/frames")
