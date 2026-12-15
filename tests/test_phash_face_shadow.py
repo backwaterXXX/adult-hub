@@ -14,6 +14,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 
+import resolver.face_analysis_entry as face_analysis_entry
 import resolver.face_shadow as face_shadow
 import resolver.phash_subprocess_entry as phash_subprocess_entry
 import resolver.phash_worker as phash_worker
@@ -346,6 +347,37 @@ class TestFaceShadowEndToEnd(unittest.TestCase):
                 {"id": "p-2", "video_id": "telegram:-1:2:4"}, "/tmp/frames")
 
         self.assertEqual(result, payload)
+
+    def test_the_separate_analysis_measures_its_budget_after_the_frames_load(self):
+        """Reading 25 frames off a slow disk must not eat the detection budget.
+
+        The entry process loads the manifest and the JPEGs first; a budget started
+        before that would leave a fraction of a second for the detector itself,
+        and on a slower disk the analysis would be skipped every single time.
+        """
+        clock = {"now": 100.0}
+        seen: dict = {}
+
+        def slow_load(_directory, _original=None):
+            clock["now"] += 90.0          # one and a half budgets spent on reading
+            return [{"path": __file__, "timestamp": 1.0}]
+
+        def fake_collect(frames, detector, *, settings=None, deadline=None):
+            seen["deadline"] = deadline
+            seen["budget"] = None if deadline is None else deadline - clock["now"]
+            return {"status": "ok", "frames": {"frames_in": len(frames)}, "observations": []}
+
+        with patch.object(face_analysis_entry, "load_frames", slow_load), \
+             patch.object(face_analysis_entry, "time",
+                          SimpleNamespace(monotonic=lambda: clock["now"])), \
+             patch.object(face_analysis_entry, "collect_shadow_observations", fake_collect), \
+             patch.dict(os.environ, {"PHASH_FACE_SHADOW_TIMEOUT_SECONDS": "60"}):
+            result = face_analysis_entry.analyse(
+                {"video_id": "telegram:-1:2:5", "frames_dir": "/tmp/frames"},
+                detector_factory=lambda: object())
+
+        self.assertEqual(result["status"], "ok")
+        self.assertAlmostEqual(seen["budget"], 60.0, places=3)
 
     def test_worker_enabled_enables_ml_frames_and_shadow_flag(self):
         with tempfile.TemporaryDirectory() as ml_dir, \
