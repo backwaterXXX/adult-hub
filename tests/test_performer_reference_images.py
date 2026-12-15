@@ -428,6 +428,21 @@ class RankReferenceCandidatesTests(PgTestCase):
             self.conn, minimum_library_videos=1, limit=10, image_count_mode="source")
         self.assertEqual(candidates, [])
 
+    def test_credit_belongs_to_the_profile_actually_named_that_way(self):
+        # One profile is called "Johnny Donovan"; another merely carries the
+        # string as an approved alias, which used to drop the credit entirely.
+        with self.conn:
+            _catalog(self.conn, "stashdb:name", "Johnny Donovan")
+            _catalog(self.conn, "stashdb:alias", "Other Performer")
+            _alias(self.conn, "stashdb:alias", "Johnny Donovan",
+                   normalized="johnnydonovan")
+            _appearance(self.conn, "Johnny Donovan", 7)
+
+        candidates = rank_performer_reference_candidates(
+            self.conn, minimum_library_videos=1, limit=10, image_count_mode="source")
+        self.assertEqual([item.performer_id for item in candidates], ["stashdb:name"])
+        self.assertEqual(candidates[0].library_video_count, 7)
+
     def test_approved_alias_maps_a_library_credit_to_one_identity(self):
         with self.conn:
             _catalog(self.conn, "stashdb:one", "Canonical Name")

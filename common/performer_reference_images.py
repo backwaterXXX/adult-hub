@@ -221,9 +221,14 @@ def rank_performer_reference_candidates(
 ) -> list[PerformerReferenceCandidate]:
     """Rank profiles by usable unique images (or raw source refs), then appearances.
 
-    A normalized performer credit is used only when it maps to exactly one
-    active StashDB catalog identity. The default threshold keeps the first
-    gallery batch focused on performers with repeated library appearances.
+    A normalized performer credit is resolved to exactly one active StashDB
+    catalog identity, or to the one identity that is actually *named* that way
+    when the others merely carry the same string as an approved alias: a credit
+    spelled like a catalogue name belongs to whoever owns the name. Two profiles
+    answering the same credit with the same spelling stay unranked, because one
+    word ("Josh", "Christian") is shared by dozens of different people and
+    picking one would be a guess. The default threshold keeps the first gallery
+    batch focused on performers with repeated library appearances.
     ``image_count_mode='source'`` is for selecting an initial extraction queue;
     the default counts content hashes from exactly-one-face images. When
     ``pending_model_version`` is set, only stale or incomplete galleries are
@@ -277,22 +282,27 @@ def rank_performer_reference_candidates(
         params.extend([pending_model_version, pending_model_version])
     rows = conn.execute("""
         WITH active_profiles AS (
-            SELECT id,name FROM performer_catalog
+            SELECT id,name,regexp_replace(
+                public.unaccent('public.unaccent'::regdictionary, lower(name)),
+                '[^[:alnum:]]', '', 'g') AS primary_normalized
+            FROM performer_catalog
             WHERE source='stashdb' AND active=TRUE
         ), labels AS (
-            SELECT id, regexp_replace(
-                public.unaccent('public.unaccent'::regdictionary, lower(name)),
-                '[^[:alnum:]]', '', 'g') AS normalized
+            SELECT id,primary_normalized AS normalized,primary_normalized
             FROM active_profiles
             UNION ALL
-            SELECT a.performer_id,a.normalized
+            SELECT a.performer_id,a.normalized,c.primary_normalized
             FROM performer_catalog_aliases a
             JOIN active_profiles c ON c.id=a.performer_id
             WHERE a.approved=TRUE AND a.origin='stashdb'
         ), unique_labels AS (
-            SELECT normalized,min(id) AS performer_id
+            SELECT normalized,
+                   COALESCE(min(id) FILTER (WHERE primary_normalized=normalized),
+                            min(id)) AS performer_id
             FROM labels WHERE normalized<>''
-            GROUP BY normalized HAVING count(DISTINCT id)=1
+            GROUP BY normalized
+            HAVING count(DISTINCT id)=1
+                OR count(DISTINCT id) FILTER (WHERE primary_normalized=normalized)=1
         ), appearances AS (
             SELECT u.performer_id,count(DISTINCT vp.video_id)::integer AS video_count
             FROM unique_labels u

@@ -40,18 +40,22 @@ class ProposalPanelWiringTest(unittest.TestCase):
         self.assertIn("const loadProposals = (...args) => AV.loadProposals(...args);", self.core)
 
     def test_the_panel_speaks_to_the_proposal_api_only(self):
-        self.assertIn("'/admin/api/v2/proposals'", self.panel)
-        self.assertIn("'/admin/api/v2/proposals/overview'", self.panel)
+        # Every kind is read and decided on the one shared queue (Stage 6.4), so
+        # the older per-kind proposals route must not be called any more.
+        self.assertIn("'/admin/api/v2/proposal-queue'", self.panel)
+        self.assertIn("'/admin/api/v2/proposal-queue/overview'", self.panel)
         self.assertIn("/decision", self.panel)
         self.assertIn("Object.assign(window.AdminV2, { loadProposals, loadSharedQueue });",
                       self.panel)
-        self.assertIn("'/admin/api/v2/proposal-queue'", self.panel)
+        self.assertNotIn("postJson('/admin/api/v2/proposals", self.panel)
 
     def test_panel_separates_the_decision_from_the_cast_write(self):
         self.assertIn("records the decision", self.panel)
         self.assertIn("Apply to cast", self.panel)
-        self.assertIn("`${endpoint}/apply`", self.panel)
-        self.assertIn("postJson(`${endpoint}/apply`", self.panel)
+        self.assertIn("`${endpoint}/${encodeURIComponent(proposal.proposal_id)}/decision`",
+                      self.panel)
+        self.assertIn("`${queueEndpoint}/${encodeURIComponent(proposal.proposal_id)}/apply`",
+                      self.panel)
 
     def test_the_row_shows_the_compared_face_and_a_set_of_references(self):
         self.assertIn("/evidence`", self.panel)
