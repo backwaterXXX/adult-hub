@@ -168,10 +168,19 @@ class DeferTest(Fixture):
         self.assertEqual(len(self.decisions()), first)
 
     def test_a_deferral_is_revisited_when_its_retry_comes_due(self):
+        """Waiting costs nothing, but a wait that is due is looked at again.
+
+        The claim here waits for a *source* that could not answer, which is what a
+        retry is for: the evidence carries its own answer next time. A claim waiting
+        for a name the catalog does not have is the documented exception - it is
+        looked at when a name arrives instead, and says so in
+        ``tests/test_night_robustness.py``.
+        """
         import time as _time
 
         self.video()
-        proposal_id = self.name_proposal(name="Nobody Known")
+        proposal_id = self.metadata_proposal(
+            evidence={"provider_unavailable": "stashdb timeout"})
         self.run_automation()
         first = len(self.decisions())
 

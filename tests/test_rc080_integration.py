@@ -484,14 +484,14 @@ class AutomationRoundsTest(ReleaseCandidateCase):
             "SELECT count(*) FROM video_proposals p JOIN videos v ON v.id = p.video_id"
             " WHERE p.status = 'pending' AND v.id LIKE 'test:ex%'").fetchone()[0], 10)
 
-        # Switching the rules back on does not replay them immediately: the claims
-        # are deferred with a backoff, so they are asked again when that time comes.
+        # Switching the rules back on asks the claims again on the next pass: a
+        # conclusion belongs to the rule that drew it, so a switch - either way -
+        # costs one pass over the rows that rule decided and no backoff.
         with self.conn:
             for rule_id in review_rules:
                 automation.set_rule_enabled(self.conn, rule_id, True)
+        self.assertEqual(self.run_round(limit=200)["review"], 10)
         self.assertEqual(self.run_round(limit=200)["review"], 0)
-        self.assertEqual(
-            self.run_round(limit=200, now=time.time() + 2 * 3600)["review"], 10)
 
     def test_a_deferral_waits_longer_each_time_and_never_queues_work_for_a_person(self):
         with self.conn:
@@ -508,14 +508,28 @@ class AutomationRoundsTest(ReleaseCandidateCase):
         self.assertEqual(first["review"], 0)
         row_one = self.conn.execute(
             "SELECT next_attempt_at, defer_count FROM automation_proposal_state").fetchone()
-        later = self.run_round(limit=10, now=time.time() + 3 * 3600)
-        self.assertEqual(later["deferred"], 1)
-        row_two = self.conn.execute(
-            "SELECT next_attempt_at, defer_count FROM automation_proposal_state").fetchone()
-        self.assertGreater(int(row_two[1]), int(row_one[1]))
-        self.assertGreater(row_two[0], row_one[0])
+        decisions = self.conn.execute(
+            "SELECT count(*) FROM automation_decisions").fetchone()[0]
+        # A name nobody in the catalog answers is not re-asked on a timer: the claim
+        # waits for the catalog to learn the name, so three idle hours cost nothing.
+        idle = self.run_round(limit=10, now=time.time() + 3 * 3600)
+        self.assertEqual(idle["considered"], 0)
+        self.assertEqual(idle["deferred"], 0)
         self.assertEqual(self.conn.execute(
-            "SELECT count(*) FROM automation_decisions WHERE decision = 'review'").fetchone()[0], 0)
+            "SELECT count(*) FROM automation_decisions").fetchone()[0], decisions)
+        self.assertEqual(self.conn.execute(
+            "SELECT defer_count FROM automation_proposal_state").fetchone()[0],
+            int(row_one[1]))
+        # The moment the catalog learns the name, the claim is worth asking about.
+        with self.conn:
+            self.conn.execute(
+                "INSERT INTO performer_catalog (id, source, source_id, name)"
+                " VALUES ('perf:nobody-known', 'test', 'nobody-known', 'Nobody Known')")
+        learned = self.run_round(limit=10, now=time.time() + 4 * 3600)
+        self.assertEqual(learned["considered"], 1)
+        self.assertEqual(learned["review"], 1)
+        self.assertEqual(self.conn.execute(
+            "SELECT count(*) FROM automation_decisions WHERE decision = 'review'").fetchone()[0], 1)
 
     def test_the_panel_numbers_match_the_history_and_the_rows(self):
         self.seed_queue(exceptions=6, easy=6)
