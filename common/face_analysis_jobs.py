@@ -131,6 +131,39 @@ def stale_dirs(conn, *, hours: int = 24, limit: int = 100) -> list[str]:
     return [str(row[0]) for row in rows if row[0]]
 
 
+def orphan_dirs(conn, root: str, *, hours: int = 24, limit: int = 100) -> list[str]:
+    """Frame directories on disk that no row has ever named.
+
+    A worker killed between creating the directory and filing the row leaves one
+    behind, and nothing in the table knows about it. Old enough to be nobody's
+    work in progress, it is worth reclaiming.
+    """
+    rows = conn.execute(
+        "SELECT frames_dir FROM video_face_analysis_jobs"
+    ).fetchall()
+    known = {str(row[0]) for row in rows if row[0]}
+    try:
+        import os
+        import time
+
+        candidates = []
+        cutoff = time.time() - max(1, int(hours)) * 3600
+        for name in os.listdir(root):
+            path = os.path.join(root, name)
+            if not os.path.isdir(path) or path in known:
+                continue
+            try:
+                if os.path.getmtime(path) > cutoff:
+                    continue
+            except OSError:
+                continue
+            candidates.append(path)
+        candidates.sort(key=lambda path: os.path.getmtime(path))
+        return candidates[:max(1, min(int(limit), 1000))]
+    except OSError:
+        return []
+
+
 def queue_stats(conn) -> dict[str, int]:
     rows = conn.execute(
         "SELECT state, count(*) FROM video_face_analysis_jobs GROUP BY state"

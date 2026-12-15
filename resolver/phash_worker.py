@@ -34,6 +34,7 @@ HEARTBEAT_SECONDS = 15
 MAX_TIMEOUT_SECONDS = 1200
 MAX_BYTE_BUDGET = 1024 * 1024 * 1024
 PHASH_RANGE_CACHE_DIR = os.getenv("PHASH_RANGE_CACHE_DIR", "/data/cache/phash-ranges")
+FACE_ANALYSIS_STALE_HOURS = os.getenv("FACE_ANALYSIS_STALE_HOURS", "24")
 PHASH_RANGE_CACHE_TTL_SECONDS = 24 * 60 * 60
 _stop = threading.Event()
 _active_lock = threading.Lock()
@@ -94,7 +95,7 @@ def _ml_frames_settings(job_kind: str) -> tuple[dict, str | None]:
     shadow_enabled = face_shadow_enabled()
     if not ml_enabled and not shadow_enabled:
         return {}, None
-    ml_root = (os.getenv("PHASH_ML_FRAMES_DIR") or "/data/cache/phash-ml-frames").strip()
+    ml_root = ml_frames_root()
     try:
         os.makedirs(ml_root, mode=0o700, exist_ok=True)
         job_ml_dir = tempfile.mkdtemp(prefix="ml-job-", dir=ml_root)
@@ -177,6 +178,10 @@ def _compute(job: dict) -> dict:
         except ProcessLookupError:
             pass
         process.communicate()
+        # No analysis will be queued for this attempt, so the frames are rubbish:
+        # a kept directory with no row would never be claimed or purged.
+        if job_ml_dir is not None and keep_frames:
+            shutil.rmtree(job_ml_dir, ignore_errors=True)
         return {"ok": False, "error_code": "timeout", "retryable": True}
     finally:
         with _active_lock:
@@ -184,6 +189,10 @@ def _compute(job: dict) -> dict:
         if job_ml_dir is not None and not keep_frames:
             shutil.rmtree(job_ml_dir, ignore_errors=True)
     if process.returncode != 0:
+        # Same reasoning as the timeout: the attempt failed before any row named
+        # these frames, so nothing would ever claim them.
+        if job_ml_dir is not None and keep_frames:
+            shutil.rmtree(job_ml_dir, ignore_errors=True)
         return {"ok": False, "error_code": "generation_failed", "retryable": True,
                 "error_detail": _safe_error_detail(stderr or f"Generator exited with status {process.returncode}")}
     result = _parse_worker_result(raw, job_kind)
@@ -397,6 +406,37 @@ def _process(job: dict, leader) -> None:
         heartbeat_thread.join(timeout=3)
 
 
+def ml_frames_root() -> str:
+    """Where extraction keeps its frames, shared with the analysis worker."""
+    return (os.getenv("PHASH_ML_FRAMES_DIR") or "/data/cache/phash-ml-frames").strip()
+
+
+def _sweep_orphan_ml_dirs_logged() -> None:
+    """Reclaim frame directories no analysis row ever named.
+
+    The queue's own purge can only see directories a row points at; a worker killed
+    between creating one and filing the row leaves a directory nobody knows about.
+    """
+    root = ml_frames_root()
+    if not os.path.isdir(root):
+        return
+    try:
+        from common import db
+        from common.face_analysis_jobs import orphan_dirs
+
+        conn = db.connect(DB_URL)
+        try:
+            orphans = orphan_dirs(conn, root, hours=max(1, int(FACE_ANALYSIS_STALE_HOURS)))
+        finally:
+            conn.close()
+        for path in orphans:
+            shutil.rmtree(path, ignore_errors=True)
+        if orphans:
+            LOGGER.info("Removed %d unused ML frame directories", len(orphans))
+    except Exception as exc:
+        LOGGER.warning("Could not sweep unused ML frame directories (%s)", type(exc).__name__)
+
+
 def _purge_range_caches_logged() -> None:
     try:
         removed = _purge_expired_range_caches()
@@ -494,6 +534,7 @@ def main() -> int:
             # The visual duplicate worker fills the same cache and expires it on
             # its own loop, so this one keeps touching the disk only when it works.
             _purge_range_caches_logged()
+            _sweep_orphan_ml_dirs_logged()
             last_cache_purge = time.monotonic()
         if leader is None:
             leader, last_recovery = _acquire_leader(last_recovery)

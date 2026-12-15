@@ -1,0 +1,137 @@
+#!/usr/bin/env python3
+"""Report how the biometric pipeline is actually behaving in production.
+
+Usage:
+    python3 tools/report_face_pipeline.py [--days 30]
+
+Read-only. Prints one JSON object with four sections:
+
+* ``decisions`` - what the matcher decided, by level and reason;
+* ``extraction_failures`` - the attempts that never got frames, broken down by
+  decoder profile, codec, resolution bucket and provider, because
+  "ffmpeg_split_failed" alone does not say what to fix;
+* ``queues`` - the analysis queue and the two proposal queues side by side, which
+  is what tells us when the old one can be retired;
+* ``galleries`` - reference galleries by state, so a shrinking catalogue is
+  visible instead of inferred.
+
+No vectors, images or URLs are read or printed.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+from pathlib import Path
+import sys
+
+REPO_ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(REPO_ROOT))
+
+from common import db  # noqa: E402 - the checkout is added to sys.path above
+
+RESOLUTION_BUCKET = """
+    CASE
+      WHEN v.width IS NULL OR v.width <= 0 THEN 'unknown'
+      WHEN v.width >= 1900 THEN '1080+'
+      WHEN v.width >= 1200 THEN '720'
+      WHEN v.width >= 800 THEN '480-720'
+      ELSE 'below 480'
+    END
+"""
+
+
+def _decisions(conn, days: int) -> dict:
+    rows = conn.execute(
+        "SELECT level, reason, count(*) FROM video_face_decisions"
+        " WHERE created_at > CURRENT_TIMESTAMP - make_interval(days => %s)"
+        " GROUP BY 1, 2 ORDER BY 3 DESC", (days,)).fetchall()
+    totals = conn.execute(
+        "SELECT count(*), count(*) FILTER (WHERE reason LIKE 'skipped:%%')"
+        " FROM video_face_decisions"
+        " WHERE created_at > CURRENT_TIMESTAMP - make_interval(days => %s)", (days,)).fetchone()
+    by_reason = [{"level": str(row[0]), "reason": str(row[1]), "attempts": int(row[2])}
+                 for row in rows]
+    return {"attempts": int(totals[0]), "never_analysed": int(totals[1]),
+            "by_reason": by_reason}
+
+
+def _extraction_failures(conn, days: int) -> list[dict]:
+    rows = conn.execute(
+        "SELECT d.reason, j.decoder_profile, coalesce(nullif(v.video_codec, ''), 'unknown'),"
+        "       " + RESOLUTION_BUCKET + ", split_part(d.video_id, ':', 2), count(*)"
+        " FROM video_face_decisions d"
+        " JOIN video_phash_jobs j ON j.id = d.job_id"
+        " LEFT JOIN videos v ON v.id = d.video_id"
+        " WHERE d.created_at > CURRENT_TIMESTAMP - make_interval(days => %s)"
+        "   AND d.reason LIKE 'skipped:%%'"
+        " GROUP BY 1, 2, 3, 4, 5 ORDER BY 6 DESC", (days,)).fetchall()
+    return [{"reason": str(row[0]), "decoder_profile": str(row[1]), "codec": str(row[2]),
+             "resolution": str(row[3]), "provider": str(row[4]), "attempts": int(row[5])}
+            for row in rows]
+
+
+def _queues(conn) -> dict:
+    analysis = conn.execute(
+        "SELECT state, count(*) FROM video_face_analysis_jobs GROUP BY 1").fetchall()
+    shared = conn.execute(
+        "SELECT kind, status, count(*) FROM video_proposals GROUP BY 1, 2 ORDER BY 1, 2").fetchall()
+    legacy = conn.execute(
+        "SELECT 'cast' AS kind, status, count(*) FROM video_cast_proposals GROUP BY 2"
+        " UNION ALL SELECT 'performer_name', status, count(*) FROM telegram_performer_proposals"
+        " GROUP BY 2 UNION ALL SELECT 'metadata', status, count(*) FROM metadata_review_proposals"
+        " GROUP BY 2").fetchall()
+    only_shared = conn.execute(
+        "SELECT count(*) FROM video_proposals p WHERE p.source_ref IS NULL").fetchone()[0]
+    missing_shared = conn.execute(
+        "SELECT count(*) FROM video_cast_proposals c WHERE NOT EXISTS ("
+        "  SELECT 1 FROM video_proposals p WHERE p.kind = 'cast' AND p.source_ref = c.proposal_id)"
+    ).fetchone()[0]
+    return {
+        "analysis_by_state": {str(state): int(count) for state, count in analysis},
+        "shared_queue": [{"kind": str(row[0]), "status": str(row[1]), "proposals": int(row[2])}
+                         for row in shared],
+        "legacy_queues": [{"kind": str(row[0]), "status": str(row[1]), "proposals": int(row[2])}
+                          for row in legacy],
+        "shared_without_source_ref": int(only_shared),
+        "legacy_cast_missing_from_shared": int(missing_shared),
+    }
+
+
+def _galleries(conn) -> dict:
+    statuses = conn.execute(
+        "SELECT status, count(*) FROM performer_reference_galleries GROUP BY 1 ORDER BY 1").fetchall()
+    embeddings = conn.execute(
+        "SELECT count(*) FROM performer_reference_embeddings").fetchone()[0]
+    audited = conn.execute(
+        "SELECT max(computed_at)::date, max(gallery_count) FROM performer_lookalike_audits"
+    ).fetchone()
+    return {"by_status": {str(name): int(count) for name, count in statuses},
+            "accepted_embeddings": int(embeddings),
+            "last_lookalike_audit": str(audited[0]) if audited and audited[0] else None,
+            "galleries_in_last_audit": int(audited[1]) if audited and audited[1] else None}
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--days", type=int, default=30)
+    args = parser.parse_args()
+    days = max(1, min(int(args.days), 365))
+    conn = db.connect()
+    try:
+        report = {
+            "window_days": days,
+            "decisions": _decisions(conn, days),
+            "extraction_failures": _extraction_failures(conn, days),
+            "queues": _queues(conn),
+            "galleries": _galleries(conn),
+        }
+        conn.rollback()
+    finally:
+        conn.close()
+    print(json.dumps(report, indent=2, sort_keys=True))
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

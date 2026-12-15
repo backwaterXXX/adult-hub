@@ -4,11 +4,16 @@ from __future__ import annotations
 
 import unittest
 
+import os
+import tempfile
+import time
+
 from common.face_analysis_jobs import (
     abandon,
     claim_next,
     enqueue,
     finish,
+    orphan_dirs,
     pending_rows,
     queue_stats,
     stale_dirs,
@@ -129,6 +134,25 @@ class FaceAnalysisQueueTest(PgTestCase):
         self.conn.commit()
 
         self.assertEqual(stale_dirs(self.conn, hours=24), ["/tmp/old"])
+
+    def test_a_directory_no_row_ever_named_is_an_orphan(self):
+        """A worker killed before filing its row leaves a directory nobody owns."""
+        root = tempfile.mkdtemp(prefix="ml-root-")
+        self.addCleanup(lambda: __import__("shutil").rmtree(root, ignore_errors=True))
+        self._job()
+        known = os.path.join(root, "ml-job-known")
+        orphan = os.path.join(root, "ml-job-orphan")
+        fresh = os.path.join(root, "ml-job-fresh")
+        for path in (known, orphan, fresh):
+            os.makedirs(path)
+        enqueue(self.conn, job_id="p-1", video_id=VIDEO, frames_dir=known)
+        self.conn.commit()
+        old = time.time() - 48 * 3600
+        for path in (known, orphan):
+            os.utime(path, (old, old))
+
+        found = orphan_dirs(self.conn, root, hours=24)
+        self.assertEqual(found, [orphan], "the referenced and the fresh one stay")
 
     def test_stats_count_every_state(self):
         self._job()

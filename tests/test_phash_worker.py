@@ -221,6 +221,43 @@ class TestFaceAnalysisQueueHandoff(WorkerPatch):
         self.assertEqual(analysed, [], "a queued analysis is not also run here")
         self.assertTrue(os.listdir(self.root), "the frames stay for the worker")
 
+    def test_a_timed_out_attempt_does_not_keep_its_frames(self):
+        """Nothing will be queued for a timed-out attempt, so the frames are rubbish."""
+        process = FakeProcess(stdout=json.dumps({"ok": True}),
+                              error=subprocess.TimeoutExpired("child", 1))
+        popen = MagicMock(side_effect=lambda argv, **kwargs: process)
+        with patch.dict(os.environ, {
+            "PHASH_FACE_SHADOW_ENABLED": "true",
+            "PHASH_ML_FRAMES_ENABLED": "false",
+            "PHASH_ML_FRAMES_DIR": self.root,
+            "PHASH_FACE_ANALYSIS_SEPARATE": "true",
+            "PHASH_FACE_ANALYSIS_QUEUE": "true",
+        }), patch.object(phash_worker.subprocess, "Popen", popen), \
+                patch.object(phash_worker.os, "killpg"), \
+                patch.object(phash_worker, "_enqueue_face_analysis") as enqueue:
+            result = phash_worker._compute(dict(JOB))
+
+        self.assertEqual(result["error_code"], "timeout")
+        self.assertFalse(enqueue.called)
+        self.assertEqual(os.listdir(self.root), [], "a kept directory would leak")
+
+    def test_a_failed_generator_does_not_keep_its_frames(self):
+        process = FakeProcess(stdout="", returncode=1)
+        popen = MagicMock(side_effect=lambda argv, **kwargs: process)
+        with patch.dict(os.environ, {
+            "PHASH_FACE_SHADOW_ENABLED": "true",
+            "PHASH_ML_FRAMES_ENABLED": "false",
+            "PHASH_ML_FRAMES_DIR": self.root,
+            "PHASH_FACE_ANALYSIS_SEPARATE": "true",
+            "PHASH_FACE_ANALYSIS_QUEUE": "true",
+        }), patch.object(phash_worker.subprocess, "Popen", popen), \
+                patch.object(phash_worker, "_enqueue_face_analysis") as enqueue:
+            result = phash_worker._compute(dict(JOB))
+
+        self.assertEqual(result["error_code"], "generation_failed")
+        self.assertFalse(enqueue.called)
+        self.assertEqual(os.listdir(self.root), [])
+
     def test_a_failed_enqueue_still_scores_the_frames_inline(self):
         payload = {"status": "ok", "frames": {"frames_in": 25}}
         result, analysed = self._compute(queued=False, inline=payload)
