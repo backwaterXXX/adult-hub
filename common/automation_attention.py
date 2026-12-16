@@ -40,10 +40,15 @@ RULE_CLASS: dict[str, str] = {
     "review.name_ambiguous": OPTIONAL,
     "review.metadata_decision": OPTIONAL,
     "review.unclassified": OPTIONAL,
-    # A hand-written value is in the way, or two sources disagree: the write cannot
-    # happen without a decision, and the disagreement is a real inconsistency.
+    # A hand-written value is in the way: the write cannot happen without a decision,
+    # and ignoring it would silently drop what a person wrote.
     "review.manual_override": REQUIRED,
-    "review.cast_conflict": REQUIRED,
+    # A merge that could not reconcile two casts completed anyway: the film kept its
+    # cast, and the withheld names are extra. That is a suggestion - unless the
+    # surviving film is left with no cast at all, where the withheld names are the
+    # only record of who was on it. ``CAST_CONFLICT_UNSAFE_SQL`` moves those rows to
+    # the required list, one by one.
+    "review.cast_conflict": OPTIONAL,
     "recovery.lost_cast": OPTIONAL,
     # Nothing is written and nobody is asked: these wait for the world to change.
     "defer.name_unknown_in_catalog": WAITING,
@@ -60,6 +65,16 @@ RULE_CLASS: dict[str, str] = {
 
 #: A blocked write is a problem only once waiting has stopped being plausible.
 BLOCKED_AFTER_HOURS = 24
+
+#: When a cast conflict stops being a suggestion. The claim holds names a duplicate
+#: merge could not reconcile; while the surviving film still carries a cast, those
+#: names are an addition somebody may make whenever they like. If the film is left
+#: with no cast at all, they are the only record of who was on it, and a miss is data
+#: loss rather than a missed extra - so those rows stay in "needs attention".
+CAST_CONFLICT_UNSAFE_SQL = (
+    "s.rule_id = 'review.cast_conflict' AND NOT EXISTS ("
+    "SELECT 1 FROM videos v WHERE v.id = p.video_id"
+    " AND coalesce(jsonb_array_length(coalesce(v.performers, '[]'::jsonb)), 0) > 0)")
 
 _WORDS = {
     # Suggestions: a row still has to explain itself, or it reads like a task.
@@ -100,6 +115,11 @@ _WORDS = {
         "Two sources disagree about the cast",
         "A duplicate merge kept the surviving film's cast and withheld the names it "
         "could not reconcile. The merge completed; the withheld names wait here.",
+        "Decide whether the withheld names belong to the surviving film."),
+    "review.cast_conflict:unsafe": (
+        "A merge left a film with no cast, and withheld names",
+        "The surviving film carries no cast at all, so the names the merge withheld "
+        "are the only record of who was on it. Ignoring them would lose that record.",
         "Decide whether the withheld names belong to the surviving film."),
     "defer.stale_audit": (
         "A write is blocked by an out-of-date gallery audit",
@@ -198,6 +218,8 @@ def optional_groups(conn, *, limit: int = 20) -> list[Issue]:
         " JOIN video_proposals p ON p.proposal_id = s.proposal_id"
         " WHERE s.decision = 'review' AND p.status = 'pending'"
         "   AND s.rule_id = ANY(%s)"
+        # A conflict that would lose a cast is not a suggestion; it is listed below.
+        f"   AND NOT ({CAST_CONFLICT_UNSAFE_SQL})"
         " GROUP BY s.rule_id ORDER BY count(*) DESC LIMIT %s",
         (list(rules), max(1, min(int(limit), 200))),
     ).fetchall()
@@ -266,9 +288,13 @@ def required_groups(conn, *, hours: int = 168, limit: int = 20) -> list[Issue]:
         " JOIN video_proposals p ON p.proposal_id = s.proposal_id"
         " WHERE s.decision = 'review' AND p.status = 'pending'"
         "   AND s.rule_id IN ('review.manual_override', 'review.cast_conflict')"
+        f"   AND (s.rule_id <> 'review.cast_conflict' OR ({CAST_CONFLICT_UNSAFE_SQL}))"
         " GROUP BY s.rule_id ORDER BY count(*) DESC", ()).fetchall()
     for rule_id, count, films, last_at, sample, oldest in conflicts:
-        title, reason, step = _words([str(rule_id)])
+        if str(rule_id) == "review.cast_conflict":
+            title, reason, step = _words(["review.cast_conflict:unsafe"])
+        else:
+            title, reason, step = _words([str(rule_id)])
         groups.append(Issue(
             key="conflict:" + str(rule_id), kind=REQUIRED, title=title, reason=reason,
             next_step=step, count=int(count or 0), films=int(films or 0),

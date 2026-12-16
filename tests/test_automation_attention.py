@@ -96,21 +96,44 @@ class Classes(Fixture):
         assert group["next_step"]
         assert group["sample_proposal_id"] in {first, second}
 
-    def test_a_hand_written_value_and_a_cast_conflict_are_problems(self):
+    def test_a_hand_written_value_is_a_problem(self):
         blocked = self.proposal("test:v1")
-        conflict = self.proposal("test:v2")
         self.claim(blocked, "review.manual_override", "review")
+
+        report = attention.report(self.conn)
+        assert report["required"]["total"] == 1
+        group = report["required"]["groups"][0]
+        assert group["key"] == "conflict:review.manual_override"
+        assert group["kind"] == attention.REQUIRED
+        assert group["rule_ids"], "a problem must name the rule it came from"
+        assert group["reason"] and group["next_step"]
+
+    def test_a_cast_conflict_is_a_suggestion_when_the_film_kept_its_cast(self):
+        """The merge completed and the film carries names: the extra ones can wait."""
+        conflict = self.proposal("test:v2")
+        self.claim(conflict, "review.cast_conflict", "review")
+        with self.conn:
+            self.conn.execute(
+                "UPDATE videos SET performers = %s::jsonb WHERE id = 'test:v2'",
+                (json.dumps(["Jane Doe"]),))
+
+        report = attention.report(self.conn)
+        assert report["required"]["total"] == 0, report["required"]["groups"]
+        assert report["optional"]["total"] == 1
+        assert report["optional"]["groups"][0]["key"] == "review.cast_conflict"
+
+    def test_a_cast_conflict_that_would_lose_a_cast_is_a_problem(self):
+        """No cast left on the film: the withheld names are the only record of it."""
+        conflict = self.proposal("test:v3")
         self.claim(conflict, "review.cast_conflict", "review")
 
         report = attention.report(self.conn)
-        assert report["required"]["total"] == 2
-        assert report["optional"]["total"] == 0
-        keys = {group["key"] for group in report["required"]["groups"]}
-        assert keys == {"conflict:review.manual_override", "conflict:review.cast_conflict"}
-        for group in report["required"]["groups"]:
-            assert group["kind"] == attention.REQUIRED
-            assert group["rule_ids"], "a problem must name the rule it came from"
-            assert group["reason"] and group["next_step"]
+        assert report["optional"]["total"] == 0, "a film with no cast was only suggested"
+        assert report["required"]["total"] == 1
+        group = report["required"]["groups"][0]
+        assert group["key"] == "conflict:review.cast_conflict"
+        assert "no cast" in group["title"]
+        assert group["rule_ids"] == ["review.cast_conflict"], "the filter must still work"
 
     def test_waiting_for_the_world_is_counted_and_not_shown(self):
         first = self.proposal("test:v1")
