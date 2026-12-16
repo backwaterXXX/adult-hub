@@ -294,12 +294,31 @@ FROM generate_series(%s::int, %s::int) AS g
 """
 
 
+_TX_CONTROL_PREFIXES = (
+    "SAVEPOINT ",
+    "RELEASE SAVEPOINT",
+    "RELEASE ",
+    "ROLLBACK TO SAVEPOINT",
+    "BEGIN",
+    "COMMIT",
+    "ROLLBACK",
+    "SET ",
+    "SELECT SET_CONFIG(",
+)
+
+
+def is_tx_control_statement(sql: str) -> bool:
+    normalized = " ".join(sql.split()).upper()
+    return normalized.startswith(_TX_CONTROL_PREFIXES)
+
+
 class CountingConnection:
     """A connection that remembers the statements a benchmark issued."""
 
     def __init__(self, conn) -> None:
         self._conn = conn
         self.statements: list[tuple[str, Any]] = []
+        self.run_counts: list[tuple[int, int]] = []
 
     def execute(self, statement, params=None):
         self.statements.append((" ".join(str(statement).split()), params))
@@ -308,11 +327,32 @@ class CountingConnection:
     def reset(self) -> None:
         self.statements.clear()
 
+    def clear_runs(self) -> None:
+        self.run_counts.clear()
+        self.statements.clear()
+
+    def data_statements(self) -> list[tuple[str, Any]]:
+        return [item for item in self.statements if not is_tx_control_statement(item[0])]
+
+    def tx_control_statements(self) -> list[tuple[str, Any]]:
+        return [item for item in self.statements if is_tx_control_statement(item[0])]
+
+    def sql_counts(self) -> tuple[int, int]:
+        """Return (data_sql_count, tx_control_sql_count) for the current statement buffer."""
+        tx_count = sum(1 for sql, _params in self.statements if is_tx_control_statement(sql))
+        return (len(self.statements) - tx_count, tx_count)
+
+    def record_run(self) -> tuple[int, int]:
+        counts = self.sql_counts()
+        self.run_counts.append(counts)
+        return counts
+
     def widest_statement(self) -> tuple[str, Any] | None:
         """The widest statement of a run: the real catalog query, not a side lookup."""
-        if not self.statements:
+        candidates = self.data_statements() or self.statements
+        if not candidates:
             return None
-        return max(self.statements, key=lambda item: len(item[0]))
+        return max(candidates, key=lambda item: len(item[0]))
 
     @property
     def row_factory(self):
@@ -377,13 +417,36 @@ def plan_summary(document: dict[str, Any]) -> str:
     return scans + (f" via {','.join(indexes)}" if indexes else "")
 
 
-def timed(operation: Callable[[], Any], repeats: int = 5) -> tuple[float, float, Any]:
+def timed(
+    operation: Callable[[], Any],
+    repeats: int = 5,
+    *,
+    conn: CountingConnection | None = None,
+    warmup: bool = True,
+    clear_before_each: Callable[[], None] | None = None,
+) -> tuple[float, float, Any]:
+    if conn is not None:
+        conn.clear_runs()
+    if warmup:
+        if clear_before_each is not None:
+            clear_before_each()
+        if conn is not None:
+            conn.reset()
+        operation()
+        if conn is not None:
+            conn.reset()
     samples: list[float] = []
     result: Any = None
     for _ in range(repeats):
+        if clear_before_each is not None:
+            clear_before_each()
+        if conn is not None:
+            conn.reset()
         started = time.monotonic()
         result = operation()
         samples.append((time.monotonic() - started) * 1000)
+        if conn is not None:
+            conn.record_run()
     median, p95 = percentiles(samples)
     return median, p95, result
 
@@ -405,21 +468,27 @@ def section_search(args: argparse.Namespace) -> int:
             inserted = seed(url, seeded_to + 1, target)
             seeded_to = target
             print(f"\n## {target:,} films (seeded in {inserted:.1f}s)")
-            print(f"{'query':20s} {'median':>9s} {'p95':>9s} {'sql':>5s}  plan")
+            print(f"{'query':20s} {'median':>9s} {'p95':>9s} {'sql':>5s} {'tx':>4s}  plan")
             recorded: dict[str, tuple[str, Any]] = {}
             for label, operation in build_queries(
                     query_catalog_videos, query_discovery_sections,
                     query_similar_videos, target):
                 clear_discovery_cache()
-                conn.reset()
-                median, p95, _result = timed(lambda op=operation: op(conn))
+                before_each = clear_discovery_cache if label == "discover cold" else None
+                median, p95, _result = timed(
+                    lambda op=operation: op(conn),
+                    conn=conn,
+                    warmup=True,
+                    clear_before_each=before_each,
+                )
+                data_sql, tx_sql = conn.sql_counts()
                 statement = conn.widest_statement()
                 if statement is None:
-                    print(f"{label:20s} {median:8.2f}ms {p95:8.2f}ms {0:5d}  no statement")
+                    print(f"{label:20s} {median:8.2f}ms {p95:8.2f}ms {data_sql:5d} {tx_sql:4d}  no statement")
                     continue
                 recorded[label] = statement
                 document = explain(conn, statement[0], statement[1])
-                print(f"{label:20s} {median:8.2f}ms {p95:8.2f}ms {len(conn.statements):5d}"
+                print(f"{label:20s} {median:8.2f}ms {p95:8.2f}ms {data_sql:5d} {tx_sql:4d}"
                       f"  {plan_summary(document)}")
             print_index_size(conn)
 
@@ -458,6 +527,7 @@ def build_queries(query_catalog, query_discovery, query_similar, target: int):
         ("channel browse", lambda c: query_catalog(c, channel="Big Channel",
                                                   sort="latest", limit=24)),
         ("discover cold", lambda c: query_discovery(c, user_id=None, limit_per_section=12)),
+        ("discover warm", lambda c: query_discovery(c, user_id=None, limit_per_section=12)),
         ("similar", lambda c: query_similar(c, "bench:1", user_id=None, limit=12)),
     )
 
