@@ -270,14 +270,13 @@ def payload_fingerprint(alias: str = "p") -> str:
 
 # What makes an earlier conclusion out of date. A rule's *version* says the rule
 # itself changed; a rule's *switch* says the operator stopped it from deciding, which
-# invalidates every conclusion that rule drew just as thoroughly. Without the second
-# term a switched-off rule kept its settled rows: they were reported as "unchanged"
-# on every pass, so the claim they described never reached the rules that still had
-# something to say about it. The switch term is large enough not to collide with a
-# realistic sum of versions, and it moves the epoch in both directions.
-RULES_EPOCH_SQL = ("coalesce((SELECT sum(rule_version)"
-                   " + 1000000 * count(*) FILTER (WHERE NOT enabled)"
-                   " FROM automation_rules), 0)")
+# invalidates every conclusion that rule drew just as thoroughly. The epoch is a
+# deterministic hash of both, over the rules in a fixed order, so two different
+# configurations cannot cancel out into the same number the way a sum can.
+RULES_EPOCH_SQL = (
+    "coalesce((SELECT ('x0' || left(md5(string_agg("
+    "rule_id || ':' || rule_version::text || ':' || enabled::text, '|' ORDER BY rule_id"
+    ")), 14))::bit(64)::bigint FROM automation_rules), 0)")
 
 
 def _text_equal(left: Any, right: Any) -> bool:
@@ -388,12 +387,10 @@ def _satisfied_cast(conn, record: dict[str, Any], movie: dict[str, Any]) -> dict
 
 
 def _flatten(value: Any) -> str:
-    import re
-    import unicodedata
+    """Compare names with the catalogue's one normalization."""
+    from common.performer_catalog import normalize_name
 
-    decomposed = unicodedata.normalize("NFKD", str(value or ""))
-    ascii_only = "".join(char for char in decomposed if not unicodedata.combining(char))
-    return re.sub(r"[^a-z0-9]", "", ascii_only.lower())
+    return normalize_name(str(value or ""))
 
 
 #: How a name is normalized for comparison. One definition, because the queue
@@ -434,18 +431,21 @@ def _name_answers(conn, record: dict[str, Any]) -> list[str]:
         return [str(row[0]).strip()] if row and str(row[0]).strip() else []
     # ``performer_name`` is the last resort: a cast claim that arrived without a
     # catalogue id still names somebody, and the name is what the catalog can know.
-    normalized = _flatten(payload.get("candidate") or payload.get("normalized")
-                          or payload.get("performer_name") or "")
+    candidate = name_candidate(record)
+    normalized = _flatten(candidate)
     if not normalized:
         return []
+    # The catalogue name is matched with the SQL folding on both sides; the alias
+    # table stores the Python normalization, so it is compared with that value.
+    # The queue predicate in run() asks these same two questions.
     rows = conn.execute(
         "SELECT DISTINCT c.name FROM performer_catalog AS c"
-        f" WHERE {NAME_NORMALIZED_SQL.format('c.name')} = %s"
+        f" WHERE {catalog_name_matches_sql('c.name', '%s')}"
         " UNION"
         " SELECT DISTINCT c.name FROM performer_catalog_aliases AS a"
         " JOIN performer_catalog AS c ON c.id = a.performer_id"
         " WHERE a.approved AND a.normalized = %s",
-        (normalized, normalized),
+        (candidate, normalized),
     ).fetchall()
     names = canonical_names(sorted({str(row[0]).strip() for row in rows
                                     if str(row[0] or "").strip()}), alias_map(conn))
@@ -1028,6 +1028,7 @@ def _handle(conn, record: dict[str, Any], evaluation: Evaluation, *,
                 candidate = name_candidate(record)
                 if candidate:
                     details["candidate_name"] = candidate
+                    details["candidate_normalized"] = _flatten(candidate)
         _record_decision(conn, record, evaluation, rule_version=rule_version,
                          outcome=OUTCOME_DEFERRED, changed=False, actor=actor,
                          details=details)
@@ -1068,8 +1069,8 @@ def run(conn, *, dry_run: bool = False, limit: int = DEFAULT_BATCH,
         "EXISTS (SELECT 1 FROM performer_catalog c WHERE "
         + catalog_name_matches_sql("c.name", "s.details->>'candidate_name'") + ")"
         " OR EXISTS (SELECT 1 FROM performer_catalog_aliases a WHERE a.approved"
-        " AND a.normalized = "
-        + NAME_NORMALIZED_SQL.format("s.details->>'candidate_name'") + ")")
+        " AND a.normalized = coalesce(nullif(s.details->>'candidate_normalized', ''), "
+        + NAME_NORMALIZED_SQL.format("s.details->>'candidate_name'") + "))")
     settled = (
         " AND (s.proposal_id IS NULL"
         f" OR s.payload_hash IS DISTINCT FROM {payload_fingerprint('p')}"

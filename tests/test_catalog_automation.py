@@ -282,6 +282,18 @@ class ReviewTest(Fixture):
             "SELECT performers FROM videos WHERE id = 'test:v1'").fetchone()[0])
         self.assertEqual(cast_now, [])
 
+    def test_a_non_latin_name_is_found_in_the_catalog(self):
+        self.performer("perf-1", "Анна")
+        self.video()
+        proposal_id = self.name_proposal(name="анна")
+
+        report = self.run_automation()
+
+        self.assertEqual(report["review"], 1)
+        self.assertEqual(report["deferred"], 0)
+        self.assertEqual(self.status(proposal_id)["status"], "pending")
+        self.assertEqual(self.decisions()[0]["rule_id"], "review.identity_assignment")
+
     def test_an_ambiguous_name_stays_for_a_person_with_its_candidates(self):
         self.performer("perf-1", "Cory")
         self.performer("perf-2", "Co-Ry")

@@ -192,6 +192,17 @@ class Classes(Fixture):
         assert group["films"] == 1, "one performer name, not one film"
         assert "undo_performer_merge" in group["next_step"]
 
+    def test_an_unknown_review_rule_is_listed_as_a_problem(self):
+        proposal = self.proposal("test:v1")
+        self.claim(proposal, "review.something_new", "review")
+
+        report = attention.report(self.conn)
+        self.assertEqual(report["required"]["total"], 1)
+        group = report["required"]["groups"][0]
+        self.assertEqual(group["key"], "unknown:review.something_new")
+        self.assertEqual(group["kind"], attention.REQUIRED)
+        self.assertEqual(group["rule_ids"], ["review.something_new"])
+
     def test_an_unknown_rule_is_a_problem_never_a_suggestion(self):
         assert attention.classify("review.something_new") == attention.REQUIRED
         assert attention.classify(None, decision="review") == attention.REQUIRED

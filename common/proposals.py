@@ -102,6 +102,8 @@ def rejected_claim(conn, *, kind: str, video_id: str | None, performer_id: str |
         (kind, video_id, performer_id),
     ).fetchall()
     wanted = claim_text(kind, payload)
+    if kind in ("cast", "performer_name", "alias") and not wanted:
+        return None
     for proposal_id, status, decided_by, stored in rows:
         if str(decided_by or "").startswith("automation:"):
             # Automation rejecting the same claim again is its own business; only a
@@ -444,13 +446,10 @@ def _metadata_writer(*, conn, row: dict[str, Any], actor: str,
 
 
 def _flatten_name(value: str) -> str:
-    """The catalogue's normalization: fold accents, then only letters and digits."""
-    import re
-    import unicodedata
+    """The catalogue's single normalization: fold accents, case and separators."""
+    from common.performer_catalog import normalize_name
 
-    decomposed = unicodedata.normalize("NFKD", str(value or ""))
-    ascii_only = "".join(char for char in decomposed if not unicodedata.combining(char))
-    return re.sub(r"[^a-z0-9]", "", ascii_only.lower())
+    return normalize_name(str(value or ""))
 
 
 def _catalog_names_for_claim(conn, performer_id: str | None, claim_text: str) -> tuple[str | None, int]:
@@ -474,15 +473,16 @@ def _catalog_names_for_claim(conn, performer_id: str | None, claim_text: str) ->
     normalized = _flatten_name(claim_text)
     if not normalized:
         return None, 0
+    from common.automation import catalog_name_matches_sql
+
     rows = conn.execute(
         "SELECT DISTINCT c.name FROM performer_catalog AS c"
-        " WHERE regexp_replace(public.unaccent('public.unaccent'::regdictionary, lower(c.name)),"
-        "                      '[^[:alnum:]]', '', 'g') = %s"
+        f" WHERE {catalog_name_matches_sql('c.name', '%s')}"
         " UNION"
         " SELECT DISTINCT c.name FROM performer_catalog_aliases AS a"
         " JOIN performer_catalog AS c ON c.id = a.performer_id"
         " WHERE a.approved AND a.normalized = %s",
-        (normalized, normalized),
+        (claim_text, normalized),
     ).fetchall()
     names = canonical_names(
         sorted({str(row[0]).strip() for row in rows if str(row[0] or "").strip()}),

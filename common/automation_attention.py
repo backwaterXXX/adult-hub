@@ -302,8 +302,32 @@ def required_groups(conn, *, hours: int = 168, limit: int = 20) -> list[Issue]:
             sample_proposal_id=str(sample) if sample else None,
             rule_ids=(str(rule_id),)))
 
+    # A rule the table does not classify yet is still a problem until table has
+    # caught up: the alternative is a review claim nobody ever sees.
+    unknown = conn.execute(
+        "SELECT s.rule_id, count(*), count(DISTINCT p.video_id), max(s.evaluated_at),"
+        "       (array_agg(p.proposal_id ORDER BY p.created_at))[1], min(p.created_at)"
+        " FROM automation_proposal_state s"
+        " JOIN video_proposals p ON p.proposal_id = s.proposal_id"
+        " WHERE p.status = 'pending' AND s.rule_id IS NOT NULL"
+        "   AND NOT (s.rule_id = ANY(%s))"
+        " GROUP BY s.rule_id ORDER BY count(*) DESC",
+        (sorted(RULE_CLASS),)).fetchall()
+    for rule_id, count, films, last_at, sample, oldest in unknown:
+        if classify(str(rule_id)) != REQUIRED:
+            continue
+        title, reason, step = _words([str(rule_id)])
+        groups.append(Issue(
+            key="unknown:" + str(rule_id), kind=REQUIRED, title=title, reason=reason,
+            next_step=step, count=int(count or 0), films=int(films or 0),
+            oldest_days=_age_days(oldest, now), last_at=last_at,
+            sample_proposal_id=str(sample) if sample else None,
+            rule_ids=(str(rule_id),)))
+
     groups.extend(_undo_groups(conn, now))
-    return groups[: max(1, min(int(limit), 100))]
+    # Problems are shown without a cap: a limit that hides a stuck claim is worse
+    # than a long list.
+    return groups
 
 
 def _undo_groups(conn, now: float) -> list[Issue]:
