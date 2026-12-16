@@ -34,7 +34,8 @@ class Element {
 
 const ids = [
   'automationRefresh', 'automationFeedback', 'automationNumbers', 'automationStatus',
-  'automationAttentionRows', 'automationRuleRows', 'automationDecisionFilter',
+  'automationAttentionRows', 'automationOptionalSummary', 'automationOptionalRows',
+  'automationRuleRows', 'automationDecisionFilter',
   'automationOutcomeFilter', 'automationChangedOnly', 'automationConflictsOnly',
   'automationAdvancedToggle', 'automationHistoryWrap', 'automationHistoryRows',
   'automationHistoryPagination', 'automationHistoryPrev', 'automationHistoryNext',
@@ -63,11 +64,40 @@ const overview = {
   transfer: { available: true, bytes_reserved: 1048576, daily_limit: 52428800 },
   worker: { ready: true },
 };
-const attention = {
+// The queue has two meanings now: two problems, and a backlog of suggestions.
+const attentionRequired = {
+  key: 'conflict:review.cast_conflict', kind: 'required',
+  title: 'Two sources disagree about the cast',
+  reason: 'A duplicate merge kept the surviving cast and withheld the rest.',
+  next_step: 'Decide whether the withheld names belong to the surviving film.',
+  count: 2, films: 1, oldest_days: 3.4, last_at: '2026-12-15T10:00:00Z',
+  sample_proposal_id: 'p-1', rule_ids: ['review.cast_conflict'],
+};
+const attentionFull = {
+  ok: true,
+  items: [{ rule_id: 'review.cast_conflict', decision: 'review', decisions: 2,
+    films: 1, last_at: '2026-12-15T10:00:00Z', sample_proposal_id: 'p-1' }],
+  classifier: { version: 1, blocked_after_hours: 24 },
+  required: { groups: [attentionRequired], total: 2, films: 1, needs_attention: true },
+  optional: {
+    groups: [{ key: 'review.identity_assignment', kind: 'optional',
+      title: 'A person decides who is on a film',
+      reason: 'Nothing is missing from the library while this waits.',
+      next_step: 'Read the claim when you feel like it.',
+      count: 158, films: 96, oldest_days: 12.5, last_at: '2026-12-15T09:00:00Z',
+      rule_ids: ['review.identity_assignment'] }],
+    total: 158, oldest_days: 12.5,
+  },
+  waiting: { total: 5 },
+  conflicts: 1, failed: 0, needs_attention: true,
+};
+// An older server sends only the flat list; the panel must still show it.
+const attentionLegacy = {
   ok: true, items: [{ rule_id: 'review.cast_conflict', decision: 'review', decisions: 2,
     films: 1, last_at: '2026-12-15T10:00:00Z', sample_proposal_id: 'p-1' }],
   conflicts: 1, failed: 0, needs_attention: true,
 };
+let attention = attentionFull;
 const ruleList = [{ rule_id: 'review.cast_conflict', decision: 'review', enabled: true,
   decisions: 2, changes: 0, reason: 'Two sources disagree about the cast.' }];
 const decisions = [
@@ -135,9 +165,22 @@ const decisionsCalls = () => calls.filter(item => item.method === 'GET' && item.
   assert.match(textOf(elements.automationStatus), /16 of 17 rules switched on/);
   assert.match(textOf(elements.automationStatus), /Source transfer today: 1\.0 MB of 50\.0 MB/);
 
-  // An exception row is one line with the film count behind it.
-  assert.match(textOf(elements.automationAttentionRows), /review\.cast_conflict/);
-  assert.match(textOf(elements.automationAttentionRows), /2 decisions on 1 films/);
+  // A problem is one line: what it is, why, what to do, and how big it is.
+  const attentionText = textOf(elements.automationAttentionRows);
+  assert.match(attentionText, /Two sources disagree about the cast/);
+  assert.match(attentionText, /2 claims on 1 film/);
+  assert.match(attentionText, /oldest 3 days/);
+  assert.match(attentionText, /Decide whether the withheld names belong/);
+
+  // Suggestions are counted, aged and kept apart from the problems.
+  assert.match(textOf(elements.automationOptionalSummary), /158 suggestions waiting, oldest 12 days/);
+  assert.match(textOf(elements.automationOptionalRows), /A person decides who is on a film/);
+  assert.equal(
+    descendants(elements.automationAttentionRows).some(
+      node => /identity_assignment/.test(node.textContent || '')),
+    false);
+  // Nothing requires a person only when nothing is stuck.
+  assert.match(textOf(elements.automationFeedback), /2 claims are stuck in 1 kinds of problem/);
 
   // The history says what changed, and offers an undo only where one exists.
   const history = textOf(elements.automationHistoryRows);
@@ -185,6 +228,15 @@ const decisionsCalls = () => calls.filter(item => item.method === 'GET' && item.
     .find(node => node.textContent === 'Show these decisions');
   await showButton.listeners.click();
   assert.match(decisionsCalls().at(-1).path, /rule=review\.cast_conflict/);
+
+  // A payload without the classification still lists its exceptions.
+  attention = attentionLegacy;
+  await window.AdminV2.loadAutomation();
+  await new Promise(resolve => setImmediate(resolve));
+  assert.match(textOf(elements.automationAttentionRows), /review\.cast_conflict/);
+  assert.equal(textOf(elements.automationOptionalRows).trim(), '');
+  assert.match(textOf(elements.automationOptionalSummary), /No suggestions waiting/);
+  attention = attentionFull;
 
   // The full queue is one toggle away, and it drops the exception filter.
   elements.automationAdvancedToggle.listeners.click();

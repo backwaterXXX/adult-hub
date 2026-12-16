@@ -111,13 +111,20 @@ def _route_attention(router, admin):
             from common import automation, db
 
             def build():
+                from common import automation_attention
+
                 conn = db.connect(admin.HUB_DB_URL)
                 try:
                     digest = automation.attention_digest(conn, hours=hours, limit=limit)
+                    # The same rows read as two different questions: "is anything
+                    # stuck" and "is there a suggestion I could read". The older keys
+                    # stay, so a client that only knows ``items`` keeps working.
+                    classified = automation_attention.report(conn, hours=hours, limit=limit)
                     conn.rollback()
                 finally:
                     conn.close()
-                return {"ok": True, **digest, "transfer": _budget(), "worker": _worker(admin)}
+                return {"ok": True, **digest, **classified, "transfer": _budget(),
+                        "worker": _worker(admin)}
 
             return admin.JSONResponse(await admin.asyncio.to_thread(build))
         except Exception:

@@ -121,31 +121,97 @@
     node.textContent = parts.join(' — ');
   }
 
-  function renderAttention(digest) {
-    const holder = $('#automationAttentionRows');
-    if (!holder) return;
-    const items = digest.items || [];
-    if (!items.length) {
-      holder.replaceChildren(el('p', 'catalog-feedback', 'Nothing needs attention.'));
-      return;
-    }
-    holder.replaceChildren(...items.map(item => {
-      const row = el('div', 'automation-attention-row');
-      const body = el('div');
-      body.append(el('strong', '', item.rule_id),
-        el('span', 'automation-attention-meta',
-          `${number(item.decisions)} decisions on ${number(item.films)} films, last ${when(item.last_at)}`));
+  const age = days => {
+    const value = Number(days);
+    if (!Number.isFinite(value) || value < 0.5) return 'today';
+    if (value < 1) return `${Math.round(value * 24)} h`;
+    // Rounded down: an age that reads older than it is would be a false alarm.
+    const whole = Math.floor(value);
+    return `${number(whole)} ${whole === 1 ? 'day' : 'days'}`;
+  };
+
+  const claims = count => `${number(count)} ${Number(count) === 1 ? 'claim' : 'claims'}`;
+
+  const films = count => `${number(count)} ${Number(count) === 1 ? 'film' : 'films'}`;
+
+  /**
+   * One row for one group. The server sends the same shape for a problem and for a
+   * suggestion: a title, why it is here, what to do, how many claims and films, and
+   * how long the oldest one has waited. Older payloads carried only `items`, so they
+   * are lifted into the same shape instead of being dropped.
+   */
+  function groupRow(group, kind) {
+    const row = el('div', 'automation-attention-row');
+    const body = el('div', 'automation-attention-body');
+    body.append(el('strong', '', group.title || group.rule_id || group.key || kind));
+    if (group.reason) body.append(el('span', 'automation-attention-reason', group.reason));
+    const meta = [`${claims(group.count ?? group.decisions)} on ${films(group.films)}`];
+    if (Number(group.oldest_days) > 0) meta.push(`oldest ${age(group.oldest_days)}`);
+    if (group.last_at) meta.push(`last ${when(group.last_at)}`);
+    body.append(el('span', 'automation-attention-meta', meta.join(' · ')));
+    if (group.next_step) body.append(el('span', 'automation-attention-step', group.next_step));
+    row.append(body);
+    const ruleIds = Array.isArray(group.rule_ids)
+      ? group.rule_ids
+      : (group.rule_id ? [group.rule_id] : []);
+    if (ruleIds.length) {
       const show = el('button', 'button button-quiet', 'Show these decisions');
       show.type = 'button';
       show.addEventListener('click', () => {
-        state.rule = item.rule_id;
+        state.rule = ruleIds[0];
         state.offset = 0;
-        feedback(`Filtered by ${item.rule_id}. Use Show the full queue, then clear the rule filter.`);
+        feedback(`Filtered by ${ruleIds[0]}. Use Show the full queue, then clear the rule filter.`);
         void loadHistory();
       });
-      row.append(body, show);
-      return row;
+      row.append(show);
+    }
+    return row;
+  }
+
+  function legacyGroups(digest) {
+    return (digest.items || []).map(item => ({
+      key: item.rule_id, title: item.rule_id, count: item.decisions,
+      films: item.films, last_at: item.last_at, rule_ids: [item.rule_id],
     }));
+  }
+
+  function renderAttention(digest) {
+    const holder = $('#automationAttentionRows');
+    if (!holder) return;
+    const groups = digest.required && Array.isArray(digest.required.groups)
+      ? digest.required.groups
+      : legacyGroups(digest);
+    if (!groups.length) {
+      holder.replaceChildren(el('p', 'catalog-feedback',
+        'Nothing requires you: no failed pass, no blocked write, no unfinished undo.'));
+      return;
+    }
+    holder.replaceChildren(...groups.map(group => groupRow(group, 'required')));
+  }
+
+  /**
+   * Suggestions, never tasks. They are listed so a reader can pick one up when they
+   * feel like it; the summary line says how many wait and how old the oldest is, so
+   * the size of the backlog is visible without being an alarm.
+   */
+  function renderOptional(digest) {
+    const summary = $('#automationOptionalSummary');
+    const holder = $('#automationOptionalRows');
+    const optional = digest.optional || {};
+    const groups = Array.isArray(optional.groups) ? optional.groups : [];
+    const total = Number(optional.total || 0);
+    if (summary) {
+      summary.textContent = total
+        ? `${number(total)} suggestions waiting, oldest ${age(optional.oldest_days)}. `
+          + 'Reading them is a choice: every film is available without them.'
+        : 'No suggestions waiting.';
+    }
+    if (!holder) return;
+    if (!groups.length) {
+      holder.replaceChildren();
+      return;
+    }
+    holder.replaceChildren(...groups.map(group => groupRow(group, 'optional')));
   }
 
   function ruleCell(rule) {
@@ -308,14 +374,23 @@
       renderNumbers(overview);
       renderStatus(overview);
       renderAttention(attention);
+      renderOptional(attention);
       const decisions = payload.decisions || [];
       renderHistory(decisions);
       renderPagination(decisions.length);
       const stats = overview.stats || {};
-      const needing = Number(attention.items ? attention.items.length : 0);
+      const required = attention.required || null;
+      const needing = required
+        ? Number(required.total || 0)
+        : Number(attention.items ? attention.items.length : 0);
+      const kinds = required ? (required.groups || []).length : needing;
+      const optionalTotal = Number((attention.optional || {}).total || 0);
       feedback(needing
-        ? `${number(needing)} kinds of exception need a decision; ${number(stats.changes)} films changed in the window.`
-        : `Nothing needs attention. ${number(stats.closed_without_change)} claims were already true.`);
+        ? `${number(needing)} claims are stuck in ${number(kinds)} kinds of problem; `
+          + `${number(stats.changes)} films changed in the window.`
+        : `Nothing requires you. ${number(stats.changes)} films changed in the window, `
+          + `${number(stats.closed_without_change)} claims were already true, `
+          + `${number(optionalTotal)} suggestions wait whenever you want them.`);
       state.loaded = true;
       await loadRules();
     } catch (error) {

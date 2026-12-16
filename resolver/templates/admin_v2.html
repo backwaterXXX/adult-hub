@@ -270,8 +270,13 @@
             <dl class="automation-summary" id="automationNumbers"></dl>
             <p id="automationStatus" class="panel-footnote" aria-live="polite"></p>
             <section class="automation-attention" aria-labelledby="automationAttentionTitle">
-              <div class="panel-heading"><div><h3 id="automationAttentionTitle">Needs attention</h3><p class="page-intro">Grouped by the rule that stopped. One row per rule, with the number of films behind it, so a repeated problem is one decision and not a thousand.</p></div></div>
+              <div class="panel-heading"><div><h3 id="automationAttentionTitle">Needs attention</h3><p class="page-intro">Only what is actually stuck: a failed pass, a write a hand-written value is blocking, a conflict between sources, an undo that did not finish. One row per problem, with the number of films behind it, and no limit on how many of these are shown.</p></div></div>
               <div id="automationAttentionRows" class="operation-history-list" aria-live="polite"></div>
+            </section>
+            <section class="automation-optional" aria-labelledby="automationOptionalTitle">
+              <div class="panel-heading"><div><h3 id="automationOptionalTitle">Optional suggestions</h3><p class="page-intro">Names and metadata somebody could read whenever they like. Skipping them costs nothing: every film stays available, the automation keeps writing what it may write, and nothing here is a daily task.</p></div></div>
+              <p id="automationOptionalSummary" class="panel-footnote" aria-live="polite"></p>
+              <div id="automationOptionalRows" class="operation-history-list" aria-live="polite"></div>
             </section>
             <section class="automation-rules" aria-labelledby="automationRulesTitle">
               <div class="panel-heading"><div><h3 id="automationRulesTitle">Rules</h3><p class="page-intro">Every rule has a stable id, the reason it exists and a switch. Switching one off takes effect on the next pass and is recorded in the rule row.</p></div></div>

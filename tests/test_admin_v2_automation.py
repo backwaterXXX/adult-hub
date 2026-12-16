@@ -44,11 +44,23 @@ class _Conn:
         sql = self.statements[-1]
         if "count(*) FILTER (WHERE outcome = 'applied')" in sql:
             return _Cursor([(2, 3, 1, 0, 1, 0, 0, 2, 1, 1, 2, 1)])
+        # The classifier asks its own questions; an empty answer here means "nothing
+        # is stuck", which is what this fixture asserts through the older keys.
+        if "performer_merge_journal" in sql:
+            return _Cursor([])
+        if "WHERE outcome = 'failed' AND at >" in sql:
+            return _Cursor([])
+        if "defer.stale_audit" in sql or "review.manual_override" in sql:
+            return _Cursor([])
+        if "s.rule_id = ANY(%s)" in sql:
+            return _Cursor([])
         if "array_agg(proposal_id" in sql:
             return _Cursor([("review.identity_assignment", "review", 5, 4,
                              "2026-12-15T19:00:00", "p1")])
         if "FROM automation_decisions" in sql and "GROUP BY rule_id" in sql:
             return _Cursor([("auto_apply.already_satisfied", "auto_apply", 3, 0)])
+        if sql.startswith("SELECT count(*) FROM automation_proposal_state"):
+            return _Cursor([(4,)])
         if "FROM automation_proposal_state" in sql:
             return _Cursor([("defer", 4, 4)])
         if "FROM processing_state" in sql and "GROUP BY stage" in sql:
@@ -137,6 +149,14 @@ class AutomationRoutesTest(unittest.TestCase):
         self.assertTrue(body["needs_attention"])
         self.assertEqual(body["items"][0]["rule_id"], "review.identity_assignment")
         self.assertEqual(body["items"][0]["decisions"], 5)
+        # The same rows are also returned split into problems and suggestions, and
+        # the older keys are untouched so a client that only knows them keeps working.
+        self.assertIn("required", body)
+        self.assertIn("optional", body)
+        self.assertIn("waiting", body)
+        self.assertEqual(body["required"]["total"], 0)
+        self.assertFalse(body["required"]["needs_attention"])
+        self.assertEqual(body["waiting"]["total"], 4)
 
     def test_the_rule_list_carries_the_switch_and_the_reason(self):
         response = self.client.get("/api/v2/automation/rules")
