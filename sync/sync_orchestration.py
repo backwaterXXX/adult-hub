@@ -665,29 +665,30 @@ def _run_duplicate_upkeep(sp: _SyncPass) -> None:
     _run_duplicate_jobs_checkpoint(sp.conn, sp.collected)
 
 
-def _run_catalog_automation(sp: _SyncPass) -> None:
-    """Sort the waiting proposal queue and close the claims it may close.
-
-    DB-only and bounded: one pass looks at ``catalog_automation_per_run`` claims,
-    closes the ones the film already satisfies, defers the ones with no answer
-    yet, and applies metadata only where the catalog has proven the material
-    is the same scene. A cast is never assigned here - naming a performer stays a
-    person's decision - and an evaluation whose inputs did not change is not
-    repeated, so a pass over an unchanged queue costs one hash comparison per row.
-
-    The pass commits as one transaction, and each proposal inside it is written
-    under its own savepoint, so an interrupted pass leaves whole decisions behind
-    instead of half of one.
-    """
+def _run_catalog_automation(sp: _SyncPass, problems: list | None = None) -> None:
+    """Sort the waiting proposal queue and close the claims it may close."""
     if not getattr(_core, "CATALOG_AUTOMATION_ENABLED", True):
+        return
+    if getattr(_core, "CATALOG_AUTOMATION_INDEPENDENT_ENABLED", False):
+        _core.logger.info(
+            "Catalog automation skipped in library-sync: independent DB-only schedule is active."
+        )
         return
     try:
         limit = int(getattr(_core, "CATALOG_AUTOMATION_PER_RUN", 200))
         report = _core.run_catalog_automation(sp.conn, limit=limit) or {}
     except Exception as e:
-        _core.logger.warning("Catalog automation pass failed: %s",
-                             _core._safe_error_detail(e))
+        detail = _core._safe_error_detail(e)
+        _core.logger.warning("Catalog automation pass failed: %s", detail)
+        if problems is not None:
+            problems.append(f"batch failed: {detail}")
         return
+    if report.get("busy"):
+        _core.logger.info("Catalog automation skipped: lock held by another automation pass.")
+        return
+    if report.get("failed"):
+        if problems is not None:
+            problems.append(f"{report['failed']} item(s) failed")
     if any(report.get(key) for key in ("auto_applied", "closed", "rejected", "deferred",
                                        "failed")):
         _core.logger.info(
@@ -697,6 +698,8 @@ def _run_catalog_automation(sp: _SyncPass) -> None:
             report.get("rejected"), report.get("review"), report.get("unchanged"),
             report.get("failed"),
         )
+    elif report.get("considered", 0) == 0:
+        _core.logger.debug("Catalog automation: no eligible claims.")
 
 
 def _expected_sources(sp: _SyncPass) -> set:
@@ -879,7 +882,7 @@ def _run_sync_locked(source_filter: Optional[str] = None, sync_mode: str = "sche
             _run_telegram_title_cleanup(sp)
             sp.recorder.run("library-maintenance", None, lambda: _library_maintenance_pass(sp))
             _run_duplicate_upkeep(sp)
-            sp.recorder.run("catalog-automation", None, lambda: _run_catalog_automation(sp))
+            sp.recorder.run_group("catalog-automation", lambda problems: _run_catalog_automation(sp, problems))
             _refresh_catalog_caches(conn)
         except Exception as exc:
             _abort_sync_pass(sp, started_at, exc)

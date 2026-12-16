@@ -70,7 +70,7 @@
   }
 
   const SUMMARY_ROWS = [
-    ['changes', 'Films whose data changed'],
+    ['changes', 'Claims that changed data'],
     ['videos_changed', 'Different films changed'],
     ['cast_first', 'First cast on a film'],
     ['cast_widened', 'Cast widened'],
@@ -385,12 +385,14 @@
         : Number(attention.items ? attention.items.length : 0);
       const kinds = required ? (required.groups || []).length : needing;
       const optionalTotal = Number((attention.optional || {}).total || 0);
+      const unseenTotal = Number((attention.unseen || {}).total || 0);
+      const unseenNote = unseenTotal ? `, ${number(unseenTotal)} not yet evaluated` : '';
       feedback(needing
         ? `${number(needing)} claims are stuck in ${number(kinds)} kinds of problem; `
-          + `${number(stats.changes)} films changed in the window.`
-        : `Nothing requires you. ${number(stats.changes)} films changed in the window, `
+          + `${number(stats.videos_changed)} films changed in the window${unseenNote}.`
+        : `Nothing requires you. ${number(stats.videos_changed)} films changed in the window, `
           + `${number(stats.closed_without_change)} claims were already true, `
-          + `${number(optionalTotal)} suggestions wait whenever you want them.`);
+          + `${number(optionalTotal)} suggestions wait whenever you want them${unseenNote}.`);
       state.loaded = true;
       await loadRules();
     } catch (error) {

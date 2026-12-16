@@ -244,12 +244,22 @@ def required_groups(conn, *, hours: int = 168, limit: int = 20) -> list[Issue]:
     groups: list[Issue] = []
 
     failed = conn.execute(
-        "SELECT rule_id, count(*), count(DISTINCT video_id), max(at),"
-        "       (array_agg(proposal_id ORDER BY at DESC))[1],"
-        "       (array_agg(video_id ORDER BY at DESC))[1], min(at)"
-        " FROM automation_decisions"
-        " WHERE outcome = 'failed' AND at > CURRENT_TIMESTAMP - make_interval(hours => %s)"
-        " GROUP BY rule_id ORDER BY count(*) DESC", (window,)).fetchall()
+        "SELECT d.rule_id, count(*), count(DISTINCT d.video_id), max(d.at),"
+        "       (array_agg(d.proposal_id ORDER BY d.at DESC))[1],"
+        "       (array_agg(d.video_id ORDER BY d.at DESC))[1], min(d.at)"
+        " FROM automation_decisions d"
+        " LEFT JOIN video_proposals p ON p.proposal_id = d.proposal_id"
+        " WHERE d.outcome = 'failed'"
+        "   AND d.reverted_at IS NULL"
+        "   AND (p.proposal_id IS NULL OR p.status = 'pending')"
+        "   AND NOT EXISTS ("
+        "       SELECT 1 FROM automation_decisions newer"
+        "       WHERE newer.proposal_id = d.proposal_id"
+        "         AND (newer.at > d.at OR (newer.at = d.at AND newer.decision_id > d.decision_id))"
+        "         AND newer.outcome <> 'failed'"
+        "   )"
+        " GROUP BY d.rule_id ORDER BY count(*) DESC",
+    ).fetchall()
     for rule_id, count, films, last_at, sample, video, oldest in failed:
         groups.append(Issue(
             key="failed:" + str(rule_id), kind=REQUIRED,
@@ -363,6 +373,19 @@ def waiting_total(conn) -> int:
     return int(row[0] or 0) if row else 0
 
 
+def unseen_total(conn) -> int:
+    """Pending claims not yet evaluated by automation."""
+    try:
+        row = conn.execute(
+            "SELECT count(*) FROM video_proposals p"
+            " WHERE p.status = 'pending'"
+            "   AND NOT EXISTS (SELECT 1 FROM automation_proposal_state s WHERE s.proposal_id = p.proposal_id)"
+        ).fetchone()
+        return int(row[0] or 0) if row else 0
+    except (TypeError, ValueError, IndexError):
+        return 0
+
+
 def report(conn, *, hours: int = 168, limit: int = 20) -> dict[str, Any]:
     """Both answers at once: what must be looked at, and what may be looked at."""
     required = required_groups(conn, hours=hours, limit=limit)
@@ -383,4 +406,5 @@ def report(conn, *, hours: int = 168, limit: int = 20) -> dict[str, Any]:
             "oldest_days": round(max((issue.oldest_days for issue in optional), default=0.0), 2),
         },
         "waiting": {"total": waiting_total(conn)},
+        "unseen": {"total": unseen_total(conn)},
     }
