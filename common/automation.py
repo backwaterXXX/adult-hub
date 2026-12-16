@@ -1116,6 +1116,7 @@ def run(conn, *, dry_run: bool = False, limit: int = DEFAULT_BATCH,
             _reflect(report, evaluation, outcome)
         except Exception as exc:
             report["failed"] += 1
+            _record_failure(conn, record, evaluation, exc, actor=actor, now=current)
             _add_sample(report, {"proposal_id": record.get("proposal_id"),
                                  "rule_id": getattr(evaluation, "rule_id", None),
                                  "error": type(exc).__name__, "detail": str(exc)[:200]})
@@ -1127,6 +1128,62 @@ def run(conn, *, dry_run: bool = False, limit: int = DEFAULT_BATCH,
                              "decision": evaluation.decision,
                              "details": evaluation.details})
     return report
+
+
+def _record_failure(conn, record: dict[str, Any], evaluation: Any, exc: Exception, *,
+                    actor: str, now: float) -> None:
+    """A pass that raised is history, not silence.
+
+    The claim's own writes are rolled back, so the film is untouched. What has to
+    survive is the fact that this happened: without a failed row the panel cannot
+    show it, and the claim is selected again on the very next pass - a poison claim
+    failing quietly, forever. The claim is therefore put back with the usual backoff
+    and the failure is written where the panel already looks for it.
+    """
+    proposal_id = str(record.get("proposal_id") or "")
+    if not proposal_id:
+        return
+    rule_id = getattr(evaluation, "rule_id", None)
+    if not rule_id:
+        row = conn.execute("SELECT rule_id FROM automation_proposal_state"
+                           " WHERE proposal_id = %s", (proposal_id,)).fetchone()
+        rule_id = str(row[0]) if row and row[0] else "automation.unclassified_failure"
+    delay = _defer_seconds(_defer_count(conn, proposal_id) + 1)
+    details = {"error": type(exc).__name__, "detail": str(exc)[:300],
+               "retry_in_seconds": delay}
+    decision = getattr(evaluation, "decision", None) or DECISION_DEFER
+    conn.execute("SAVEPOINT automation_failure")
+    try:
+        conn.execute(
+            "INSERT INTO automation_decisions (proposal_id, video_id, kind, rule_id,"
+            " rule_version, decision, outcome, reason, changed, details, actor)"
+            " VALUES (%s, %s, %s, %s, %s, %s, %s, %s, false, %s::jsonb, %s)",
+            (proposal_id, record.get("video_id"), str(record.get("kind") or ""),
+             str(rule_id), int(getattr(evaluation, "rule_version", 1) or 1), str(decision),
+             OUTCOME_FAILED, "The write raised and was rolled back: " + type(exc).__name__,
+             json.dumps(details, default=str), str(actor)))
+        # The inputs are recorded as the database has them, so the retry really is
+        # gated by the backoff and not by a fingerprint that looks out of date.
+        conn.execute(
+            "INSERT INTO automation_proposal_state (proposal_id, rule_id, decision,"
+            " evaluated_hash, payload_hash, rules_epoch, evaluated_at, defer_count,"
+            " next_attempt_at, details)"
+            f" SELECT %s, %s, 'defer', %s, {payload_fingerprint('p')}, {RULES_EPOCH_SQL},"
+            " CURRENT_TIMESTAMP, 1, CURRENT_TIMESTAMP + make_interval(secs => %s), %s::jsonb"
+            " FROM video_proposals p WHERE p.proposal_id = %s"
+            " ON CONFLICT (proposal_id) DO UPDATE SET decision = 'defer',"
+            " payload_hash = EXCLUDED.payload_hash, rules_epoch = EXCLUDED.rules_epoch,"
+            " defer_count = automation_proposal_state.defer_count + 1,"
+            " next_attempt_at = EXCLUDED.next_attempt_at,"
+            " details = automation_proposal_state.details || EXCLUDED.details,"
+            " evaluated_at = CURRENT_TIMESTAMP",
+            (proposal_id, str(rule_id), "failed", delay,
+             json.dumps(details, default=str), proposal_id))
+        conn.execute("RELEASE SAVEPOINT automation_failure")
+    except Exception:
+        # Recording the failure must not become a second failure.
+        conn.execute("ROLLBACK TO SAVEPOINT automation_failure")
+        conn.execute("RELEASE SAVEPOINT automation_failure")
 
 
 def _add_sample(report: dict[str, Any], entry: dict[str, Any]) -> None:

@@ -282,12 +282,21 @@ class InterruptionTest(AutomationCase):
         self.assertEqual(report["considered"], 3)
         self.assertEqual(report["failed"], 1)
         with self.conn:
-            decisions = self.conn.execute(
-                "SELECT count(*) FROM automation_decisions").fetchone()[0]
+            outcomes = dict(self.conn.execute(
+                "SELECT outcome, count(*) FROM automation_decisions GROUP BY 1").fetchall())
             states = self.conn.execute(
-                "SELECT count(*) FROM automation_proposal_state").fetchone()[0]
-        self.assertEqual(int(decisions), 2, "the failed proposal left a history row")
-        self.assertEqual(int(states), 2, "the failed proposal was marked as settled")
+                "SELECT decision, next_attempt_at IS NOT NULL"
+                " FROM automation_proposal_state").fetchall()
+        # The two proposals that worked are decided; the one that died is written down
+        # as a failure instead of vanishing, and is put back with a retry time so the
+        # next pass does not run into the same wall.
+        self.assertEqual({str(key): int(value) for key, value in outcomes.items()},
+                         {"queued_for_review": 2, "failed": 1})
+        self.assertEqual(len(states), 3, "the failed proposal was not kept in the queue")
+        self.assertEqual(sorted(str(row[0]) for row in states),
+                         ["defer", "review", "review"])
+        failed = [row for row in states if str(row[0]) == "defer"][0]
+        self.assertTrue(failed[1], "the failed claim has no retry time")
 
     def test_a_rolled_back_pass_leaves_the_queue_exactly_as_it_was(self):
         with self.conn:
