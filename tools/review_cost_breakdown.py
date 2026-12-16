@@ -168,15 +168,22 @@ def first_look(conn) -> dict[str, Any]:
 def open_state(conn) -> dict[str, Any]:
     """What is still open, by class, at the end of the simulated month."""
     rows = _rows(conn, """
-        SELECT s.rule_id, s.decision, count(*)
+        SELECT s.rule_id, s.decision, count(*),
+               count(*) FILTER (WHERE s.rule_id = 'review.cast_conflict'
+                                AND coalesce(jsonb_array_length(
+                                        coalesce(v.performers, '[]'::jsonb)), 0) = 0)
         FROM automation_proposal_state s
         JOIN video_proposals p ON p.proposal_id = s.proposal_id
+        LEFT JOIN videos v ON v.id = p.video_id
         WHERE p.status = 'pending'
         GROUP BY 1, 2""")
     totals = {"required": 0, "optional": 0, "waiting": 0}
-    for rule_id, decision, count in rows:
+    for rule_id, decision, count, unsafe in rows:
         kind = automation_attention.classify(str(rule_id), decision=str(decision))
         totals[kind] += int(count)
+        if int(unsafe or 0) and kind != "required":
+            totals[kind] -= int(unsafe)
+            totals["required"] += int(unsafe)
     return totals
 
 
