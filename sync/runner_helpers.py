@@ -43,6 +43,8 @@ class _WaitTimers:
         self.next_system_schedule_check = 0.0
         self.next_system_schedule_error_log = 0.0
         self.next_system_schedule_dispatch = 0.0
+        self.next_automation_check = 0.0
+        self.next_automation_error_log = 0.0
         self.next_artwork_dispatch = 0.0
         self.next_artwork_error_log = 0.0
         self.next_audit_check = 0.0

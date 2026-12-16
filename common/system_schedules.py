@@ -18,6 +18,7 @@ _RUN_LOCKS = {
     "scene-fingerprints": 0x41485504,
     "phash-generation": 0x41485505,
     "catalog-audit": 0x41485506,
+    "catalog-automation": 0x41485507,
 }
 _ACTIVE_RUNS = {}
 
@@ -28,6 +29,7 @@ _NAMES = {
     "scene-fingerprints": "Scene fingerprints",
     "phash-generation": "pHash generation",
     "catalog-audit": "Catalog integrity audit",
+    "catalog-automation": "Catalog automation (DB-only)",
 }
 
 _JOB_SYSTEM_SCHEDULES = {
@@ -92,8 +94,9 @@ def ensure_system_schedules(db_url, *, sync_daily_at=None, sync_interval_minutes
                             fingerprints_daily_at=None, fingerprints_interval_minutes=60,
                             phash_daily_at=None, phash_interval_minutes=240,
                             audit_daily_at="05:00",
+                            automation_interval_minutes=30, automation_enabled=False,
                             include_sync=True, include_artwork=True, include_fingerprints=True,
-                            include_phash=True, include_audit=True) -> None:
+                            include_phash=True, include_audit=True, include_automation=True) -> None:
     """Seed effective defaults once; later config changes never overwrite Admin edits."""
     sync_cron, legacy_interval, legacy_daily = _defaults(sync_daily_at, sync_interval_minutes)
     if backup_daily_at:
@@ -104,26 +107,30 @@ def ensure_system_schedules(db_url, *, sync_daily_at=None, sync_interval_minutes
     fingerprints_cron, fingerprints_interval, fingerprints_legacy_daily = _defaults(fingerprints_daily_at, fingerprints_interval_minutes)
     phash_cron, phash_interval, phash_legacy_daily = _defaults(phash_daily_at, phash_interval_minutes)
     audit_cron, audit_interval, audit_legacy_daily = _defaults(audit_daily_at, None)
+    auto_cron, auto_interval, auto_legacy_daily = _defaults(None, automation_interval_minutes)
     values = []
     if include_sync:
-        values.append(("library-sync", _NAMES["library-sync"], sync_cron, legacy_interval, legacy_daily))
-    values.append(("database-backup", _NAMES["database-backup"], backup_cron, backup_interval, backup_legacy_daily))
+        values.append(("library-sync", _NAMES["library-sync"], sync_cron, legacy_interval, legacy_daily, True))
+    values.append(("database-backup", _NAMES["database-backup"], backup_cron, backup_interval, backup_legacy_daily, True))
     if include_artwork:
         values.append(("artwork-generation", _NAMES["artwork-generation"], artwork_cron,
-                       artwork_interval, artwork_legacy_daily))
+                       artwork_interval, artwork_legacy_daily, True))
     if include_fingerprints:
         values.append(("scene-fingerprints", _NAMES["scene-fingerprints"], fingerprints_cron,
-                       fingerprints_interval, fingerprints_legacy_daily))
+                       fingerprints_interval, fingerprints_legacy_daily, True))
     if include_phash:
         values.append(("phash-generation", _NAMES["phash-generation"], phash_cron,
-                       phash_interval, phash_legacy_daily))
+                       phash_interval, phash_legacy_daily, True))
     if include_audit:
         values.append(("catalog-audit", _NAMES["catalog-audit"], audit_cron,
-                       audit_interval, audit_legacy_daily))
+                       audit_interval, audit_legacy_daily, True))
+    if include_automation:
+        values.append(("catalog-automation", _NAMES["catalog-automation"], auto_cron,
+                       auto_interval, auto_legacy_daily, bool(automation_enabled)))
     conn = db.connect(db_url)
     try:
         with conn:
-            for schedule_id, name, expression, old_interval, old_daily in values:
+            for schedule_id, name, expression, old_interval, old_daily, default_enabled in values:
                 needs_conversion = expression is None
                 if expression:
                     next_at = admin_schedules.next_cron(expression)
@@ -134,9 +141,25 @@ def ensure_system_schedules(db_url, *, sync_daily_at=None, sync_interval_minutes
                 conn.execute(
                     "INSERT INTO system_schedules (id,name,cron_expression,legacy_interval_minutes,"
                     "legacy_daily_at,needs_conversion,enabled,revision,next_run_at) "
-                    "VALUES (%s,%s,%s,%s,%s,%s,TRUE,1,%s) ON CONFLICT(id) DO NOTHING",
-                    (schedule_id, name, expression, old_interval, old_daily, needs_conversion, next_at),
+                    "VALUES (%s,%s,%s,%s,%s,%s,%s,1,%s) ON CONFLICT(id) DO NOTHING",
+                    (schedule_id, name, expression, old_interval, old_daily, needs_conversion,
+                     default_enabled, next_at),
                 )
+    finally:
+        conn.close()
+
+
+def reschedule_system_schedule(db_url, schedule_id: str, *, delay_seconds: int) -> None:
+    """Move ``next_run_at`` for an adaptive schedule without altering its cron/revision."""
+    delay = max(60, int(delay_seconds))
+    conn = db.connect(db_url)
+    try:
+        with conn:
+            conn.execute(
+                "UPDATE system_schedules SET next_run_at = CURRENT_TIMESTAMP + make_interval(secs => %s)"
+                " WHERE id = %s AND last_result NOT IN ('queued', 'running', 'processing_manual')",
+                (delay, schedule_id),
+            )
     finally:
         conn.close()
 

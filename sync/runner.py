@@ -48,9 +48,10 @@ try:
     from common.system_schedules import (
         claim_due_system_schedule, dispatch_due_system_schedules, ensure_system_schedules,
         finish_system_schedule, list_system_schedules, recover_system_schedules,
+        reschedule_system_schedule,
     )
 except ImportError:  # pragma: no cover - older deployments may not have migrations yet
-    claim_due_system_schedule = dispatch_due_system_schedules = ensure_system_schedules = finish_system_schedule = list_system_schedules = recover_system_schedules = None
+    claim_due_system_schedule = dispatch_due_system_schedules = ensure_system_schedules = finish_system_schedule = list_system_schedules = recover_system_schedules = reschedule_system_schedule = None
 
 try:
     from sync.db_schema import init_db
@@ -251,6 +252,7 @@ def run_jobs_worker() -> int:
             _dispatch_admin_schedules_due(timers)
             _dispatch_artwork_schedule_due(timers)
             _dispatch_audit_schedule_due(timers)
+            _dispatch_automation_schedule_due(timers)
             time.sleep(0.2)
         code = proc.returncode if proc.returncode is not None else 0
         if code != 0:
@@ -390,6 +392,105 @@ def _run_catalog_audit() -> bool:
     return True
 
 
+def _next_automation_delay_seconds(
+    report: dict,
+    *,
+    success: bool,
+    consecutive_empty: int,
+    consecutive_failures: int,
+) -> int:
+    """Compute adaptive DB-only automation interval in seconds."""
+    from sync import sync_settings
+    base_min = max(5, int(getattr(sync_settings, "CATALOG_AUTOMATION_INTERVAL_MINUTES", 30)))
+    min_min = max(5, int(getattr(sync_settings, "CATALOG_AUTOMATION_MIN_INTERVAL_MINUTES", 15)))
+    max_min = max(base_min, int(getattr(sync_settings, "CATALOG_AUTOMATION_MAX_INTERVAL_MINUTES", 120)))
+    if not success or report.get("failed", 0) > 0:
+        minutes = min(max_min, base_min * (2 ** min(consecutive_failures, 3)))
+        return minutes * 60
+    if not getattr(sync_settings, "CATALOG_AUTOMATION_ADAPTIVE", True):
+        return base_min * 60
+    if report.get("truncated"):
+        return min_min * 60
+    if report.get("considered", 0) == 0:
+        minutes = min(max_min, base_min * (2 ** min(consecutive_empty, 2)))
+        return minutes * 60
+    return base_min * 60
+
+
+_automation_empty_streak = 0
+_automation_fail_streak = 0
+
+
+def _run_independent_catalog_automation() -> tuple[bool, int | None]:
+    """Run DB-only catalog automation without media, sources, or artwork."""
+    global _automation_empty_streak, _automation_fail_streak
+    from common import automation, db
+    from sync import sync_settings
+
+    if not getattr(sync_settings, "CATALOG_AUTOMATION_ENABLED", True):
+        return True, None
+    limit = int(getattr(sync_settings, "CATALOG_AUTOMATION_PER_RUN", 200))
+    conn = db.connect(DB_URL)
+    try:
+        with conn:
+            report = automation.run_with_advisory_lock(conn, limit=limit)
+    except Exception as e:
+        _automation_fail_streak += 1
+        LOGGER.warning("[sync-daemon] Independent catalog automation failed: %s", e)
+        return False, _next_automation_delay_seconds(
+            {}, success=False, consecutive_empty=_automation_empty_streak,
+            consecutive_failures=_automation_fail_streak,
+        )
+    finally:
+        conn.close()
+
+    if report.get("busy"):
+        LOGGER.info("[sync-daemon] Independent catalog automation skipped: lock held.")
+        return True, None
+
+    if report.get("failed", 0) > 0:
+        _automation_fail_streak += 1
+        _automation_empty_streak = 0
+        LOGGER.warning("[sync-daemon] Independent catalog automation had %s failed item(s).", report["failed"])
+        return False, _next_automation_delay_seconds(
+            report, success=False, consecutive_empty=0,
+            consecutive_failures=_automation_fail_streak,
+        )
+
+    _automation_fail_streak = 0
+    if report.get("considered", 0) == 0:
+        _automation_empty_streak += 1
+    else:
+        _automation_empty_streak = 0
+        LOGGER.info(
+            "[sync-daemon] Independent catalog automation: %s applied, %s closed, %s deferred, %s review",
+            report.get("auto_applied"), report.get("closed"), report.get("deferred"), report.get("review"),
+        )
+    delay = _next_automation_delay_seconds(
+        report, success=True, consecutive_empty=_automation_empty_streak, consecutive_failures=0,
+    )
+    return True, delay
+
+
+def _dispatch_automation_schedule_due(timers: _WaitTimers) -> None:
+    """Run DB-only catalog automation when its schedule slot or an admin request claims it."""
+    if not (claim_due_system_schedule and finish_system_schedule):
+        return
+    if time.monotonic() < timers.next_automation_check:
+        return
+    try:
+        if claim_due_system_schedule(DB_URL, "catalog-automation"):
+            success, delay = _run_independent_catalog_automation()
+            finish_system_schedule(DB_URL, "catalog-automation", success=success)
+            if delay is not None and reschedule_system_schedule:
+                reschedule_system_schedule(DB_URL, "catalog-automation", delay_seconds=delay)
+    except Exception as e:
+        if time.monotonic() >= timers.next_automation_error_log:
+            LOGGER.warning("[sync-daemon] Could not run catalog automation schedule: %s", e)
+            timers.next_automation_error_log = time.monotonic() + 60.0
+    timers.next_automation_check = time.monotonic() + 30.0
+
+
 def _dispatch_audit_schedule_due(timers: _WaitTimers) -> None:
     """Run the catalog audit when its cron slot or an admin request claims it."""
     if not (claim_due_system_schedule and finish_system_schedule):
@@ -476,6 +577,7 @@ def wait_with_trigger(duration: float, *, allow_schedule: bool = True):
         system_wake = _dispatch_system_schedules_due(timers)
         artwork_wake = _dispatch_artwork_schedule_due(timers)
         _dispatch_audit_schedule_due(timers)
+        _dispatch_automation_schedule_due(timers)
         worker_wake = admin_wake or system_wake or artwork_wake
         actions = set()
         if time.monotonic() >= timers.next_queue_check:
@@ -540,6 +642,7 @@ def _wait_for_sync_child(process) -> bool:
         _dispatch_admin_schedules_due(timers)
         _dispatch_artwork_schedule_due(timers)
         _dispatch_audit_schedule_due(timers)
+        _dispatch_automation_schedule_due(timers)
         time.sleep(0.5)
     return False
 
@@ -732,8 +835,13 @@ def _initialize_runner_schedules() -> None:
     if not ensure_system_schedules or not claim_due_system_schedule or not finish_system_schedule:
         raise RuntimeError("System schedule support is unavailable; refusing to start sync runner.")
     try:
+        from sync import sync_settings
+        auto_enabled = bool(getattr(sync_settings, "CATALOG_AUTOMATION_INDEPENDENT_ENABLED", False))
+        auto_interval = int(getattr(sync_settings, "CATALOG_AUTOMATION_INTERVAL_MINUTES", 30))
         ensure_system_schedules(DB_URL, sync_daily_at=daily_at, sync_interval_minutes=interval // 60,
                                 backup_daily_at=os.getenv("BACKUP_DAILY_AT", "04:30"),
+                                automation_interval_minutes=auto_interval,
+                                automation_enabled=auto_enabled,
                                 include_artwork=True)
     except Exception as e:
         LOGGER.error("[sync-daemon] Could not initialize system cron settings: %s", e)

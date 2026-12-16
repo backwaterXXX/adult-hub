@@ -85,3 +85,8 @@ SCENE_BACKFILL_PER_RUN = getattr(CONFIG.sync, "scene_backfill_per_run", 500)
 # after enrichment, so a large backlog is sorted in slices instead of one burst.
 CATALOG_AUTOMATION_ENABLED = getattr(CONFIG.sync, "catalog_automation_enabled", True)
 CATALOG_AUTOMATION_PER_RUN = getattr(CONFIG.sync, "catalog_automation_per_run", 200)
+CATALOG_AUTOMATION_INDEPENDENT_ENABLED = getattr(CONFIG.sync, "catalog_automation_independent_enabled", False)
+CATALOG_AUTOMATION_INTERVAL_MINUTES = getattr(CONFIG.sync, "catalog_automation_interval_minutes", 30)
+CATALOG_AUTOMATION_ADAPTIVE = getattr(CONFIG.sync, "catalog_automation_adaptive", True)
+CATALOG_AUTOMATION_MIN_INTERVAL_MINUTES = getattr(CONFIG.sync, "catalog_automation_min_interval_minutes", 15)
+CATALOG_AUTOMATION_MAX_INTERVAL_MINUTES = getattr(CONFIG.sync, "catalog_automation_max_interval_minutes", 120)

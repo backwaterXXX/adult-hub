@@ -83,6 +83,13 @@ class SyncConfig:
     # this off only stops the queue from being sorted and closed.
     catalog_automation_enabled: bool = True
     catalog_automation_per_run: int = 200
+    # Independent DB-only schedule mode (disabled by default so existing
+    # installations keep running catalog-automation once per library-sync).
+    catalog_automation_independent_enabled: bool = False
+    catalog_automation_interval_minutes: int = 30
+    catalog_automation_adaptive: bool = True
+    catalog_automation_min_interval_minutes: int = 15
+    catalog_automation_max_interval_minutes: int = 120
     # How long the runner waits for a sync child to reach its next channel
     # boundary after a shutdown signal, before it ends the child. Docker gives
     # the container this long plus the stop_grace_period margin in compose.
@@ -174,6 +181,11 @@ ALLOWED_SYNC_KEYS = {
     "scene_backfill_per_run",
     "catalog_automation_enabled",
     "catalog_automation_per_run",
+    "catalog_automation_independent_enabled",
+    "catalog_automation_interval_minutes",
+    "catalog_automation_adaptive",
+    "catalog_automation_min_interval_minutes",
+    "catalog_automation_max_interval_minutes",
     "shutdown_grace_seconds",
 }
 
@@ -237,7 +249,7 @@ def _parse_fetch_delay(k: str, v: Any) -> float:
 def _apply_sync_setting(sync_cfg: SyncConfig, k: str, v: Any) -> None:
     if k == "run_on_startup":
         setattr(sync_cfg, k, _validate_bool(v, k, "sync"))
-    elif k == "catalog_automation_enabled":
+    elif k in ("catalog_automation_enabled", "catalog_automation_independent_enabled", "catalog_automation_adaptive"):
         setattr(sync_cfg, k, _validate_bool(v, k, "sync"))
     elif k == "daily_at":
         setattr(sync_cfg, k, _parse_sync_daily_at(v))

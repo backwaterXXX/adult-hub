@@ -832,7 +832,7 @@ def run_catalog_automation(conn: db.Connection, limit: int = 200) -> dict:
     the sync pass calls the facade like every other stage, and so the pass tests
     can stub the whole thing without a database.
     """
-    from common.automation import run as _run_automation
+    from common.automation import run_with_advisory_lock as _run_automation
 
     with conn:
         return _run_automation(conn, limit=limit)

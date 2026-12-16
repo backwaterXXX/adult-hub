@@ -62,6 +62,7 @@ OUTCOMES = (OUTCOME_APPLIED, OUTCOME_CLOSED, OUTCOME_DEFERRED, OUTCOME_QUEUED,
 # pass.
 DEFER_BACKOFF_BASE_SECONDS = 3600
 DEFER_BACKOFF_MAX_SECONDS = 7 * 24 * 3600
+AUTOMATION_RUN_LOCK_ID = 0x41485508
 # A metadata provider (StashDB, ThePornDB) can be down for weeks and come back on its
 # own, and a claim waiting for one is not in anybody's way: it keeps its place in the
 # queue and the film stays watchable. So the ceiling for that wait is a month, while
@@ -996,7 +997,7 @@ def _reflect(report: dict[str, Any], evaluation: Evaluation,
 
 
 def _handle(conn, record: dict[str, Any], evaluation: Evaluation, *,
-            actor: str, rule_version: int, defer_count: int) -> dict[str, Any] | None:
+            actor: str, rule_version: int, defer_count: int, names_now: str | None = None) -> dict[str, Any] | None:
     """Apply one evaluation, inside the caller's row savepoint."""
     if evaluation.decision == DECISION_AUTO_APPLY:
         return _apply_auto(conn, record, evaluation, actor=actor,
@@ -1020,7 +1021,7 @@ def _handle(conn, record: dict[str, Any], evaluation: Evaluation, *,
         if evaluation.rule_id == "defer.name_unknown_in_catalog":
             # Remember what the catalog knew, so the next attempt can tell whether
             # anything that could change this answer has happened since.
-            details["names_version"] = names_marker(conn)
+            details["names_version"] = names_now if names_now is not None else names_marker(conn)
             if not record.get("performer_id"):
                 # The claim names somebody the catalog does not know. Waiting is only
                 # worth revisiting when *that* name arrives, not when any name does.
@@ -1039,6 +1040,44 @@ def _handle(conn, record: dict[str, Any], evaluation: Evaluation, *,
     _record_state(conn, record, evaluation, rule_version, defer_count=0,
                   next_attempt_at=None)
     return None
+
+
+def run_with_advisory_lock(
+    conn,
+    *,
+    dry_run: bool = False,
+    limit: int = DEFAULT_BATCH,
+    actor: str = "automation",
+    rule_ids: Iterable[str] | None = None,
+    now: float | None = None,
+) -> dict[str, Any]:
+    """Run ``run()`` under a non-blocking PostgreSQL transaction advisory lock."""
+    if not dry_run and hasattr(conn, "execute"):
+        row = conn.execute("SELECT pg_try_advisory_xact_lock(%s)", (AUTOMATION_RUN_LOCK_ID,)).fetchone()
+        if row is not None and not bool(row[0]):
+            return {
+                "busy": True,
+                "dry_run": False,
+                "considered": 0,
+                "unchanged": 0,
+                "auto_applied": 0,
+                "closed": 0,
+                "deferred": 0,
+                "review": 0,
+                "rejected": 0,
+                "failed": 0,
+                "changes": 0,
+                "cast_first": 0,
+                "cast_widened": 0,
+                "samples": [],
+                "pending": 0,
+                "held_back": 0,
+                "rules": {},
+                "truncated": False,
+            }
+    report = run(conn, dry_run=dry_run, limit=limit, actor=actor, rule_ids=rule_ids, now=now)
+    report["busy"] = False
+    return report
 
 
 def run(conn, *, dry_run: bool = False, limit: int = DEFAULT_BATCH,
@@ -1128,7 +1167,7 @@ def run(conn, *, dry_run: bool = False, limit: int = DEFAULT_BATCH,
                 continue
             outcome = _with_row_savepoint(
                 conn, _handle, conn, record, evaluation, actor=actor,
-                rule_version=version, defer_count=defer_count)
+                rule_version=version, defer_count=defer_count, names_now=names_now)
             _reflect(report, evaluation, outcome)
         except Exception as exc:
             report["failed"] += 1

@@ -72,6 +72,9 @@ from common.migrations.m0046_automation_settled_rows import (
 from common.migrations.m0047_videos_source_text_trgm_indexes import (
     migration as videos_source_text_trgm_indexes,
 )
+from common.migrations.m0048_system_schedule_catalog_automation import (
+    migration as system_schedule_catalog_automation,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -125,6 +128,7 @@ MIGRATIONS: tuple[Migration, ...] = (
     catalog_automation,
     automation_settled_rows,
     videos_source_text_trgm_indexes,
+    system_schedule_catalog_automation,
 )
 
 
