@@ -184,6 +184,44 @@ class Classes(Fixture):
         self.journal("m2", complete=True)
         assert attention.report(self.conn)["required"]["total"] == 0
 
+    def test_an_unresolved_failure_older_than_seven_days_stays_visible(self):
+        pid = self.proposal("test:v1")
+        self.conn.execute(
+            "INSERT INTO automation_decisions (proposal_id, video_id, kind, rule_id, rule_version, decision, outcome, reason, changed, actor, at)"
+            " VALUES (%s, 'test:v1', 'metadata', 'auto_apply.published_metadata', 1, 'auto_apply', 'failed', 'err', false, 'automation', now() - interval '10 days')",
+            (pid,),
+        )
+        self.conn.commit()
+        report = attention.report(self.conn, hours=168)
+        assert report["required"]["total"] == 1
+        assert report["required"]["groups"][0]["key"] == "failed:auto_apply.published_metadata"
+
+    def test_a_resolved_failure_disappears_from_required_but_stays_in_history(self):
+        pid = self.proposal("test:v1")
+        self.conn.execute(
+            "INSERT INTO automation_decisions (proposal_id, video_id, kind, rule_id, rule_version, decision, outcome, reason, changed, actor, at)"
+            " VALUES (%s, 'test:v1', 'metadata', 'auto_apply.published_metadata', 1, 'auto_apply', 'failed', 'err', false, 'automation', now() - interval '2 hours')",
+            (pid,),
+        )
+        self.conn.execute(
+            "INSERT INTO automation_decisions (proposal_id, video_id, kind, rule_id, rule_version, decision, outcome, reason, changed, actor, at)"
+            " VALUES (%s, 'test:v1', 'metadata', 'auto_apply.published_metadata', 1, 'auto_apply', 'applied', 'ok', true, 'automation', now() - interval '1 hour')",
+            (pid,),
+        )
+        self.conn.commit()
+        assert attention.report(self.conn)["required"]["total"] == 0
+        cnt = self.conn.execute("SELECT count(*) FROM automation_decisions WHERE proposal_id = %s", (pid,)).fetchone()[0]
+        assert cnt == 2
+
+    def test_unseen_proposals_are_counted_separately_from_optional_suggestions(self):
+        self.proposal("test:v1")
+        self.proposal("test:v2")
+        reviewed = self.proposal("test:v3")
+        self.claim(reviewed, "review.identity_assignment", "review")
+        report = attention.report(self.conn)
+        assert report["unseen"]["total"] == 2
+        assert report["optional"]["total"] == 1
+
         self.journal("m3", complete=False)
         report = attention.report(self.conn)
         assert report["required"]["total"] == 1

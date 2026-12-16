@@ -802,5 +802,53 @@ class DryRunTest(Fixture):
             "SELECT count(*) FROM automation_proposal_state").fetchone()[0], 0)
 
 
+class WakeupAndLockTest(Fixture):
+    def test_selective_wakeup_on_alias_addition_and_next_attempt_ignored(self):
+        self.video("test:v1")
+        self.video("test:v2")
+        p1 = self.name_proposal("test:v1", "ah_agy_offline_cand_one")
+        p2 = self.name_proposal("test:v2", "ah_agy_offline_cand_two")
+        first = self.run_automation()
+        self.assertEqual(first["deferred"], 2)
+
+        # Even if next_attempt_at is due, neither wakes up without a matching name.
+        self.conn.execute("UPDATE automation_proposal_state SET next_attempt_at = now() - interval '1 minute'")
+        self.conn.commit()
+        idle = self.run_automation()
+        self.assertEqual(idle["considered"], 0)
+
+        # Adding an approved alias for cand_one wakes ONLY p1, leaving p2 deferred.
+        self.performer("perf-1", "Canonical One")
+        self.conn.execute(
+            "INSERT INTO performer_catalog_aliases (performer_id, alias, normalized, origin, approved)"
+            " VALUES ('perf-1', 'ah_agy_offline_cand_one', %s, 'manual', true)",
+            (automation._flatten("ah_agy_offline_cand_one"),),
+        )
+        self.conn.commit()
+        second = self.run_automation()
+        self.assertEqual(second["considered"], 1)
+        self.assertEqual(second["review"], 1)
+        state2 = self.conn.execute(
+            "SELECT rule_id FROM automation_proposal_state WHERE proposal_id = %s", (p2,)
+        ).fetchone()[0]
+        self.assertEqual(state2, "defer.name_unknown_in_catalog")
+
+    def test_advisory_lock_skips_when_already_held(self):
+        from common import db
+        other = db.connect(self.db_url)
+        try:
+            with other:
+                got = other.execute(
+                    "SELECT pg_try_advisory_xact_lock(%s)", (automation.AUTOMATION_RUN_LOCK_ID,)
+                ).fetchone()[0]
+                self.assertTrue(got)
+                with self.conn:
+                    rep = automation.run_with_advisory_lock(self.conn)
+                self.assertTrue(rep["busy"])
+                self.assertEqual(rep["considered"], 0)
+        finally:
+            other.close()
+
+
 if __name__ == "__main__":
     unittest.main()
