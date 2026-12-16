@@ -62,6 +62,15 @@ OUTCOMES = (OUTCOME_APPLIED, OUTCOME_CLOSED, OUTCOME_DEFERRED, OUTCOME_QUEUED,
 # pass.
 DEFER_BACKOFF_BASE_SECONDS = 3600
 DEFER_BACKOFF_MAX_SECONDS = 7 * 24 * 3600
+# A metadata provider (StashDB, ThePornDB) can be down for weeks and come back on its
+# own, and a claim waiting for one is not in anybody's way: it keeps its place in the
+# queue and the film stays watchable. So the ceiling for that wait is a month, while
+# every other deferral keeps a week. The first attempts stay hourly, and a source that
+# returns files its claims again - a changed payload is re-decided at once, whatever
+# the timer says.
+DEFER_BACKOFF_MAX_SECONDS_BY_RULE = {
+    "defer.source_unavailable": 30 * 24 * 3600,
+}
 DEFAULT_BATCH = 200
 MAX_BATCH = 1000
 
@@ -799,9 +808,16 @@ def names_marker(conn) -> str:
     return str(row[0]) if row else ""
 
 
-def _defer_seconds(count: int) -> int:
+def _defer_seconds(count: int, rule_id: str | None = None) -> int:
+    """How long to wait before asking again, doubling from an hour to a ceiling.
+
+    The ceiling depends on the rule: a source that is out of reach is asked once a
+    month, everything else once a week.
+    """
+    ceiling = DEFER_BACKOFF_MAX_SECONDS_BY_RULE.get(str(rule_id or ""),
+                                                    DEFER_BACKOFF_MAX_SECONDS)
     step = max(0, min(int(count), 20))
-    return min(DEFER_BACKOFF_BASE_SECONDS * (2 ** step), DEFER_BACKOFF_MAX_SECONDS)
+    return min(DEFER_BACKOFF_BASE_SECONDS * (2 ** step), ceiling)
 
 
 def _state_matches(conn, record: dict[str, Any], rule_version: int,
@@ -1000,7 +1016,7 @@ def _handle(conn, record: dict[str, Any], evaluation: Evaluation, *,
                       next_attempt_at=None)
         return None
     if evaluation.decision == DECISION_DEFER:
-        delay = _defer_seconds(defer_count)
+        delay = _defer_seconds(defer_count, evaluation.rule_id)
         details: dict[str, Any] = {"retry_in_seconds": delay}
         if evaluation.rule_id == "defer.name_unknown_in_catalog":
             # Remember what the catalog knew, so the next attempt can tell whether

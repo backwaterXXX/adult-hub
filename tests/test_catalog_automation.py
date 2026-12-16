@@ -193,6 +193,67 @@ class DeferTest(Fixture):
             " WHERE proposal_id = %s", (proposal_id,)).fetchone()
         self.assertGreater(int(second_state[1]), 1)
 
+    def test_an_unreachable_source_is_retried_hourly_and_then_once_a_month(self):
+        """A provider can be down for weeks; asking it weekly forever is pointless.
+
+        The first attempts stay hourly (a blip costs nothing), the ladder keeps
+        doubling, and only the ceiling moves: a month for an unreachable metadata
+        provider, a week for every other deferral.
+        """
+        self.video()
+        proposal_id = self.metadata_proposal(
+            evidence={"provider_unavailable": "stashdb timeout"})
+        self.run_automation()
+        with self.conn:
+            self.conn.execute(
+                "UPDATE automation_proposal_state SET defer_count = 40,"
+                " next_attempt_at = CURRENT_TIMESTAMP - interval '1 minute'"
+                " WHERE proposal_id = %s", (proposal_id,))
+
+        self.run_automation()
+
+        state = self.conn.execute(
+            "SELECT defer_count, next_attempt_at - CURRENT_TIMESTAMP, details->>'retry_in_seconds'"
+            " FROM automation_proposal_state WHERE proposal_id = %s",
+            (proposal_id,)).fetchone()
+        retry_seconds = float(state[2])
+        self.assertEqual(retry_seconds, 30 * 24 * 3600)
+        self.assertGreater(state[1].total_seconds(), 29 * 24 * 3600)
+
+    def test_the_first_attempts_of_an_unreachable_source_stay_quick(self):
+        delays = [automation._defer_seconds(step, "defer.source_unavailable")
+                  for step in range(4)]
+        self.assertEqual(delays, [3600, 7200, 14400, 28800])
+
+    def test_other_deferrals_keep_the_week_ceiling(self):
+        self.assertEqual(automation._defer_seconds(20, "defer.name_unknown_in_catalog"),
+                         7 * 24 * 3600)
+        self.assertEqual(automation._defer_seconds(20), 7 * 24 * 3600)
+
+    def test_a_source_that_returns_is_answered_without_waiting_for_the_timer(self):
+        """The reaction to a recovering source is the refiled claim, not the timer."""
+        self.video(plot="An old plot.")
+        proposal_id = self.metadata_proposal(
+            evidence={"provider_unavailable": "stashdb timeout"})
+        self.run_automation()
+        with self.conn:
+            self.conn.execute(
+                "UPDATE automation_proposal_state"
+                " SET defer_count = 40, next_attempt_at = CURRENT_TIMESTAMP + interval '20 days'"
+                " WHERE proposal_id = %s", (proposal_id,))
+
+        # The provider is back and files the same claim with real evidence.
+        with self.conn:
+            self.conn.execute(
+                "UPDATE video_proposals SET evidence = '{\"provider\": \"stashdb\","
+                " \"relation\": \"identical\"}'::jsonb WHERE proposal_id = %s",
+                (proposal_id,))
+        report = self.run_automation()
+
+        self.assertEqual(report["considered"], 1, "a refiled claim waited for its timer")
+        self.assertNotEqual(self.decisions()[-1]["rule_id"], "defer.source_unavailable",
+                            "the claim was deferred again instead of decided")
+
     def test_a_source_that_is_unavailable_defers(self):
         self.video()
         proposal_id = self.metadata_proposal(
