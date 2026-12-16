@@ -40,12 +40,12 @@ from common.proposals import upsert_proposal  # noqa: E402
 FILM_SQL = """
 INSERT INTO videos (id, provider, title, duration, performers, channel_name, source_text,
                     source_filename, first_seen, playable)
-SELECT 'soak:' || g, 'telegram', CASE WHEN g % 100 < 42 THEN '' ELSE 'Film ' || g END,
-       420 + (g % 5) * 300,
-       CASE WHEN g % 100 < 51 THEN '[]'::jsonb
-            ELSE jsonb_build_array('Performer ' || (g % 900)) END,
-       CASE WHEN g % 100 < 47 THEN 'Big Channel' ELSE 'Channel ' || (g % 30) END,
-       'caption ' || g, 'clip_' || g || '.mp4', to_timestamp(%s) + (g % 300) * INTERVAL '1 day', 1
+SELECT 'soak:' || g, 'telegram', CASE WHEN g %% 100 < 42 THEN '' ELSE 'Film ' || g END,
+       420 + (g %% 5) * 300,
+       CASE WHEN g %% 100 < 51 THEN '[]'::jsonb
+            ELSE jsonb_build_array('Performer ' || (g %% 900)) END,
+       CASE WHEN g %% 100 < 47 THEN 'Big Channel' ELSE 'Channel ' || (g %% 30) END,
+       'caption ' || g, 'clip_' || g || '.mp4', to_timestamp(%s) + (g %% 300) * INTERVAL '1 day', 1
 FROM generate_series(%s::int, %s::int) AS g
 """
 
@@ -75,7 +75,8 @@ class Soak:
     minutes: float = 45.0
     workers: int = 1
     round_limit: int = 200
-    claims_per_round: int = 30
+    claims_per_round: int = 60
+    producer_seconds: float = 10.0
     stop: threading.Event = field(default_factory=threading.Event)
     lock: threading.Lock = field(default_factory=threading.Lock)
     samples: list[Sample] = field(default_factory=list)
@@ -163,7 +164,7 @@ class Soak:
                 if report:
                     with self.lock:
                         self.record(conn, elapsed, report, failure)
-                time.sleep(0.2)
+                time.sleep(0.3)
         finally:
             try:
                 conn.close()
@@ -177,14 +178,13 @@ class Soak:
         step = 0
         try:
             while not self.stop.is_set():
-                timeout = min(20.0, max(5.0, self.minutes * 60 / 40))
-                self.stop.wait(timeout)
+                self.stop.wait(self.producer_seconds)
                 if self.stop.is_set():
                     break
                 step += 1
                 try:
                     with conn:
-                        if self.next_film < 400:
+                        if self.next_film < 2000:
                             self.grow_catalog(conn, 40)
                         self.file_work(conn, rng, self.claims_per_round)
                         if step % 5 == 0:
@@ -273,7 +273,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--db-url", default=DEFAULT_DB_URL)
     parser.add_argument("--minutes", type=float, default=45.0)
     parser.add_argument("--workers", type=int, default=1)
-    parser.add_argument("--claims-per-round", type=int, default=30)
+    parser.add_argument("--claims-per-round", type=int, default=60)
+    parser.add_argument("--producer-seconds", type=float, default=10.0)
     parser.add_argument("--report-every", type=float, default=30.0)
     parser.add_argument("--seed", type=int, default=7)
     args = parser.parse_args(argv)
@@ -282,7 +283,8 @@ def main(argv: list[str] | None = None) -> int:
         raise SystemExit(f"refusing to write to {name!r}: the name must start with {SAFE_PREFIX}")
 
     soak = Soak(db_url=args.db_url, minutes=args.minutes, workers=args.workers,
-                claims_per_round=args.claims_per_round)
+                claims_per_round=args.claims_per_round,
+                producer_seconds=args.producer_seconds)
     setup = db.connect(args.db_url)
     setup.autocommit = True
     try:
