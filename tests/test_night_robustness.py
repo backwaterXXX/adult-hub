@@ -474,6 +474,79 @@ class WaitingForANameTest(AutomationCase):
         self.assertEqual(report["considered"], 1)
         self.assertEqual(self.state(self.proposal)[0], "review.identity_assignment")
 
+    def waiting_for(self) -> str | None:
+        with self.conn:
+            row = self.conn.execute(
+                "SELECT details->>'candidate_name' FROM automation_proposal_state"
+                " WHERE proposal_id = %s", (self.proposal,)).fetchone()
+        return row[0] if row else None
+
+    def test_the_name_the_claim_waits_for_is_remembered(self):
+        self.run_pass(now=time.time())
+        self.assertEqual(self.waiting_for(), "Nobody Known")
+
+    def test_another_name_does_not_wake_a_waiting_claim(self):
+        """One new name in the catalog used to re-decide every waiting claim.
+
+        A month of real claims showed this as the single largest source of repeated
+        work: 3 684 evaluations of the same 787 claims, all waiting for names that
+        had not arrived.
+        """
+        now = time.time()
+        self.run_pass(now=now)
+        with self.conn:
+            self.conn.execute(
+                "INSERT INTO performer_catalog (id, source, source_id, name)"
+                " VALUES ('perf:somebody-else', 'stashdb', 'somebody-else', 'Somebody Else')")
+            self.conn.execute(
+                "INSERT INTO performer_aliases (alias, canonical)"
+                " VALUES ('Nobody Unrelated', 'Somebody Else')")
+            self.conn.execute(
+                "INSERT INTO performer_catalog_aliases"
+                " (performer_id, alias, normalized, origin, approved)"
+                " VALUES ('perf:somebody-else', 'Nobody Unrelated', 'nobodyunrelated',"
+                "         'manual', true)")
+
+        report = self.run_pass(now=now + 7200)
+
+        self.assertEqual(report["considered"], 0, "an unrelated name woke the claim")
+        self.assertEqual(self.state(self.proposal)[0],
+                         "defer.name_unknown_in_catalog")
+
+    def test_a_name_spelled_differently_still_counts_as_the_same_name(self):
+        """The comparison folds accents and punctuation exactly like the lookup does."""
+        now = time.time()
+        self.run_pass(now=now)
+        with self.conn:
+            self.conn.execute(
+                "INSERT INTO performer_catalog (id, source, source_id, name)"
+                " VALUES ('perf:nobody-known', 'stashdb', 'nobody-known', 'NOBODY  known')")
+
+        report = self.run_pass(now=now + 7200)
+
+        self.assertEqual(report["considered"], 1)
+        self.assertEqual(self.state(self.proposal)[0], "review.identity_assignment")
+
+    def test_an_older_deferral_without_a_candidate_is_looked_at_once_more(self):
+        """Rows written before candidates were recorded must still make progress."""
+        now = time.time()
+        self.run_pass(now=now)
+        with self.conn:
+            self.conn.execute(
+                "UPDATE automation_proposal_state"
+                " SET details = details - 'candidate_name' WHERE proposal_id = %s",
+                (self.proposal,))
+            self.conn.execute(
+                "INSERT INTO performer_catalog (id, source, source_id, name)"
+                " VALUES ('perf:somebody-else', 'stashdb', 'somebody-else', 'Somebody Else')")
+
+        first = self.run_pass(now=now + 7200)
+        self.assertEqual(first["considered"], 1, "an older deferral was left frozen")
+        self.assertEqual(self.waiting_for(), "Nobody Known", "the candidate was not recorded")
+
+        again = self.run_pass(now=now + 14400)
+        self.assertEqual(again["considered"], 0)
+
     def test_a_changed_claim_is_reconsidered_even_with_no_new_name(self):
         now = time.time()
         self.run_pass(now=now)

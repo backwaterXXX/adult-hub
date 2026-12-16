@@ -387,6 +387,26 @@ def _flatten(value: Any) -> str:
     return re.sub(r"[^a-z0-9]", "", ascii_only.lower())
 
 
+#: How a name is normalized for comparison. One definition, because the queue
+#: predicate in :func:`run` has to ask exactly the question this lookup answers - and
+#: the answer must not depend on whether Python or PostgreSQL did the folding.
+NAME_NORMALIZED_SQL = (
+    "regexp_replace(public.unaccent('public.unaccent'::regdictionary, lower({})),"
+    " '[^[:alnum:]]', '', 'g')")
+
+
+def catalog_name_matches_sql(column: str, name_sql: str) -> str:
+    """Whether a catalog ``column`` holds the name in ``name_sql``, folded the same way."""
+    return f"{NAME_NORMALIZED_SQL.format(column)} = {NAME_NORMALIZED_SQL.format(name_sql)}"
+
+
+def name_candidate(record: dict[str, Any]) -> str:
+    """The name a claim is waiting for, spelled as the claim spells it."""
+    payload = record.get("payload") or {}
+    return str(payload.get("candidate") or payload.get("normalized")
+               or payload.get("performer_name") or "").strip()
+
+
 def _name_answers(conn, record: dict[str, Any]) -> list[str]:
     """The catalog spellings one name claim resolves to (through approved aliases).
 
@@ -411,8 +431,7 @@ def _name_answers(conn, record: dict[str, Any]) -> list[str]:
         return []
     rows = conn.execute(
         "SELECT DISTINCT c.name FROM performer_catalog AS c"
-        " WHERE regexp_replace(public.unaccent('public.unaccent'::regdictionary, lower(c.name)),"
-        "                      '[^[:alnum:]]', '', 'g') = %s"
+        f" WHERE {NAME_NORMALIZED_SQL.format('c.name')} = %s"
         " UNION"
         " SELECT DISTINCT c.name FROM performer_catalog_aliases AS a"
         " JOIN performer_catalog AS c ON c.id = a.performer_id"
@@ -987,6 +1006,12 @@ def _handle(conn, record: dict[str, Any], evaluation: Evaluation, *,
             # Remember what the catalog knew, so the next attempt can tell whether
             # anything that could change this answer has happened since.
             details["names_version"] = names_marker(conn)
+            if not record.get("performer_id"):
+                # The claim names somebody the catalog does not know. Waiting is only
+                # worth revisiting when *that* name arrives, not when any name does.
+                candidate = name_candidate(record)
+                if candidate:
+                    details["candidate_name"] = candidate
         _record_decision(conn, record, evaluation, rule_version=rule_version,
                          outcome=OUTCOME_DEFERRED, changed=False, actor=actor,
                          details=details)
@@ -1021,17 +1046,28 @@ def run(conn, *, dry_run: bool = False, limit: int = DEFAULT_BATCH,
     # than one batch of review rows never reached the rows behind them: the same 200
     # were re-read on every pass while the rest of the queue waited forever.
     names_now = names_marker(conn)
+    # Is the name this claim waits for in the catalog? Asked with the same folding as
+    # the lookup that will answer it, so the two can never disagree.
+    waiting_name_known = (
+        "EXISTS (SELECT 1 FROM performer_catalog c WHERE "
+        + catalog_name_matches_sql("c.name", "s.details->>'candidate_name'") + ")"
+        " OR EXISTS (SELECT 1 FROM performer_catalog_aliases a WHERE a.approved"
+        " AND a.normalized = "
+        + NAME_NORMALIZED_SQL.format("s.details->>'candidate_name'") + ")")
     settled = (
         " AND (s.proposal_id IS NULL"
         f" OR s.payload_hash IS DISTINCT FROM {payload_fingerprint('p')}"
         f" OR s.rules_epoch IS DISTINCT FROM {RULES_EPOCH_SQL}"
         " OR (s.decision = 'defer' AND (s.next_attempt_at IS NULL"
         "     OR s.next_attempt_at <= to_timestamp(%s))"
-        # Waiting for a name is only worth another look when a name arrived. The
-        # marker lives in the state row's details, so an older deferral without one
-        # is compared as different and re-decided exactly once.
+        # Waiting for a name is only worth another look when a name arrived - and with
+        # a recorded candidate, only when *that* name arrived. A deferral written
+        # before candidates were recorded falls back to the marker, so it is
+        # re-decided once and then follows the precise question.
         "     AND NOT (s.rule_id = 'defer.name_unknown_in_catalog'"
-        "              AND s.details->>'names_version' = %s)))"
+        "              AND CASE WHEN coalesce(s.details->>'candidate_name', '') <> ''"
+        f"                       THEN NOT ({waiting_name_known})"
+        "                       ELSE s.details->>'names_version' = %s END)))"
     )
     rows = conn.execute(
         "SELECT " + ", ".join("p." + column for column in PROPOSAL_COLUMNS)
