@@ -777,6 +777,7 @@ def _build_visibility_conditions(  # noqa: C901 - SQL branches are kept together
     disabled_channel_ids: set[str] | None = None,
     table_alias: str = "v",
     conn: Any = None,
+    _precomputed_hidden_patterns: list[str] | None = None,
 ) -> tuple[list[str], list[Any]]:
     """Build shared, consistent visibility conditions across browse, detail, and counts.
 
@@ -844,7 +845,11 @@ def _build_visibility_conditions(  # noqa: C901 - SQL branches are kept together
 
     # 6. Persisted unavailable (hidden/withdrawn) Telegram channels with confirmed accessible alternate source
     if "telegram_channel_access" in tables:
-        hidden_patterns = _hidden_channel_like_patterns(conn) if conn is not None else None
+        hidden_patterns = (
+            _precomputed_hidden_patterns
+            if _precomputed_hidden_patterns is not None
+            else (_hidden_channel_like_patterns(conn) if conn is not None else None)
+        )
         if has_sources:
             if hidden_patterns is not None:
                 hidden_head = f"{table_alias}.id LIKE ANY(%s)"
@@ -1227,12 +1232,25 @@ def _append_search_filter(  # noqa: C901 - multi-arm UNION search kept together 
         if override_ids:
             arms.append("SELECT id FROM videos WHERE id = ANY(%s)")
             arm_params.append(override_ids)
-    tolerant_arms, tolerant_params = name_search_arms(search_term, tables, columns, has_overrides, conn)
-    arms.extend(tolerant_arms)
-    arm_params.extend(tolerant_params)
-    if not arms:
+    exact_arms = list(arms)
+    exact_params = list(arm_params)
+    norm_arms, norm_params = name_search_arms(
+        search_term, tables, columns, has_overrides, conn, include_fuzzy=False,
+    )
+    exact_arms.extend(norm_arms)
+    exact_params.extend(norm_params)
+    if not exact_arms:
         return
-    matched_ids = [row[0] for row in conn.execute(" UNION ".join(arms), arm_params).fetchall()]
+    matched_ids = [row[0] for row in conn.execute(" UNION ".join(exact_arms), exact_params).fetchall()]
+    # Only run expensive pg_trgm word_similarity arms when exact/normalized ILIKE returned no hits.
+    if not matched_ids and len(search_term) >= 5:
+        fuzzy_arms, fuzzy_params = name_search_arms(
+            search_term, tables, columns, has_overrides, conn, include_fuzzy=True,
+        )
+        if fuzzy_arms:
+            fuzzy_ids = [row[0] for row in conn.execute(" UNION ".join(fuzzy_arms), fuzzy_params).fetchall()]
+            if fuzzy_ids:
+                matched_ids = list(dict.fromkeys([*matched_ids, *fuzzy_ids]))
     if not matched_ids:
         conditions.append("FALSE")
         return
@@ -1697,6 +1715,8 @@ def query_catalog_videos(  # noqa: C901 - central catalog query entry point
     refresh: bool = False,
     disabled_channel_ids: set[str] | None = None,
     config_sources: Sequence[dict[str, Any]] | None = None,
+    _precomputed_hidden_patterns: list[str] | None = None,
+    _precomputed_has_hidden: bool | None = None,
 ) -> PaginatedVideos:
     """Query paginated canonical catalog videos with exact filtering and sorting."""
     if hasattr(conn, "row_factory") and conn.row_factory is not Record:
@@ -1718,6 +1738,7 @@ def query_catalog_videos(  # noqa: C901 - central catalog query entry point
         disabled_channel_ids=disabled_set or None,
         table_alias="v",
         conn=conn,
+        _precomputed_hidden_patterns=_precomputed_hidden_patterns,
     )
 
     # 2. Source-Aware Channel Filter (explicit Telegram provider only)
@@ -1747,9 +1768,12 @@ def query_catalog_videos(  # noqa: C901 - central catalog query entry point
     )
 
     _append_favorite_filter(conditions, params, tables, has_sources, user_id, is_favorite)
-    has_hidden = bool(user_id and "client_user_hidden_videos" in tables and conn.execute(
-        "SELECT 1 FROM client_user_hidden_videos WHERE user_id = %s LIMIT 1", (user_id,),
-    ).fetchone())
+    if _precomputed_has_hidden is not None:
+        has_hidden = _precomputed_has_hidden
+    else:
+        has_hidden = bool(user_id and "client_user_hidden_videos" in tables and conn.execute(
+            "SELECT 1 FROM client_user_hidden_videos WHERE user_id = %s LIMIT 1", (user_id,),
+        ).fetchone())
     if hidden_only or has_hidden:
         condition, values = hidden_video_condition(tables, user_id, hidden_only)
         conditions.append(condition)
@@ -2064,6 +2088,86 @@ def _fetch_similar_pool(
     ).fetchall()
 
 
+def _resolve_batch_performer_keys(  # noqa: C901
+    conn: Any,
+    tables: set[str],
+    performers: Sequence[PerformerRef],
+) -> tuple[list[str], list[str]]:
+    raw_names: list[str] = []
+    catalog_ids: list[str] = []
+    for perf in performers:
+        pid = (perf.id or "").strip()
+        if pid.startswith("name:"):
+            if pid[5:].strip():
+                raw_names.append(pid[5:].strip())
+        elif pid:
+            catalog_ids.append(pid)
+        elif perf.name and perf.name.strip():
+            raw_names.append(perf.name.strip())
+
+    all_ids = list(dict.fromkeys(catalog_ids))
+    all_names_lower = [n.lower() for n in raw_names]
+    if catalog_ids and "performer_catalog" in tables:
+        for row in conn.execute(
+            "SELECT id, name FROM performer_catalog WHERE id = ANY(%s) AND active = true",
+            (catalog_ids,),
+        ).fetchall():
+            name_val = str(row[1] if isinstance(row, (list, tuple)) else row["name"])
+            if name_val:
+                all_names_lower.append(name_val.lower())
+    if catalog_ids and "performer_catalog_aliases" in tables:
+        for row in conn.execute(
+            "SELECT c.id, c.name FROM performer_catalog_aliases a "
+            "JOIN performer_catalog c ON c.id = a.performer_id "
+            "WHERE a.performer_id = ANY(%s) AND a.approved = true AND c.active = true",
+            (catalog_ids,),
+        ).fetchall():
+            cid = str(row[0] if isinstance(row, (list, tuple)) else row["id"])
+            cname = str(row[1] if isinstance(row, (list, tuple)) else row["name"])
+            if cid and cid not in all_ids:
+                all_ids.append(cid)
+            if cname:
+                all_names_lower.append(cname.lower())
+    return all_ids, list(dict.fromkeys(all_names_lower))
+
+
+def _append_performers_batch_filter(
+    clauses: list[str],
+    params: list[Any],
+    conn: Any,
+    tables: set[str],
+    columns: set[str],
+    has_overrides: bool,
+    performers: Sequence[PerformerRef],
+) -> None:
+    """Batch-resolve all performer refs in at most 2 SQL queries (eliminates N+1 for large casts)."""
+    all_ids, all_names_lower = _resolve_batch_performer_keys(conn, tables, performers)
+    if not all_names_lower and not all_ids:
+        return
+
+    perf_expr = _effective_value("performers", columns, has_overrides)
+    json_match = f"""EXISTS (
+        SELECT 1 FROM jsonb_array_elements(
+            CASE WHEN jsonb_typeof({perf_expr}) = 'array' THEN {perf_expr} ELSE '[]'::jsonb END
+        ) elem
+        WHERE (
+            (jsonb_typeof(elem) = 'object' AND elem ->> 'id' = ANY(%s))
+            OR (lower(COALESCE(elem ->> 'name', elem #>> '{{}}')) = ANY(%s))
+        )
+    )"""
+    if "video_performers" in tables and all_names_lower:
+        fast = "v.id IN (SELECT vp.video_id FROM video_performers vp WHERE lower(vp.performer_name) = ANY(%s))"
+        if has_overrides:
+            clauses.append(f"(CASE WHEN mo.fields ? 'performers' THEN {json_match} ELSE {fast} END)")
+            params.extend([all_ids, all_names_lower, all_names_lower])
+        else:
+            clauses.append(fast)
+            params.append(all_names_lower)
+    else:
+        clauses.append(json_match)
+        params.extend([all_ids, all_names_lower])
+
+
 def _similar_candidate_items(conn: Any, tables: set[str], columns: set[str], target: VideoItem, target_id: str, favorites: list[str], watched: list[str]) -> dict | None:  # noqa: C901
     disabled = _extract_disabled_channel_ids()
     conditions, params = _build_visibility_conditions(tables, columns, disabled_channel_ids=disabled, table_alias="v", conn=conn)
@@ -2087,8 +2191,7 @@ def _similar_candidate_items(conn: Any, tables: set[str], columns: set[str], tar
     if target.performers:
         p_clauses: list[str] = []
         p_params: list[Any] = []
-        for performer in target.performers:
-            _append_performer_filter(p_clauses, p_params, conn, tables, columns, overrides, performer.id)
+        _append_performers_batch_filter(p_clauses, p_params, conn, tables, columns, overrides, target.performers)
         if p_clauses:
             pools.append((p_clauses, p_params, default_order, 400))
 
@@ -2102,10 +2205,34 @@ def _similar_candidate_items(conn: Any, tables: set[str], columns: set[str], tar
     if target.categories or target.tags:
         ct_clauses: list[str] = []
         ct_params: list[Any] = []
-        for category in target.categories:
-            _append_exact_filters(ct_clauses, ct_params, category, None, None, tables, columns, overrides, conn)
-        for tag in target.tags:
-            _append_exact_filters(ct_clauses, ct_params, None, tag, None, tables, columns, overrides, conn)
+        cats_lower = [c.strip().lower() for c in target.categories if c and c.strip()]
+        if cats_lower:
+            cat_expr = _effective_value("categories", columns, overrides)
+            json_cat = (
+                "EXISTS (SELECT 1 FROM jsonb_array_elements_text("
+                f"CASE WHEN jsonb_typeof({cat_expr}) = 'array' THEN {cat_expr} ELSE '[]'::jsonb END"
+                ") elem WHERE lower(trim(elem)) = ANY(%s))"
+            )
+            if "video_categories" in tables and _categories_mirror_complete(conn):
+                fast_cat = "v.id IN (SELECT vc.video_id FROM video_categories vc WHERE lower(vc.category) = ANY(%s))"
+                if overrides:
+                    ct_clauses.append(f"(CASE WHEN mo.fields ? 'categories' THEN {json_cat} ELSE {fast_cat} END)")
+                    ct_params.extend([cats_lower, cats_lower])
+                else:
+                    ct_clauses.append(fast_cat)
+                    ct_params.append(cats_lower)
+            else:
+                ct_clauses.append(json_cat)
+                ct_params.append(cats_lower)
+        tags_lower = [t.strip().lower() for t in target.tags if t and t.strip()]
+        if tags_lower:
+            tag_expr = _effective_value("tags", columns, overrides)
+            ct_clauses.append(
+                "EXISTS (SELECT 1 FROM jsonb_array_elements_text("
+                f"CASE WHEN jsonb_typeof({tag_expr}) = 'array' THEN {tag_expr} ELSE '[]'::jsonb END"
+                ") elem WHERE lower(trim(elem)) = ANY(%s))"
+            )
+            ct_params.append(tags_lower)
         if ct_clauses:
             pools.append((ct_clauses, ct_params, default_order, 500))
 

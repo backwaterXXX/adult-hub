@@ -5,11 +5,11 @@ import unicodedata
 from typing import Any
 
 
-def _text_match(expression: str, term: str) -> tuple[str, list[Any]]:
+def _text_match(expression: str, term: str, *, include_fuzzy: bool = True) -> tuple[str, list[Any]]:
     normalized = f"public.catalog_search_normalize({expression})"
     contains = f"{normalized} ILIKE public.catalog_search_normalize(%s)"
     pattern = f"%{term}%"
-    if len(term) < 5:
+    if not include_fuzzy or len(term) < 5:
         return contains, [pattern]
     approximate = f"{normalized} %%> public.catalog_search_normalize(%s)"
     params: list[Any] = [pattern, term]
@@ -93,13 +93,19 @@ def append_name_search(
         params.extend(values)
 
 
-def _performer_match_ids(term: str, tables: set[str], has_overrides: bool) -> tuple[str, list[Any]]:
+def _performer_match_ids(
+    term: str,
+    tables: set[str],
+    has_overrides: bool,
+    *,
+    include_fuzzy: bool = True,
+) -> tuple[str, list[Any]]:
     """UNION arm returning video ids credited to matching performers."""
-    name, params = _text_match("name", term)
+    name, params = _text_match("name", term, include_fuzzy=include_fuzzy)
     matched = f"SELECT id FROM performer_catalog WHERE active AND {name}"
     names = "SELECT lower(name) AS name FROM performer_catalog WHERE id IN (SELECT id FROM matched)"
     if "performer_catalog_aliases" in tables:
-        alias_match, alias_params = _text_match("a.alias", term)
+        alias_match, alias_params = _text_match("a.alias", term, include_fuzzy=include_fuzzy)
         matched += (
             " UNION SELECT a.performer_id FROM performer_catalog_aliases a "
             f"JOIN performer_catalog c ON c.id = a.performer_id WHERE c.active AND a.approved AND {alias_match}"
@@ -131,7 +137,13 @@ def _performer_match_ids(term: str, tables: set[str], has_overrides: bool) -> tu
 
 
 def name_search_arms(
-    q: str, tables: set[str], columns: set[str], has_overrides: bool, conn: Any,
+    q: str,
+    tables: set[str],
+    columns: set[str],
+    has_overrides: bool,
+    conn: Any,
+    *,
+    include_fuzzy: bool = True,
 ) -> tuple[list[str], list[Any]]:
     """UNION arms, each returning matching video ids for one match kind.
 
@@ -143,10 +155,10 @@ def name_search_arms(
     term = unicodedata.normalize("NFC", q.strip())
     if len(term) < 3 or not all(char.isalnum() or char.isspace() or char in "-.'\u2019" for char in term):
         return arms, params
-    if len(term) >= 5:
+    if include_fuzzy and len(term) >= 5:
         conn.execute("SELECT set_config('pg_trgm.word_similarity_threshold', '0.5', true)")
     if "title" in columns:
-        base, base_params = _text_match("title", term)
+        base, base_params = _text_match("title", term, include_fuzzy=include_fuzzy)
         if has_overrides:
             arms.append(
                 f"SELECT sv.id FROM videos sv "
@@ -154,7 +166,7 @@ def name_search_arms(
                 f"WHERE (smo.fields IS NULL OR NOT (smo.fields ? 'title')) AND ({base})"
             )
             params.extend(base_params)
-            override, override_params = _text_match("smo.fields->>'title'", term)
+            override, override_params = _text_match("smo.fields->>'title'", term, include_fuzzy=include_fuzzy)
             arms.append(
                 f"SELECT sv.id FROM videos sv "
                 f"JOIN video_metadata_overrides smo ON smo.video_id = sv.id "
@@ -165,7 +177,7 @@ def name_search_arms(
             arms.append(f"SELECT id FROM videos WHERE ({base})")
             params.extend(base_params)
     if {"video_performers", "performer_catalog"} <= tables:
-        arm, values = _performer_match_ids(term, tables, has_overrides)
+        arm, values = _performer_match_ids(term, tables, has_overrides, include_fuzzy=include_fuzzy)
         arms.append(arm)
         params.extend(values)
     return arms, params
