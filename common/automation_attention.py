@@ -240,7 +240,6 @@ def required_groups(conn, *, hours: int = 168, limit: int = 20) -> list[Issue]:
     import time
 
     now = time.time()
-    window = max(1, min(int(hours), 8760))
     groups: list[Issue] = []
 
     failed = conn.execute(

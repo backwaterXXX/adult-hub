@@ -108,25 +108,20 @@ def ensure_system_schedules(db_url, *, sync_daily_at=None, sync_interval_minutes
     phash_cron, phash_interval, phash_legacy_daily = _defaults(phash_daily_at, phash_interval_minutes)
     audit_cron, audit_interval, audit_legacy_daily = _defaults(audit_daily_at, None)
     auto_cron, auto_interval, auto_legacy_daily = _defaults(None, automation_interval_minutes)
-    values = []
-    if include_sync:
-        values.append(("library-sync", _NAMES["library-sync"], sync_cron, legacy_interval, legacy_daily, True))
-    values.append(("database-backup", _NAMES["database-backup"], backup_cron, backup_interval, backup_legacy_daily, True))
-    if include_artwork:
-        values.append(("artwork-generation", _NAMES["artwork-generation"], artwork_cron,
-                       artwork_interval, artwork_legacy_daily, True))
-    if include_fingerprints:
-        values.append(("scene-fingerprints", _NAMES["scene-fingerprints"], fingerprints_cron,
-                       fingerprints_interval, fingerprints_legacy_daily, True))
-    if include_phash:
-        values.append(("phash-generation", _NAMES["phash-generation"], phash_cron,
-                       phash_interval, phash_legacy_daily, True))
-    if include_audit:
-        values.append(("catalog-audit", _NAMES["catalog-audit"], audit_cron,
-                       audit_interval, audit_legacy_daily, True))
-    if include_automation:
-        values.append(("catalog-automation", _NAMES["catalog-automation"], auto_cron,
-                       auto_interval, auto_legacy_daily, bool(automation_enabled)))
+    optional_rows = (
+        (include_sync, "library-sync", sync_cron, legacy_interval, legacy_daily, True),
+        (True, "database-backup", backup_cron, backup_interval, backup_legacy_daily, True),
+        (include_artwork, "artwork-generation", artwork_cron, artwork_interval, artwork_legacy_daily, True),
+        (include_fingerprints, "scene-fingerprints", fingerprints_cron, fingerprints_interval, fingerprints_legacy_daily, True),
+        (include_phash, "phash-generation", phash_cron, phash_interval, phash_legacy_daily, True),
+        (include_audit, "catalog-audit", audit_cron, audit_interval, audit_legacy_daily, True),
+        (include_automation, "catalog-automation", auto_cron, auto_interval, auto_legacy_daily, bool(automation_enabled)),
+    )
+    values = [
+        (schedule_id, _NAMES[schedule_id], expr, old_int, old_day, default_en)
+        for enabled, schedule_id, expr, old_int, old_day, default_en in optional_rows
+        if enabled
+    ]
     conn = db.connect(db_url)
     try:
         with conn:

@@ -157,7 +157,8 @@ const decisionsCalls = () => calls.filter(item => item.method === 'GET' && item.
 
   // Decisions, approvals and changes stay three different numbers.
   const numbers = textOf(elements.automationNumbers);
-  assert.match(numbers, /Films whose data changed\s+4/);
+  assert.match(numbers, /Claims that changed data\s+4/);
+  assert.match(numbers, /Different films changed\s+3/);
   assert.match(numbers, /Closed, already true\s+7/);
   assert.match(numbers, /First cast on a film\s+1/);
   assert.match(numbers, /Cast widened\s+2/);

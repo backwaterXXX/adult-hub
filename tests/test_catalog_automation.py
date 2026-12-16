@@ -828,6 +828,10 @@ class WakeupAndLockTest(Fixture):
         second = self.run_automation()
         self.assertEqual(second["considered"], 1)
         self.assertEqual(second["review"], 1)
+        state1 = self.conn.execute(
+            "SELECT rule_id FROM automation_proposal_state WHERE proposal_id = %s", (p1,)
+        ).fetchone()[0]
+        self.assertEqual(state1, "review.identity_assignment")
         state2 = self.conn.execute(
             "SELECT rule_id FROM automation_proposal_state WHERE proposal_id = %s", (p2,)
         ).fetchone()[0]
