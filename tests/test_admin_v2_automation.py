@@ -32,6 +32,32 @@ class _Cursor:
         return iter(self._rows)
 
 
+#: What the panel asked, and the one row set it gets back. A query is recognised by a
+#: phrase only it contains, so the fake says "this is what the database would answer"
+#: instead of re-implementing SQL. Order matters: the first phrase wins.
+_ANSWERS: tuple[tuple[tuple[str, ...], tuple], ...] = (
+    (("count(*) FILTER (WHERE outcome = 'applied')",
+      "FROM automation_decisions"),
+     ((2, 3, 1, 0, 1, 0, 0, 2, 1, 1, 2, 1),)),
+    # The classifier asks its own questions. An empty answer means "nothing is stuck",
+    # which is what this fixture asserts through the older keys.
+    (("performer_merge_journal",), ()),
+    (("WHERE outcome = 'failed' AND at >",), ()),
+    (("defer.stale_audit",), ()),
+    (("review.manual_override",), ()),
+    (("s.rule_id = ANY(%s)",), ()),
+    # The digest the panel has always read: one row per rule that stopped.
+    (("array_agg(proposal_id",),
+     (("review.identity_assignment", "review", 5, 4, "2026-12-15T19:00:00", "p1"),)),
+    (("SELECT count(*) FROM automation_proposal_state",), ((4,),)),
+    (("FROM automation_proposal_state",), (("defer", 4, 4),)),
+    (("FROM automation_decisions", "GROUP BY rule_id"),
+     (("auto_apply.already_satisfied", "auto_apply", 3, 0),)),
+    (("FROM processing_state",), (("title_performers", "no_match", 10, 0, 0),)),
+    (("FROM automation_rules",), ()),
+)
+
+
 class _Conn:
     def __init__(self) -> None:
         self.committed = False
@@ -42,35 +68,11 @@ class _Conn:
     def execute(self, statement, params=None):
         self.statements.append(" ".join(str(statement).split()))
         sql = self.statements[-1]
-        if "count(*) FILTER (WHERE outcome = 'applied')" in sql:
-            return _Cursor([(2, 3, 1, 0, 1, 0, 0, 2, 1, 1, 2, 1)])
-        # The classifier asks its own questions; an empty answer here means "nothing
-        # is stuck", which is what this fixture asserts through the older keys.
-        if "performer_merge_journal" in sql:
-            return _Cursor([])
-        if "WHERE outcome = 'failed' AND at >" in sql:
-            return _Cursor([])
-        if "defer.stale_audit" in sql or "review.manual_override" in sql:
-            return _Cursor([])
-        if "s.rule_id = ANY(%s)" in sql:
-            return _Cursor([])
-        if "array_agg(proposal_id" in sql:
-            return _Cursor([("review.identity_assignment", "review", 5, 4,
-                             "2026-12-15T19:00:00", "p1")])
-        if "FROM automation_decisions" in sql and "GROUP BY rule_id" in sql:
-            return _Cursor([("auto_apply.already_satisfied", "auto_apply", 3, 0)])
-        if sql.startswith("SELECT count(*) FROM automation_proposal_state"):
-            return _Cursor([(4,)])
-        if "FROM automation_proposal_state" in sql:
-            return _Cursor([("defer", 4, 4)])
-        if "FROM processing_state" in sql and "GROUP BY stage" in sql:
-            return _Cursor([("title_performers", "no_match", 10, 0, 0)])
+        for needles, rows in _ANSWERS:
+            if all(needle in sql for needle in needles):
+                return _Cursor(rows)
         if sql.startswith("SELECT count(*)"):
             return _Cursor([(1,)])
-        if "FROM automation_rules" in sql:
-            return _Cursor([])
-        if "FROM automation_decisions" in sql:
-            return _Cursor([])
         return _Cursor([])
 
     def commit(self) -> None:
