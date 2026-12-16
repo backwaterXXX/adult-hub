@@ -448,3 +448,46 @@ class TestLibraryDiscoveryPostgresResilience(PgTestCase):
         self.assertIn("long_films", section_ids)
         # Connection must still be healthy and usable after SQL error inside section
         self.assertEqual(self.conn.execute("SELECT 1").fetchone()[0], 1)
+
+
+class TestSearchRegressionsB23(PgTestCase):
+    def test_hidden_disabled_or_filtered_literal_hit_never_suppresses_visible_fuzzy_match(self):
+        with self.conn:
+            self.conn.execute(
+                "INSERT INTO client_users (id, username, password_hash) VALUES ('u1', 'u1', 'x') ON CONFLICT DO NOTHING"
+            )
+            self.conn.execute("""
+                INSERT INTO videos (id, provider, title, plot, source_text, source_filename, duration, playable, studio)
+                VALUES
+                    ('telegram:-1001:1:1', 'telegram', 'Other Title', '', 'Sunsat literal in hidden', 'a.mp4', 900, 1, 'Alpha'),
+                    ('telegram:-100999:2:2', 'telegram', 'Disabled', 'Sunsat literal in disabled', '', 'b.mp4', 900, 1, 'Alpha'),
+                    ('telegram:-1001:3:3', 'telegram', 'Sunsat literal loser', '', '', 'c.mp4', 900, 1, 'Alpha'),
+                    ('telegram:-1001:4:4', 'telegram', 'Sunset Boulevard', '', '', 'd.mp4', 900, 1, 'Alpha'),
+                    ('telegram:-1001:5:5', 'telegram', '100%_test literal', '', '', 'e.mp4', 900, 1, 'Alpha'),
+                    ('telegram:-1001:6:6', 'telegram', '100Xtest nonliteral', '', '', 'f.mp4', 900, 1, 'Alpha'),
+                    ('telegram:-1001:7:7', 'telegram', NULL, '', '', 'untitled_unique_clip.mp4', 900, 1, NULL)
+                ON CONFLICT (id) DO NOTHING
+            """)
+            self.conn.execute(
+                "INSERT INTO client_user_hidden_videos (user_id, video_id) VALUES ('u1', 'telegram:-1001:1:1') ON CONFLICT DO NOTHING"
+            )
+            self.conn.execute(
+                "INSERT INTO video_duplicate_decisions (loser_id, keeper_id, operation_id, state, created_at) VALUES ('telegram:-1001:3:3', 'telegram:-1001:4:4', 'op1', 'active', now()) ON CONFLICT DO NOTHING"
+            )
+
+        from resolver.client_catalog import query_catalog_videos
+
+        # Typo "Sunsat" must still find visible "Sunset Boulevard" even when hidden/disabled/loser match literally
+        res = query_catalog_videos(
+            self.conn, q="Sunsat", user_id="u1", disabled_channel_ids={"-100999"}, limit=20
+        )
+        self.assertEqual([item.id for item in res.items], ["telegram:-1001:4:4"])
+        self.assertEqual(res.total_count, 1)
+
+        # Literal % and _ must be escaped
+        pct_res = query_catalog_videos(self.conn, q="100%_test", user_id="u1", limit=20)
+        self.assertEqual([item.id for item in pct_res.items], ["telegram:-1001:5:5"])
+
+        # Untitled video searchable by filename
+        untitled_res = query_catalog_videos(self.conn, q="untitled_unique_clip", user_id="u1", limit=20)
+        self.assertEqual([item.id for item in untitled_res.items], ["telegram:-1001:7:7"])

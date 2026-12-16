@@ -1232,30 +1232,17 @@ def _append_search_filter(  # noqa: C901 - multi-arm UNION search kept together 
         if override_ids:
             arms.append("SELECT id FROM videos WHERE id = ANY(%s)")
             arm_params.append(override_ids)
-    exact_arms = list(arms)
-    exact_params = list(arm_params)
-    norm_arms, norm_params = name_search_arms(
-        search_term, tables, columns, has_overrides, conn, include_fuzzy=False,
+    tolerant_arms, tolerant_params = name_search_arms(
+        search_term, tables, columns, has_overrides, conn, include_fuzzy=True,
     )
-    exact_arms.extend(norm_arms)
-    exact_params.extend(norm_params)
-    if not exact_arms:
+    arms.extend(tolerant_arms)
+    arm_params.extend(tolerant_params)
+    if not arms:
         return
-    matched_ids = [row[0] for row in conn.execute(" UNION ".join(exact_arms), exact_params).fetchall()]
-    # Only run expensive pg_trgm word_similarity arms when exact/normalized ILIKE returned no hits.
-    if not matched_ids and len(search_term) >= 5:
-        fuzzy_arms, fuzzy_params = name_search_arms(
-            search_term, tables, columns, has_overrides, conn, include_fuzzy=True,
-        )
-        if fuzzy_arms:
-            fuzzy_ids = [row[0] for row in conn.execute(" UNION ".join(fuzzy_arms), fuzzy_params).fetchall()]
-            if fuzzy_ids:
-                matched_ids = list(dict.fromkeys([*matched_ids, *fuzzy_ids]))
-    if not matched_ids:
-        conditions.append("FALSE")
-        return
-    conditions.append(f"({table_alias}.id = ANY(%s))")
-    params.append(matched_ids)
+    # Keep the UNION inside SQL using ANY(ARRAY(...)) so PostgreSQL hashes the
+    # matched IDs once instead of nested-looping over a materialized UNION on broad terms.
+    conditions.append(f"({table_alias}.id = ANY(ARRAY(" + " UNION ".join(arms) + ")))")
+    params.extend(arm_params)
 
 
 def _channel_ids_for_label(conn: Any, label: str) -> list[str]:
