@@ -423,7 +423,6 @@ def _name_answers(conn, record: dict[str, Any]) -> list[str]:
     """
     from common.performer_alias_names import alias_map, canonical_names
 
-    payload = record.get("payload") or {}
     performer_id = record.get("performer_id")
     if performer_id:
         row = conn.execute("SELECT name FROM performer_catalog WHERE id = %s",
