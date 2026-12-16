@@ -7,6 +7,7 @@ month's numbers can be compared without re-reading SQL by eye.
 
 from __future__ import annotations
 
+import json
 import unittest
 
 from common.proposals import upsert_proposal
@@ -72,10 +73,24 @@ class Breakdown(PgTestCase):
                       decision="auto_apply", outcome="closed")
 
         result = breakdown.breakdown(self.conn)
-        assert result["by_class"]["required"]["claims"] == 2
+        assert result["by_class"]["required"]["claims"] == 2, "manual override and a lost cast"
         assert result["by_class"]["optional"]["claims"] == 0
         assert result["by_class"]["waiting"]["claims"] == 2
         assert result["first_look"] == {"required": 2, "optional": 0, "waiting": 2}
+
+    def test_a_cast_conflict_on_a_film_that_kept_its_cast_is_a_suggestion(self):
+        """The guard is per claim, so the split here follows the panel, not the table."""
+        self.decision("review.cast_conflict", "v1")
+        with self.conn:
+            self.conn.execute("UPDATE videos SET performers = %s::jsonb WHERE id = 'v1'",
+                              (json.dumps(["Jane Doe"]),))
+
+        result = breakdown.breakdown(self.conn)
+        assert result["by_class"]["required"]["claims"] == 0
+        assert result["by_class"]["optional"]["claims"] == 1
+        assert result["guarded_cast_conflicts"] == {"decisions": 0, "claims": 0}
+        assert result["first_look"]["optional"] == 1
+        assert result["per_day"]["new_optional"]["total"] == 1
 
     def test_new_work_is_counted_on_the_day_it_first_appeared(self):
         self.decision("review.manual_override", "v1", days_ago=10)

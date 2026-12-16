@@ -86,6 +86,21 @@ def decisions_by_rule(conn) -> list[dict[str, Any]]:
     return out
 
 
+#: The same question the panel asks: does the film this claim is about still carry a
+#: cast? A withheld name is an addition while it does, and the only record of the cast
+#: when it does not.
+_NO_CAST_SQL = ("coalesce(jsonb_array_length(coalesce(v.performers, '[]'::jsonb)), 0) = 0")
+
+
+def unsafe_cast_conflicts(conn) -> dict[str, int]:
+    """Withheld-cast claims whose film has no cast left, so the panel must show them."""
+    row = conn.execute(
+        "SELECT count(*), count(DISTINCT d.proposal_id)"
+        " FROM automation_decisions d LEFT JOIN videos v ON v.id = d.video_id"
+        f" WHERE d.rule_id = 'review.cast_conflict' AND {_NO_CAST_SQL}").fetchone()
+    return {"decisions": int(row[0] or 0), "claims": int(row[1] or 0)}
+
+
 def new_claims_by_day(conn) -> list[dict[str, Any]]:
     """Claims by the day they were first decided, split by class.
 
@@ -94,16 +109,24 @@ def new_claims_by_day(conn) -> list[dict[str, Any]]:
     """
     rows = _rows(conn, """
         WITH firsts AS (
-            SELECT d.rule_id, d.proposal_id, min(d.at) AS first_at
+            SELECT d.rule_id, d.proposal_id, d.video_id, min(d.at) AS first_at
             FROM automation_decisions d
             WHERE d.proposal_id IS NOT NULL
-            GROUP BY d.rule_id, d.proposal_id)
-        SELECT date_trunc('day', first_at)::date AS day, rule_id, count(*)
-        FROM firsts GROUP BY 1, 2 ORDER BY 1""")
+            GROUP BY d.rule_id, d.proposal_id, d.video_id)
+        SELECT date_trunc('day', f.first_at)::date AS day, f.rule_id, count(*),
+               count(*) FILTER (WHERE f.rule_id = 'review.cast_conflict'
+                                AND coalesce(jsonb_array_length(
+                                        coalesce(v.performers, '[]'::jsonb)), 0) = 0)
+        FROM firsts f LEFT JOIN videos v ON v.id = f.video_id
+        GROUP BY 1, 2 ORDER BY 1""")
     days: dict[str, dict[str, int]] = {}
-    for day, rule_id, count in rows:
+    for day, rule_id, count, unsafe in rows:
         bucket = days.setdefault(str(day), {"required": 0, "optional": 0, "waiting": 0})
-        bucket[automation_attention.classify(str(rule_id))] += int(count)
+        kind = automation_attention.classify(str(rule_id))
+        bucket[kind] += int(count)
+        if int(unsafe or 0) and kind != "required":
+            bucket[kind] -= int(unsafe)
+            bucket["required"] += int(unsafe)
     return [{"day": day, **counts} for day, counts in sorted(days.items())]
 
 
@@ -136,6 +159,9 @@ def first_look(conn) -> dict[str, Any]:
     totals = {"required": 0, "optional": 0, "waiting": 0}
     for rule_id, count in claims:
         totals[automation_attention.classify(str(rule_id))] += int(count)
+    guarded = unsafe_cast_conflicts(conn)["claims"]
+    totals["optional"] -= guarded
+    totals["required"] += guarded
     return totals
 
 
@@ -190,6 +216,13 @@ def breakdown(conn, *, sim: dict[str, Any] | None = None) -> dict[str, Any]:
         bucket["claims"] += rule["claims"]
         bucket["changed"] += rule["changed"]
         bucket["failed"] += rule["failed"]
+    # A rule can be a suggestion in general and a problem for one claim: the panel
+    # decides that per claim, so the split here has to follow it rather than the table.
+    guarded = unsafe_cast_conflicts(conn)
+    by_class["optional"]["claims"] -= guarded["claims"]
+    by_class["required"]["claims"] += guarded["claims"]
+    by_class["optional"]["decisions"] -= guarded["decisions"]
+    by_class["required"]["decisions"] += guarded["decisions"]
 
     days = new_claims_by_day(conn)
     first = first_look(conn)
@@ -203,6 +236,7 @@ def breakdown(conn, *, sim: dict[str, Any] | None = None) -> dict[str, Any]:
                        / totals["decisions"], 3) if totals["decisions"] else 0.0},
         "by_class": by_class,
         "first_look": first,
+        "guarded_cast_conflicts": guarded,
         "open": open_now,
         "per_day": {
             "new_claims": days,
