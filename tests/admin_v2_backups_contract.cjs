@@ -224,7 +224,8 @@ function history() {
   assert.match(text(noSumCard), /checksum not recorded/);
   assert.equal(button(badCard, 'Test restore').disabled, true);
   assert.match(text(badCard), /Checksum does not match/);
-  console.log('admin_v2_backups_contract ok');
+  console.log('PASS: the backup panel separates a recorded sum, a matching sum, a '
+    + 'listable archive and a passed restore of exactly one version');
 })().catch(error => {
   console.error(error);
   process.exit(1);
