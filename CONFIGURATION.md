@@ -112,6 +112,21 @@ Configure these opt-in variables only when enabling server-side or worker-upload
 | `PHASH_SERVER_IDLE_BYTES_PER_SECOND` | `10000000` | Download rate limit during idle extraction (10 MB/s). |
 | `PHASH_ACCEPTED_DECODER_PROFILES` | `""` | Comma-separated list of allowed decoder profile identifiers. |
 
+#### Scheduled Face Analysis & Reversible Auto-Cast (0.8.2+, Default OFF)
+
+All face-analysis and auto-cast flags default to disabled (`false` / `off`) and require explicit opt-in verification on both the performer and the material/channel before any automatic cast write can happen. Both `sync` and `resolver` containers run as UID `10000` (`appuser`) and mount the same `/data` host volume so `/data/cache/phash-ml-frames` can be written by `sync` and cleaned by `resolver`.
+
+| Variable | Service(s) | Default | Description |
+| :--- | :--- | :--- | :--- |
+| `ADULT_HUB_BIOMETRIC_ENABLED` | `sync`, `resolver` | `false` | Master biometric kill switch required for any face detection or gallery work. |
+| `PHASH_FACE_SHADOW_ENABLED` | `sync`, `resolver` | `false` | Master face-shadow kill switch gating frame extraction and shadow scoring. |
+| `PHASH_SCHEDULE_FACE_ANALYSIS_ENABLED` | `sync`, `resolver` | `false` | Lets scheduled `phash-generation` extract frames during the same stream read and enqueue `video_face_analysis_jobs`. |
+| `PHASH_ML_FRAMES_DIR` | `sync`, `resolver` | `/data/cache/phash-ml-frames` | Shared directory inside the `/data` mount visible to both `adult-sync` and `adult-resolver` (`0700` per-job subdirectories). |
+| `PHASH_FACE_ANALYSIS_QUEUE` | `resolver` | `false` | Enables the background `face_analysis_worker` loop inside `resolver`. |
+| `PHASH_FACE_ANALYSIS_SEPARATE` | `resolver` | `false` | Keeps manual/queue `video_phash_jobs` frame extraction separate from detector scoring. |
+| `FACE_CAST_AUTO_MODE` | `resolver` | `off` | Auto-cast policy mode: `off` (default), `shadow` (audit simulation only, zero writes), or `auto` (requires `FACE_CAST_AUTO_APPLY_ENABLED=true`). |
+| `FACE_CAST_AUTO_APPLY_ENABLED` | `resolver` | `false` | Independent hard kill switch for automatic cast writes; must be `true` before DB or runtime `auto` mode can modify `videos.performers`. |
+
 ### 2.7 Catalog Automation: Which Path Runs It
 
 Catalog automation reviews the waiting proposal queue. It has two possible owners and the

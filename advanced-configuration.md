@@ -107,7 +107,13 @@ pHash result is still produced, and the parent records the attempt with
 | Variable | Default | Description |
 | :--- | :--- | :--- |
 | `PHASH_FACE_SHADOW_TIMEOUT_SECONDS` | `60` | Wall-clock budget for detection in one pHash job, clamped to 0–600. `0` removes the limit. Dropped frames are counted as `frames_skipped_deadline`. |
-| `PHASH_FACE_SHADOW_ENABLED` | `false` | Read per job, so setting it back to `false` stops detection on the next film without a restart; nothing is extracted or scored. |
+| `ADULT_HUB_BIOMETRIC_ENABLED` | `false` | Master biometric kill switch read by both `sync` and `resolver`. |
+| `PHASH_FACE_SHADOW_ENABLED` | `false` | Read per job by both `sync` and `resolver`; setting it back to `false` stops frame extraction and detection on the next film without a restart. |
+| `PHASH_SCHEDULE_FACE_ANALYSIS_ENABLED` | `false` | Allows scheduled `phash-generation` in `sync` to keep wide ML frames from the single stream read and enqueue `video_face_analysis_jobs` for `resolver`. |
+| `PHASH_FACE_ANALYSIS_SEPARATE` | `false` | Runs face analysis outside the pHash subprocess in `resolver`. |
+| `PHASH_FACE_ANALYSIS_QUEUE` | `false` | Runs the dedicated background `face_analysis_worker` inside `resolver`. |
+| `FACE_CAST_AUTO_MODE` | `off` | Policy mode in `resolver`: `off`, `shadow` (audit simulation only), or `auto`. |
+| `FACE_CAST_AUTO_APPLY_ENABLED` | `false` | Independent kill switch in `resolver`; must be `true` before `AUTO` can write to `videos.performers`. |
 
 `tools/observe_face_shadow.py --since-hours 24` reports decisions per level and
 reason (including `skipped:` attempts), pHash timeouts and failures, and pHash
