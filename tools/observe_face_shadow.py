@@ -13,7 +13,10 @@ prints, for one time window:
 * how many jobs finished, failed or hit a timeout,
 * pHash duration and transfer for jobs that carried a decision versus jobs that
   did not, which is what tells whether the analysis slows fingerprinting down,
-* the shape of the frame counters, so a detector that finds nothing is visible.
+* the shape of the frame counters, so a detector that finds nothing is visible,
+* the SHADOW verdicts: how many films a write would have touched and the code for
+  why the rest were held back. In SHADOW there is no candidate id, no name and no
+  cast list to read - ``performers`` in the decision summary stays 0 by design.
 
 CPU and memory are not in the database: read them with
 ``docker stats --no-stream adult-resolver`` while this report is being read, and
@@ -58,6 +61,17 @@ FRAME_SHAPE = """
            sum(frames_invalid) AS frames_invalid
     FROM video_face_decisions
     WHERE created_at >= now() - make_interval(hours => %s)
+"""
+
+SHADOW_VERDICTS = """
+    SELECT auto_gate, auto_gate_reason,
+           count(DISTINCT video_id) AS films,
+           count(*) AS decisions
+    FROM video_face_decisions
+    WHERE auto_gate IS NOT NULL
+      AND created_at >= now() - make_interval(hours => %s)
+    GROUP BY auto_gate, auto_gate_reason
+    ORDER BY decisions DESC, auto_gate, auto_gate_reason
 """
 
 JOB_STATES = """
@@ -110,6 +124,7 @@ def main(argv: list[str] | None = None) -> int:
             "window_hours": hours,
             "decisions": _rows(conn, DECISION_SUMMARY, hours),
             "frame_shape": _rows(conn, FRAME_SHAPE, hours),
+            "shadow_verdicts": _rows(conn, SHADOW_VERDICTS, hours),
             "phash_jobs": _rows(conn, JOB_STATES, hours),
             "cost": _rows(conn, JOB_COST, hours),
         }

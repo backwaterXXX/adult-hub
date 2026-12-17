@@ -124,10 +124,8 @@ All face-analysis and auto-cast flags default to disabled (`false` / `off`) and 
 | `PHASH_ML_FRAMES_DIR` | `sync`, `resolver` | `/data/cache/phash-ml-frames` | Shared directory inside the `/data` mount visible to both `adult-sync` and `adult-resolver` (`0700` per-job subdirectories). |
 | `PHASH_FACE_ANALYSIS_QUEUE` | `resolver` | `false` | Enables the background `face_analysis_worker` loop inside `resolver`. |
 | `PHASH_FACE_ANALYSIS_SEPARATE` | `resolver` | `false` | Keeps manual/queue `video_phash_jobs` frame extraction separate from detector scoring. |
-| `FACE_CAST_AUTO_MODE` | `resolver` | `off` | Auto-cast policy mode: `off` (default), `shadow` (audit simulation only, zero writes), or `auto` (requires `FACE_CAST_AUTO_APPLY_ENABLED=true`). |
+| `FACE_CAST_AUTO_MODE` | `resolver` | `off` | Auto-cast policy mode: `off` (default), `shadow`, or `auto` (requires `FACE_CAST_AUTO_APPLY_ENABLED=true`). `shadow` has no side effects at all: it keeps the decision row and one verdict code per film - how many would have been cast and why not - and writes no crop, no proposal, no name, no candidate id and no cast list. Nothing lifts that; there is no switch that makes SHADOW store people. |
 | `FACE_CAST_AUTO_APPLY_ENABLED` | `resolver` | `false` | Independent hard kill switch for automatic cast writes; must be `true` before DB or runtime `auto` mode can modify `videos.performers`. |
-| `FACE_CAST_SHADOW_EVIDENCE_ENABLED` | `resolver` | `false` | `SHADOW` stores the decision only; set to `true` to keep the face crops in `video_face_evidence` for a measured pilot. |
-| `FACE_CAST_SHADOW_PROPOSALS_ENABLED` | `resolver` | `false` | `SHADOW` does not queue review proposals; set to `true` to offer a shadow decision to the proposal queues. |
 | `FACE_ANALYSIS_RECOVERY_HOURS` | `resolver` | `1` | Age after which a `processing` analysis row whose worker died is returned to the queue (or closed as `failed`/`frames_missing` when its frames are gone). |
 
 ### 2.7 Catalog Automation: Which Path Runs It

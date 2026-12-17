@@ -64,6 +64,31 @@ def _candidate_channel_keys(video_id: str, channel_name: str | None) -> list[str
     return keys
 
 
+SHADOW_VERDICT_NOTE = (
+    "SHADOW answers one question per film - would a write have happened, and why - "
+    "and keeps that answer as a code on the anonymous decision row. It never writes "
+    "a candidate id, a name, a cast list or a proposal: a measurement run must not "
+    "become a cast record."
+)
+
+
+def _record_shadow_verdict(conn: Any, *, job_id: str, verdict: str, reason: str) -> bool:
+    """Write the SHADOW answer where a person is not named.
+
+    The audit table describes a decision about a performer, so SHADOW does not use
+    it at all. The decision row already exists for this job (``store_decision`` ran
+    before the gates) and carries no identity in SHADOW, which makes it the safe
+    place for the verdict, and a retried job replaces its own row instead of
+    inventing a second film.
+    """
+    from common.video_face_decisions import record_auto_gate
+
+    # A missing decision row means the matcher never stored a result for this job;
+    # there is nothing to attach the answer to, and inventing a row would be the
+    # fake audit entry this design exists to avoid.
+    return record_auto_gate(conn, job_id, verdict, reason)
+
+
 def _record_audit(
     conn: Any,
     *,
@@ -599,6 +624,15 @@ def _block_result(
     model_version: str | None,
     source_revision: str | None = None,
 ) -> dict[str, Any]:
+    if mode == "shadow":
+        _record_shadow_verdict(conn, job_id=job_id, verdict="blocked", reason=reason)
+        return {
+            "action": "blocked",
+            "outcome": "blocked",
+            "reason": reason,
+            "changed": False,
+            "mode": mode,
+        }
     decision_id = _record_audit(
         conn,
         batch_id=batch_id,
@@ -689,35 +723,13 @@ def _write_or_simulate_cast(
     cast_after = [*current_cast, display_name]
     cast_action = "cast_widened" if current_cast else "cast_first"
     if mode == "shadow":
-        decision_id = _record_audit(
-            conn,
-            batch_id=batch_id,
-            job_id=job_id,
-            video_id=video_id,
-            performer_id=performer_id,
-            performer_name=display_name,
-            source_kind=source_kind,
-            run_id=run_id,
-            mode="shadow",
-            outcome="shadow_would_apply",
-            reason="shadow_simulated",
-            cast_before=current_cast,
-            cast_after=cast_after,
-            added_names=[display_name],
-            cast_action=cast_action,
-            confirming_source=confirming_source,
-            source_revision=src_rev,
-            phash_fingerprint=phash_fp,
-            model_version=model_version,
-        )
+        _record_shadow_verdict(conn, job_id=job_id, verdict="would_apply",
+                               reason="shadow_simulated")
         return {
             "action": "shadow_would_apply",
             "outcome": "shadow_would_apply",
             "reason": "shadow_simulated",
-            "decision_id": decision_id,
-            "added": [display_name],
             "cast_action": cast_action,
-            "confirming_source": confirming_source,
             "changed": False,
             "mode": "shadow",
         }
@@ -786,6 +798,69 @@ def _write_or_simulate_cast(
         "confirming_source": confirming_source,
         "changed": True,
         "mode": "auto",
+    }
+
+
+def _in_current_cast(current_cast: list[str], alias_keys: set[str]) -> bool:
+    """Is the matcher's candidate already named in this film's cast?"""
+    return any(flatten_name(name) in alias_keys for name in current_cast)
+
+
+def _record_already_in_cast(
+    conn: Any,
+    *,
+    mode: str,
+    batch_id: str,
+    job_id: str,
+    video_id: str,
+    performer_id: str,
+    performer_name: str,
+    source_kind: str,
+    run_id: str | None,
+    current_cast: list[str],
+    src_rev: str,
+    phash_fp: str | None,
+    model_version: str | None,
+) -> dict[str, Any]:
+    """Nothing to do: the person is there. SHADOW records the answer only."""
+    if mode == "shadow":
+        _record_shadow_verdict(conn, job_id=job_id, verdict="already_in_cast",
+                               reason="already_in_cast")
+        return {
+            "action": "already_in_cast",
+            "outcome": "already_in_cast",
+            "reason": "already_in_cast",
+            "changed": False,
+            "mode": mode,
+        }
+    decision_id = _record_audit(
+        conn,
+        batch_id=batch_id,
+        job_id=job_id,
+        video_id=video_id,
+        performer_id=performer_id,
+        performer_name=performer_name,
+        source_kind=source_kind,
+        run_id=run_id,
+        mode=mode,
+        outcome="already_in_cast",
+        reason="already_in_cast",
+        cast_before=current_cast,
+        cast_after=current_cast,
+        added_names=[],
+        cast_action=None,
+        confirming_source=None,
+        source_revision=src_rev,
+        phash_fingerprint=phash_fp,
+        model_version=model_version,
+    )
+    return {
+        "action": "already_in_cast",
+        "outcome": "already_in_cast",
+        "reason": "already_in_cast",
+        "decision_id": decision_id,
+        "changed": False,
+        "mode": mode,
     }
 
 
@@ -882,9 +957,10 @@ def evaluate_and_apply_face_cast(
             source_revision=src_rev,
         )
 
-    if any(flatten_name(name) in alias_keys for name in current_cast):
-        decision_id = _record_audit(
+    if _in_current_cast(current_cast, alias_keys):
+        return _record_already_in_cast(
             conn,
+            mode=mode,
             batch_id=batch_id,
             job_id=job_id,
             video_id=str(video_id),
@@ -892,26 +968,11 @@ def evaluate_and_apply_face_cast(
             performer_name=display_name,
             source_kind=source_kind,
             run_id=run_id,
-            mode=mode,
-            outcome="already_in_cast",
-            reason="already_in_cast",
-            cast_before=current_cast,
-            cast_after=current_cast,
-            added_names=[],
-            cast_action=None,
-            confirming_source=None,
-            source_revision=src_rev,
-            phash_fingerprint=phash_fp,
+            current_cast=current_cast,
+            src_rev=src_rev,
+            phash_fp=phash_fp,
             model_version=model_version,
         )
-        return {
-            "action": "already_in_cast",
-            "outcome": "already_in_cast",
-            "reason": "already_in_cast",
-            "decision_id": decision_id,
-            "changed": False,
-            "mode": mode,
-        }
 
     confirming_source, conf_err = _find_independent_confirmation(
         conn, video_row, performer_id, alias_keys,

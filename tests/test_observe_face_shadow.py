@@ -39,6 +39,10 @@ class _Conn:
         if "video_face_decisions" in sql and "GROUP BY level" in sql:
             return _Cursor(["level", "reason", "decisions"],
                            [("auto", "unambiguous", 3), ("no_result", "skipped:MlTimeout", 1)])
+        if "GROUP BY auto_gate" in sql:
+            return _Cursor(["auto_gate", "auto_gate_reason", "films", "decisions"],
+                           [("would_apply", "shadow_simulated", 2, 2),
+                            ("blocked", "material_not_opted_in", 1, 1)])
         if "GROUP BY analysed" in sql:
             return _Cursor(["analysed", "jobs", "p50_ms"],
                            [(True, 4, 1200.0), (False, 10, 1100.0)])
@@ -73,6 +77,17 @@ class ObserveFaceShadowTests(unittest.TestCase):
         self.assertEqual(report["cost"][0]["analysed"], True)
         self.assertIn("phash_jobs", report)
         self.assertIn("frame_shape", report)
+
+    def test_reports_shadow_verdicts_and_never_a_person(self):
+        """A pilot is measured by codes: would apply, blocked, and why."""
+        conn = _Conn()
+        report = self._run(["--since-hours", "24"], conn)
+        verdicts = report["shadow_verdicts"]
+        self.assertEqual(verdicts[0]["auto_gate"], "would_apply")
+        self.assertEqual(verdicts[0]["films"], 2)
+        self.assertEqual(verdicts[1]["auto_gate_reason"], "material_not_opted_in")
+        self.assertNotIn("performer", json.dumps(verdicts).lower())
+        self.assertNotIn("cast", json.dumps(verdicts).lower())
 
     def test_is_read_only(self):
         conn = _Conn()

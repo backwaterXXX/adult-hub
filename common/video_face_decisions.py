@@ -8,6 +8,7 @@ measuring the matcher over thousands of films while the biometric plan's rule
 
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass
 from typing import Any
 
@@ -39,8 +40,14 @@ class FaceDecisionRecord:
     @classmethod
     def from_decision(cls, *, job_id: str, video_id: str, model_version: str,
                       threshold: float, required_margin: float,
-                      decision: dict[str, Any], frames: dict[str, Any]) -> "FaceDecisionRecord":
-        """Build a record from the matcher result and the frame counters."""
+                      decision: dict[str, Any], frames: dict[str, Any],
+                      include_performer_id: bool = True) -> "FaceDecisionRecord":
+        """Build a record from the matcher result and the frame counters.
+
+        ``include_performer_id`` exists for SHADOW: a measurement run keeps the
+        result (level, reason, score, frame counters) but must not leave a
+        permanent candidate-film link, so the id is dropped instead of stored.
+        """
         return cls(
             job_id=job_id,
             video_id=video_id,
@@ -49,7 +56,7 @@ class FaceDecisionRecord:
             required_margin=float(required_margin),
             level=str(decision.get("level") or "no_result"),
             reason=str(decision.get("reason") or "unknown"),
-            performer_id=decision.get("performer_id") or None,
+            performer_id=(decision.get("performer_id") or None) if include_performer_id else None,
             score=_optional_float(decision.get("score")),
             score_margin=_optional_float(decision.get("margin")),
             support=int(decision.get("support") or 0),
@@ -72,6 +79,30 @@ def _optional_float(value: Any) -> float | None:
 # verdict leaves the table disagreeing with the log, so a skipped row is replaced -
 # and only a skipped one. A real decision stays as it was.
 SKIPPED_REASON_PREFIX = "skipped"
+
+
+GATE_VALUES = ("would_apply", "already_in_cast", "blocked", "failed")
+_GATE_REASON = re.compile(r"[^a-z0-9_]")
+
+# The auto-cast gates answer one question per film: would a write have happened,
+# and if not, why. That answer is a code on this row - never a name, a candidate
+# id or a cast list - so a SHADOW pilot can be counted without recording people.
+def gate_reason_code(value: Any) -> str:
+    """Reduce a gate outcome to a countable code the schema accepts."""
+    code = _GATE_REASON.sub("_", str(value or "").strip().lower()).strip("_")[:64]
+    return code or "other"
+
+
+def record_auto_gate(conn, job_id: str, verdict: str, reason: Any) -> bool:
+    """Attach the auto-cast verdict to this job's decision row."""
+    if verdict not in GATE_VALUES:
+        raise ValueError(f"Unsupported auto gate verdict: {verdict}")
+    row = conn.execute(
+        "UPDATE video_face_decisions SET auto_gate = %s, auto_gate_reason = %s"
+        " WHERE job_id = %s RETURNING job_id",
+        (verdict, gate_reason_code(reason), str(job_id)),
+    ).fetchone()
+    return row is not None
 
 
 def record_decision(conn, record: FaceDecisionRecord) -> bool:

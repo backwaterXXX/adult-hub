@@ -187,9 +187,52 @@ def _query_auto_cast_stats(conn: Any, source: str, hours: int | None) -> dict[st
         tuple(a_params),
     ).fetchall()
 
+    # A SHADOW run writes no audit row - nothing there would name a person - so its
+    # answer lives on the anonymous decision row. These are the numbers a pilot
+    # reads: how many films would have been cast, and why the rest were held back.
+    s_where, s_params = _job_filters(source, hours, alias="j")
+    shadow_row = conn.execute(
+        f"""
+        SELECT count(DISTINCT d.video_id) FILTER (WHERE d.auto_gate = 'would_apply'),
+               count(*) FILTER (WHERE d.auto_gate = 'would_apply'),
+               count(DISTINCT d.video_id) FILTER (WHERE d.auto_gate = 'blocked'),
+               count(DISTINCT d.video_id) FILTER (WHERE d.auto_gate = 'already_in_cast')
+        FROM video_face_decisions d
+        JOIN video_phash_jobs j ON j.id = d.job_id
+        {s_where}
+        """,
+        tuple(s_params),
+    ).fetchone()
+    shadow_reason_rows = conn.execute(
+        f"""
+        SELECT d.auto_gate_reason, count(DISTINCT d.video_id), count(*)
+        FROM video_face_decisions d
+        JOIN video_phash_jobs j ON j.id = d.job_id
+        {s_where}
+        {"AND" if s_where else "WHERE"} d.auto_gate IS NOT NULL
+        GROUP BY d.auto_gate_reason
+        ORDER BY count(*) DESC, d.auto_gate_reason ASC
+        """,
+        tuple(s_params),
+    ).fetchall()
+
+    shadow = {
+        "would_apply_films": int(shadow_row[0] or 0),
+        "would_apply_decisions": int(shadow_row[1] or 0),
+        "blocked_films": int(shadow_row[2] or 0),
+        "already_in_cast_films": int(shadow_row[3] or 0),
+        "reasons": {
+            str(r[0] or "unknown"): {"films": int(r[1] or 0), "decisions": int(r[2] or 0)}
+            for r in shadow_reason_rows
+        },
+    }
+
     return {
         "films": {
-            "shadow_would_apply": int(row[0] or 0),
+            # The audit holds OFF/AUTO history only; the SHADOW answer is counted on
+            # the anonymous decision row, so a pilot is visible without a record of
+            # who the matcher saw.
+            "shadow_would_apply": shadow["would_apply_films"],
             "applied": int(row[1] or 0),
             "cast_first": int(row[2] or 0),
             "cast_widened": int(row[3] or 0),
@@ -198,7 +241,7 @@ def _query_auto_cast_stats(conn: Any, source: str, hours: int | None) -> dict[st
             "blocked": int(row[6] or 0),
         },
         "decisions": {
-            "shadow_would_apply": int(row[7] or 0),
+            "shadow_would_apply": shadow["would_apply_decisions"],
             "applied": int(row[8] or 0),
             "cast_first": int(row[9] or 0),
             "cast_widened": int(row[10] or 0),
@@ -209,6 +252,7 @@ def _query_auto_cast_stats(conn: Any, source: str, hours: int | None) -> dict[st
             "failed": int(row[15] or 0),
         },
         "block_reasons": {str(r[0]): int(r[1]) for r in reason_rows},
+        "shadow": shadow,
     }
 
 
@@ -326,6 +370,9 @@ def _handle_overview(admin, source: str, hours: int | None, since_days: int | No
                 **cast_stats["decisions"],
             },
             "block_reasons": cast_stats["block_reasons"],
+            # Aggregate SHADOW answers only: a code per film and its reason, with no
+            # candidate, name or cast list anywhere in the payload.
+            "shadow": cast_stats["shadow"],
             "eligibility": {"performers": int(elig_perf or 0), "sources": int(elig_src or 0)},
             "recent_setting_events": _recent_setting_events(conn, limit=10),
         }

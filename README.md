@@ -197,11 +197,11 @@ New in 0.8.2, default OFF:
   analysis queue (`ADULT_HUB_BIOMETRIC_ENABLED`, `PHASH_FACE_SHADOW_ENABLED`,
   `PHASH_SCHEDULE_FACE_ANALYSIS_ENABLED`, `PHASH_FACE_ANALYSIS_QUEUE`). With those flags
   off the run is the 0.8.0 pHash and nothing else: no frames, no queue row, no model.
-- SHADOW measures a decision without keeping faces: crops (`video_face_evidence`) and
-  review proposals are separate opt-ins (`FACE_CAST_SHADOW_EVIDENCE_ENABLED`,
-  `FACE_CAST_SHADOW_PROPOSALS_ENABLED`), and a database switch in the panel and the
-  environment flags resolve to one effective setting that sync, the worker and the panel
-  all report.
+- SHADOW only measures: it keeps the decision row (level, reason, score, frame counters)
+  and one verdict code per film - would a write have happened, and why not - and writes
+  no crop, no proposal, no name, no candidate id and no cast list. No flag widens that;
+  a database switch in the panel and the environment flags resolve to one effective
+  setting that sync, the worker and the panel all report.
 - the queue survives a crash: a row claimed by a worker that never finished is returned to
   the queue after `FACE_ANALYSIS_RECOVERY_HOURS` while its frames exist, and closed as
   `failed`/`frames_missing` when they do not. Cleanup only touches directories this

@@ -112,16 +112,16 @@ pHash result is still produced, and the parent records the attempt with
 | `PHASH_SCHEDULE_FACE_ANALYSIS_ENABLED` | `false` | Allows scheduled `phash-generation` in `sync` to keep wide ML frames from the single stream read and enqueue `video_face_analysis_jobs` for `resolver`. |
 | `PHASH_FACE_ANALYSIS_SEPARATE` | `false` | Runs face analysis outside the pHash subprocess in `resolver`. |
 | `PHASH_FACE_ANALYSIS_QUEUE` | `false` | Runs the dedicated background `face_analysis_worker` inside `resolver`. |
-| `FACE_CAST_AUTO_MODE` | `off` | Policy mode in `resolver`: `off`, `shadow` (audit simulation only), or `auto`. |
+| `FACE_CAST_AUTO_MODE` | `off` | Policy mode in `resolver`: `off`, `shadow`, or `auto`. `shadow` keeps the decision row plus one verdict code per film (would apply / blocked and why) and stores no crop, proposal, name, candidate id or cast list - the mode cannot be widened by a flag. |
 | `FACE_CAST_AUTO_APPLY_ENABLED` | `false` | Independent kill switch in `resolver`; must be `true` before `AUTO` can write to `videos.performers`. |
-| `FACE_CAST_SHADOW_EVIDENCE_ENABLED` | `false` | `SHADOW` records the decision without the crops; `true` keeps the face cut-outs in `video_face_evidence` for a measured pilot. |
-| `FACE_CAST_SHADOW_PROPOSALS_ENABLED` | `false` | `SHADOW` writes no review proposals unless this is `true`. |
 | `FACE_ANALYSIS_RECOVERY_HOURS` | `1` | A `processing` row older than this lost its worker: it returns to the queue while its frames exist, otherwise it is closed as `failed`/`frames_missing`. |
 
 `tools/observe_face_shadow.py --since-hours 24` reports decisions per level and
-reason (including `skipped:` attempts), pHash timeouts and failures, and pHash
-duration and transfer for jobs with and without a decision - the numbers Stage 5.2
-watches while normal jobs run.
+reason (including `skipped:` attempts), the SHADOW verdicts per film and reason,
+pHash timeouts and failures, and pHash duration and transfer for jobs with and
+without a decision - the numbers Stage 5.2 watches while normal jobs run. In a
+`shadow` pilot it also shows what the pilot cannot write: the decision summary has
+no candidate to count, so `performers` stays 0.
 
 #### Cast proposals from the shadow phase
 

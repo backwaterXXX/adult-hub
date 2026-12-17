@@ -153,6 +153,22 @@ class AdminV2PhashCastTest(PgTestCase):
             )
             self.conn.commit()
 
+        # SHADOW writes no audit row at all: there is no decision id to hand back,
+        # and nothing about this film names a person in the audit table.
+        self.assertIsNone(
+            self.conn.execute(
+                "SELECT decision_id FROM face_cast_decisions_audit WHERE mode = 'shadow'"
+            ).fetchone(),
+            "a SHADOW run must not create an audit decision",
+        )
+        self.assertEqual(
+            self.conn.execute(
+                "SELECT auto_gate FROM video_face_decisions WHERE job_id = 'j50-2'"
+            ).fetchone()[0],
+            "would_apply",
+            "the SHADOW answer is counted on the anonymous decision row",
+        )
+
         env_auto = {**env, "FACE_CAST_AUTO_MODE": "auto", "FACE_CAST_AUTO_APPLY_ENABLED": "true"}
         with patch.dict(os.environ, _process_env(env_auto), clear=True):
             r_auto = evaluate_and_apply_face_cast(
@@ -161,7 +177,9 @@ class AdminV2PhashCastTest(PgTestCase):
                 shadow_payload={"model_version": self.MODEL, "observations": [{"timestamp": 2.0}, {"timestamp": 12.0}]},
             )
             self.conn.commit()
-        return int(r_shadow["decision_id"]), int(r_auto["decision_id"])
+        self.assertNotIn("decision_id", r_shadow,
+                         "SHADOW answers with a verdict, not an audit record")
+        return int(r_auto["decision_id"])
 
     def test_overview_separates_sources_windows_and_never_leaks_biometrics(self):
         self._seed_sample_state()
@@ -176,6 +194,18 @@ class AdminV2PhashCastTest(PgTestCase):
         self.assertEqual(body["films"]["applied"], 1)
         self.assertEqual(body["films"]["cast_first"], 1)
         self.assertEqual(body["films"]["shadow_would_apply"], 1)
+        shadow = body["shadow"]
+        self.assertEqual(shadow["would_apply_films"], 1)
+        self.assertEqual(shadow["would_apply_decisions"], 1)
+        self.assertEqual(shadow["reasons"]["shadow_simulated"], {"films": 1, "decisions": 1})
+        self.assertEqual(
+            sorted(shadow),
+            ["already_in_cast_films", "blocked_films", "reasons",
+             "would_apply_decisions", "would_apply_films"],
+            "the panel gets counts and codes, nothing about a person",
+        )
+        self.assertNotIn("stashdb", json.dumps(shadow).lower())
+        self.assertNotIn("clara", json.dumps(shadow).lower())
         self.assertEqual(body["films"]["no_frames"], 1)
         self.assertEqual(body["films"]["ambiguous"], 1)
 
@@ -300,16 +330,22 @@ class AdminV2PhashCastTest(PgTestCase):
         self.assertEqual(listed["sources"][0]["source_key"], "channel:channel beta")
 
     def test_decisions_list_dry_run_revert_and_batch_undo(self):
-        shadow_id, applied_id = self._seed_sample_state()
+        applied_id = self._seed_sample_state()
         listing = self.client.get("/api/v2/phash-cast/decisions?source=phash-generation&outcome=applied")
         self.assertEqual(listing.status_code, 200)
         self.assertEqual(len(listing.json()["decisions"]), 1)
 
-        # Cannot revert a shadow decision
+        # A SHADOW run leaves nothing to revert: no shadow decision exists at all,
+        # so the only revertable row is the automatic one.
         self.assertEqual(
-            self.client.post(f"/api/v2/phash-cast/decisions/{shadow_id}/revert", json={"dry_run": False}).status_code,
-            409,
+            self.conn.execute(
+                "SELECT count(*) FROM face_cast_decisions_audit WHERE mode = 'shadow'"
+            ).fetchone()[0],
+            0,
         )
+        missing = self.client.post("/api/v2/phash-cast/decisions/999999/revert",
+                                   json={"dry_run": False})
+        self.assertIn(missing.status_code, (404, 409))
         # Default dry_run=True makes no change
         dry = self.client.post(f"/api/v2/phash-cast/decisions/{applied_id}/revert", json={})
         self.assertEqual(dry.status_code, 200)

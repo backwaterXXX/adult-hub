@@ -451,7 +451,11 @@ class TestGalleryInputsCache(unittest.TestCase):
 
 
 class TestShadowIsolation(unittest.TestCase):
-    """SHADOW measures; it does not leave faces or proposals behind."""
+    """SHADOW measures; it leaves neither a face nor a name behind.
+
+    The mode is what decides, not a switch: a pilot started from the panel writes
+    the decision and the verdict, and nothing that could be read back as a cast.
+    """
 
     PAYLOAD = {
         "status": "ok",
@@ -466,8 +470,6 @@ class TestShadowIsolation(unittest.TestCase):
     GALLERIES = {"performer-1": (1.0, 0.0, 0.0, 0.0)}
 
     def setUp(self) -> None:
-        # The matcher caches the gallery for ten minutes; a test that leaves its
-        # own gallery there decides the next test's outcome.
         self._reset_gallery_cache()
         self.addCleanup(self._reset_gallery_cache)
 
@@ -477,40 +479,55 @@ class TestShadowIsolation(unittest.TestCase):
         face_shadow._GALLERY_CACHE["loaded_at"] = 0.0
         face_shadow._GALLERY_CACHE["model_version"] = ""
 
-    def _run(self, env: dict[str, str]) -> list[str]:
+    def _run(self, mode: str, env: dict[str, str] | None = None) -> tuple[list[str], dict]:
         calls: list[str] = []
-        with patch.object(face_shadow, "store_decision",
+        captured: dict = {}
+        with patch.object(face_shadow, "resolve_auto_mode", return_value=mode), \
+             patch.object(face_shadow, "store_decision",
                           side_effect=lambda *a, **k: calls.append("decision")), \
              patch.object(face_shadow, "store_evidence",
                           side_effect=lambda *a, **k: calls.append("evidence")), \
              patch.object(face_shadow, "record_decision_proposal",
                           side_effect=lambda *a, **k: calls.append("proposal")), \
              patch.object(face_shadow, "apply_auto_cast_if_enabled",
-                          return_value={"outcome": "shadow_would_apply"}), \
+                          side_effect=lambda *a, **k: captured.setdefault("auto", {"outcome": "shadow_would_apply"})), \
              patch("resolver.face_shadow.db.connect", return_value=_FakeConn()), \
-             patch.dict(os.environ, env, clear=False):
+             patch.dict(os.environ, env or {}, clear=False):
             face_shadow.evaluate_face_shadow(
                 "postgresql://unused", "job-shadow", self.PAYLOAD,
                 gallery_loader=lambda _conn: (self.GALLERIES, set()))
-        return calls
+        return calls, captured
 
     def test_shadow_keeps_the_decision_and_stores_no_crop_or_proposal(self):
-        """F15: the audit line is the measurement; the artefacts are not."""
-        calls = self._run({"FACE_CAST_AUTO_MODE": "shadow"})
+        """F15/D59: the decision row is the measurement; the artefacts are not."""
+        calls, _ = self._run("shadow")
         self.assertEqual(calls, ["decision"])
 
-    def test_a_pilot_can_opt_in_to_the_artefacts_explicitly(self):
-        calls = self._run({
-            "FACE_CAST_AUTO_MODE": "shadow",
+    def test_no_switch_can_make_shadow_store_a_crop_or_a_proposal(self):
+        """Extra settings must not lift the guarantee: there is nothing to opt in."""
+        # Deliberately the flag names 0.8.2 removed: they must stay dead, so a
+        # stale compose file or .env from the earlier pilot widens nothing.
+        calls, _ = self._run("shadow", {
             "FACE_CAST_SHADOW_EVIDENCE_ENABLED": "true",
             "FACE_CAST_SHADOW_PROPOSALS_ENABLED": "true",
         })
-        self.assertEqual(calls, ["decision", "evidence", "proposal"])
+        self.assertEqual(calls, ["decision"])
 
     def test_outside_shadow_the_manual_paths_keep_their_behaviour(self):
         """The 0.8.0 pHash review still stores what it always stored."""
-        calls = self._run({"FACE_CAST_AUTO_MODE": "off"})
+        calls, _ = self._run("off")
         self.assertEqual(calls, ["decision", "evidence", "proposal"])
+
+    def test_the_mode_comes_from_the_panel_row_not_only_the_environment(self):
+        """A pilot started from the panel must behave like SHADOW."""
+        with patch("common.phash_schedule_face.load_face_cast_settings",
+                   return_value={"auto_mode": "shadow"}), \
+             patch("resolver.face_shadow.db.connect", return_value=_FakeConn()):
+            self.assertEqual(face_shadow.resolve_auto_mode("postgresql://unused"), "shadow")
+
+    def test_an_unreadable_database_counts_as_off_and_writes_nothing_extra(self):
+        with patch("resolver.face_shadow.db.connect", side_effect=RuntimeError("down")):
+            self.assertEqual(face_shadow.resolve_auto_mode("postgresql://unused"), "off")
 
 
 class TestDecisionProposal(unittest.TestCase):

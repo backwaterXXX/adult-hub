@@ -163,6 +163,18 @@
     }));
   }
 
+  function withShadowReasons(overview) {
+    // A SHADOW pilot leaves the audit empty, so its "why" lives in the shadow
+    // block: codes and counts, never a person.
+    const merged = Object.assign({}, overview.block_reasons || {});
+    const shadow = (overview.shadow && overview.shadow.reasons) || {};
+    Object.entries(shadow).forEach(([code, counts]) => {
+      const films = counts && typeof counts === 'object' ? counts.films : counts;
+      merged[`shadow: ${code}`] = num(films);
+    });
+    return merged;
+  }
+
   function renderBlockReasons(reasons) {
     const wrap = $('#phashCastBlockReasonsWrap');
     const list = $('#phashCastBlockReasons');
@@ -332,7 +344,7 @@
       renderServices(overview);
       renderMetricList('#phashCastFilmMetrics', overview.films || {}, FILM_METRICS);
       renderMetricList('#phashCastDecisionMetrics', overview.decisions || {}, DECISION_METRICS);
-      renderBlockReasons(overview.block_reasons);
+      renderBlockReasons(withShadowReasons(overview));
       renderSettingsForm(overview);
       renderEligibility(eligibility);
       renderDecisions(decisionData.decisions || []);

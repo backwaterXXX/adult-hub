@@ -80,7 +80,7 @@ class TestActiveMigrationValidation(unittest.TestCase):
             _validate_active_migrations((self._migration(2), self._migration(1)))
 
     def test_chain_is_the_baseline_plus_appended_migrations(self):
-        self.assertEqual([migration.version for migration in MIGRATIONS], [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46, 47, 48, 49])
+        self.assertEqual([migration.version for migration in MIGRATIONS], [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46, 47, 48, 49, 50])
         self.assertEqual(MIGRATIONS[0].name, "0001_baseline")
         self.assertIs(MIGRATIONS[0], baseline)
         self.assertEqual(MIGRATIONS[1].name, "0002_catalog_sort_indexes")
@@ -192,12 +192,12 @@ class TestTitleSortColumn(PgTestCase):
 class TestMigrationsEngine(PgTestCase):
     def test_fresh_database_applies_the_chain_and_is_then_up_to_date(self):
         applied = recreate_database(self.conn)
-        self.assertEqual([m.version for m in applied], [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46, 47, 48, 49])
+        self.assertEqual([m.version for m in applied], [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46, 47, 48, 49, 50])
         self.assertEqual(applied[0].name, "0001_baseline")
 
         status = get_migration_status(self.conn)
         self.assertTrue(status.is_up_to_date)
-        self.assertEqual(status.current_version, 49)
+        self.assertEqual(status.current_version, 50)
         self.assertEqual(status.pending, [])
 
         records = get_applied_migrations(self.conn)
@@ -247,7 +247,8 @@ class TestMigrationsEngine(PgTestCase):
                       (46, "0046_automation_settled_rows"),
                       (47, "0047_videos_source_text_trgm_indexes"),
                       (48, "0048_system_schedule_catalog_automation"),
-                      (49, "0049_phash_schedule_face_auto_cast")])
+                      (49, "0049_phash_schedule_face_auto_cast"),
+                      (50, "0050_face_decision_auto_gate")])
 
         existing_tables = db.table_names(self.conn)
         for table in APPLICATION_TABLES:
@@ -369,7 +370,7 @@ class TestMigrationsEngine(PgTestCase):
                 " cron_expression = '0 3 * * *', revision = 4"
             )
 
-    def test_a_080_database_upgrades_to_0049_in_one_run_and_keeps_the_library(self):
+    def test_a_080_database_upgrades_to_0050_in_one_run_and_keeps_the_library(self):
         """0.8.1 is not a release: 0.8.0 must reach 0.8.2 in a single migrator pass."""
         self._a_080_database()
         self._seed_a_080_library()
@@ -377,9 +378,9 @@ class TestMigrationsEngine(PgTestCase):
 
         step = apply_migrations(self.conn)
 
-        self.assertEqual([migration.version for migration in step], [48, 49],
-                         "the upgrade applies 0048 and 0049 in one pass, in order")
-        self.assertEqual(get_migration_status(self.conn).current_version, 49)
+        self.assertEqual([migration.version for migration in step], [48, 49, 50],
+                         "the upgrade applies 0048, 0049 and 0050 in one pass, in order")
+        self.assertEqual(get_migration_status(self.conn).current_version, 50)
         self.assertEqual(apply_migrations(self.conn), [], "a second run has nothing to do")
 
         video = self.conn.execute(
@@ -450,7 +451,7 @@ class TestMigrationsEngine(PgTestCase):
                 " ON CONFLICT (job_id) DO NOTHING")
 
         step = apply_migrations(self.conn)
-        self.assertEqual([migration.version for migration in step], [49])
+        self.assertEqual([migration.version for migration in step], [49, 50])
 
         phash_row = self.conn.execute(
             "SELECT source_kind, run_id FROM video_phash_jobs WHERE id = 'p-49'").fetchone()
@@ -465,7 +466,171 @@ class TestMigrationsEngine(PgTestCase):
                 " FROM face_cast_settings WHERE id = 1").fetchone(),
             (False, False, "off"),
         )
+        self.assertEqual(get_migration_status(self.conn).current_version, 50)
+
+    def _a_0049_database(self) -> None:
+        """Recreate the 0.8.2-without-0050 state: the chain up to 0049, no verdicts."""
+        _drop_everything(self.conn)
+        self.addCleanup(recreate_database, self.conn)
+        with mock.patch("common.migrations.runner.MIGRATIONS",
+                        tuple(migration for migration in MIGRATIONS if migration.version <= 49)):
+            applied = apply_migrations(self.conn)
+        self.assertEqual(applied[-1].version, 49)
+        self._strip_0050_objects()
+
+    def _strip_0050_objects(self) -> None:
+        with self.conn:
+            self.conn.execute(
+                "ALTER TABLE public.video_face_decisions"
+                " DROP CONSTRAINT IF EXISTS video_face_decisions_auto_gate_ck,"
+                " DROP CONSTRAINT IF EXISTS video_face_decisions_auto_gate_reason_ck")
+            self.conn.execute(
+                "DROP INDEX IF EXISTS video_face_decisions_auto_gate_idx")
+            self.conn.execute(
+                "ALTER TABLE public.video_face_decisions"
+                " DROP COLUMN IF EXISTS auto_gate,"
+                " DROP COLUMN IF EXISTS auto_gate_reason")
+
+    def _seed_a_0049_decision(self) -> None:
+        with self.conn:
+            self.conn.execute(
+                "INSERT INTO videos (id, provider, title, source_filename, duration, performers)"
+                " VALUES ('v-50', 'telegram', 'Measured Film', 'measured.mp4', 600,"
+                " '[\"Manual Choice\"]'::jsonb) ON CONFLICT (id) DO NOTHING")
+            self.conn.execute(
+                "INSERT INTO video_phash_jobs (id, video_id, algorithm_version,"
+                " decoder_profile, duration_us, submitted_by_user_id, state, job_kind)"
+                " VALUES ('p-50', 'v-50', 'stash-v1', 'default', 600000000, 'operator',"
+                " 'done', 'phash') ON CONFLICT (id) DO NOTHING")
+            self.conn.execute(
+                "INSERT INTO video_face_decisions (job_id, video_id, model_version,"
+                " threshold, required_margin, level, reason, performer_id, score,"
+                " score_margin, support, frames_in, frames_without_face,"
+                " frames_multiple_faces, frames_small_face, frames_invalid, faces_usable)"
+                " VALUES ('p-50', 'v-50', 'arcface-v1', 0.35, 0.05, 'auto', 'auto_match',"
+                " 'stashdb:alice', 0.61, 0.11, 4, 12, 1, 0, 0, 0, 11)")
+            # A SHADOW outcome the previous release already wrote to its audit.
+            self.conn.execute(
+                "INSERT INTO face_cast_decisions_audit (batch_id, job_id, video_id,"
+                " performer_id, performer_name, mode, outcome, reason, cast_before,"
+                " cast_after, added_names, decided_by)"
+                " VALUES ('batch-50', 'p-50', 'v-50', 'stashdb:alice', 'Alice Able',"
+                " 'shadow', 'shadow_would_apply', 'auto_match', '[]'::jsonb,"
+                " '[\"Alice Able\"]'::jsonb, '[\"Alice Able\"]'::jsonb, 'system')")
+
+    def test_migration_0050_upgrades_a_0049_database_and_keeps_the_decisions(self):
+        """The verdict column arrives without rewriting a single decision."""
+        self._a_0049_database()
+        self._seed_a_0049_decision()
+        before = self.conn.execute(
+            "SELECT count(*) FROM video_face_decisions").fetchone()[0]
+        self.assertEqual(before, 1)
+
+        step = apply_migrations(self.conn)
+
+        self.assertEqual([migration.version for migration in step], [50])
+        self.assertEqual(get_migration_status(self.conn).current_version, 50)
+        self.assertEqual(apply_migrations(self.conn), [], "a second run has nothing to do")
+
+        row = self.conn.execute(
+            "SELECT level, reason, performer_id, score FROM video_face_decisions"
+            " WHERE job_id = 'p-50'").fetchone()
+        self.assertEqual(row[0], "auto", "the measurement the matcher made survives")
+        self.assertEqual(row[1], "auto_match")
+        self.assertEqual(row[2], "stashdb:alice", "off/auto decisions keep their candidate")
+        self.assertEqual(row[3], 0.61)
+        self.assertEqual(
+            self.conn.execute(
+                "SELECT auto_gate, auto_gate_reason FROM video_face_decisions"
+                " WHERE job_id = 'p-50'").fetchone(),
+            (None, None),
+            "an upgraded decision has no verdict until the next analysis run",
+        )
+        self.assertEqual(
+            self.conn.execute("SELECT count(*) FROM face_cast_decisions_audit").fetchone()[0],
+            1,
+            "0050 does not touch the audit rows already written",
+        )
+        self.assertEqual(
+            self.conn.execute(
+                "SELECT performers::text FROM videos WHERE id = 'v-50'").fetchone()[0],
+            '[\"Manual Choice\"]',
+            "a manual cast is still never rewritten",
+        )
+
+    def test_0050_accepts_a_verdict_code_and_refuses_a_person_in_the_reason(self):
+        """The verdict is countable and its reason code cannot smuggle a name."""
+        self._a_0049_database()
+        self._seed_a_0049_decision()
+        apply_migrations(self.conn)
+
+        with self.conn:
+            self.conn.execute(
+                "UPDATE video_face_decisions SET auto_gate = 'would_apply',"
+                " auto_gate_reason = 'shadow_auto_match' WHERE job_id = 'p-50'")
+        self.assertEqual(
+            self.conn.execute(
+                "SELECT auto_gate, auto_gate_reason FROM video_face_decisions"
+                " WHERE job_id = 'p-50'").fetchone(),
+            ("would_apply", "shadow_auto_match"),
+        )
+
+        for gate, reason in (("applied", "shadow_auto_match"),
+                             ("would_apply", "Alice Able"),
+                             ("would_apply", "stashdb:alice"),
+                             ("would_apply", "x" * 65)):
+            with self.subTest(gate=gate, reason=reason):
+                with self.assertRaises(Exception):
+                    with self.conn:
+                        self.conn.execute(
+                            "UPDATE video_face_decisions SET auto_gate = %s,"
+                            " auto_gate_reason = %s WHERE job_id = 'p-50'",
+                            (gate, reason))
+        self.assertEqual(
+            self.conn.execute(
+                "SELECT auto_gate, auto_gate_reason FROM video_face_decisions"
+                " WHERE job_id = 'p-50'").fetchone(),
+            ("would_apply", "shadow_auto_match"),
+            "the refused updates leave the recorded verdict alone",
+        )
+
+    def test_0050_reapplies_cleanly_after_a_rollback_pruned_it(self):
+        """0.8.2-without-0050 prunes the stamp but keeps the columns."""
+        recreate_database(self.conn)
+        self.addCleanup(recreate_database, self.conn)
+        self._seed_a_0049_decision()
+        with self.conn:
+            self.conn.execute(
+                "UPDATE video_face_decisions SET auto_gate = 'blocked',"
+                " auto_gate_reason = 'manual_cast_present' WHERE job_id = 'p-50'")
+        before = schema_snapshot(self.conn)
+
+        with self.conn:
+            self.conn.execute(
+                f"DELETE FROM {SCHEMA_MIGRATIONS_TABLE} WHERE version = 50")
         self.assertEqual(get_migration_status(self.conn).current_version, 49)
+
+        step = apply_migrations(self.conn)
+
+        self.assertEqual([migration.version for migration in step], [50])
+        self.assertEqual(schema_snapshot(self.conn), before,
+                         "re-applying 0050 must not change the schema")
+        self.assertEqual(
+            self.conn.execute(
+                "SELECT auto_gate, auto_gate_reason FROM video_face_decisions"
+                " WHERE job_id = 'p-50'").fetchone(),
+            ("blocked", "manual_cast_present"),
+            "a verdict counted before the rollback stays countable",
+        )
+
+    def test_the_0050_verdict_index_is_partial_and_used(self):
+        recreate_database(self.conn)
+        indexdef = self.conn.execute(
+            "SELECT indexdef FROM pg_indexes WHERE tablename = 'video_face_decisions'"
+            " AND indexname = 'video_face_decisions_auto_gate_idx'").fetchone()
+        self.assertIsNotNone(indexdef, "the panel's verdict counters need the index")
+        self.assertIn("WHERE", indexdef[0])
+        self.assertIn("auto_gate IS NOT NULL", indexdef[0])
 
     def test_previous_release_writes_still_work_on_the_0049_schema(self):
         """0.8.1 code knows nothing about the 0049 columns or tables.
@@ -507,12 +672,13 @@ class TestMigrationsEngine(PgTestCase):
             1,
         )
 
-    def test_0048_and_0049_reapply_cleanly_after_a_rollback_pruned_them(self):
+    def test_0048_0049_and_0050_reapply_cleanly_after_a_rollback_pruned_them(self):
         """A rollback to 0.8.0 forgets these versions; the upgrade must survive it.
 
         0.8.0's migrator prunes history rows it does not know, so the objects of
-        0048/0049 stay in place while their stamps disappear. Upgrading again has
-        to re-run both without touching the data or failing on what already exists.
+        0048/0049/0050 stay in place while their stamps disappear. Upgrading again
+        has to re-run all three without touching the data or failing on what
+        already exists.
         """
         recreate_database(self.conn)
         self.addCleanup(recreate_database, self.conn)
@@ -531,14 +697,14 @@ class TestMigrationsEngine(PgTestCase):
 
         with self.conn:
             self.conn.execute(
-                f"DELETE FROM {SCHEMA_MIGRATIONS_TABLE} WHERE version IN (48, 49)")
+                f"DELETE FROM {SCHEMA_MIGRATIONS_TABLE} WHERE version IN (48, 49, 50)")
         self.assertEqual(get_migration_status(self.conn).current_version, 47)
 
         step = apply_migrations(self.conn)
 
-        self.assertEqual([migration.version for migration in step], [48, 49])
+        self.assertEqual([migration.version for migration in step], [48, 49, 50])
         self.assertEqual(schema_snapshot(self.conn), before,
-                         "re-applying 0048/0049 must not change the schema")
+                         "re-applying 0048/0049/0050 must not change the schema")
         self.assertEqual(
             self.conn.execute(
                 "SELECT schedule_analysis_enabled, auto_mode, updated_by"
@@ -559,7 +725,7 @@ class TestMigrationsEngine(PgTestCase):
         _drop_everything(self.conn)
         self.addCleanup(recreate_database, self.conn)
         applied = apply_migrations(self.conn)
-        self.assertEqual([m.version for m in applied], [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46, 47, 48, 49])
+        self.assertEqual([m.version for m in applied], [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46, 47, 48, 49, 50])
 
     def test_concurrent_apply_migrations_is_serialized(self):
         # Containers starting together may both call apply_migrations on an
@@ -600,7 +766,7 @@ class TestMigrationsEngine(PgTestCase):
             self.conn.execute("SELECT id FROM videos WHERE id='v-test-1'").fetchone())
 
         applied = recreate_database(self.conn)
-        self.assertEqual([m.version for m in applied], [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46, 47, 48, 49])
+        self.assertEqual([m.version for m in applied], [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46, 47, 48, 49, 50])
         self.assertIsNone(
             self.conn.execute("SELECT id FROM videos WHERE id='v-test-1'").fetchone())
 
@@ -616,7 +782,7 @@ class TestMigrationsEngine(PgTestCase):
         self.assertNotIn(14, versions)
         self.assertNotIn(77, versions)
         status = get_migration_status(self.conn)
-        self.assertEqual(status.current_version, 49)
+        self.assertEqual(status.current_version, 50)
         self.assertTrue(status.is_up_to_date)
 
     def test_migration_0017_normalizes_channel_aliases_and_clears_historical_denials(self):

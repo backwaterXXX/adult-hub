@@ -78,6 +78,9 @@ from common.migrations.m0048_system_schedule_catalog_automation import (
 from common.migrations.m0049_phash_schedule_face_auto_cast import (
     migration as phash_schedule_face_auto_cast,
 )
+from common.migrations.m0050_face_decision_auto_gate import (
+    migration as face_decision_auto_gate,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -133,6 +136,7 @@ MIGRATIONS: tuple[Migration, ...] = (
     videos_source_text_trgm_indexes,
     system_schedule_catalog_automation,
     phash_schedule_face_auto_cast,
+    face_decision_auto_gate,
 )
 
 

@@ -659,6 +659,10 @@ CREATE TABLE public.video_face_decisions (
     frames_invalid smallint NOT NULL,
     faces_usable smallint NOT NULL,
     created_at timestamp with time zone DEFAULT CURRENT_TIMESTAMP NOT NULL,
+    auto_gate text,
+    auto_gate_reason text,
+    CONSTRAINT video_face_decisions_auto_gate_ck CHECK (((auto_gate IS NULL) OR (auto_gate = ANY (ARRAY['would_apply'::text, 'already_in_cast'::text, 'blocked'::text, 'failed'::text])))),
+    CONSTRAINT video_face_decisions_auto_gate_reason_ck CHECK (((auto_gate_reason IS NULL) OR (auto_gate_reason ~ '^[a-z0-9_]{1,64}$'::text))),
     CONSTRAINT video_face_decisions_level_ck CHECK ((level = ANY (ARRAY['auto'::text, 'candidate'::text, 'no_result'::text]))),
     CONSTRAINT video_face_decisions_reason_ck CHECK ((btrim(reason) <> ''::text)),
     CONSTRAINT video_face_decisions_threshold_ck CHECK (((threshold > (0)::double precision) AND (threshold <= (1)::double precision))),
@@ -1917,6 +1921,7 @@ CREATE INDEX idx_video_cast_proposal_events_proposal ON public.video_cast_propos
 CREATE INDEX idx_video_face_decisions_level ON public.video_face_decisions USING btree (level, created_at DESC);
 CREATE INDEX idx_video_face_decisions_performer ON public.video_face_decisions USING btree (performer_id, created_at DESC) WHERE (performer_id IS NOT NULL);
 CREATE INDEX idx_video_face_decisions_video ON public.video_face_decisions USING btree (video_id, created_at DESC);
+CREATE INDEX video_face_decisions_auto_gate_idx ON public.video_face_decisions USING btree (auto_gate, created_at DESC) WHERE (auto_gate IS NOT NULL);
 
 ALTER TABLE ONLY public.video_face_decisions
     ADD CONSTRAINT video_face_decisions_pkey PRIMARY KEY (job_id);
