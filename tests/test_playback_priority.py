@@ -773,6 +773,25 @@ class BackgroundGateTests(unittest.TestCase):
                 handlers._action_artwork_generate(MagicMock(), "job", {"video_id": "v"},
                                                   Path("/tmp"), MagicMock())
 
+    def test_scheduled_stage_is_queued_not_failed_when_playback_defers(self):
+        from sync import duplicate_job_external_handlers as handlers
+
+        conn = MagicMock()
+        conn._url = "postgresql://test/db"
+        with patch.object(handlers.schedule_stages, "stage_for_job",
+                          return_value=("library-sync", "phash-generation")), \
+             patch.object(handlers.schedule_stages, "record_stage_start") as start, \
+             patch.object(handlers.schedule_stages, "record_stage_finish") as finish, \
+             patch.object(handlers.schedule_stages, "record_stage_deferred") as deferred, \
+             patch.object(transfer_priority, "action_deferred", return_value=True):
+            with self.assertRaises(PlaybackDeferred):
+                handlers.execute_external_operation(
+                    "phash_generation", conn, "job-1", {}, Path("/tmp"), MagicMock())
+        start.assert_called_once()
+        deferred.assert_called_once_with("postgresql://test/db", "library-sync",
+                                         "phash-generation")
+        finish.assert_not_called()
+
     def test_artwork_extraction_425_is_deferred_not_placeholder(self):
         from sync import duplicate_job_external_handlers as handlers
 
