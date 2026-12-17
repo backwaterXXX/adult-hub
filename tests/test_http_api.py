@@ -73,6 +73,14 @@ class BaseHttpApiTestCase(unittest.TestCase):
         # The catalog automation switches a rule and takes one decision back.
         ("POST", "/admin/api/v2/automation/rules/{rule_id}/enabled"),
         ("POST", "/admin/api/v2/automation/decisions/{decision_id}/revert"),
+        # The pHash and face-cast panel switches policy, stops it, opts a performer
+        # or a source in, and takes a decision or a whole batch back.
+        ("POST", "/admin/api/v2/phash-cast/settings"),
+        ("POST", "/admin/api/v2/phash-cast/stop"),
+        ("POST", "/admin/api/v2/phash-cast/eligibility/performers"),
+        ("POST", "/admin/api/v2/phash-cast/eligibility/sources"),
+        ("POST", "/admin/api/v2/phash-cast/decisions/{decision_id}/revert"),
+        ("POST", "/admin/api/v2/phash-cast/batches/{batch_id}/revert"),
         ("POST", "/admin/api/v2/performers/proposals/{proposal_id}"),
         ("POST", "/admin/api/v2/performers/proposals/reconcile"),
         ("POST", "/admin/api/v2/performers/proposal-groups/{reason}/{key}"),
@@ -326,6 +334,7 @@ class TestResolverHttpApi(BaseHttpApiTestCase):
                         .replace("{account_id}", "test_acc")
                         .replace("{decision_id}", "1")
                         .replace("{rule_id}", "defer.stale_audit")
+                        .replace("{batch_id}", "batch-1")
                     )
                     response = self.request(method, request_path, base_url="http://localhost",
                                             content=b"invalid json",
@@ -343,6 +352,7 @@ class TestResolverHttpApi(BaseHttpApiTestCase):
                         .replace("{account_id}", "test_acc")
                         .replace("{decision_id}", "1")
                         .replace("{rule_id}", "defer.stale_audit")
+                        .replace("{batch_id}", "batch-1")
                     )
                     response = self.request(method, request_path, base_url="https://media.example.org")
                     self.assertEqual(response.status_code, 403, response.text)

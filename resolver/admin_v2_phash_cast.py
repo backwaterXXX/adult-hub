@@ -711,37 +711,37 @@ async def _handle_revert_batch(admin, batch_id: str, request: Request):
 
 
 def _register_control_routes(router: APIRouter, admin) -> None:
-    @router.get("/phash-cast/overview")
+    @router.get("/api/v2/phash-cast/overview")
     def overview(source: str = "all", hours: int | None = None, since_days: int | None = None):
         return _handle_overview(admin, source, hours, since_days)
 
-    @router.get("/phash-cast/settings")
+    @router.get("/api/v2/phash-cast/settings")
     def get_settings():
         return _handle_get_settings(admin)
 
-    @router.post("/phash-cast/settings")
+    @router.post("/api/v2/phash-cast/settings")
     async def set_settings(request: Request):
         return await _handle_set_settings(admin, request)
 
-    @router.post("/phash-cast/stop")
+    @router.post("/api/v2/phash-cast/stop")
     async def emergency_stop(request: Request):
         return await _handle_emergency_stop(admin, request)
 
-    @router.get("/phash-cast/eligibility")
+    @router.get("/api/v2/phash-cast/eligibility")
     def get_eligibility(limit: int = 100):
         return _handle_get_eligibility(admin, limit)
 
 
 def _register_decision_routes(router: APIRouter, admin) -> None:
-    @router.post("/phash-cast/eligibility/performers")
+    @router.post("/api/v2/phash-cast/eligibility/performers")
     async def set_performer_eligibility(request: Request):
         return await _handle_set_performer_eligibility(admin, request)
 
-    @router.post("/phash-cast/eligibility/sources")
+    @router.post("/api/v2/phash-cast/eligibility/sources")
     async def set_source_eligibility(request: Request):
         return await _handle_set_source_eligibility(admin, request)
 
-    @router.get("/phash-cast/decisions")
+    @router.get("/api/v2/phash-cast/decisions")
     def list_decisions(
         source: str = "all",
         mode: str | None = None,
@@ -752,18 +752,18 @@ def _register_decision_routes(router: APIRouter, admin) -> None:
     ):
         return _handle_list_decisions(admin, source, mode, outcome, video_id, batch_id, limit)
 
-    @router.post("/phash-cast/decisions/{decision_id}/revert")
+    @router.post("/api/v2/phash-cast/decisions/{decision_id}/revert")
     async def revert_one(decision_id: int, request: Request):
         return await _handle_revert_one(admin, decision_id, request)
 
-    @router.post("/phash-cast/batches/{batch_id}/revert")
+    @router.post("/api/v2/phash-cast/batches/{batch_id}/revert")
     async def revert_batch(batch_id: str, request: Request):
         return await _handle_revert_batch(admin, batch_id, request)
 
 
 def build_router(admin) -> APIRouter:
     """Register Admin v2 routes for scheduled pHash face analysis and auto-cast."""
-    router = APIRouter(prefix="/api/v2", route_class=V2ErrorRoute)
+    router = APIRouter(route_class=V2ErrorRoute)
     _register_control_routes(router, admin)
     _register_decision_routes(router, admin)
     return router

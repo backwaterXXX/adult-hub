@@ -161,5 +161,7 @@ vm.runInNewContext(fs.readFileSync('resolver/static/admin-v2/phash-cast.js', 'ut
   };
   await window.AdminV2.loadPhashCast();
   assert(elements.phashCastFeedback.textContent.includes('Backend 503'));
-  console.log('admin_v2_phash_cast_contract.cjs OK');
-})();
+  console.log('PASS: pHash and face-cast panel keeps sync state unknown without a heartbeat,'
+    + ' separates films from decisions, guards read-only and stale responses,'
+    + ' and prepares a two-step undo');
+})().catch(error => { console.error(error); process.exitCode = 1; });
