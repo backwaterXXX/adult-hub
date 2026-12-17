@@ -177,6 +177,29 @@ class TestBackupStateHistory(PgTestCase):
         self.assertNotIn("secret", latest_restore["validation"])
         self.assertEqual(state["restore_tests"][0]["job_id"], "job-2")
 
+    def test_a_fresh_verification_read_back_from_the_database_stays_valid(self):
+        """The database layer hands timestamps back as epoch seconds.
+
+        A verification recorded a moment ago has to reach the panel as a valid
+        one: otherwise the newest archive always reads as expired and the manual
+        restore test can never be queued for it.
+        """
+        backup_state.record_verification(
+            self.db_url, filename="adulthub-live.dump.gz", version_token="v1:live",
+            archive_size_bytes=10, archive_sha256="c" * 64,
+            checksum_status="valid", archive_status="valid", verified_ok=True,
+        )
+        state = backup_state.load_backup_state(self.db_url)
+        record = state["latest_verifications"]["adulthub-live.dump.gz"]
+        self.assertIsInstance(record["verified_at"], str,
+                              "history timestamps must leave the database layer as ISO text")
+        self.assertTrue(
+            backup_state.verification_is_valid(
+                record, "v1:live", now=int(time.time()),
+                max_age_seconds=backup_state.max_verification_age_seconds()),
+            "a verification recorded seconds ago is valid",
+        )
+
 
 class TestLatestBackupAndIssueHistory(unittest.TestCase):
     def test_latest_backup_selects_newest_without_falling_back(self):

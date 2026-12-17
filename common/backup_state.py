@@ -77,10 +77,21 @@ def try_archive_version(path: Path | str) -> dict | None:
 
 
 def _iso(value):
+    """Render a stored timestamp as ISO text for the panel and the age checks.
+
+    ``common.db`` converts every ``timestamptz`` column to epoch seconds on the
+    way out, so history rows arrive as ``int`` (or ``float``) here, not as
+    ``datetime``. Everything downstream — ``verification_is_valid`` behind the
+    restore-test button, the issue grouping and the panel — compares ISO text,
+    so both shapes are normalised in one place.
+    """
     if isinstance(value, datetime):
         if value.tzinfo is None:
             value = value.replace(tzinfo=timezone.utc)
         return value.astimezone(timezone.utc).isoformat().replace("+00:00", "Z")
+    if isinstance(value, (int, float)) and not isinstance(value, bool):
+        return (datetime.fromtimestamp(float(value), timezone.utc)
+                .isoformat().replace("+00:00", "Z"))
     return value
 
 
