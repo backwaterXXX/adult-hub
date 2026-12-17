@@ -40,6 +40,7 @@ from common.performer_gallery_matching import (
     decide,
 )
 from common.performer_gallery_index import decision_inputs
+from common.phash_schedule_face import UNKNOWN_MODE, VALID_AUTO_MODES
 from common.video_cast_proposals import upsert_proposal
 from common.video_face_decisions import FaceDecisionRecord, record_decision
 from common.video_face_evidence import store_evidence as store_face_evidence
@@ -309,12 +310,24 @@ def _format_frames_summary(frames: dict[str, Any]) -> str:
 
 def store_decision(db_url: str | None, job_id: str, shadow_payload: dict[str, Any],
                    summary: dict[str, Any], *, settings: MatchSettings | None = None,
-                   logger: logging.Logger | None = None) -> bool:
-    """Persist the decision, never failing the pHash job when storage hiccups."""
+                   logger: logging.Logger | None = None,
+                   mode: str | None = None) -> bool:
+    """Persist the decision, never failing the pHash job when storage hiccups.
+
+    In SHADOW the row keeps the result - level, reason, score, frame counters - and
+    drops the candidate id: a film and a person next to each other in a table is
+    the cast record this mode promised not to create.
+    """
     log = logger or LOGGER
     active = settings or MatchSettings()
     video_id = str(shadow_payload.get("video_id") or "").strip()
     if not video_id:
+        return False
+    resolved = mode if mode is not None else resolve_auto_mode(db_url, log)
+    if resolved not in VALID_AUTO_MODES:
+        # Not "off": off keeps the candidate on purpose. Without a trustworthy mode
+        # this run may not leave anything about the film behind.
+        log.warning("Face shadow job %s decision not stored; the mode is %s", job_id, resolved)
         return False
     try:
         record = FaceDecisionRecord.from_decision(
@@ -325,6 +338,7 @@ def store_decision(db_url: str | None, job_id: str, shadow_payload: dict[str, An
             required_margin=active.margin,
             decision=summary,
             frames=dict(summary.get("frames") or {}),
+            include_performer_id=resolved != SHADOW_MODE,
         )
         conn = db.connect(db_url)
         try:
@@ -440,6 +454,79 @@ def record_decision_proposal(db_url: str | None, job_id: str, shadow_payload: di
     return True
 
 
+SHADOW_MODE = "shadow"
+SETTINGS_UNAVAILABLE = "settings_unavailable"
+
+
+def resolve_auto_mode(db_url: str | None, logger: logging.Logger | None = None) -> str:
+    """The mode a run may use, or ``unknown`` when the settings are not trustworthy.
+
+    Reading only ``FACE_CAST_AUTO_MODE`` would miss the database switch the panel
+    writes, and a pilot started from the panel would keep writing what SHADOW must
+    not write.
+
+    A failed read is *not* ``off``: off is the 0.8.0 manual review, which keeps the
+    candidate id, the face crop and a review proposal on purpose. Calling an
+    unreadable row "off" therefore granted a SHADOW run the writes it promised not
+    to make, so the unreadable case gets its own answer and the caller stops.
+    """
+    log = logger or LOGGER
+    try:
+        from common.phash_schedule_face import load_face_cast_settings
+
+        conn = db.connect(db_url)
+        try:
+            settings = load_face_cast_settings(conn)
+        finally:
+            conn.close()
+    except Exception as exc:
+        log.warning("Face shadow could not read the auto-cast mode (%s); this run writes nothing",
+                    type(exc).__name__)
+        return UNKNOWN_MODE
+    mode = str(settings.get("auto_mode") or "").strip().lower()
+    if str(settings.get("db_status") or "") == "unavailable" or mode not in VALID_AUTO_MODES:
+        log.warning("Face shadow has no trustworthy auto-cast settings; this run writes nothing")
+        return UNKNOWN_MODE
+    return mode
+
+
+def shadow_artifacts_allowed(kind: str, *, mode: str) -> bool:
+    """Whether this run may keep a crop or queue a proposal.
+
+    SHADOW is a measurement: it keeps the decision and the verdict, never a face
+    crop, an evidence row or a proposal another process would act on. There is no
+    switch that lifts this - a pilot that needs crops is a different mode, and the
+    quality of the matcher is measured outside the catalogue. An unknown mode keeps
+    even less, so it is denied here rather than being read as the manual review.
+    """
+    del kind
+    return mode in ("off", "auto")
+
+
+def _record_shadow_failure(db_url: str | None, job_id: str, code: str,
+                           logger: logging.Logger) -> None:
+    """Count a failed gate in SHADOW without keeping anything about a person.
+
+    A pilot needs "how many runs errored" as much as "how many films would have
+    been cast", but the failure is a code on the anonymous decision row - never a
+    traceback, a path or a candidate.
+    """
+    if resolve_auto_mode(db_url, logger) != SHADOW_MODE:
+        return
+    try:
+        from common.video_face_decisions import record_auto_gate
+
+        conn = db.connect(db_url)
+        try:
+            with conn:
+                record_auto_gate(conn, job_id, "failed", code)
+        finally:
+            conn.close()
+    except Exception as exc:
+        logger.warning("Face shadow could not record the failed verdict for job %s (%s)",
+                       job_id, type(exc).__name__)
+
+
 def evaluate_face_shadow(
     db_url: str | None,
     job_id: str,
@@ -449,9 +536,23 @@ def evaluate_face_shadow(
     settings: MatchSettings | None = None,
     logger: logging.Logger | None = None,
 ) -> dict[str, Any]:
-    """Score child face observations against galleries read-only and log the decision."""
+    """Score child face observations against galleries read-only and log the decision.
+
+    The mode is resolved exactly once, before anything is stored, and the whole run
+    - decision, crops, proposals, the auto-cast gates - uses that one answer. A job
+    that started in SHADOW therefore cannot be widened to a storing mode while it
+    runs, and a request that cannot read the mode writes nothing at all.
+    """
     log = logger or LOGGER
     frames_summary = dict(shadow_payload.get("frames") or {})
+    mode = resolve_auto_mode(db_url, log)
+    if mode not in VALID_AUTO_MODES:
+        # Fail closed: no decision row (it would carry the candidate id), no crop,
+        # no proposal. The job reports a technical status instead of a decision.
+        log.warning("Face shadow job %s stopped; the auto-cast mode is %s",
+                    job_id, mode)
+        return {"level": "skipped", "reason": SETTINGS_UNAVAILABLE, "mode": mode,
+                "frames": frames_summary}
     if shadow_payload.get("status") != "ok":
         reason = str(shadow_payload.get("reason") or "unavailable")
         log.info("Face shadow job %s skipped (%s)", job_id, reason)
@@ -466,7 +567,7 @@ def evaluate_face_shadow(
             "margin": None,
             "support": 0,
             "frames": frames_summary,
-        }, settings=settings, logger=log)
+        }, settings=settings, logger=log, mode=mode)
         return {"level": "skipped", "reason": reason, "frames": frames_summary}
 
     observations = _reconstruct_observations(shadow_payload.get("observations") or [])
@@ -492,8 +593,9 @@ def evaluate_face_shadow(
     summary = {
         "level": decision.get("level", NO_RESULT),
         "reason": decision.get("reason", ""),
-        # The stored row must name the performer the decision was about, otherwise
-        # the shadow table cannot be used to measure how often the matcher is right.
+        # The gates need the candidate to decide anything, and OFF/AUTO store it so a
+        # reviewer can act on the row. SHADOW drops it again before this summary
+        # leaves the function: the table must not become a candidate-film link.
         "performer_id": decision.get("performer_id"),
         "score": decision.get("score"),
         "margin": decision.get("margin"),
@@ -512,7 +614,60 @@ def evaluate_face_shadow(
         summary["support"],
         _format_frames_summary(frames_summary),
     )
-    store_decision(db_url, job_id, shadow_payload, summary, settings=settings, logger=log)
-    store_evidence(db_url, job_id, shadow_payload, summary, galleries=galleries, logger=log)
-    record_decision_proposal(db_url, job_id, shadow_payload, summary, logger=log)
+    store_decision(db_url, job_id, shadow_payload, summary, settings=settings, logger=log,
+                   mode=mode)
+    if shadow_artifacts_allowed("evidence", mode=mode):
+        store_evidence(db_url, job_id, shadow_payload, summary, galleries=galleries, logger=log)
+    else:
+        log.info("Face shadow job %s keeps the decision only; no crop is stored in SHADOW", job_id)
+    auto_cast = apply_auto_cast_if_enabled(db_url, job_id, shadow_payload, summary,
+                                          logger=log, mode=mode)
+    if auto_cast is not None:
+        summary["auto_cast"] = auto_cast
+    if not (auto_cast and auto_cast.get("outcome") == "applied"):
+        if shadow_artifacts_allowed("proposals", mode=mode):
+            record_decision_proposal(db_url, job_id, shadow_payload, summary, logger=log)
+        else:
+            log.info("Face shadow job %s keeps the decision only; no proposal is queued in SHADOW",
+                     job_id)
+    if mode == SHADOW_MODE:
+        # Everything that needed the candidate has run; callers only ever get the
+        # result and the verdict.
+        summary["performer_id"] = None
     return summary
+
+
+def apply_auto_cast_if_enabled(
+    db_url: str | None,
+    job_id: str,
+    shadow_payload: dict[str, Any],
+    summary: dict[str, Any],
+    *,
+    logger: logging.Logger | None = None,
+    mode: str | None = None,
+) -> dict[str, Any] | None:
+    """Evaluate A50-A51 auto-cast policy in its own transaction when DB is available."""
+    log = logger or LOGGER
+    video_id = str(shadow_payload.get("video_id") or "").strip()
+    if not db_url or not video_id:
+        return None
+    try:
+        from common.face_cast_auto import evaluate_and_apply_face_cast
+
+        conn = db.connect(db_url)
+        try:
+            with conn:
+                return evaluate_and_apply_face_cast(
+                    conn,
+                    job_id=job_id,
+                    video_id=video_id,
+                    summary=summary,
+                    shadow_payload=shadow_payload,
+                    job_mode=mode,
+                )
+        finally:
+            conn.close()
+    except Exception as exc:
+        log.warning("Auto-cast policy skipped for job %s (%s)", job_id, type(exc).__name__)
+        _record_shadow_failure(db_url, job_id, type(exc).__name__, log)
+        return {"action": "failed", "outcome": "failed", "reason": type(exc).__name__, "changed": False}

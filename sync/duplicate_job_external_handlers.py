@@ -813,12 +813,33 @@ def _action_phash_generation(conn, job_id, payload, media_dir, services):
         )
 
     _core._record_job_progress(conn, job_id, "generating_phash", completed=0, total=limit)
-    checked, generated = generate_telegram_phashes(
-        conn, limit=limit, video_ids=video_ids, progress_callback=report_phash_progress,
-    )
+    import inspect
+
+    face_stats: dict[str, int] = {
+        "queued": 0,
+        "no_frames": 0,
+        "skipped_disabled": 0,
+        "errors": 0,
+    }
+    kwargs = {
+        "limit": limit,
+        "video_ids": video_ids,
+        "progress_callback": report_phash_progress,
+    }
+    params = inspect.signature(generate_telegram_phashes).parameters
+    if "run_id" in params:
+        kwargs["run_id"] = str(job_id)
+    if "face_stats" in params:
+        kwargs["face_stats"] = face_stats
+
+    checked, generated = generate_telegram_phashes(conn, **kwargs)
     return {
         "videos_checked": int(checked or 0),
         "phash_generated": int(generated or 0),
+        "face_analysis_queued": int(face_stats.get("queued", 0)),
+        "face_analysis_no_frames": int(face_stats.get("no_frames", 0)),
+        "face_analysis_skipped": int(face_stats.get("skipped_disabled", 0)),
+        "face_analysis_errors": int(face_stats.get("errors", 0)),
         "batch_limit": limit,
         "local_state": "phash_generation_completed",
     }, False

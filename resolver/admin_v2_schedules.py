@@ -86,12 +86,57 @@ async def _library_sync_fields(admin, base_problem: bool):
         return "unknown", "Sync status unavailable.", base_problem, False
 
 
+_AUTOMATION_DESCRIPTION = (
+    "Reviews the waiting proposal queue: closes the claims a film already satisfies, defers the "
+    "ones with no answer yet, and applies published metadata of proven identical material. It "
+    "never assigns a cast and is bounded per pass. Either this schedule runs it, or the library "
+    "sync runs it as a stage \u2014 the mode row shows which path owns it now."
+)
+
 _SYSTEM_TASK_DESCRIPTIONS = {
     "artwork-generation": _ARTWORK_DESCRIPTION,
     "scene-fingerprints": _FINGERPRINTS_DESCRIPTION,
     "phash-generation": _PHASH_DESCRIPTION,
     "catalog-audit": _AUDIT_DESCRIPTION,
+    "catalog-automation": _AUTOMATION_DESCRIPTION,
 }
+
+
+def _automation_flags(config_path) -> tuple[bool, bool]:
+    """Return (global switch, independent flag) from the configuration file."""
+    try:
+        from common.config_loader import read_base_config
+        base = read_base_config(config_path) or {}
+        sync_section = base.get("sync") or {}
+        return (
+            bool(sync_section.get("catalog_automation_enabled", True)),
+            bool(sync_section.get("catalog_automation_independent_enabled", False)),
+        )
+    except Exception:
+        return True, False
+
+
+async def _automation_fields(admin, item) -> dict:
+    """Explaining fields for the catalog-automation row: which path runs it, and why."""
+    from common import automation_schedule
+    try:
+        global_enabled, independent_flag = await admin.asyncio.to_thread(
+            _automation_flags, admin.CONFIG_PATH
+        )
+        mode = await admin.asyncio.to_thread(
+            automation_schedule.resolve_mode_for_url, admin.HUB_DB_URL,
+            global_enabled=global_enabled, independent_flag=independent_flag,
+        )
+    except Exception:
+        logger.warning("Could not resolve catalog automation mode", exc_info=True)
+        return {"automation_mode": None, "automation_mode_reason": None,
+                "automation_mode_text": None, "automation_mode_problem": False}
+    return {
+        "automation_mode": mode.mode,
+        "automation_mode_reason": mode.reason,
+        "automation_mode_text": mode.describe(),
+        "automation_mode_problem": mode.describes_absence,
+    }
 
 
 def _result_fields(item) -> tuple[str, str, bool]:
@@ -112,9 +157,15 @@ async def _system_row(admin, item):
     else:
         status, details, failed = _result_fields(item)
         problem = problem or failed
+    extra = {}
+    if item["id"] == "catalog-automation":
+        extra = await _automation_fields(admin, item)
+        if extra.get("automation_mode_text"):
+            details = f"{extra['automation_mode_text']} Last result: {item.get('last_result') or 'none'}."
+        problem = problem or bool(extra.get("automation_mode_problem"))
     if item["needs_conversion"]:
         details = "Legacy interval cannot be represented exactly; enter a cron expression to convert it."
-    row = {**item, "group": "system", "source": "System worker",
+    row = {**item, **extra, "group": "system", "source": "System worker",
            "task_description": task_description,
            "details": details, "status": status, "problem": problem}
     return row, running

@@ -133,28 +133,73 @@ def ensure_system_schedules(db_url, *, sync_daily_at=None, sync_interval_minutes
                     next_at = admin_schedules.next_run("daily", None, old_daily)
                 else:
                     next_at = admin_schedules.next_run("interval", old_interval, None)
-                conn.execute(
-                    "INSERT INTO system_schedules (id,name,cron_expression,legacy_interval_minutes,"
-                    "legacy_daily_at,needs_conversion,enabled,revision,next_run_at) "
-                    "VALUES (%s,%s,%s,%s,%s,%s,%s,1,%s) ON CONFLICT(id) DO NOTHING",
-                    (schedule_id, name, expression, old_interval, old_daily, needs_conversion,
-                     default_enabled, next_at),
-                )
+                if schedule_id == "catalog-automation":
+                    conn.execute(
+                        "INSERT INTO system_schedules (id,name,cron_expression,legacy_interval_minutes,"
+                        "legacy_daily_at,needs_conversion,enabled,revision,next_run_at) "
+                        "VALUES (%s,%s,%s,%s,%s,%s,%s,1,%s) ON CONFLICT(id) DO UPDATE SET "
+                        "cron_expression=EXCLUDED.cron_expression,"
+                        "legacy_interval_minutes=EXCLUDED.legacy_interval_minutes,"
+                        "legacy_daily_at=EXCLUDED.legacy_daily_at,"
+                        "needs_conversion=EXCLUDED.needs_conversion,"
+                        "enabled=EXCLUDED.enabled,"
+                        "next_run_at=EXCLUDED.next_run_at,"
+                        "updated_at=CURRENT_TIMESTAMP "
+                        "WHERE system_schedules.revision = 1 AND ("
+                        "system_schedules.enabled IS DISTINCT FROM EXCLUDED.enabled OR "
+                        "system_schedules.cron_expression IS DISTINCT FROM EXCLUDED.cron_expression OR "
+                        "system_schedules.legacy_interval_minutes IS DISTINCT FROM EXCLUDED.legacy_interval_minutes OR "
+                        "system_schedules.legacy_daily_at IS DISTINCT FROM EXCLUDED.legacy_daily_at OR "
+                        "system_schedules.needs_conversion IS DISTINCT FROM EXCLUDED.needs_conversion)",
+                        (schedule_id, name, expression, old_interval, old_daily, needs_conversion,
+                         default_enabled, next_at),
+                    )
+                else:
+                    conn.execute(
+                        "INSERT INTO system_schedules (id,name,cron_expression,legacy_interval_minutes,"
+                        "legacy_daily_at,needs_conversion,enabled,revision,next_run_at) "
+                        "VALUES (%s,%s,%s,%s,%s,%s,%s,1,%s) ON CONFLICT(id) DO NOTHING",
+                        (schedule_id, name, expression, old_interval, old_daily, needs_conversion,
+                         default_enabled, next_at),
+                    )
     finally:
         conn.close()
 
 
-def reschedule_system_schedule(db_url, schedule_id: str, *, delay_seconds: int) -> None:
-    """Move ``next_run_at`` for an adaptive schedule without altering its cron/revision."""
+def reschedule_system_schedule(db_url, schedule_id: str, *, delay_seconds: int,
+                               expected_revision: int | None = None) -> bool:
+    """Move ``next_run_at`` for an adaptive schedule without altering its cron/revision.
+
+    ``expected_revision`` confines the write to the revision the caller observed:
+    an operator who changed the schedule in Admin meanwhile keeps their edit.
+    Returns True when the row was moved.
+    """
     delay = max(60, int(delay_seconds))
     conn = db.connect(db_url)
     try:
         with conn:
-            conn.execute(
+            cursor = conn.execute(
                 "UPDATE system_schedules SET next_run_at = CURRENT_TIMESTAMP + make_interval(secs => %s)"
-                " WHERE id = %s AND last_result NOT IN ('queued', 'running', 'processing_manual')",
-                (delay, schedule_id),
+                " WHERE id = %s AND enabled = TRUE"
+                " AND last_result NOT IN ('queued', 'running', 'processing_manual')"
+                " AND (CAST(%s AS integer) IS NULL OR revision = CAST(%s AS integer))",
+                (delay, schedule_id, expected_revision, expected_revision),
             )
+            return bool(getattr(cursor, "rowcount", 0))
+    finally:
+        conn.close()
+
+
+def system_run_pending(db_url, schedule_id: str) -> bool:
+    """True when an operator queued a run, which the worker honours even for a disabled row."""
+    conn = db.connect(db_url)
+    try:
+        row = conn.execute(
+            "SELECT 1 FROM system_schedules WHERE id = %s"
+            " AND last_result IN ('queued', 'processing_manual')",
+            (schedule_id,),
+        ).fetchone()
+        return bool(row)
     finally:
         conn.close()
 
@@ -471,13 +516,18 @@ def claim_due_system_schedule(db_url, schedule_id: str, *, now=None) -> bool:
 
 
 def finish_system_schedule(db_url, schedule_id: str, *, success: bool, now=None,
-                           skipped_overlap: bool = False, interrupted: bool = False) -> None:
+                           skipped_overlap: bool = False, interrupted: bool = False) -> int | None:
+    """Record the result of a claimed run and return the revision it was claimed at.
+
+    The caller passes that revision back to ``reschedule_system_schedule`` so a
+    follow-up adjustment cannot overwrite an Admin edit made during the run.
+    """
     if any(type(value) is not bool for value in (success, skipped_overlap, interrupted)):
         raise ValueError("success, skipped_overlap and interrupted must be boolean")
     instant = admin_schedules._utc(now)
     active = _ACTIVE_RUNS.pop(schedule_id, None)
     if active is None:
-        return
+        return None
     conn, manual, revision, slot_due = active
     try:
         conn.execute("BEGIN")
@@ -499,6 +549,7 @@ def finish_system_schedule(db_url, schedule_id: str, *, success: bool, now=None,
                              "updated_at=%s WHERE id=%s",
                              (result, instant, instant.timestamp(), schedule_id))
         conn.commit()
+        return revision
     except Exception:
         conn.rollback()
         raise
@@ -684,6 +735,18 @@ def recover_system_schedules(db_url, *, now=None) -> None:
                             "UPDATE system_schedules SET last_result='failed', updated_at=%s WHERE id='database-backup'",
                             (instant.timestamp(),),
                         )
+            for schedule_id, lock_id in _RUN_LOCKS.items():
+                locked = conn.execute("SELECT pg_try_advisory_xact_lock(%s)", (lock_id,)).fetchone()[0]
+                if not locked:
+                    continue
+                srow = conn.execute(
+                    "SELECT last_result FROM system_schedules WHERE id=%s FOR UPDATE", (schedule_id,),
+                ).fetchone()
+                if srow and srow[0] in {"processing", "processing_manual"}:
+                    conn.execute(
+                        "UPDATE system_schedules SET last_result='failed', updated_at=%s WHERE id=%s",
+                        (instant.timestamp(), schedule_id),
+                    )
     except Exception:
         logger.warning("Could not recover queued or processing database-backup schedule rows",
                        exc_info=True)

@@ -170,34 +170,61 @@ def audit_freshness(conn) -> dict:
     """Whether the stored audit still describes the catalog it was computed on.
 
     The audit is the proof the decision layer leans on: it says which performers
-    an automatic matcher must abstain from. A gallery built or re-pointed after
-    the audit was never compared with its peers, so the audit cannot speak for it
-    - and a decision that cites the audit as its reason would be citing a result
-    about a catalog that no longer exists.
-
-    Returns ``audit_is_stale`` plus the counts that made it stale, so a caller can
-    explain itself instead of only refusing.
+    an automatic matcher must abstain from. A ready or incomplete gallery built or
+    re-pointed after the audit was never compared with its peers, whereas
+    ``no_vector`` rows carry no embedding centroid and cannot trigger lookalike
+    grouping. Returns ``audit_is_stale`` plus counts separating ready vs
+    ``no_vector`` galleries.
     """
     row = conn.execute(
-        "WITH a AS (SELECT max(computed_at) AS t FROM performer_lookalike_audits)"
+        "WITH a AS ("
+        "    SELECT max(computed_at) AS t, max(gallery_count) AS gc FROM performer_lookalike_audits"
+        ")"
         " SELECT a.t,"
-        "        count(*) FILTER (WHERE g.built_at > a.t),"
-        "        count(*) FILTER (WHERE g.reference_set_updated_at > a.t),"
-        "        count(*) FILTER (WHERE g.status = 'ready')"
-        " FROM performer_reference_galleries g, a GROUP BY a.t"
+        "        a.gc,"
+        "        count(*) FILTER (WHERE g.status <> 'no_vector' AND g.built_at > a.t),"
+        "        count(*) FILTER (WHERE g.status <> 'no_vector' AND g.reference_set_updated_at > a.t),"
+        "        count(*) FILTER (WHERE g.status = 'ready'),"
+        "        count(*) FILTER (WHERE g.status = 'no_vector'),"
+        "        count(*) FILTER (WHERE g.status = 'no_vector' AND g.built_at > a.t),"
+        "        count(*) FILTER (WHERE g.status = 'ready' AND g.built_at > a.t)"
+        " FROM performer_reference_galleries g, a GROUP BY a.t, a.gc"
     ).fetchone()
-    audited_at, built_after, refs_after, ready = (row if row else (None, 0, 0, 0))
+    audited_at, audited_gc, built_after, refs_after, ready, no_vector, no_vec_after, ready_built_after = (
+        row if row else (None, 0, 0, 0, 0, 0, 0, 0)
+    )
     if audited_at is None:
-        return {"audited_at": None, "audit_is_stale": True, "reason": "never_audited",
-                "galleries_built_after_audit": 0, "galleries_updated_after_audit": 0,
-                "ready_galleries": int(ready or 0)}
+        return {
+            "audited_at": None,
+            "audit_is_stale": True,
+            "reason": "never_audited",
+            "audited_gallery_count": 0,
+            "ready_count_mismatch": False,
+            "galleries_built_after_audit": 0,
+            "galleries_updated_after_audit": 0,
+            "ready_galleries": int(ready or 0),
+            "no_vector_galleries": int(no_vector or 0),
+            "ready_galleries_built_after_audit": 0,
+        }
     built_after = int(built_after or 0)
     refs_after = int(refs_after or 0)
+    ready_count = int(ready or 0)
+    audited_count = int(audited_gc or 0)
+    degraded_ready = bool(int(no_vec_after or 0) > 0 and ready_count < audited_count)
+    stale = bool(built_after or refs_after or degraded_ready)
+    reason = (
+        "ready_gallery_lost_or_degraded" if degraded_ready
+        else ("galleries_changed_after_audit" if stale else "current")
+    )
     return {
         "audited_at": str(audited_at),
-        "audit_is_stale": bool(built_after or refs_after),
-        "reason": ("galleries_changed_after_audit" if (built_after or refs_after) else "current"),
+        "audit_is_stale": stale,
+        "reason": reason,
+        "audited_gallery_count": audited_count,
+        "ready_count_mismatch": ready_count != audited_count,
         "galleries_built_after_audit": built_after,
         "galleries_updated_after_audit": refs_after,
-        "ready_galleries": int(ready or 0),
+        "ready_galleries": ready_count,
+        "no_vector_galleries": int(no_vector or 0),
+        "ready_galleries_built_after_audit": int(ready_built_after or 0),
     }

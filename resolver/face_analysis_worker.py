@@ -16,7 +16,6 @@ from __future__ import annotations
 import json
 import logging
 import os
-import shutil
 import signal
 import subprocess
 import sys
@@ -29,7 +28,13 @@ from common.face_analysis_jobs import (
     abandon,
     claim_next,
     finish,
+    recover_processing,
     stale_dirs,
+)
+from common.phash_schedule_face import (
+    drop_frames_dir,
+    publish_face_worker_status,
+    schedule_face_analysis_enabled,
 )
 from resolver.face_shadow import evaluate_face_shadow, face_shadow_enabled
 
@@ -39,12 +44,20 @@ DB_URL = os.getenv("DATABASE_URL")
 POLL_SECONDS = max(1.0, float(os.getenv("FACE_ANALYSIS_POLL_SECONDS", "5")))
 MAINTENANCE_SECONDS = 3600.0
 STALE_HOURS = max(1, int(os.getenv("FACE_ANALYSIS_STALE_HOURS", "24")))
+# A claimed row older than this lost its worker; shorter than STALE_HOURS so the
+# frames are still there when the retry happens.
+RECOVERY_HOURS = max(1, int(os.getenv("FACE_ANALYSIS_RECOVERY_HOURS", "1")))
+RECOVERY_SECONDS = float(RECOVERY_HOURS) * 3600.0
 _stop = threading.Event()
 
 
-def queue_enabled() -> bool:
+def queue_enabled(conn: Any = None) -> bool:
     """The queue is opt-in: without the flag the pHash worker keeps analysing."""
-    return os.getenv("PHASH_FACE_ANALYSIS_QUEUE", "false").strip().lower() == "true"
+    if os.getenv("PHASH_FACE_ANALYSIS_QUEUE", "false").strip().lower() == "true":
+        return True
+    if conn is not None and schedule_face_analysis_enabled(conn):
+        return True
+    return False
 
 
 def analysis_timeout_seconds() -> float:
@@ -91,14 +104,13 @@ def analyse_frames(frames_dir: str, video_id: str) -> dict[str, Any]:
         "status": "skipped", "reason": "AnalysisUnreadable", "video_id": video_id}
 
 
-def _drop_frames(frames_dir: str) -> None:
-    """The frames belong to the row; once it is closed they are dead weight."""
-    if not frames_dir:
-        return
-    try:
-        shutil.rmtree(frames_dir, ignore_errors=True)
-    except Exception:
-        LOGGER.debug("Could not remove analysis frames", exc_info=True)
+def _drop_frames(frames_dir: str) -> bool:
+    """The frames belong to the row; once it is closed they are dead weight.
+
+    Only a directory this application created under the frames root is removed:
+    a row's ``frames_dir`` is data, not a permission to delete a path.
+    """
+    return drop_frames_dir(frames_dir)
 
 
 def process_one(conn, job: dict[str, Any]) -> dict[str, Any]:
@@ -106,6 +118,11 @@ def process_one(conn, job: dict[str, Any]) -> dict[str, Any]:
     job_id = job["job_id"]
     frames_dir = job["frames_dir"]
     try:
+        if (job.get("source_kind") == "phash-generation"
+                and not schedule_face_analysis_enabled(conn)):
+            finish(conn, job_id, state="skipped", reason="disabled_while_queued")
+            LOGGER.info("Scheduled face analysis job %s skipped (flag off)", job_id)
+            return {"job_id": job_id, "state": "skipped", "reason": "disabled_while_queued"}
         payload = analyse_frames(frames_dir, job["video_id"])
         if payload.get("status") != "ok":
             reason = str(payload.get("reason") or "unavailable")
@@ -123,6 +140,13 @@ def process_one(conn, job: dict[str, Any]) -> dict[str, Any]:
             return {"job_id": job_id, "state": "failed", "reason": type(exc).__name__}
         level = str(decision.get("level") or "no_result")
         reason = str(decision.get("reason") or "")
+        if level == "skipped":
+            # The run stopped before a decision - the mode could not be read, so it
+            # was not allowed to keep anything about the film. The row says why, and
+            # the next attempt starts from the queue again instead of the history.
+            finish(conn, job_id, state="skipped", reason=reason)
+            LOGGER.info("Face analysis job %s skipped (%s)", job_id, reason)
+            return {"job_id": job_id, "state": "skipped", "reason": reason}
         finish(conn, job_id, state="done", level=level, reason=reason)
         LOGGER.info("Face analysis job %s done (%s/%s)", job_id, level, reason)
         return {"job_id": job_id, "state": "done", "level": level, "reason": reason}
@@ -130,11 +154,42 @@ def process_one(conn, job: dict[str, Any]) -> dict[str, Any]:
         _drop_frames(frames_dir)
 
 
+def _recover_lost_jobs(conn) -> dict[str, int]:
+    """Return the rows a killed worker left in ``processing`` to the queue."""
+    recovered = recover_processing(conn, hours=RECOVERY_HOURS)
+    conn.commit()
+    if recovered.get("requeued") or recovered.get("failed"):
+        LOGGER.info(
+            "Recovered %d lost analysis %s; closed %d with missing frames",
+            recovered.get("requeued", 0),
+            "job" if recovered.get("requeued") == 1 else "jobs",
+            recovered.get("failed", 0),
+        )
+    return recovered
+
+
+def _recover_lost_jobs_at_startup() -> None:
+    """First thing the process does: take back what a dead worker left behind."""
+    try:
+        conn = db.connect(DB_URL)
+    except Exception:
+        LOGGER.warning("Face analysis worker could not check for lost jobs at startup")
+        return
+    try:
+        _recover_lost_jobs(conn)
+    except Exception as exc:
+        LOGGER.warning("Startup recovery of lost analysis jobs failed (%s)", type(exc).__name__)
+        conn.rollback()
+    finally:
+        conn.close()
+
+
 def _purge_stale(conn) -> int:
     removed = 0
     for frames_dir in stale_dirs(conn, hours=STALE_HOURS):
-        if os.path.isdir(frames_dir):
-            _drop_frames(frames_dir)
+        if not os.path.isdir(frames_dir):
+            continue
+        if _drop_frames(frames_dir):
             removed += 1
     return removed
 
@@ -177,27 +232,65 @@ def _connect(conn):
     return None
 
 
+def _startup_queue_enabled() -> bool:
+    """Whether this process has work, using the database the panel writes to.
+
+    An operator can switch the schedule on from the panel, which is a database
+    row. Deciding on the environment alone left that switch with no worker: sync
+    queued films and nothing ever consumed them.
+    """
+    if os.getenv("PHASH_FACE_ANALYSIS_QUEUE", "false").strip().lower() == "true":
+        return True
+    try:
+        conn = db.connect(DB_URL)
+    except Exception:
+        LOGGER.warning("Face analysis queue could not read the database; treating it as disabled")
+        return False
+    try:
+        return queue_enabled(conn)
+    finally:
+        conn.close()
+
+
 def main() -> int:
     signal.signal(signal.SIGTERM, _handle_stop)
     signal.signal(signal.SIGINT, _handle_stop)
-    if not queue_enabled():
-        LOGGER.warning("Face analysis queue is disabled (PHASH_FACE_ANALYSIS_QUEUE); exiting")
+    if not _startup_queue_enabled():
+        LOGGER.warning(
+            "Face analysis queue is disabled (PHASH_FACE_ANALYSIS_QUEUE and the database); exiting")
         return 0
     if not face_shadow_enabled():
         LOGGER.warning("Biometric shadow is disabled; the analysis worker has nothing to do")
     last_maintenance = 0.0
+    last_recovery = 0.0
+    last_job_at: float | None = None
     conn = None
+    _recover_lost_jobs_at_startup()
     while not _stop.is_set():
         try:
             conn = conn or db.connect(DB_URL)
             last_maintenance = _maintain(conn, last_maintenance)
+            if time.monotonic() - last_recovery >= RECOVERY_SECONDS:
+                # Same job as the startup pass, repeated so a long-lived worker
+                # also picks up rows another worker lost.
+                last_recovery = time.monotonic()
+                _recover_lost_jobs(conn)
+            publish_face_worker_status(conn, running=True, last_job_at=last_job_at)
             outcome = run_cycle(conn)
-            if outcome is None:
+            if outcome is not None:
+                last_job_at = time.time()
+                publish_face_worker_status(conn, running=True, last_job_at=last_job_at)
+            else:
                 _stop.wait(POLL_SECONDS)
         except Exception as exc:
             LOGGER.warning("Face analysis worker cycle failed (%s)", type(exc).__name__)
             conn = _connect(conn)
             _stop.wait(POLL_SECONDS)
+    try:
+        if conn is not None:
+            publish_face_worker_status(conn, running=False, last_job_at=last_job_at)
+    except Exception:
+        LOGGER.debug("Could not publish the worker stop status", exc_info=True)
     if conn is not None:
         conn.close()
     return 0

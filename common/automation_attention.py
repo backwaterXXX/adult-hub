@@ -243,9 +243,10 @@ def required_groups(conn, *, hours: int = 168, limit: int = 20) -> list[Issue]:
     groups: list[Issue] = []
 
     failed = conn.execute(
-        "SELECT d.rule_id, count(*), count(DISTINCT d.video_id), max(d.at),"
-        "       (array_agg(d.proposal_id ORDER BY d.at DESC))[1],"
-        "       (array_agg(d.video_id ORDER BY d.at DESC))[1], min(d.at)"
+        "SELECT d.rule_id, count(DISTINCT coalesce(d.proposal_id, d.decision_id::text)),"
+        "       count(DISTINCT d.video_id), max(d.at),"
+        "       (array_agg(d.proposal_id ORDER BY d.at DESC, d.decision_id DESC))[1],"
+        "       (array_agg(d.video_id ORDER BY d.at DESC, d.decision_id DESC))[1], min(d.at)"
         " FROM automation_decisions d"
         " LEFT JOIN video_proposals p ON p.proposal_id = d.proposal_id"
         " WHERE d.outcome = 'failed'"

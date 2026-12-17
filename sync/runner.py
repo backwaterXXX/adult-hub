@@ -48,10 +48,11 @@ try:
     from common.system_schedules import (
         claim_due_system_schedule, dispatch_due_system_schedules, ensure_system_schedules,
         finish_system_schedule, list_system_schedules, recover_system_schedules,
-        reschedule_system_schedule,
+        reschedule_system_schedule, system_run_pending,
     )
 except ImportError:  # pragma: no cover - older deployments may not have migrations yet
     claim_due_system_schedule = dispatch_due_system_schedules = ensure_system_schedules = finish_system_schedule = list_system_schedules = recover_system_schedules = reschedule_system_schedule = None
+    system_run_pending = None
 
 try:
     from sync.db_schema import init_db
@@ -190,6 +191,21 @@ def publish_worker_heartbeat(running: bool = True) -> None:
         )
     except Exception as e:
         LOGGER.warning("[sync-daemon] Could not publish worker capabilities: %s", e)
+    try:
+        from common import db
+        from common.phash_schedule_face import publish_sync_face_cast_status
+
+        # The operator can switch the schedule on in the database, and the panel
+        # reads this heartbeat: publish from the same settings the pipeline uses.
+        conn = None
+        try:
+            conn = db.connect(DB_URL) if DB_URL else None
+            publish_sync_face_cast_status(conn, running=running)
+        finally:
+            if conn is not None:
+                conn.close()
+    except Exception as e:
+        LOGGER.debug("[sync-daemon] Could not publish sync face-cast status: %s", e)
 
 
 def worker_heartbeat_loop() -> None:
@@ -419,40 +435,51 @@ def _next_automation_delay_seconds(
 
 _automation_empty_streak = 0
 _automation_fail_streak = 0
+# Logged when the resolved mode changes, so a disabled schedule does not repeat
+# the same line every 30 seconds.
+_automation_last_mode = None
+# A pass that found the lock held leaves the slot in place; retry sooner than
+# the cron interval so the work still happens once the sync pass ends.
+AUTOMATION_OVERLAP_RETRY_SECONDS = 120
 
 
-def _run_independent_catalog_automation() -> tuple[bool, int | None]:
-    """Run DB-only catalog automation without media, sources, or artwork."""
+def _run_independent_catalog_automation() -> tuple[bool, bool, int | None]:
+    """Run DB-only catalog automation without media, sources, or artwork.
+
+    Returns ``(success, skipped_overlap, delay_seconds)``.
+    """
     global _automation_empty_streak, _automation_fail_streak
     from common import automation, db
     from sync import sync_settings
 
     if not getattr(sync_settings, "CATALOG_AUTOMATION_ENABLED", True):
-        return True, None
+        return True, False, None
     limit = int(getattr(sync_settings, "CATALOG_AUTOMATION_PER_RUN", 200))
-    conn = db.connect(DB_URL)
+    conn = None
     try:
+        conn = db.connect(DB_URL)
         with conn:
             report = automation.run_with_advisory_lock(conn, limit=limit)
     except Exception as e:
         _automation_fail_streak += 1
         LOGGER.warning("[sync-daemon] Independent catalog automation failed: %s", e)
-        return False, _next_automation_delay_seconds(
+        return False, False, _next_automation_delay_seconds(
             {}, success=False, consecutive_empty=_automation_empty_streak,
             consecutive_failures=_automation_fail_streak,
         )
     finally:
-        conn.close()
+        if conn is not None:
+            conn.close()
 
     if report.get("busy"):
         LOGGER.info("[sync-daemon] Independent catalog automation skipped: lock held.")
-        return True, None
+        return False, True, None
 
     if report.get("failed", 0) > 0:
         _automation_fail_streak += 1
         _automation_empty_streak = 0
         LOGGER.warning("[sync-daemon] Independent catalog automation had %s failed item(s).", report["failed"])
-        return False, _next_automation_delay_seconds(
+        return False, False, _next_automation_delay_seconds(
             report, success=False, consecutive_empty=0,
             consecutive_failures=_automation_fail_streak,
         )
@@ -469,7 +496,98 @@ def _run_independent_catalog_automation() -> tuple[bool, int | None]:
     delay = _next_automation_delay_seconds(
         report, success=True, consecutive_empty=_automation_empty_streak, consecutive_failures=0,
     )
-    return True, delay
+    return True, False, delay
+
+
+def _automation_flags() -> tuple[bool, bool]:
+    """Return (global switch, independent flag), tolerating an unimportable settings module.
+
+    The settings module is imported lazily here because it opens its own log file
+    at import time; a broken settings module must never stop the poll, and the
+    conservative answer keeps the work in the library-sync stage.
+    """
+    try:
+        from sync import sync_settings
+    except Exception:  # pragma: no cover - only a broken installation reaches this
+        return True, False
+    return (
+        bool(getattr(sync_settings, "CATALOG_AUTOMATION_ENABLED", True)),
+        bool(getattr(sync_settings, "CATALOG_AUTOMATION_INDEPENDENT_ENABLED", False)),
+    )
+
+
+def _automation_mode():
+    """Return the shared mode resolution for the independent automation schedule."""
+    from common import automation_schedule
+    global_enabled, independent_flag = _automation_flags()
+    return automation_schedule.resolve_mode_for_url(
+        DB_URL, global_enabled=global_enabled, independent_flag=independent_flag,
+    )
+
+
+def _log_automation_mode(mode) -> None:
+    """Say what owns catalog automation, once per change rather than once per poll."""
+    global _automation_last_mode
+    if _automation_last_mode is None:
+        # The first look sets the baseline silently: the Admin panel already reports
+        # the owner, and an idle daemon should not write a log line.
+        _automation_last_mode = mode.mode
+        return
+    if mode.mode != _automation_last_mode:
+        LOGGER.info("[sync-daemon] Catalog automation schedule: %s", mode.describe())
+        _automation_last_mode = mode.mode
+
+
+def _automation_slot_is_ours(mode) -> bool:
+    """True when this poll may claim the slot: the schedule owns it, or an operator asked.
+
+    An operator asking for a run keeps that run, but cyclic slots stay with the owner
+    the panel shows; claiming them here would report work the configuration switched
+    off as done.
+    """
+    if mode.independent:
+        return True
+    if not system_run_pending:
+        return False
+    try:
+        return bool(system_run_pending(DB_URL, "catalog-automation"))
+    except Exception:
+        # An unreachable database is reported by the claim, with its own throttle.
+        return False
+
+
+def _reschedule_after_automation(*, skipped_overlap: bool, delay, revision) -> None:
+    """Move the slot: soon after an overlap, after the adaptive delay otherwise."""
+    if not reschedule_system_schedule:
+        return
+    if skipped_overlap:
+        # A long sync pass holds the lock; retry soon instead of leaving the slot
+        # for the full cron interval. The revision guard keeps an Admin edit made
+        # during the pass.
+        reschedule_system_schedule(DB_URL, "catalog-automation",
+                                   delay_seconds=AUTOMATION_OVERLAP_RETRY_SECONDS,
+                                   expected_revision=revision)
+    elif delay is not None:
+        reschedule_system_schedule(DB_URL, "catalog-automation", delay_seconds=delay,
+                                   expected_revision=revision)
+
+
+def _run_automation_schedule_slot() -> None:
+    """Claim the slot, run one pass, and record what it did."""
+    if not claim_due_system_schedule(DB_URL, "catalog-automation"):
+        return
+    success = False
+    skipped_overlap = False
+    delay = None
+    revision = None
+    try:
+        success, skipped_overlap, delay = _run_independent_catalog_automation()
+    finally:
+        revision = finish_system_schedule(
+            DB_URL, "catalog-automation",
+            success=success, skipped_overlap=skipped_overlap,
+        )
+    _reschedule_after_automation(skipped_overlap=skipped_overlap, delay=delay, revision=revision)
 
 
 def _dispatch_automation_schedule_due(timers: _WaitTimers) -> None:
@@ -479,11 +597,10 @@ def _dispatch_automation_schedule_due(timers: _WaitTimers) -> None:
     if time.monotonic() < timers.next_automation_check:
         return
     try:
-        if claim_due_system_schedule(DB_URL, "catalog-automation"):
-            success, delay = _run_independent_catalog_automation()
-            finish_system_schedule(DB_URL, "catalog-automation", success=success)
-            if delay is not None and reschedule_system_schedule:
-                reschedule_system_schedule(DB_URL, "catalog-automation", delay_seconds=delay)
+        mode = _automation_mode()
+        _log_automation_mode(mode)
+        if _automation_slot_is_ours(mode):
+            _run_automation_schedule_slot()
     except Exception as e:
         if time.monotonic() >= timers.next_automation_error_log:
             LOGGER.warning("[sync-daemon] Could not run catalog automation schedule: %s", e)

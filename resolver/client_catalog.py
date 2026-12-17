@@ -23,6 +23,7 @@ import hashlib
 import json
 import logging
 import os
+from pathlib import Path
 import secrets
 import threading
 import time
@@ -62,6 +63,7 @@ from resolver.catalog_user_state import (
     unwatched_video_condition, watched_video_condition,
 )
 from resolver.catalog_search import name_search_arms
+from common import performer_photos as performer_photo_files
 
 # The catalog schema is fixed for the life of a deployment, but every read
 # previously asked pg_catalog and information_schema for it again (two queries,
@@ -2816,6 +2818,199 @@ def _performers_page_from_stats(
     )
 
 
+def _build_performer_legacy_filters(
+    conn: Any,
+    tables: set[str],
+    columns: set[str],
+    has_overrides: bool,
+    *,
+    q: str | None,
+    letter: str | None,
+) -> tuple[str, str, list[Any]]:
+    disabled_set = _extract_disabled_channel_ids()
+    conditions, params = _build_visibility_conditions(
+        tables, columns, disabled_channel_ids=disabled_set or None, table_alias="v", conn=conn
+    )
+    from_sql, _cat_id_expr, _cat_name_expr = _performers_lateral_sql(
+        tables, columns, has_overrides
+    )
+    elem_conds: list[str] = []
+    elem_params: list[Any] = []
+
+    if q and q.strip():
+        elem_conds.append("(perf.canonical_name ILIKE %s ESCAPE '\\' OR perf.raw_name ILIKE %s ESCAPE '\\')")
+        pattern = f"%{_escape_like_pattern(q.strip())}%"
+        elem_params.extend([pattern, pattern])
+
+    if letter and letter.strip():
+        elem_conds.append("perf.canonical_name ILIKE %s ESCAPE '\\'")
+        elem_params.append(f"{_escape_like_pattern(letter.strip())}%")
+
+    all_conds = list(conditions) + elem_conds
+    where_sql = ("WHERE " + " AND ".join(all_conds)) if all_conds else ""
+    all_params = list(params) + elem_params
+    return from_sql, where_sql, all_params
+
+
+def _legacy_performer_refs(
+    rows: list[tuple[str, str, int]],
+    states: dict[tuple[str, str], tuple[bool, int]],
+    artwork_base: str,
+) -> list[PerformerRef]:
+    result = []
+    for performer_id, performer_name, video_count in rows:
+        has_photo = states.get((performer_id, performer_name), (False, 0))[0]
+        result.append(
+            PerformerRef(
+                id=performer_id,
+                name=performer_name,
+                photo_url=(
+                    f"{artwork_base}/performer/{quote(performer_id, safe='')}"
+                    if has_photo and artwork_base
+                    else None
+                ),
+                video_count=video_count,
+            )
+        )
+    return result
+
+
+def _unpack_legacy_performer_row(row: Any) -> tuple[str, str, int]:
+    performer_id = str(row[0] if isinstance(row, (list, tuple)) else row["id"]).strip()
+    performer_name = str(row[1] if isinstance(row, (list, tuple)) else row["name"]).strip()
+    video_count = int(row[2] if isinstance(row, (list, tuple)) else row["video_count"])
+    return performer_id, performer_name, video_count
+
+
+def _sort_legacy_performers(
+    all_rows: list[tuple[str, str, int]],
+    states: dict[tuple[str, str], tuple[bool, int]],
+    sort: str,
+    direction: str | None,
+) -> None:
+    if sort == "photo_count":
+        all_rows.sort(key=lambda row: (row[1], row[0]))
+        all_rows.sort(
+            key=lambda row: states.get((row[0], row[1]), (False, 0))[1],
+            reverse=(direction != "asc"),
+        )
+        return
+    if sort in ("video_count", "count"):
+        all_rows.sort(key=lambda row: (row[1], row[0]))
+        all_rows.sort(key=lambda row: row[2], reverse=(direction != "asc"))
+        return
+    all_rows.sort(key=lambda row: row[0])
+    if direction == "desc":
+        all_rows.sort(key=lambda row: row[2], reverse=True)
+        all_rows.sort(key=lambda row: row[1], reverse=True)
+    else:
+        all_rows.sort(key=lambda row: row[1])
+
+
+def _query_performers_legacy_paged(
+    conn: Any,
+    tables: set[str],
+    from_sql: str,
+    where_sql: str,
+    all_params: list[Any],
+    *,
+    sort: str,
+    direction: str | None,
+    offset: int,
+    limit: int,
+    media_root: Path,
+    artwork_base: str,
+) -> PaginatedPerformers:
+    count_sql = f"""
+        SELECT COUNT(DISTINCT perf.canonical_id)
+        FROM {from_sql}
+        {where_sql}
+    """
+    total_count = _catalog_total(conn, count_sql, all_params)
+    if sort in ("video_count", "count"):
+        dir_sql = "ASC" if direction == "asc" else "DESC"
+        order_sql = f"video_count {dir_sql}, perf.canonical_name ASC, perf.canonical_id ASC"
+    else:
+        dir_sql = "DESC" if direction == "desc" else "ASC"
+        order_sql = f"perf.canonical_name {dir_sql}, video_count DESC, perf.canonical_id ASC"
+    items_sql = f"""
+        SELECT
+            perf.canonical_id AS id,
+            perf.canonical_name AS name,
+            COUNT(DISTINCT v.id) AS video_count
+        FROM {from_sql}
+        {where_sql}
+        GROUP BY perf.canonical_id, perf.canonical_name
+        ORDER BY {order_sql}
+        LIMIT %s OFFSET %s
+    """
+    rows = conn.execute(items_sql, all_params + [limit, offset]).fetchall()
+    page_rows = [_unpack_legacy_performer_row(r) for r in rows]
+    states = _performer_photo_states(
+        conn, tables, [(pid, name) for pid, name, _ in page_rows], media_root,
+    ) if "performer_photos" in tables else {}
+    items = _legacy_performer_refs(page_rows, states, artwork_base)
+    return PaginatedPerformers(
+        items=items,
+        total_count=total_count,
+        offset=offset,
+        limit=limit,
+        has_more=(offset + len(items) < total_count),
+    )
+
+
+def _query_performers_legacy_full(
+    conn: Any,
+    tables: set[str],
+    from_sql: str,
+    where_sql: str,
+    all_params: list[Any],
+    *,
+    photo_only: bool,
+    sort: str,
+    direction: str | None,
+    offset: int,
+    limit: int,
+    media_root: Path,
+    artwork_base: str,
+) -> PaginatedPerformers:
+    all_sql = f"""
+        SELECT
+            perf.canonical_id AS id,
+            perf.canonical_name AS name,
+            COUNT(DISTINCT v.id) AS video_count
+        FROM {from_sql}
+        {where_sql}
+        GROUP BY perf.canonical_id, perf.canonical_name
+    """
+    raw_rows = conn.execute(all_sql, all_params).fetchall()
+    all_rows: list[tuple[str, str, int]] = []
+    seen_profile: set[tuple[str, str]] = set()
+    for r in raw_rows:
+        performer_id, performer_name, video_count = _unpack_legacy_performer_row(r)
+        key = (performer_id, performer_name)
+        if key in seen_profile:
+            continue
+        seen_profile.add(key)
+        all_rows.append((performer_id, performer_name, video_count))
+    states = _performer_photo_states(
+        conn, tables, [(pid, name) for pid, name, _ in all_rows], media_root,
+    ) if "performer_photos" in tables else {}
+    if photo_only:
+        all_rows = [row for row in all_rows if states.get((row[0], row[1]), (False, 0))[0]]
+    _sort_legacy_performers(all_rows, states, sort, direction)
+    total_count = len(all_rows)
+    page_rows = all_rows[offset:offset + limit]
+    items = _legacy_performer_refs(page_rows, states, artwork_base)
+    return PaginatedPerformers(
+        items=items,
+        total_count=total_count,
+        offset=offset,
+        limit=limit,
+        has_more=(offset + len(items) < total_count),
+    )
+
+
 def query_catalog_performers(
     conn: Any,
     *,
@@ -2844,118 +3039,23 @@ def query_catalog_performers(
     if stats_page is not None:
         return stats_page
 
-    disabled_set = _extract_disabled_channel_ids()
-    conditions, params = _build_visibility_conditions(
-        tables, columns, disabled_channel_ids=disabled_set or None, table_alias="v", conn=conn
+    from_sql, where_sql, all_params = _build_performer_legacy_filters(
+        conn, tables, columns, has_overrides, q=q, letter=letter,
     )
-    from_sql, cat_id_expr, cat_name_expr = _performers_lateral_sql(
-        tables, columns, has_overrides
-    )
-    elem_conds: list[str] = []
-    elem_params: list[Any] = []
-
-    if q and q.strip():
-        elem_conds.append("(perf.canonical_name ILIKE %s ESCAPE '\\' OR perf.raw_name ILIKE %s ESCAPE '\\')")
-        pattern = f"%{_escape_like_pattern(q.strip())}%"
-        elem_params.extend([pattern, pattern])
-
-    if letter and letter.strip():
-        elem_conds.append("perf.canonical_name ILIKE %s ESCAPE '\\'")
-        elem_params.append(f"{_escape_like_pattern(letter.strip())}%")
-
-    if photo_only:
-        if "performer_photos" in tables:
-            elem_conds.append(
-                "EXISTS (SELECT 1 FROM performer_photos ph WHERE (lower(ph.name) = lower(perf.canonical_name) OR lower(ph.name) = lower(perf.raw_name)) AND ph.thumb IS NOT NULL AND ph.thumb <> '')"
-            )
-        else:
-            elem_conds.append("FALSE")
-
-    all_conds = list(conditions) + elem_conds
-    where_sql = ("WHERE " + " AND ".join(all_conds)) if all_conds else ""
-    all_params = list(params) + elem_params
-
-    # 1. Total Count
-    count_sql = f"""
-        SELECT COUNT(DISTINCT perf.canonical_id)
-        FROM {from_sql}
-        {where_sql}
-    """
-    total_count = _catalog_total(conn, count_sql, all_params)
-
-    # 2. Sort order
-    if sort in ("video_count", "count"):
-        dir_sql = "ASC" if direction == "asc" else "DESC"
-        order_sql = f"video_count {dir_sql}, perf.canonical_name ASC, perf.canonical_id ASC"
-    elif sort == "photo_count":
-        dir_sql = "ASC" if direction == "asc" else "DESC"
-        photo_count_col = (
-            "(SELECT count(*) FROM performer_photos ph WHERE lower(ph.name) = lower(perf.canonical_name) "
-            "AND ph.thumb IS NOT NULL AND ph.thumb <> '')"
-            if "performer_photos" in tables
-            else "0"
-        )
-        order_sql = f"{photo_count_col} {dir_sql}, perf.canonical_name ASC, perf.canonical_id ASC"
-    else:
-        dir_sql = "DESC" if direction == "desc" else "ASC"
-        order_sql = f"perf.canonical_name {dir_sql}, video_count DESC, perf.canonical_id ASC"
-
-    # 3. Page query
-    items_sql = f"""
-        SELECT
-            perf.canonical_id AS id,
-            perf.canonical_name AS name,
-            COUNT(DISTINCT v.id) AS video_count
-        FROM {from_sql}
-        {where_sql}
-        GROUP BY perf.canonical_id, perf.canonical_name
-        ORDER BY {order_sql}
-        LIMIT %s OFFSET %s
-    """
-    page_params = all_params + [limit, offset]
-    rows = conn.execute(items_sql, page_params).fetchall()
-
-    if not rows:
-        return PaginatedPerformers(
-            items=[],
-            total_count=total_count,
-            offset=offset,
-            limit=limit,
-            has_more=False,
-        )
-
-    # The artwork route resolves a performer id to its thumbnail, so a performer with a stored
-    # photo gets its artwork URL. Clients that ask for photo_only filter on this field.
-    photo_names = (
-        _performer_photo_names(conn, [str(r[1] if isinstance(r, (list, tuple)) else r["name"]) for r in rows])
-        if "performer_photos" in tables
-        else set()
-    )
+    media_root = performer_photo_files.current_media_root()
     artwork_base = base_artwork_url.rstrip("/")
-    items = []
-    for r in rows:
-        performer_id = str(r[0] if isinstance(r, (list, tuple)) else r["id"]).strip()
-        performer_name = str(r[1] if isinstance(r, (list, tuple)) else r["name"]).strip()
-        has_photo = performer_name.lower() in photo_names
-        items.append(
-            PerformerRef(
-                id=performer_id,
-                name=performer_name,
-                photo_url=(
-                    f"{artwork_base}/performer/{quote(performer_id, safe='')}"
-                    if has_photo and artwork_base
-                    else None
-                ),
-                video_count=int(r[2] if isinstance(r, (list, tuple)) else r["video_count"]),
-            )
-        )
 
-    return PaginatedPerformers(
-        items=items,
-        total_count=total_count,
-        offset=offset,
-        limit=limit,
-        has_more=(offset + len(items) < total_count),
+    # Photo filtering and photo_count ordering must happen before pagination.
+    if not (photo_only or sort == "photo_count"):
+        return _query_performers_legacy_paged(
+            conn, tables, from_sql, where_sql, all_params,
+            sort=sort, direction=direction, offset=offset, limit=limit,
+            media_root=media_root, artwork_base=artwork_base,
+        )
+    return _query_performers_legacy_full(
+        conn, tables, from_sql, where_sql, all_params,
+        photo_only=photo_only, sort=sort, direction=direction,
+        offset=offset, limit=limit, media_root=media_root, artwork_base=artwork_base,
     )
 
 
@@ -3142,39 +3242,89 @@ def _merge_catalog_aliases(conn: Any, canonical_name: str, aliases: list[str]) -
     return aliases
 
 
-def _performer_has_photo(conn: Any, canonical_name: str) -> bool:
-    """Return True when performer_photos holds a non-empty thumbnail for the performer."""
-    p_row = conn.execute(
-        "SELECT thumb FROM performer_photos WHERE lower(name) = lower(%s) ORDER BY CASE WHEN name = %s THEN 0 ELSE 1 END, updated_at DESC NULLS LAST, name ASC LIMIT 1",
-        (canonical_name, canonical_name),
-    ).fetchone()
-    return bool(p_row and (p_row[0] if isinstance(p_row, (list, tuple)) else p_row["thumb"]))
+def _performer_photo_states(
+    conn: Any,
+    tables: set[str],
+    profiles: list[tuple[str, str]],
+    media_root: Any = None,
+) -> dict[tuple[str, str], tuple[bool, int]]:
+    """Return ``(has_photo, distinct_displayable_count)`` for each (id, name) profile."""
+    clean_profiles = [
+        (str(cid or "").strip(), str(name or "").strip()) for cid, name in profiles
+    ]
+    if not clean_profiles or "performer_photos" not in tables:
+        return dict.fromkeys(clean_profiles, (False, 0))
+    root = Path(media_root) if media_root is not None else performer_photo_files.current_media_root()
+    ready = performer_photo_files.media_root_ready(root)
+    names = [name for _cid, name in clean_profiles]
+    index = performer_photo_files.load_photo_index(conn, names, root, verify_files=ready)
+    conflicts = performer_photo_files.shared_canonical_conflicts(conn, tables, names)
+    name_only = [name for cid, name in clean_profiles if cid.startswith("name:")]
+    if name_only:
+        conflicts |= performer_photo_files.conflicting_alias_names(conn, tables, name_only)
+    states: dict[tuple[str, str], tuple[bool, int]] = {}
+    fallback_dir_cache: dict[Path, tuple[str, Any]] = {}
+    for profile in clean_profiles:
+        _cid, name = profile
+        if name.strip().lower() in conflicts:
+            states[profile] = (False, 0)
+            continue
+        resources = performer_photo_files.displayable_resources(index, name)
+        if not resources and ready:
+            resources = performer_photo_files.fallback_displayable_resources(
+                root, name, fallback_dir_cache, resolved_root=True,
+            )
+        states[profile] = (bool(resources), len(resources))
+    return states
+
+
+def _performer_has_photo(
+    conn: Any,
+    canonical_name: str,
+    *,
+    canonical_id: str | None = None,
+    media_root: Any = None,
+) -> bool:
+    """Return True when a displayable local thumbnail is available for the identity."""
+    tables = _get_existing_tables(conn)
+    effective_id = str(canonical_id or f"name:{canonical_name}").strip()
+    clean_name = str(canonical_name or "").strip()
+    root = Path(media_root) if media_root is not None else performer_photo_files.current_media_root()
+    if not performer_photo_files.media_root_ready(root) and PERFORMER_STATS_TABLE in tables and canonical_id:
+        row = conn.execute(
+            f"SELECT has_photo FROM {PERFORMER_STATS_TABLE} WHERE canonical_id = %s LIMIT 1",
+            (effective_id,),
+        ).fetchone()
+        if row is not None and not bool(row[0] if isinstance(row, (list, tuple)) else row["has_photo"]):
+            return False
+    states = _performer_photo_states(conn, tables, [(effective_id, clean_name)], root)
+    return states[(effective_id, clean_name)][0]
 
 
 def _performer_photo_names(conn: Any, names: list[str]) -> set[str]:
-    """Return the lowercased performer names that hold a non-empty thumbnail."""
-    wanted = sorted({name.lower() for name in names if name})
-    if not wanted:
-        return set()
-    # Only a local file can be served by the artwork route: an upstream thumbnail URL is
-    # deliberately never proxied, so advertising it would hand the client a URL that 404s.
-    rows = conn.execute(
-        "SELECT DISTINCT lower(name) FROM performer_photos "
-        "WHERE lower(name) = ANY(%s) AND thumb IS NOT NULL AND thumb <> '' AND left(thumb, 4) <> 'http'",
-        (wanted,),
-    ).fetchall()
-    return {str(row[0] if isinstance(row, (list, tuple)) else row["name"]) for row in rows}
+    """Return lowercased names with a displayable local photo."""
+    tables = _get_existing_tables(conn)
+    profiles = [(f"name:{name}", str(name or "").strip()) for name in names if str(name or "").strip()]
+    states = _performer_photo_states(conn, tables, profiles, None)
+    return {
+        str(name).strip().lower()
+        for name in names
+        if states.get((f"name:{str(name or '').strip()}", str(name or "").strip()), (False, 0))[0]
+    }
 
 
 PERFORMER_STATS_TABLE = "performer_stats"
 PERFORMER_STATS_META_TABLE = "performer_stats_meta"
 
 
-def _performer_stats_fingerprint() -> str:
-    """Fingerprint of the configuration that changes visible performers outside a sync."""
+def _performer_stats_fingerprint(media_root: Any = None) -> str:
+    """Fingerprint of configuration and media state that can change the list."""
     disabled = sorted(_extract_disabled_channel_ids())
+    root = Path(media_root) if media_root is not None else performer_photo_files.current_media_root()
+    media_signature = performer_photo_files.media_root_signature(root)
     payload = json.dumps(
-        {"disabled_channels": disabled, "stats_schema": 2}, sort_keys=True
+        {"disabled_channels": disabled, "stats_schema": 3, "media": media_signature},
+        sort_keys=True,
     ).encode("utf-8")
     return hashlib.sha256(payload).hexdigest()
 
@@ -3197,19 +3347,7 @@ def performer_stats_state(conn: Any) -> dict | None:
     }
 
 
-def refresh_performer_stats(conn: Any) -> int:
-    """Rebuild the materialised performer list and return how many rows it holds.
-
-    The performer list used to unnest the performer array of every visible video
-    on every request (838 ms with JIT, 341 ms without it, 1.2 s per page). The
-    same aggregation now runs once per sync pass and the list reads a small
-    table, so the request cost no longer depends on the catalog size.
-    """
-    tables = _get_existing_tables(conn)
-    if PERFORMER_STATS_TABLE not in tables or PERFORMER_STATS_META_TABLE not in tables:
-        return 0
-    if "videos" not in tables:
-        return 0
+def _fetch_performer_stats_aggregates(conn: Any, tables: set[str]) -> list[Any]:
     columns = _get_table_columns(conn, "videos")
     has_overrides = "video_metadata_overrides" in tables
     from_sql, _cat_id_expr, _cat_name_expr = _performers_lateral_sql(tables, columns, has_overrides)
@@ -3218,18 +3356,6 @@ def refresh_performer_stats(conn: Any) -> int:
         tables, columns, disabled_channel_ids=disabled_set or None, table_alias="v", conn=conn
     )
     where_sql = ("WHERE " + " AND ".join(conditions)) if conditions else ""
-    has_photo_expr = (
-        "EXISTS (SELECT 1 FROM performer_photos ph WHERE lower(ph.name) = ANY(s.search_names) "
-        "AND ph.thumb IS NOT NULL AND ph.thumb <> '')"
-        if "performer_photos" in tables
-        else "FALSE"
-    )
-    photo_count_expr = (
-        "(SELECT count(*) FROM performer_photos ph WHERE lower(ph.name) = ANY(s.search_names) "
-        "AND ph.thumb IS NOT NULL AND ph.thumb <> '')"
-        if "performer_photos" in tables
-        else "0"
-    )
     rows = conn.execute(
         f"""
         WITH stats AS (
@@ -3242,7 +3368,7 @@ def refresh_performer_stats(conn: Any) -> int:
             {where_sql}
             GROUP BY perf.canonical_id
         )
-        SELECT s.canonical_id, s.canonical_name, s.search_names, s.video_count, {has_photo_expr}, {photo_count_expr}
+        SELECT s.canonical_id, s.canonical_name, s.search_names, s.video_count
         FROM stats s
         """,
         params,
@@ -3250,22 +3376,115 @@ def refresh_performer_stats(conn: Any) -> int:
     # Read-side backstop: a stale or imported row can still carry a studio or
     # channel label as cast. Keep those labels out of the performer directory
     # even when the source rows have not been repaired yet.
-    rows = [row for row in rows if not is_known_non_performer_label(str(row[1]))]
-    fingerprint = _performer_stats_fingerprint()
+    return [row for row in rows if not is_known_non_performer_label(str(row[1]))]
+
+
+def _load_performer_conflicts_and_photos(
+    conn: Any,
+    tables: set[str],
+    rows: list[Any],
+    root: Path,
+) -> tuple[dict[str, list[Any]], bool, set[str]]:
+    photo_index: dict[str, list[Any]] = {}
+    if "performer_photos" in tables:
+        photo_rows = conn.execute(
+            "SELECT name, thumb, updated_at FROM performer_photos"
+        ).fetchall()
+        ready = performer_photo_files.media_root_ready(root)
+        photo_index = performer_photo_files.classify_rows(
+            photo_rows, root, verify_files=ready,
+        )
+    else:
+        ready = False
+    name_counts: dict[str, int] = {}
+    for row in rows:
+        key = str(row[1] or "").strip().lower()
+        name_counts[key] = name_counts.get(key, 0) + 1
+    conflicts = {name for name, count in name_counts.items() if count > 1}
+    name_only_names = [
+        str(row[1] or "").strip() for row in rows if str(row[0] or "").startswith("name:")
+    ]
+    if name_only_names:
+        conflicts |= performer_photo_files.conflicting_alias_names(conn, tables, name_only_names)
+    return photo_index, ready, conflicts
+
+
+def _build_performer_stats_values(
+    conn: Any,
+    rows: list[Any],
+    photo_index: dict[str, list[Any]],
+    root: Path,
+    ready: bool,
+    conflicts: set[str],
+) -> list[tuple[Any, ...]]:
+    previous_states: dict[str, tuple[bool, int]] = {}
+    if not ready:
+        # Mounted media is unavailable.  Keep the last verified state for
+        # existing profiles (never mass-mark local photos missing nor resurrect
+        # previously rejected paths); URL/empty/unsafe entries still stay out.
+        previous_states = {
+            str(row[0]): (bool(row[1]), int(row[2] or 0))
+            for row in conn.execute(
+                f"SELECT canonical_id, has_photo, photo_count FROM {PERFORMER_STATS_TABLE}"
+            ).fetchall()
+        }
+
+    values = []
+    fallback_dir_cache: dict[Path, tuple[str, Any]] = {}
+    for row in rows:
+        canonical_id = str(row[0])
+        canonical_name = str(row[1] or "")
+        if canonical_name.strip().lower() in conflicts:
+            has_photo, photo_count = False, 0
+        else:
+            resources = performer_photo_files.displayable_resources(photo_index, canonical_name)
+            if not resources and ready:
+                resources = performer_photo_files.fallback_displayable_resources(
+                    root, canonical_name, fallback_dir_cache, resolved_root=True,
+                )
+            if not ready and canonical_id in previous_states:
+                previous_has_photo, previous_count = previous_states[canonical_id]
+                if resources and previous_has_photo:
+                    has_photo, photo_count = True, max(1, previous_count)
+                else:
+                    has_photo, photo_count = False, 0
+            else:
+                has_photo, photo_count = bool(resources), len(resources)
+        values.append((
+            canonical_id, canonical_name, list(row[2] or []), int(row[3]),
+            has_photo, photo_count,
+        ))
+    return values
+
+
+def refresh_performer_stats(conn: Any, media_root: Any = None) -> int:
+    """Rebuild the materialised performer list and return how many rows it holds.
+
+    Only displayable local artwork counts: external URLs, empty values and
+    missing/unreadable/zero-byte files are excluded, duplicate resources are
+    folded, and names shared by multiple identities are treated as conflicts.
+    """
+    tables = _get_existing_tables(conn)
+    if PERFORMER_STATS_TABLE not in tables or PERFORMER_STATS_META_TABLE not in tables:
+        return 0
+    if "videos" not in tables:
+        return 0
+    root = Path(media_root).resolve() if media_root is not None else performer_photo_files.current_media_root()
+    # Capture the media signature before validating files so a concurrent file
+    # change triggers another refresh on the next read instead of leaving a
+    # stale snapshot with the new fingerprint.
+    fingerprint = _performer_stats_fingerprint(root)
+    rows = _fetch_performer_stats_aggregates(conn, tables)
+    photo_index, ready, conflicts = _load_performer_conflicts_and_photos(conn, tables, rows, root)
+    values = _build_performer_stats_values(conn, rows, photo_index, root, ready, conflicts)
     with conn:
         conn.execute(f"DELETE FROM {PERFORMER_STATS_TABLE}")
-        if rows:
+        if values:
             conn.executemany(
                 f"INSERT INTO {PERFORMER_STATS_TABLE} "
                 "(canonical_id,canonical_name,search_names,video_count,has_photo,photo_count) "
                 "VALUES (%s,%s,%s,%s,%s,%s)",
-                [
-                    (
-                        str(row[0]), str(row[1]), list(row[2] or []), int(row[3]),
-                        bool(row[4]), int(row[5] or 0),
-                    )
-                    for row in rows
-                ],
+                values,
             )
         conn.execute(f"DELETE FROM {PERFORMER_STATS_META_TABLE}")
         conn.execute(
@@ -3320,7 +3539,8 @@ def _query_performers_from_stats(
         dir_sql = "DESC" if direction == "desc" else "ASC"
         order_sql = f"canonical_name {dir_sql}, video_count DESC, canonical_id ASC"
     rows = conn.execute(
-        f"SELECT canonical_id, canonical_name, video_count FROM {PERFORMER_STATS_TABLE} "
+        f"SELECT canonical_id, canonical_name, video_count, has_photo, photo_count "
+        f"FROM {PERFORMER_STATS_TABLE} "
         f"{where_sql} ORDER BY {order_sql} LIMIT %s OFFSET %s",
         params + [limit, offset],
     ).fetchall()
@@ -3330,17 +3550,12 @@ def _query_performers_from_stats(
             items=[], total_count=total_count, offset=offset, limit=limit, has_more=False
         )
 
-    tables = _get_existing_tables(conn)
-    names = [str(row[1] if isinstance(row, (list, tuple)) else row["canonical_name"]) for row in rows]
-    photo_names = (
-        _performer_photo_names(conn, names) if "performer_photos" in tables else set()
-    )
     artwork_base = base_artwork_url.rstrip("/")
     items = []
     for row in rows:
         performer_id = str(row[0] if isinstance(row, (list, tuple)) else row["canonical_id"]).strip()
         performer_name = str(row[1] if isinstance(row, (list, tuple)) else row["canonical_name"]).strip()
-        has_photo = performer_name.lower() in photo_names
+        has_photo = bool(row[3] if isinstance(row, (list, tuple)) else row["has_photo"])
         items.append(
             PerformerRef(
                 id=performer_id,
@@ -3489,12 +3704,13 @@ def query_catalog_performer_detail(
     # Photos
     has_photo = False
     if populate_bio_photo and "performer_photos" in tables and canonical_name:
-        has_photo = _performer_has_photo(conn, canonical_name)
+        has_photo = _performer_has_photo(conn, canonical_name, canonical_id=canonical_id)
 
     # Safe same-origin artwork URL when performer has photo
+    artwork_base = base_artwork_url.rstrip("/")
     photo_url: str | None = (
-        f"{base_artwork_url}/performer/{quote(canonical_id, safe='')}"
-        if has_photo
+        f"{artwork_base}/performer/{quote(canonical_id, safe='')}"
+        if has_photo and artwork_base
         else None
     )
 

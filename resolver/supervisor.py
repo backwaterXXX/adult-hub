@@ -146,6 +146,28 @@ class _Worker:
             _stop_child(self.process)
 
 
+def _face_analysis_worker_wanted() -> bool:
+    """Start the analysis worker when either the environment or the panel asks.
+
+    The panel writes a database row, so an environment-only decision would leave
+    the queued work with no consumer.
+    """
+    if os.getenv("PHASH_FACE_ANALYSIS_QUEUE", "false").strip().lower() == "true":
+        return True
+    try:
+        from common import db
+        from common.phash_schedule_face import schedule_face_analysis_enabled
+
+        conn = db.connect((os.getenv("DATABASE_URL") or "").strip() or None)
+        try:
+            return bool(schedule_face_analysis_enabled(conn))
+        finally:
+            conn.close()
+    except Exception:
+        _log("face analysis worker stays off: the database schedule is unreadable", logging.WARNING)
+        return False
+
+
 def main() -> int:
     signal.signal(signal.SIGTERM, _request_stop)
     signal.signal(signal.SIGINT, _request_stop)
@@ -154,7 +176,7 @@ def main() -> int:
         _Worker("pHash worker", PHASH_WORKER_COMMAND),
         _Worker("visual duplicate worker", VISUAL_WORKER_COMMAND),
     ]
-    if os.getenv("PHASH_FACE_ANALYSIS_QUEUE", "false").strip().lower() == "true":
+    if _face_analysis_worker_wanted():
         # The analysis worker is opt-in: without the flag the pHash worker scores
         # the frames itself and a second idle process would only take memory.
         workers.append(_Worker("face analysis worker", FACE_ANALYSIS_WORKER_COMMAND))

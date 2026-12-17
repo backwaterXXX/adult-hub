@@ -75,6 +75,12 @@ from common.migrations.m0047_videos_source_text_trgm_indexes import (
 from common.migrations.m0048_system_schedule_catalog_automation import (
     migration as system_schedule_catalog_automation,
 )
+from common.migrations.m0049_phash_schedule_face_auto_cast import (
+    migration as phash_schedule_face_auto_cast,
+)
+from common.migrations.m0050_face_decision_auto_gate import (
+    migration as face_decision_auto_gate,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -129,6 +135,8 @@ MIGRATIONS: tuple[Migration, ...] = (
     automation_settled_rows,
     videos_source_text_trgm_indexes,
     system_schedule_catalog_automation,
+    phash_schedule_face_auto_cast,
+    face_decision_auto_gate,
 )
 
 
@@ -184,6 +192,11 @@ APPLICATION_TABLES: tuple[str, ...] = (
     "video_proposal_events",
     "proposal_kinds",
     "video_face_analysis_jobs",
+    "face_cast_eligible_performers",
+    "face_cast_eligible_sources",
+    "face_cast_settings",
+    "face_cast_setting_events",
+    "face_cast_decisions_audit",
     "video_visual_signatures",
     "video_visual_comparisons",
     "video_visual_jobs",

@@ -271,7 +271,7 @@ CREATE TABLE public.system_schedules (
     last_job_id text,
     last_result text,
     updated_at timestamp with time zone DEFAULT CURRENT_TIMESTAMP NOT NULL,
-    CONSTRAINT system_schedules_id_check CHECK ((id = ANY (ARRAY['library-sync'::text, 'database-backup'::text, 'artwork-generation'::text, 'scene-fingerprints'::text, 'phash-generation'::text, 'catalog-audit'::text]))),
+    CONSTRAINT system_schedules_id_check CHECK ((id = ANY (ARRAY['library-sync'::text, 'database-backup'::text, 'artwork-generation'::text, 'scene-fingerprints'::text, 'phash-generation'::text, 'catalog-audit'::text, 'catalog-automation'::text]))),
     CONSTRAINT system_schedules_revision_check CHECK ((revision >= 1)),
     CONSTRAINT system_schedules_check CHECK ((((cron_expression IS NOT NULL) AND (length(cron_expression) >= 1) AND (length(cron_expression) <= 100) AND (legacy_interval_minutes IS NULL) AND (legacy_daily_at IS NULL) AND (needs_conversion = false)) OR ((cron_expression IS NULL) AND (needs_conversion = true) AND (((legacy_interval_minutes IS NOT NULL) AND (legacy_interval_minutes >= 15) AND (legacy_interval_minutes <= 43200) AND (legacy_daily_at IS NULL)) OR ((legacy_interval_minutes IS NULL) AND (legacy_daily_at IS NOT NULL) AND (legacy_daily_at ~ '^([01][0-9]|2[0-3]):[0-5][0-9]$'::text))))))
 );
@@ -620,6 +620,9 @@ CREATE TABLE public.video_face_analysis_jobs (
     updated_at timestamp with time zone DEFAULT CURRENT_TIMESTAMP NOT NULL,
     started_at timestamp with time zone,
     finished_at timestamp with time zone,
+    source_kind text DEFAULT 'queue'::text NOT NULL,
+    run_id text,
+    trigger_mode text DEFAULT 'queue'::text NOT NULL,
     CONSTRAINT video_face_analysis_jobs_state_ck CHECK ((state = ANY (ARRAY['queued'::text, 'processing'::text, 'done'::text, 'failed'::text, 'skipped'::text])))
 );
 
@@ -656,6 +659,10 @@ CREATE TABLE public.video_face_decisions (
     frames_invalid smallint NOT NULL,
     faces_usable smallint NOT NULL,
     created_at timestamp with time zone DEFAULT CURRENT_TIMESTAMP NOT NULL,
+    auto_gate text,
+    auto_gate_reason text,
+    CONSTRAINT video_face_decisions_auto_gate_ck CHECK (((auto_gate IS NULL) OR (auto_gate = ANY (ARRAY['would_apply'::text, 'already_in_cast'::text, 'blocked'::text, 'failed'::text])))),
+    CONSTRAINT video_face_decisions_auto_gate_reason_ck CHECK (((auto_gate_reason IS NULL) OR (auto_gate_reason ~ '^[a-z0-9_]{1,64}$'::text))),
     CONSTRAINT video_face_decisions_level_ck CHECK ((level = ANY (ARRAY['auto'::text, 'candidate'::text, 'no_result'::text]))),
     CONSTRAINT video_face_decisions_reason_ck CHECK ((btrim(reason) <> ''::text)),
     CONSTRAINT video_face_decisions_threshold_ck CHECK (((threshold > (0)::double precision) AND (threshold <= (1)::double precision))),
@@ -1077,6 +1084,8 @@ CREATE TABLE public.video_phash_jobs (
     processing_started_at timestamp with time zone,
     processing_duration_ms bigint DEFAULT 0 NOT NULL,
     job_kind text DEFAULT 'combined'::text NOT NULL,
+    source_kind text DEFAULT 'queue'::text NOT NULL,
+    run_id text,
     CONSTRAINT video_phash_jobs_kind_check CHECK ((job_kind = ANY (ARRAY['combined'::text, 'phash'::text, 'thumbnail'::text]))),
     CONSTRAINT video_phash_jobs_attempts_check CHECK ((attempts >= 0)),
     CONSTRAINT video_phash_jobs_bytes_read_check CHECK (((bytes_read IS NULL) OR (bytes_read >= 0))),
@@ -1912,6 +1921,7 @@ CREATE INDEX idx_video_cast_proposal_events_proposal ON public.video_cast_propos
 CREATE INDEX idx_video_face_decisions_level ON public.video_face_decisions USING btree (level, created_at DESC);
 CREATE INDEX idx_video_face_decisions_performer ON public.video_face_decisions USING btree (performer_id, created_at DESC) WHERE (performer_id IS NOT NULL);
 CREATE INDEX idx_video_face_decisions_video ON public.video_face_decisions USING btree (video_id, created_at DESC);
+CREATE INDEX video_face_decisions_auto_gate_idx ON public.video_face_decisions USING btree (auto_gate, created_at DESC) WHERE (auto_gate IS NOT NULL);
 
 ALTER TABLE ONLY public.video_face_decisions
     ADD CONSTRAINT video_face_decisions_pkey PRIMARY KEY (job_id);
@@ -2066,3 +2076,149 @@ CREATE INDEX automation_proposal_state_due ON public.automation_proposal_state U
 CREATE INDEX processing_state_due ON public.processing_state USING btree (stage, next_attempt_at);
 
 CREATE INDEX processing_state_outcome ON public.processing_state USING btree (stage, outcome);
+
+CREATE TABLE public.face_cast_eligible_performers (
+    performer_id text NOT NULL,
+    opt_in_enabled boolean DEFAULT false NOT NULL,
+    adult_verified boolean DEFAULT false NOT NULL,
+    verification_note text,
+    verified_by text,
+    verified_at timestamp with time zone,
+    revoked_at timestamp with time zone,
+    revoked_by text,
+    updated_at timestamp with time zone DEFAULT CURRENT_TIMESTAMP NOT NULL,
+    updated_by text
+);
+
+CREATE TABLE public.face_cast_eligible_sources (
+    source_key text NOT NULL,
+    source_kind text NOT NULL,
+    source_value text NOT NULL,
+    opt_in_enabled boolean DEFAULT false NOT NULL,
+    adult_verified boolean DEFAULT false NOT NULL,
+    allow_without_existing_cast boolean DEFAULT true NOT NULL,
+    verification_note text,
+    verified_by text,
+    verified_at timestamp with time zone,
+    revoked_at timestamp with time zone,
+    revoked_by text,
+    updated_at timestamp with time zone DEFAULT CURRENT_TIMESTAMP NOT NULL,
+    updated_by text,
+    CONSTRAINT face_cast_eligible_sources_source_kind_check CHECK ((source_kind = ANY (ARRAY['channel'::text, 'video'::text])))
+);
+
+CREATE TABLE public.face_cast_settings (
+    id integer NOT NULL,
+    schedule_analysis_enabled boolean DEFAULT false NOT NULL,
+    auto_apply_enabled boolean DEFAULT false NOT NULL,
+    auto_mode text DEFAULT 'off'::text NOT NULL,
+    updated_at timestamp with time zone DEFAULT CURRENT_TIMESTAMP NOT NULL,
+    updated_by text,
+    CONSTRAINT face_cast_settings_id_check CHECK ((id = 1)),
+    CONSTRAINT face_cast_settings_auto_mode_check CHECK ((auto_mode = ANY (ARRAY['off'::text, 'shadow'::text, 'auto'::text])))
+);
+
+CREATE TABLE public.face_cast_setting_events (
+    event_id bigint NOT NULL,
+    actor text NOT NULL,
+    before_settings jsonb DEFAULT '{}'::jsonb NOT NULL,
+    after_settings jsonb DEFAULT '{}'::jsonb NOT NULL,
+    reason text,
+    created_at timestamp with time zone DEFAULT CURRENT_TIMESTAMP NOT NULL
+);
+
+ALTER TABLE public.face_cast_setting_events ALTER COLUMN event_id ADD GENERATED ALWAYS AS IDENTITY (
+    SEQUENCE NAME public.face_cast_setting_events_event_id_seq
+    START WITH 1
+    INCREMENT BY 1
+    NO MINVALUE
+    NO MAXVALUE
+    CACHE 1
+);
+
+CREATE TABLE public.face_cast_decisions_audit (
+    decision_id bigint NOT NULL,
+    batch_id text NOT NULL,
+    job_id text NOT NULL,
+    video_id text NOT NULL,
+    performer_id text NOT NULL,
+    performer_name text NOT NULL,
+    source_kind text DEFAULT 'queue'::text NOT NULL,
+    run_id text,
+    mode text NOT NULL,
+    outcome text NOT NULL,
+    reason text NOT NULL,
+    rule_version text DEFAULT 'face-cast-v1'::text NOT NULL,
+    cast_before jsonb DEFAULT '[]'::jsonb NOT NULL,
+    cast_after jsonb,
+    added_names jsonb DEFAULT '[]'::jsonb NOT NULL,
+    cast_action text,
+    confirming_source text,
+    source_revision text,
+    phash_fingerprint text,
+    model_version text,
+    decided_by text NOT NULL,
+    created_at timestamp with time zone DEFAULT CURRENT_TIMESTAMP NOT NULL,
+    reverted_at timestamp with time zone,
+    reverted_by text,
+    revert_note text,
+    CONSTRAINT face_cast_decisions_audit_mode_check CHECK ((mode = ANY (ARRAY['off'::text, 'shadow'::text, 'auto'::text]))),
+    CONSTRAINT face_cast_decisions_audit_outcome_check CHECK ((outcome = ANY (ARRAY['shadow_would_apply'::text, 'applied'::text, 'blocked'::text, 'already_in_cast'::text, 'reverted'::text, 'revert_conflict'::text, 'failed'::text])))
+);
+
+ALTER TABLE public.face_cast_decisions_audit ALTER COLUMN decision_id ADD GENERATED ALWAYS AS IDENTITY (
+    SEQUENCE NAME public.face_cast_decisions_audit_decision_id_seq
+    START WITH 1
+    INCREMENT BY 1
+    NO MINVALUE
+    NO MAXVALUE
+    CACHE 1
+);
+
+ALTER TABLE ONLY public.face_cast_eligible_performers
+    ADD CONSTRAINT face_cast_eligible_performers_pkey PRIMARY KEY (performer_id);
+
+ALTER TABLE ONLY public.face_cast_eligible_performers
+    ADD CONSTRAINT face_cast_eligible_performers_performer_id_fkey FOREIGN KEY (performer_id) REFERENCES public.performer_catalog(id) ON DELETE CASCADE;
+
+ALTER TABLE ONLY public.face_cast_eligible_sources
+    ADD CONSTRAINT face_cast_eligible_sources_pkey PRIMARY KEY (source_key);
+
+ALTER TABLE ONLY public.face_cast_settings
+    ADD CONSTRAINT face_cast_settings_pkey PRIMARY KEY (id);
+
+INSERT INTO public.face_cast_settings (id, schedule_analysis_enabled, auto_apply_enabled, auto_mode)
+VALUES (1, false, false, 'off')
+ON CONFLICT (id) DO NOTHING;
+
+ALTER TABLE ONLY public.face_cast_setting_events
+    ADD CONSTRAINT face_cast_setting_events_pkey PRIMARY KEY (event_id);
+
+ALTER TABLE ONLY public.face_cast_decisions_audit
+    ADD CONSTRAINT face_cast_decisions_audit_pkey PRIMARY KEY (decision_id);
+
+ALTER TABLE ONLY public.face_cast_decisions_audit
+    ADD CONSTRAINT face_cast_decisions_audit_job_id_fkey FOREIGN KEY (job_id) REFERENCES public.video_phash_jobs(id) ON DELETE CASCADE;
+
+ALTER TABLE ONLY public.face_cast_decisions_audit
+    ADD CONSTRAINT face_cast_decisions_audit_video_id_fkey FOREIGN KEY (video_id) REFERENCES public.videos(id) ON DELETE CASCADE;
+
+CREATE INDEX video_phash_jobs_source_idx ON public.video_phash_jobs USING btree (source_kind, created_at DESC);
+
+CREATE INDEX video_face_analysis_jobs_source_idx ON public.video_face_analysis_jobs USING btree (source_kind, created_at DESC);
+
+CREATE INDEX video_face_analysis_jobs_run_idx ON public.video_face_analysis_jobs USING btree (run_id, state) WHERE (run_id IS NOT NULL);
+
+CREATE INDEX face_cast_eligible_sources_kind_idx ON public.face_cast_eligible_sources USING btree (source_kind, source_value);
+
+CREATE UNIQUE INDEX face_cast_decisions_audit_job_performer_mode_idx ON public.face_cast_decisions_audit USING btree (job_id, performer_id, mode);
+
+CREATE INDEX face_cast_decisions_audit_recent_idx ON public.face_cast_decisions_audit USING btree (created_at DESC, decision_id DESC);
+
+CREATE INDEX face_cast_decisions_audit_source_idx ON public.face_cast_decisions_audit USING btree (source_kind, created_at DESC);
+
+CREATE INDEX face_cast_decisions_audit_batch_idx ON public.face_cast_decisions_audit USING btree (batch_id);
+
+CREATE INDEX face_cast_decisions_audit_video_idx ON public.face_cast_decisions_audit USING btree (video_id, created_at DESC);
+
+CREATE INDEX face_cast_decisions_audit_outcome_idx ON public.face_cast_decisions_audit USING btree (outcome, created_at DESC);

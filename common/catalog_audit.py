@@ -13,7 +13,10 @@ Every check is read-only and returns a count plus a sample.
 from __future__ import annotations
 
 from datetime import datetime, timezone
+from pathlib import Path
 
+from common import db
+from common import performer_photos as performer_photo_files
 from common.performers import (is_known_non_performer_label, is_non_performer_name,
                                strip_studio_prefix)
 
@@ -100,17 +103,117 @@ def _unresolved_credits(conn, limit: int) -> dict:
                   len(misses), misses[:limit], note=f"{lost} video credit(s) affected")
 
 
-def _missing_photos(conn, limit: int) -> dict:
-    total = conn.execute(
-        "SELECT count(*) FROM performer_stats WHERE NOT has_photo").fetchone()[0]
-    rows = conn.execute("""
-        SELECT canonical_name, video_count FROM performer_stats
-        WHERE NOT has_photo
-        ORDER BY video_count DESC, canonical_name
-        LIMIT %s
-    """, (max(1, limit),)).fetchall()
-    return _check("missing_photos", "Performers without artwork", INFO, int(total),
-                  [{"name": name, "videos": int(videos)} for name, videos in rows])
+def _missing_photo_reason(
+    name: str,
+    flag: bool,
+    index: dict,
+    root: Path,
+    ready: bool,
+    conflicts: set[str],
+    fallback_dir_cache: dict,
+) -> str | None:
+    lower = name.lower()
+    if lower in conflicts:
+        return "identity_conflict"
+    if not ready:
+        # Without a readable mount we cannot verify local files; preserve the
+        # legacy flag based count instead of marking every profile missing.
+        return "unverifiable" if flag else "no_artwork"
+    resources = performer_photo_files.displayable_resources(index, name)
+    if not resources:
+        resources = performer_photo_files.fallback_displayable_resources(
+            root, name, fallback_dir_cache, resolved_root=True,
+        )
+    if resources:
+        return None
+    if flag:
+        return "unavailable_despite_flag"
+    return "non_displayable_entries" if index.get(lower) else "no_artwork"
+
+
+def _missing_photos(conn, limit: int, media_root=None) -> dict:
+    """Profiles without a displayable local artwork, with indistinguishable reasons.
+
+    The old query only counted ``NOT has_photo``, so an entry whose flag was true
+    but pointed at a URL/missing file was invisible.  Categories are reported in
+    the note and per-detail ``reason`` while the check stays INFO: artwork is an
+    optional enrichment, not a mandatory intervention.
+    """
+    root = (
+        Path(media_root).resolve()
+        if media_root is not None
+        else performer_photo_files.current_media_root()
+    )
+    ready = performer_photo_files.media_root_ready(root)
+    tables = set(db.table_names(conn))
+    profile_rows = conn.execute("""
+        SELECT canonical_id, canonical_name, video_count, has_photo
+        FROM performer_stats
+        ORDER BY video_count DESC, canonical_name, canonical_id
+    """).fetchall()
+    names = [str(row[1] or "").strip() for row in profile_rows]
+    if "performer_photos" in tables:
+        index = performer_photo_files.load_photo_index(conn, None, root, verify_files=ready)
+    else:
+        index = {}
+    shared_conflicts = performer_photo_files.shared_canonical_conflicts(conn, tables, names)
+    name_only = [
+        str(row[1] or "").strip() for row in profile_rows
+        if str(row[0] or "").startswith("name:")
+    ]
+    alias_conflicts = (
+        performer_photo_files.conflicting_alias_names(conn, tables, name_only)
+        if name_only else set()
+    )
+    conflicts = shared_conflicts | alias_conflicts
+
+    counts = {
+        "no_artwork": 0,
+        "non_displayable_entries": 0,
+        "unavailable_despite_flag": 0,
+        "identity_conflict": 0,
+        "unverifiable": 0,
+    }
+    flagged_total = 0
+    issues = []
+    fallback_dir_cache: dict[Path, tuple[str, object]] = {}
+    for canonical_id, raw_name, videos, has_photo in profile_rows:
+        name = str(raw_name or "").strip()
+        flag = bool(has_photo)
+        reason = _missing_photo_reason(
+            name, flag, index, root, ready, conflicts, fallback_dir_cache,
+        )
+        if reason is None:
+            continue
+        if reason == "unverifiable":
+            counts["unverifiable"] += 1
+            continue
+        counts[reason] += 1
+        issues.append({
+            "name": name,
+            "videos": int(videos),
+            "reason": reason,
+        })
+        if flag:
+            flagged_total += 1
+    total = len(issues)
+    note = (
+        "Breakdown: no_artwork={no_artwork}, non_displayable_entries={non_displayable_entries}, "
+        "unavailable_despite_flag={unavailable_despite_flag}, identity_conflict={identity_conflict}, "
+        "unverifiable={unverifiable}; media_root={state}; flagged_present={flagged}"
+    ).format(
+        **counts,
+        state="ready" if ready else "unverified",
+        flagged=flagged_total,
+    )
+    return _check(
+        "missing_photos",
+        "Performers without artwork",
+        INFO,
+        total,
+        issues[:max(1, limit)],
+        note=note,
+    )
 
 
 def _as_datetime(value) -> datetime:
@@ -142,12 +245,13 @@ def _stats_freshness(conn, max_age_hours: int) -> dict:
                   len(problems), problems)
 
 
-def build_report(conn, limit: int = 10, max_age_hours: int = DEFAULT_MAX_AGE_HOURS) -> dict:
+def build_report(conn, limit: int = 10, max_age_hours: int = DEFAULT_MAX_AGE_HOURS,
+                 media_root=None) -> dict:
     checks = [
         _duplicate_identities(conn, limit),
         _studio_prefixed_names(conn, limit),
         _unresolved_credits(conn, limit),
-        _missing_photos(conn, limit),
+        _missing_photos(conn, limit, media_root=media_root),
         _stats_freshness(conn, max_age_hours),
     ]
     failing = [one for one in checks

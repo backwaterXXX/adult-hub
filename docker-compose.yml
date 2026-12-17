@@ -58,6 +58,8 @@ services:
       - TELEGRAM_OSHASH_BACKFILL_PER_RUN=${TELEGRAM_OSHASH_BACKFILL_PER_RUN:-500}
       - TELEGRAM_CODEC_BACKFILL_PER_RUN=${TELEGRAM_CODEC_BACKFILL_PER_RUN:-200}
       - TELEGRAM_PHASH_BATCH_SIZE=${TELEGRAM_PHASH_BATCH_SIZE:-20}
+      # Scheduled pHash-generation frame extraction for face analysis (0.8.2+, default OFF).
+      # The one face block for this service: the flags below are the only ones it reads.
       - CONFIG_PATH=${CONFIG_PATH:-/config/config.yaml}
       - DATA_DIR=${DATA_DIR:-/data}
       - MEDIA_DIR=/media/adult
@@ -78,6 +80,15 @@ services:
       # Analysis runs in a queue worker of its own, so pHash never waits for it.
       - PHASH_FACE_ANALYSIS_QUEUE=${PHASH_FACE_ANALYSIS_QUEUE:-false}
       - PHASH_FACE_ANALYSIS_TIMEOUT_SECONDS=${PHASH_FACE_ANALYSIS_TIMEOUT_SECONDS:-120}
+      # Scheduled pHash-generation face analysis and reversible auto-cast (0.8.2+, default OFF).
+      # SHADOW stores the decision only; the crops and the review proposals it could
+      # produce are separate opt-ins, so a measurement run writes no faces to the DB.
+      - PHASH_SCHEDULE_FACE_ANALYSIS_ENABLED=${PHASH_SCHEDULE_FACE_ANALYSIS_ENABLED:-false}
+      - PHASH_ML_FRAMES_DIR=${PHASH_ML_FRAMES_DIR:-/data/cache/phash-ml-frames}
+      - FACE_CAST_AUTO_MODE=${FACE_CAST_AUTO_MODE:-off}
+      - FACE_CAST_AUTO_APPLY_ENABLED=${FACE_CAST_AUTO_APPLY_ENABLED:-false}
+      # A claimed analysis whose worker died is handed back to the queue after this long.
+      - FACE_ANALYSIS_RECOVERY_HOURS=${FACE_ANALYSIS_RECOVERY_HOURS:-1}
       # Reference galleries and the lookalike audit decay when nobody runs the
       # tools, so the resolver takes a bounded slice of both on a timer.
       - BIOMETRIC_MAINTENANCE_ENABLED=${BIOMETRIC_MAINTENANCE_ENABLED:-false}
@@ -177,6 +188,12 @@ services:
       - TELEGRAM_OSHASH_BACKFILL_PER_RUN=${TELEGRAM_OSHASH_BACKFILL_PER_RUN:-500}
       - TELEGRAM_CODEC_BACKFILL_PER_RUN=${TELEGRAM_CODEC_BACKFILL_PER_RUN:-200}
       - TELEGRAM_PHASH_BATCH_SIZE=${TELEGRAM_PHASH_BATCH_SIZE:-20}
+      # Scheduled pHash-generation frame extraction for face analysis (0.8.2+, default OFF).
+      # Only the flags read by sync are passed; detector models and auto-cast live in resolver.
+      - ADULT_HUB_BIOMETRIC_ENABLED=${ADULT_HUB_BIOMETRIC_ENABLED:-false}
+      - PHASH_FACE_SHADOW_ENABLED=${PHASH_FACE_SHADOW_ENABLED:-false}
+      - PHASH_SCHEDULE_FACE_ANALYSIS_ENABLED=${PHASH_SCHEDULE_FACE_ANALYSIS_ENABLED:-false}
+      - PHASH_ML_FRAMES_DIR=${PHASH_ML_FRAMES_DIR:-/data/cache/phash-ml-frames}
     volumes:
       - /etc/localtime:/etc/localtime:ro
       - ./config.yaml:/config/config.yaml:ro

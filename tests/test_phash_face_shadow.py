@@ -14,6 +14,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 
+from common.phash_schedule_face import UNKNOWN_MODE
 import resolver.face_analysis_entry as face_analysis_entry
 import resolver.face_shadow as face_shadow
 import resolver.phash_subprocess_entry as phash_subprocess_entry
@@ -228,7 +229,10 @@ class TestFaceShadowEndToEnd(unittest.TestCase):
             "frames": {"frames_in": 0, "faces_usable": 0},
         }
         captured = {}
-        with patch.object(face_shadow, "store_decision",
+        # A known mode: the attempt is recorded so the table keeps its denominator.
+        # With no trustworthy mode the run stops before any row exists (D61).
+        with patch.object(face_shadow, "resolve_auto_mode", return_value="off"), \
+             patch.object(face_shadow, "store_decision",
                           side_effect=lambda _db, _job, _payload, summary, **_kw:
                           captured.setdefault("summary", summary)):
             result = face_shadow.evaluate_face_shadow("postgresql://unused", "job-skip", payload)
@@ -448,6 +452,94 @@ class TestGalleryInputsCache(unittest.TestCase):
             face_shadow.gallery_inputs_cached(
                 None, gallery_loader=self._loader, model_version="model-b", now=110.0)
         self.assertEqual(self.loads, 2)
+
+
+class TestShadowIsolation(unittest.TestCase):
+    """SHADOW measures; it leaves neither a face nor a name behind.
+
+    The mode is what decides, not a switch: a pilot started from the panel writes
+    the decision and the verdict, and nothing that could be read back as a cast.
+    """
+
+    PAYLOAD = {
+        "status": "ok",
+        "video_id": "telegram:-100:9:1",
+        "model_version": "buffalo_l",
+        "frames": {"frames_in": 25, "faces_usable": 2},
+        "observations": [
+            {"embedding": [1.0, 0.0, 0.0, 0.0], "box_min_side": 128, "timestamp": 5.0},
+            {"embedding": [1.0, 0.0, 0.0, 0.0], "box_min_side": 128, "timestamp": 25.0},
+        ],
+    }
+    GALLERIES = {"performer-1": (1.0, 0.0, 0.0, 0.0)}
+
+    def setUp(self) -> None:
+        self._reset_gallery_cache()
+        self.addCleanup(self._reset_gallery_cache)
+
+    @staticmethod
+    def _reset_gallery_cache() -> None:
+        face_shadow._GALLERY_CACHE["inputs"] = None
+        face_shadow._GALLERY_CACHE["loaded_at"] = 0.0
+        face_shadow._GALLERY_CACHE["model_version"] = ""
+
+    def _run(self, mode: str, env: dict[str, str] | None = None) -> tuple[list[str], dict]:
+        calls: list[str] = []
+        captured: dict = {}
+        with patch.object(face_shadow, "resolve_auto_mode", return_value=mode), \
+             patch.object(face_shadow, "store_decision",
+                          side_effect=lambda *a, **k: calls.append("decision")), \
+             patch.object(face_shadow, "store_evidence",
+                          side_effect=lambda *a, **k: calls.append("evidence")), \
+             patch.object(face_shadow, "record_decision_proposal",
+                          side_effect=lambda *a, **k: calls.append("proposal")), \
+             patch.object(face_shadow, "apply_auto_cast_if_enabled",
+                          side_effect=lambda *a, **k: captured.setdefault("auto", {"outcome": "shadow_would_apply"})), \
+             patch("resolver.face_shadow.db.connect", return_value=_FakeConn()), \
+             patch.dict(os.environ, env or {}, clear=False):
+            face_shadow.evaluate_face_shadow(
+                "postgresql://unused", "job-shadow", self.PAYLOAD,
+                gallery_loader=lambda _conn: (self.GALLERIES, set()))
+        return calls, captured
+
+    def test_shadow_keeps_the_decision_and_stores_no_crop_or_proposal(self):
+        """F15/D59: the decision row is the measurement; the artefacts are not."""
+        calls, _ = self._run("shadow")
+        self.assertEqual(calls, ["decision"])
+
+    def test_no_switch_can_make_shadow_store_a_crop_or_a_proposal(self):
+        """Extra settings must not lift the guarantee: there is nothing to opt in."""
+        # Deliberately the flag names 0.8.2 removed: they must stay dead, so a
+        # stale compose file or .env from the earlier pilot widens nothing.
+        calls, _ = self._run("shadow", {
+            "FACE_CAST_SHADOW_EVIDENCE_ENABLED": "true",
+            "FACE_CAST_SHADOW_PROPOSALS_ENABLED": "true",
+        })
+        self.assertEqual(calls, ["decision"])
+
+    def test_outside_shadow_the_manual_paths_keep_their_behaviour(self):
+        """The 0.8.0 pHash review still stores what it always stored."""
+        calls, _ = self._run("off")
+        self.assertEqual(calls, ["decision", "evidence", "proposal"])
+
+    def test_the_mode_comes_from_the_panel_row_not_only_the_environment(self):
+        """A pilot started from the panel must behave like SHADOW."""
+        with patch("common.phash_schedule_face.load_face_cast_settings",
+                   return_value={"auto_mode": "shadow"}), \
+             patch("resolver.face_shadow.db.connect", return_value=_FakeConn()):
+            self.assertEqual(face_shadow.resolve_auto_mode("postgresql://unused"), "shadow")
+
+    def test_an_unreadable_database_has_no_mode_and_writes_nothing(self):
+        """D61: an unreadable row is not "off" - off keeps people on purpose."""
+        with patch("resolver.face_shadow.db.connect", side_effect=RuntimeError("down")):
+            self.assertEqual(face_shadow.resolve_auto_mode("postgresql://unused"),
+                             UNKNOWN_MODE)
+        # Nothing that names a person is allowed in the unknown state...
+        self.assertFalse(face_shadow.shadow_artifacts_allowed("evidence", mode=UNKNOWN_MODE))
+        self.assertFalse(face_shadow.shadow_artifacts_allowed("proposals", mode=UNKNOWN_MODE))
+        # ...while an explicitly chosen OFF keeps its manual review.
+        self.assertTrue(face_shadow.shadow_artifacts_allowed("evidence", mode="off"))
+        self.assertTrue(face_shadow.shadow_artifacts_allowed("proposals", mode="off"))
 
 
 class TestDecisionProposal(unittest.TestCase):

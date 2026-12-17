@@ -171,3 +171,52 @@ Run individual checks with `make python-test`, `make ui-contracts`, `make js-che
 `VERSION` defines the application version reported by the resolver and sync service. `make deploy` uses that value for image tags and the OCI version label. Keep release tags (`vX.Y.Z`), `VERSION`, source commits, and resolver/sync images aligned for deployment and rollback. Deploy compatible resolver and sync builds together.
 
 0.6.0 replaced the numbered migration chain with a single schema baseline: `schema_migrations` holds one row, and a database created by 0.5.x upgrades without work. Databases older than that are refused instead of upgraded in place, so restore a dump or rebuild — see the upgrade note in [INSTALL.md](INSTALL.md).
+
+0.8.2 keeps the 0.8.0 features and adds three schema migrations (0048, which allows a
+`catalog-automation` row in `system_schedules`; 0049, which adds the scheduled
+face-analysis queue, the settings row, its audit tables and the proposal undo trail; and
+0050, which adds the `auto_gate` verdict columns to the face-decision row).
+The work prepared as 0.8.1 after 0.8.0 was never published on its own; it ships here,
+so an upgrade from 0.8.0 applies 0048, 0049 and 0050 in one migrator pass and there is no
+separate 0.8.1 step.
+
+Carried in from that work:
+
+- performer portraits are chosen from a local, displayable file even when a row with an
+  external image URL exists for the same name, and `photo_count`, "Only with photos" and
+  "Most photos" now count the pictures the profile actually shows;
+- the catalog audit separates "no artwork" from "entries that cannot be shown", a stale
+  `has_photo` flag and an unresolved identity conflict, without raising severity;
+- catalog automation reviews the waiting proposals in batched queries and records which
+  owner runs it: the `library-sync` stage (default) or the independent schedule, which a
+  busy slot retries after about two minutes instead of losing the interval;
+- the Admin schedule panel names the owner and reports "nothing runs it" as a problem.
+
+New in 0.8.2, default OFF:
+
+- a scheduled `phash-generation` run can extract frames and hand them to a separate face
+  analysis queue (`ADULT_HUB_BIOMETRIC_ENABLED`, `PHASH_FACE_SHADOW_ENABLED`,
+  `PHASH_SCHEDULE_FACE_ANALYSIS_ENABLED`, `PHASH_FACE_ANALYSIS_QUEUE`). With those flags
+  off the run is the 0.8.0 pHash and nothing else: no frames, no queue row, no model.
+- SHADOW only measures: it keeps the decision row (level, reason, score, frame counters)
+  and one verdict code per film - would a write have happened, and why not - and writes
+  no crop, no proposal, no name, no candidate id and no cast list. No flag widens that;
+  a database switch in the panel and the environment flags resolve to one effective
+  setting that sync, the worker and the panel all report.
+- the queue survives a crash: a row claimed by a worker that never finished is returned to
+  the queue after `FACE_ANALYSIS_RECOVERY_HOURS` while its frames exist, and closed as
+  `failed`/`frames_missing` when they do not. Cleanup only touches directories this
+  application created under `PHASH_ML_FRAMES_DIR`, and a scheduled run never finishes an
+  operator's own `queued` or `processing` pHash job for them.
+- the Admin panel gains the settings page, queue and job counters, the decision history and
+  the undo of an automatic assignment, with every value behind `ADMIN_ACCESS_TOKEN`.
+
+Automatic cast assignment stays blocked. It needs `FACE_CAST_AUTO_MODE=auto`, the separate
+`FACE_CAST_AUTO_APPLY_ENABLED` write switch, a verified performer and material opt-in, an
+accepted confirmation from a trusted reviewer, and a margin over the runner-up gallery; the
+release also closes the confirmation, conflict, rejection and undo gaps found in the audit of
+the unpublished 0.8.1 face work. Do not enable it until recognition quality has been measured
+on real material — a SHADOW pilot is the only supported way to measure it.
+
+Measured timings quoted for this release come from synthetic databases; the figures are not a
+workload guarantee.

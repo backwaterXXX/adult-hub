@@ -112,6 +112,73 @@ Configure these opt-in variables only when enabling server-side or worker-upload
 | `PHASH_SERVER_IDLE_BYTES_PER_SECOND` | `10000000` | Download rate limit during idle extraction (10 MB/s). |
 | `PHASH_ACCEPTED_DECODER_PROFILES` | `""` | Comma-separated list of allowed decoder profile identifiers. |
 
+#### Scheduled Face Analysis & Reversible Auto-Cast (0.8.2+, Default OFF)
+
+All face-analysis and auto-cast flags default to disabled (`false` / `off`) and require explicit opt-in verification on both the performer and the material/channel before any automatic cast write can happen. Both `sync` and `resolver` containers run as UID `10000` (`appuser`) and mount the same `/data` host volume so `/data/cache/phash-ml-frames` can be written by `sync` and cleaned by `resolver`.
+
+| Variable | Service(s) | Default | Description |
+| :--- | :--- | :--- | :--- |
+| `ADULT_HUB_BIOMETRIC_ENABLED` | `sync`, `resolver` | `false` | Master biometric kill switch required for any face detection or gallery work. |
+| `PHASH_FACE_SHADOW_ENABLED` | `sync`, `resolver` | `false` | Master face-shadow kill switch gating frame extraction and shadow scoring. |
+| `PHASH_SCHEDULE_FACE_ANALYSIS_ENABLED` | `sync`, `resolver` | `false` | Lets scheduled `phash-generation` extract frames during the same stream read and enqueue `video_face_analysis_jobs`. |
+| `PHASH_ML_FRAMES_DIR` | `sync`, `resolver` | `/data/cache/phash-ml-frames` | Shared directory inside the `/data` mount visible to both `adult-sync` and `adult-resolver` (`0700` per-job subdirectories). |
+| `PHASH_FACE_ANALYSIS_QUEUE` | `resolver` | `false` | Enables the background `face_analysis_worker` loop inside `resolver`. |
+| `PHASH_FACE_ANALYSIS_SEPARATE` | `resolver` | `false` | Keeps manual/queue `video_phash_jobs` frame extraction separate from detector scoring. |
+| `FACE_CAST_AUTO_MODE` | `resolver` | `off` | Auto-cast policy mode: `off` (default), `shadow`, or `auto` (requires `FACE_CAST_AUTO_APPLY_ENABLED=true`). `shadow` has no side effects at all: it keeps the decision row and one verdict code per film - how many would have been cast and why not - and writes no crop, no proposal, no name, no candidate id and no cast list. Nothing lifts that; there is no switch that makes SHADOW store people. If the settings row cannot be read, the run stops before it stores anything about the film and reports `settings_unavailable` instead of a decision - an unreadable row is not `off`, and `off` is the manual review that keeps a candidate on purpose. |
+| `FACE_CAST_AUTO_APPLY_ENABLED` | `resolver` | `false` | Independent hard kill switch for automatic cast writes; must be `true` before DB or runtime `auto` mode can modify `videos.performers`. |
+| `FACE_ANALYSIS_RECOVERY_HOURS` | `resolver` | `1` | Age after which a `processing` analysis row whose worker died is returned to the queue (or closed as `failed`/`frames_missing` when its frames are gone). |
+
+### 2.7 Catalog Automation: Which Path Runs It
+
+Catalog automation reviews the waiting proposal queue. It has two possible owners and the
+service resolves exactly one of them every time it needs to know:
+
+| Owner | Where it runs | When it is chosen |
+| :--- | :--- | :--- |
+| Independent schedule | `catalog-automation` row in **Admin → Schedules** | The row is enabled. It runs on its own interval and does not need a sync pass. |
+| Library-sync stage | The `catalog-automation` stage of the `library-sync` pass | The row is missing, disabled, or still disabled from its first install. |
+
+`sync:` keys (YAML only — these settings have no environment variable, like the other
+catalog-automation keys):
+
+| Key | Default | Description |
+| :--- | :--- | :--- |
+| `catalog_automation_enabled` | `true` | Global switch. `false` stops both owners; the Admin row shows *switched off in the configuration*. |
+| `catalog_automation_per_run` | `200` | Proposals one pass looks at. It also bounds the work when the schedule owns the pass. |
+| `catalog_automation_independent_enabled` | `false` | Arms the independent schedule on the next start: the row is seeded enabled. Leave `false` to keep the work inside the library sync. |
+| `catalog_automation_interval_minutes` | `30` | Base interval of the independent schedule (seeded cron) and the base for the adaptive backoff below. |
+| `catalog_automation_adaptive` | `true` | Stretch the interval after an empty pass and shorten it after a truncated one. `false` keeps the base interval. |
+| `catalog_automation_min_interval_minutes` | `15` | Shortest adaptive interval, used when a pass hit its per-run limit. |
+| `catalog_automation_max_interval_minutes` | `120` | Longest adaptive interval, also caps the failure backoff. |
+
+Precedence, highest first:
+
+1. `catalog_automation_enabled: false` — nothing runs, whichever row exists.
+2. An **enabled** `catalog-automation` row — the independent schedule owns cyclic runs.
+3. A row **disabled in Admin** — the library sync runs the stage instead; the Admin panel says so.
+4. A row still at its initial revision and disabled — `catalog_automation_independent_enabled`
+   explains the state in the Admin panel, and the library sync keeps running the stage until a
+   restart seeds the row enabled or an operator enables it in Admin.
+5. The `catalog-automation` stage switched off in Admin while no schedule owns it — nothing runs
+   and the Admin panel marks the row **with a problem**, rather than reporting a stale success.
+
+An operator's own "Run now" request is honoured even when the row is disabled, because it is an
+explicit instruction from a person, not a cyclic slot.
+
+**Returning to the library sync:** open **Admin → Schedules**, disable the `catalog-automation`
+row, and set `catalog_automation_independent_enabled: false` so the next start does not seed it
+enabled again. The next sync pass picks the stage up; its result appears under `library-sync` in
+the same panel, and the stage row shows the last automatic pass.
+
+**Moving to the independent schedule:** set `catalog_automation_independent_enabled: true` and
+restart the stack, or simply enable the row in Admin for an immediate switch. Leave
+`catalog_automation_interval_minutes` at a value that keeps up with the queue; the adaptive
+backoff stretches it when nothing waits.
+
+When a run finds the sync pass holding the lock, the schedule records
+`skipped_overlap` ("Previous run still active") and retries after about two minutes instead of
+waiting for the full interval. A run an operator queued in the meantime always wins.
+
 ---
 
 ## 3. Supported Deployment Topologies

@@ -11,14 +11,30 @@ from pg_helper import PgTestCase
 from sync import runner, sync, sync_orchestration
 
 
+class _RowConn:
+    """A connection stub that answers the one schedule-row lookup the mode reads."""
+
+    def __init__(self, row):
+        self._row = row
+
+    def execute(self, sql, params=()):
+        row = self._row
+
+        class _Cursor:
+            def fetchone(self_inner):
+                return row
+
+        return _Cursor()
+
+
 class OrchestrationErrorVisibilityTests(unittest.TestCase):
-    def _sp(self):
-        return SimpleNamespace(conn=object())
+    def _sp(self, row=None):
+        return SimpleNamespace(conn=object() if row is None else _RowConn(row))
 
     def test_batch_exception_is_recorded_in_stage_problems(self):
         problems = []
         with patch.object(sync, "CATALOG_AUTOMATION_ENABLED", True), \
-             patch.object(sync, "CATALOG_AUTOMATION_INDEPENDENT_ENABLED", False, create=True), \
+             patch.object(sync, "CATALOG_AUTOMATION_INDEPENDENT_ENABLED", False), \
              patch.object(sync, "run_catalog_automation", side_effect=RuntimeError("db_boom")):
             sync_orchestration._run_catalog_automation(self._sp(), problems)
         self.assertEqual(len(problems), 1)
@@ -27,24 +43,36 @@ class OrchestrationErrorVisibilityTests(unittest.TestCase):
     def test_item_failures_are_recorded_in_stage_problems(self):
         problems = []
         with patch.object(sync, "CATALOG_AUTOMATION_ENABLED", True), \
-             patch.object(sync, "CATALOG_AUTOMATION_INDEPENDENT_ENABLED", False, create=True), \
+             patch.object(sync, "CATALOG_AUTOMATION_INDEPENDENT_ENABLED", False), \
              patch.object(sync, "run_catalog_automation", return_value={"failed": 2, "considered": 5}):
             sync_orchestration._run_catalog_automation(self._sp(), problems)
         self.assertEqual(problems, ["2 item(s) failed"])
 
-    def test_independent_mode_skips_in_sync_automation(self):
+    def test_an_enabled_schedule_keeps_the_sync_stage_idle(self):
         problems = []
         with patch.object(sync, "CATALOG_AUTOMATION_ENABLED", True), \
-             patch.object(sync, "CATALOG_AUTOMATION_INDEPENDENT_ENABLED", True, create=True), \
+             patch.object(sync, "CATALOG_AUTOMATION_INDEPENDENT_ENABLED", False), \
+             patch("common.schedule_stages.stage_enabled", return_value=True), \
              patch.object(sync, "run_catalog_automation") as mock_run:
-            sync_orchestration._run_catalog_automation(self._sp(), problems)
+            sync_orchestration._run_catalog_automation(self._sp(row=(True, 1)), problems)
         mock_run.assert_not_called()
+        self.assertEqual(problems, [])
+
+    def test_the_flag_alone_does_not_silence_both_owners(self):
+        """N1 regression: the flag used to disable the stage without enabling the schedule."""
+        problems = []
+        with patch.object(sync, "CATALOG_AUTOMATION_ENABLED", True), \
+             patch.object(sync, "CATALOG_AUTOMATION_INDEPENDENT_ENABLED", True), \
+             patch("common.schedule_stages.stage_enabled", return_value=True), \
+             patch.object(sync, "run_catalog_automation", return_value={"considered": 3}) as mock_run:
+            sync_orchestration._run_catalog_automation(self._sp(row=(False, 1)), problems)
+        mock_run.assert_called_once()
         self.assertEqual(problems, [])
 
     def test_busy_lock_skips_without_error(self):
         problems = []
         with patch.object(sync, "CATALOG_AUTOMATION_ENABLED", True), \
-             patch.object(sync, "CATALOG_AUTOMATION_INDEPENDENT_ENABLED", False, create=True), \
+             patch.object(sync, "CATALOG_AUTOMATION_INDEPENDENT_ENABLED", False), \
              patch.object(sync, "run_catalog_automation", return_value={"busy": True, "considered": 0}):
             sync_orchestration._run_catalog_automation(self._sp(), problems)
         self.assertEqual(problems, [])

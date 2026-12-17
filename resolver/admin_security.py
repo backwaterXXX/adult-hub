@@ -63,3 +63,21 @@ def write_authorized(request, *, blocked: bool, public: bool, token: str | None 
         return True
     except (ValueError, TypeError, AttributeError):
         return False
+
+
+async def json_body(request, *, max_bytes: int = 256 * 1024):
+    """The request's JSON object, read only after the caller authorized it.
+
+    A declared ``Body(...)`` would make FastAPI parse (and reject) the payload
+    before the handler runs, which answers a malformed body before the origin
+    check every admin mutation makes first. The size limit is the one the rest
+    of the panel already applies.
+    """
+    length = request.headers.get("content-length")
+    try:
+        if length is not None and int(length) > max_bytes:
+            return None
+        payload = await request.json()
+    except Exception:
+        return None
+    return payload if isinstance(payload, dict) else None

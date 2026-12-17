@@ -370,14 +370,16 @@ def _source_unavailable(record: dict[str, Any], now: float) -> dict[str, Any] | 
     return None
 
 
-def _satisfied_cast(conn, record: dict[str, Any], movie: dict[str, Any]) -> dict[str, Any] | None:
+def _satisfied_cast(conn, record: dict[str, Any], movie: dict[str, Any], *,
+                    answers_fn=None) -> dict[str, Any] | None:
     from common.video_cast_proposals import _catalog_name
 
     payload = record.get("payload") or {}
     name = _catalog_name(conn, record.get("performer_id"),
                          payload.get("performer_name") or "")
     if name is None:
-        claims = _name_answers(conn, record)
+        claims = (answers_fn(conn, record) if answers_fn is not None
+                  else _name_answers(conn, record))
         if len(claims) != 1:
             return None
         name = claims[0]
@@ -656,15 +658,183 @@ def _evaluate_metadata(conn, record: dict[str, Any], movie: dict[str, Any],
     return None
 
 
+def _batch_fetch_by_id(conn, performer_ids: list[str]) -> dict[str, list[str]]:
+    by_id: dict[str, list[str]] = {}
+    if not performer_ids:
+        return by_id
+    for pid, pname in conn.execute(
+        "SELECT id, name FROM performer_catalog WHERE id = ANY(%s)",
+        (performer_ids,),
+    ).fetchall():
+        cleaned = str(pname or "").strip()
+        by_id[str(pid)] = [cleaned] if cleaned else []
+    return by_id
+
+
+def _batch_fetch_candidates(conn, candidates: list[str]):
+    from common.performer_alias_names import alias_map
+
+    folded_by_cand: dict[str, str] = {}
+    catalog_by_folded: dict[str, set[str]] = {}
+    alias_by_norm: dict[str, set[str]] = {}
+    aliases = alias_map(conn) if candidates else {}
+    if not candidates:
+        return folded_by_cand, catalog_by_folded, alias_by_norm, aliases
+
+    folded_expr = NAME_NORMALIZED_SQL.format("x")
+    for cand, folded in conn.execute(
+        f"SELECT x, {folded_expr} FROM unnest(%s::text[]) AS x",
+        (candidates,),
+    ).fetchall():
+        folded_by_cand[str(cand)] = str(folded or "")
+
+    unique_folded = sorted({v for v in folded_by_cand.values() if v})
+    if unique_folded:
+        cat_expr = NAME_NORMALIZED_SQL.format("c.name")
+        for folded, cname in conn.execute(
+            f"SELECT {cat_expr}, c.name FROM performer_catalog AS c WHERE {cat_expr} = ANY(%s)",
+            (unique_folded,),
+        ).fetchall():
+            cleaned = str(cname or "").strip()
+            if cleaned:
+                catalog_by_folded.setdefault(str(folded), set()).add(cleaned)
+
+    unique_norms = sorted({_flatten(c) for c in candidates if _flatten(c)})
+    if unique_norms:
+        for norm, cname in conn.execute(
+            "SELECT a.normalized, c.name FROM performer_catalog_aliases AS a"
+            " JOIN performer_catalog AS c ON c.id = a.performer_id"
+            " WHERE a.approved AND a.normalized = ANY(%s)",
+            (unique_norms,),
+        ).fetchall():
+            cleaned = str(cname or "").strip()
+            if cleaned:
+                alias_by_norm.setdefault(str(norm), set()).add(cleaned)
+    return folded_by_cand, catalog_by_folded, alias_by_norm, aliases
+
+
+def _batch_name_answers(conn, records: list[dict[str, Any]]) -> dict[tuple[str, str], list[str]]:
+    """Resolve _name_answers for a batch of records with at most one catalog scan."""
+    from common.performer_alias_names import canonical_names
+
+    if not records:
+        return {}
+    performer_ids = sorted({str(r["performer_id"]) for r in records if r.get("performer_id")})
+    candidates = sorted({
+        name_candidate(r) for r in records
+        if not r.get("performer_id") and name_candidate(r) and _flatten(name_candidate(r))
+    })
+    by_id = _batch_fetch_by_id(conn, performer_ids)
+    folded_by_cand, catalog_by_folded, alias_by_norm, aliases = _batch_fetch_candidates(conn, candidates)
+
+    resolved: dict[tuple[str, str], list[str]] = {}
+    for rec in records:
+        pid = rec.get("performer_id")
+        if pid:
+            key = ("id", str(pid))
+            resolved.setdefault(key, list(by_id.get(str(pid), [])))
+            continue
+        cand = name_candidate(rec)
+        norm = _flatten(cand)
+        key = ("cand", cand)
+        if key in resolved:
+            continue
+        if not norm:
+            resolved[key] = []
+            continue
+        folded = folded_by_cand.get(cand, "")
+        raw_names = sorted(catalog_by_folded.get(folded, set()) | alias_by_norm.get(norm, set()))
+        resolved[key] = sorted(canonical_names(raw_names, aliases))
+    return resolved
+
+
+def _woken_defer_proposal_ids(conn, current: float) -> list[str]:
+    """Return due defer.name_unknown_in_catalog proposal IDs whose name now exists."""
+    due_rows = conn.execute(
+        "SELECT s.proposal_id,"
+        "       coalesce(s.details->>'candidate_name', ''),"
+        "       coalesce(nullif(s.details->>'candidate_normalized', ''), '')"
+        " FROM automation_proposal_state s"
+        " JOIN video_proposals p ON p.proposal_id = s.proposal_id"
+        " WHERE p.status = 'pending'"
+        "   AND s.decision = 'defer'"
+        "   AND s.rule_id = 'defer.name_unknown_in_catalog'"
+        "   AND (s.next_attempt_at IS NULL OR s.next_attempt_at <= to_timestamp(%s))"
+        "   AND coalesce(s.details->>'candidate_name', '') <> ''",
+        (current,),
+    ).fetchall()
+    if not due_rows:
+        return []
+
+    candidates = sorted({str(row[1]) for row in due_rows if str(row[1] or "")})
+    folded_expr = NAME_NORMALIZED_SQL.format("x")
+    folded_by_cand: dict[str, str] = {}
+    if candidates:
+        for cand, folded in conn.execute(
+            f"SELECT x, {folded_expr} FROM unnest(%s::text[]) AS x",
+            (candidates,),
+        ).fetchall():
+            folded_by_cand[str(cand)] = str(folded or "")
+
+    unique_folded = sorted({v for v in folded_by_cand.values() if v})
+    known_folded: set[str] = set()
+    if unique_folded:
+        cat_expr = NAME_NORMALIZED_SQL.format("c.name")
+        known_folded = {
+            str(r[0]) for r in conn.execute(
+                f"SELECT DISTINCT {cat_expr} FROM performer_catalog c WHERE {cat_expr} = ANY(%s)",
+                (unique_folded,),
+            ).fetchall()
+        }
+
+    unique_norms = sorted({
+        (str(norm) if str(norm or "") else _flatten(str(cand)))
+        for _, cand, norm in due_rows
+        if (str(norm or "") or _flatten(str(cand)))
+    })
+    known_norms: set[str] = set()
+    if unique_norms:
+        known_norms = {
+            str(r[0]) for r in conn.execute(
+                "SELECT DISTINCT a.normalized FROM performer_catalog_aliases a"
+                " WHERE a.approved AND a.normalized = ANY(%s)",
+                (unique_norms,),
+            ).fetchall()
+        }
+
+    woken: list[str] = []
+    for pid, cand, norm in due_rows:
+        cand_s = str(cand or "")
+        norm_s = str(norm or "") or _flatten(cand_s)
+        if folded_by_cand.get(cand_s, "") in known_folded or norm_s in known_norms:
+            woken.append(str(pid))
+    return woken
+
+
+def _memoized_answers_fn(answers_fn):
+    if answers_fn is not None:
+        return answers_fn
+    memo: dict[tuple[str, str], list[str]] = {}
+
+    def _lookup(c, rec):
+        key = ("id", str(rec["performer_id"])) if rec.get("performer_id") else ("cand", name_candidate(rec))
+        if key not in memo:
+            memo[key] = _name_answers(c, rec)
+        return memo[key]
+
+    return _lookup
+
+
 def _evaluate_name(conn, record: dict[str, Any], movie: dict[str, Any],
-                   enabled: set[str]) -> Evaluation | None:
+                   enabled: set[str], *, answers_fn=None) -> Evaluation | None:
     """Names: close what is true, wait for what is unknown, ask about the rest."""
-    satisfied = _satisfied_cast(conn, record, movie)
+    lookup = _memoized_answers_fn(answers_fn)
+    satisfied = _satisfied_cast(conn, record, movie, answers_fn=lookup)
     if satisfied and "auto_apply.already_satisfied" in enabled:
         return _decide("auto_apply.already_satisfied", satisfied)
     if _manual_removal(conn, record, movie) and "review.manual_override" in enabled:
         return _decide("review.manual_override", {"conflict": True, "removed_by_hand": True})
-    answers = _name_answers(conn, record)
+    answers = lookup(conn, record)
     if not answers:
         if "defer.name_unknown_in_catalog" in enabled:
             return _decide("defer.name_unknown_in_catalog", {"claim": _claim_text(record)})
@@ -701,7 +871,7 @@ def _evaluate_cast_conflict(record: dict[str, Any],
 
 
 def evaluate(conn, record: dict[str, Any], *, rules: dict[str, dict[str, Any]],
-             now: float | None = None) -> Evaluation:
+             now: float | None = None, answers_fn=None) -> Evaluation:
     """Decide what kind of attention one pending proposal deserves.
 
     The order is the contract: a row that cannot be a claim is rejected first, a
@@ -722,7 +892,7 @@ def evaluate(conn, record: dict[str, Any], *, rules: dict[str, dict[str, Any]],
     if movie is None:  # the film vanished between the two reads
         return _decide("reject.unknown_video", {"video_id": video_id})
     if kind in NAME_KINDS:
-        verdict = _evaluate_name(conn, record, movie, enabled)
+        verdict = _evaluate_name(conn, record, movie, enabled, answers_fn=answers_fn)
     elif kind == "metadata":
         verdict = _evaluate_metadata(conn, record, movie, enabled)
     elif kind == "duplicate_cast":
@@ -1101,14 +1271,7 @@ def run(conn, *, dry_run: bool = False, limit: int = DEFAULT_BATCH,
     # than one batch of review rows never reached the rows behind them: the same 200
     # were re-read on every pass while the rest of the queue waited forever.
     names_now = names_marker(conn)
-    # Is the name this claim waits for in the catalog? Asked with the same folding as
-    # the lookup that will answer it, so the two can never disagree.
-    waiting_name_known = (
-        "EXISTS (SELECT 1 FROM performer_catalog c WHERE "
-        + catalog_name_matches_sql("c.name", "s.details->>'candidate_name'") + ")"
-        " OR EXISTS (SELECT 1 FROM performer_catalog_aliases a WHERE a.approved"
-        " AND a.normalized = coalesce(nullif(s.details->>'candidate_normalized', ''), "
-        + NAME_NORMALIZED_SQL.format("s.details->>'candidate_name'") + "))")
+    woken_defer_ids = _woken_defer_proposal_ids(conn, current)
     settled = (
         " AND (s.proposal_id IS NULL"
         f" OR s.payload_hash IS DISTINCT FROM {payload_fingerprint('p')}"
@@ -1121,7 +1284,7 @@ def run(conn, *, dry_run: bool = False, limit: int = DEFAULT_BATCH,
         # re-decided once and then follows the precise question.
         "     AND NOT (s.rule_id = 'defer.name_unknown_in_catalog'"
         "              AND CASE WHEN coalesce(s.details->>'candidate_name', '') <> ''"
-        f"                       THEN NOT ({waiting_name_known})"
+        "                       THEN NOT (s.proposal_id = ANY(%s))"
         "                       ELSE s.details->>'names_version' = %s END)))"
     )
     rows = conn.execute(
@@ -1132,10 +1295,25 @@ def run(conn, *, dry_run: bool = False, limit: int = DEFAULT_BATCH,
         " WHERE p.status = 'pending'" + settled +
         " ORDER BY p.created_at, p.proposal_id LIMIT %s"
         + ("" if dry_run else " FOR UPDATE OF p SKIP LOCKED"),
-        (current, names_now, batch),
+        (current, woken_defer_ids, names_now, batch),
     ).fetchall()
     pending_total = int(conn.execute(
         "SELECT count(*) FROM video_proposals WHERE status = 'pending'").fetchone()[0])
+
+    records = []
+    for raw in rows:
+        record = _as_record(raw[:-1])
+        record["_cast_before"] = raw[-1]
+        records.append(record)
+
+    name_records = [r for r in records if str(r.get("kind") or "") in NAME_KINDS]
+    batch_answers = _batch_name_answers(conn, name_records) if name_records else {}
+
+    def _batch_lookup(_conn, rec):
+        key = ("id", str(rec["performer_id"])) if rec.get("performer_id") else ("cand", name_candidate(rec))
+        if key in batch_answers:
+            return batch_answers[key]
+        return _name_answers(_conn, rec)
 
     report: dict[str, Any] = {"dry_run": bool(dry_run), "considered": 0, "unchanged": 0,
                               "auto_applied": 0, "closed": 0, "deferred": 0,
@@ -1144,13 +1322,11 @@ def run(conn, *, dry_run: bool = False, limit: int = DEFAULT_BATCH,
                               "pending": pending_total,
                               "held_back": max(0, pending_total - len(rows)),
                               "rules": {}, "truncated": len(rows) >= batch}
-    for raw in rows:
-        record = _as_record(raw[:-1])
-        record["_cast_before"] = raw[-1]
+    for record in records:
         report["considered"] += 1
         evaluation = None
         try:
-            evaluation = evaluate(conn, record, rules=rules, now=current)
+            evaluation = evaluate(conn, record, rules=rules, now=current, answers_fn=_batch_lookup)
             version = int((rules.get(evaluation.rule_id) or {}).get("rule_version") or 1)
             if wanted and evaluation.rule_id not in wanted:
                 report["unchanged"] += 1

@@ -61,6 +61,24 @@ class ProcessOneTest(unittest.TestCase):
                                        reason="unambiguous")
         drop.assert_called_once_with("/tmp/frames")
 
+    def test_an_unreadable_mode_closes_the_row_as_skipped_not_as_a_decision(self):
+        """D61: the run kept nothing, so the row must not claim a decision."""
+        payload = {"status": "ok", "frames": {"frames_in": 25}, "observations": []}
+        with patch.object(worker, "analyse_frames", return_value=payload), \
+             patch.object(worker, "evaluate_face_shadow",
+                          return_value={"level": "skipped",
+                                        "reason": "settings_unavailable"}), \
+             patch.object(worker, "finish") as finish, \
+             patch.object(worker, "_drop_frames") as drop:
+            outcome = worker.process_one(self.conn, self.job)
+
+        self.assertEqual(outcome,
+                         {"job_id": "p-1", "state": "skipped",
+                          "reason": "settings_unavailable"})
+        finish.assert_called_once_with(self.conn, "p-1", state="skipped",
+                                       reason="settings_unavailable")
+        drop.assert_called_once_with("/tmp/frames")
+
     def test_a_broken_decision_marks_the_row_failed_and_still_drops_the_frames(self):
         payload = {"status": "ok", "frames": {}, "observations": []}
         with patch.object(worker, "analyse_frames", return_value=payload), \

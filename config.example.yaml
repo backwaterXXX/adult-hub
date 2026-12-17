@@ -31,6 +31,15 @@ sync:
   # never assigns a performer to a film: naming a person stays a human decision.
   catalog_automation_enabled: true
   catalog_automation_per_run: 200
+  # Ownership of that review: false keeps it inside the library sync, true arms the
+  # independent database-only schedule on the next start (the row is then seeded
+  # enabled in Admin -> Schedules, and its own interval applies). Admin edits win
+  # over these defaults; see CONFIGURATION.md section 2.7 for the precedence.
+  catalog_automation_independent_enabled: false
+  catalog_automation_interval_minutes: 30
+  catalog_automation_adaptive: true
+  catalog_automation_min_interval_minutes: 15
+  catalog_automation_max_interval_minutes: 120
 
 sources:
   - provider: telegram
