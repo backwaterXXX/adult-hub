@@ -80,7 +80,7 @@ class TestActiveMigrationValidation(unittest.TestCase):
             _validate_active_migrations((self._migration(2), self._migration(1)))
 
     def test_chain_is_the_baseline_plus_appended_migrations(self):
-        self.assertEqual([migration.version for migration in MIGRATIONS], [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46, 47, 48])
+        self.assertEqual([migration.version for migration in MIGRATIONS], [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46, 47, 48, 49])
         self.assertEqual(MIGRATIONS[0].name, "0001_baseline")
         self.assertIs(MIGRATIONS[0], baseline)
         self.assertEqual(MIGRATIONS[1].name, "0002_catalog_sort_indexes")
@@ -192,12 +192,12 @@ class TestTitleSortColumn(PgTestCase):
 class TestMigrationsEngine(PgTestCase):
     def test_fresh_database_applies_the_chain_and_is_then_up_to_date(self):
         applied = recreate_database(self.conn)
-        self.assertEqual([m.version for m in applied], [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46, 47, 48])
+        self.assertEqual([m.version for m in applied], [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46, 47, 48, 49])
         self.assertEqual(applied[0].name, "0001_baseline")
 
         status = get_migration_status(self.conn)
         self.assertTrue(status.is_up_to_date)
-        self.assertEqual(status.current_version, 48)
+        self.assertEqual(status.current_version, 49)
         self.assertEqual(status.pending, [])
 
         records = get_applied_migrations(self.conn)
@@ -246,7 +246,8 @@ class TestMigrationsEngine(PgTestCase):
                       (45, "0045_catalog_automation"),
                       (46, "0046_automation_settled_rows"),
                       (47, "0047_videos_source_text_trgm_indexes"),
-                      (48, "0048_system_schedule_catalog_automation")])
+                      (48, "0048_system_schedule_catalog_automation"),
+                      (49, "0049_phash_schedule_face_auto_cast")])
 
         existing_tables = db.table_names(self.conn)
         for table in APPLICATION_TABLES:
@@ -272,6 +273,22 @@ class TestMigrationsEngine(PgTestCase):
         self.assertEqual(row[2], 1)
         self.assertEqual(row[3], "duplicate_reconcile")
 
+    def test_migration_0049_defaults_all_face_auto_cast_features_off(self):
+        recreate_database(self.conn)
+        row = self.conn.execute(
+            "SELECT schedule_analysis_enabled, auto_apply_enabled, auto_mode "
+            "FROM face_cast_settings WHERE id = 1"
+        ).fetchone()
+        self.assertEqual(row, (False, False, "off"))
+        self.assertEqual(
+            self.conn.execute("SELECT count(*) FROM face_cast_eligible_performers").fetchone()[0],
+            0,
+        )
+        self.assertEqual(
+            self.conn.execute("SELECT count(*) FROM face_cast_eligible_sources").fetchone()[0],
+            0,
+        )
+
     def test_apply_migrations_is_idempotent(self):
         recreate_database(self.conn)
         self.assertEqual(apply_migrations(self.conn), [])
@@ -281,7 +298,7 @@ class TestMigrationsEngine(PgTestCase):
         _drop_everything(self.conn)
         self.addCleanup(recreate_database, self.conn)
         applied = apply_migrations(self.conn)
-        self.assertEqual([m.version for m in applied], [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46, 47, 48])
+        self.assertEqual([m.version for m in applied], [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46, 47, 48, 49])
 
     def test_concurrent_apply_migrations_is_serialized(self):
         # Containers starting together may both call apply_migrations on an
@@ -322,7 +339,7 @@ class TestMigrationsEngine(PgTestCase):
             self.conn.execute("SELECT id FROM videos WHERE id='v-test-1'").fetchone())
 
         applied = recreate_database(self.conn)
-        self.assertEqual([m.version for m in applied], [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46, 47, 48])
+        self.assertEqual([m.version for m in applied], [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46, 47, 48, 49])
         self.assertIsNone(
             self.conn.execute("SELECT id FROM videos WHERE id='v-test-1'").fetchone())
 
@@ -338,7 +355,7 @@ class TestMigrationsEngine(PgTestCase):
         self.assertNotIn(14, versions)
         self.assertNotIn(77, versions)
         status = get_migration_status(self.conn)
-        self.assertEqual(status.current_version, 48)
+        self.assertEqual(status.current_version, 49)
         self.assertTrue(status.is_up_to_date)
 
     def test_migration_0017_normalizes_channel_aliases_and_clears_historical_denials(self):
