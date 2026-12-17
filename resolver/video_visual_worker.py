@@ -158,7 +158,10 @@ def _run_cycle() -> None:
     if not _resolver_ready():
         time.sleep(2)
         return
-    job = claim_next(DB_URL)
+    excluding = ()
+    if transfer_priority.priority_enabled() and transfer_priority.playback_active():
+        excluding = ("signature",)
+    job = claim_next(DB_URL, excluded_kinds=excluding)
     if not job:
         time.sleep(2)
         return

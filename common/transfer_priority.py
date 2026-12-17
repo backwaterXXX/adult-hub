@@ -23,6 +23,14 @@ from common.config import get_internal_api_token
 
 BACKGROUND_MARKERS = frozenset({"phash", "background", "thumbnail", "oshash"})
 PROBE_MARKERS = frozenset({"probe"})
+# Durable background job actions that read Telegram media and must yield while
+# a viewer is active.  Local maintenance/backup actions are deliberately absent.
+PLAYBACK_DEFERRED_ACTIONS = frozenset({
+    "artwork_generate",
+    "phash_generation",
+    "scene_backfill",
+    "telegram_fingerprint_scan",
+})
 
 
 class PlaybackDeferred(RuntimeError):
@@ -55,6 +63,12 @@ def worker_poll_seconds() -> float:
     except ValueError:
         return 2.0
     return max(0.5, min(30.0, value))
+
+
+def action_deferred(action: str) -> bool:
+    """Whether a durable background action should yield to an active viewer."""
+    return (action in PLAYBACK_DEFERRED_ACTIONS and priority_enabled()
+            and playback_active())
 
 
 def playback_active() -> bool:

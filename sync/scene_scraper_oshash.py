@@ -10,7 +10,10 @@ import subprocess
 import tempfile
 from typing import Any, Optional
 from urllib.parse import quote
-from common.telegram_transfer_budget import reserve_telegram_fingerprint_bytes
+from common.telegram_transfer_budget import (
+    refund_telegram_fingerprint_bytes,
+    reserve_telegram_fingerprint_bytes,
+)
 from common import transfer_priority
 from common.transfer_priority import PlaybackDeferred
 
@@ -140,6 +143,10 @@ class _TelegramRangeReader:
             if transfer_priority.is_deferred_response(
                     int(getattr(response, "status_code", 0) or 0),
                     getattr(response, "headers", {}) or {}):
+                try:
+                    refund_telegram_fingerprint_bytes(expected)
+                except Exception:
+                    pass
                 raise PlaybackDeferred("OSHASH transfer deferred for active playback")
             if response.status_code != 206:
                 raise ValueError("Resolver did not honor the bounded byte range")

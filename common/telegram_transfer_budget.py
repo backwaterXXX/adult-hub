@@ -118,6 +118,49 @@ def reserve_telegram_fingerprint_bytes(
     return wait_seconds
 
 
+def refund_telegram_fingerprint_bytes(
+    byte_count: int,
+    *,
+    max_bytes_per_second: int | None = None,
+    allow_rate_above_configured: bool = False,
+) -> None:
+    """Release a reservation for a request answered with our explicit 425.
+
+    That response carries no media bytes, so charging it as transfer would
+    overstate both the per-job ledger and the shared daily cap.  Other failures
+    keep their reservation on purpose (the process may have crashed mid-read).
+    """
+    byte_count, _daily_limit, _configured_rate, override_rate = _budget_settings(
+        byte_count, max_bytes_per_second)
+    if allow_rate_above_configured:
+        rate = override_rate
+    else:
+        rate = min(_configured_rate, override_rate)
+    ledger_path = _resolve_ledger_path()
+    lock_path = ledger_path.with_suffix(ledger_path.suffix + ".lock")
+    lock_fd = os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o660)
+    try:
+        with os.fdopen(lock_fd, "r+") as lock_file:
+            fcntl.flock(lock_file.fileno(), fcntl.LOCK_EX)
+            now = datetime.now().astimezone()
+            now_seconds = now.timestamp()
+            day_key = now.date().isoformat()
+            previous_date, previous_bytes, next_allowed_at = _read_ledger(
+                ledger_path, day_key, now_seconds)
+            if previous_date != day_key:
+                return
+            _write_ledger_atomically(ledger_path, {
+                "date": day_key,
+                "bytes_reserved": max(0, int(previous_bytes) - int(byte_count)),
+                "next_allowed_at": max(now_seconds,
+                                        float(next_allowed_at) - byte_count / rate),
+            })
+            fcntl.flock(lock_file.fileno(), fcntl.LOCK_UN)
+    except OSError as exc:
+        raise DailyTelegramTransferBudgetUnavailable(
+            "Cannot lock shared fingerprint transfer ledger") from exc
+
+
 def _budget_settings(byte_count, max_bytes_per_second) -> tuple[int, int, int, int]:
     """Validate budget env settings and the request; return (bytes, daily limit, configured rate, override rate)."""
     try:

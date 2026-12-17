@@ -25,6 +25,7 @@ from common.transfer_priority import PlaybackDeferred
 from common.telegram_transfer_budget import (
     DailyTelegramTransferBudgetExceeded,
     DailyTelegramTransferBudgetUnavailable,
+    refund_telegram_fingerprint_bytes,
     reserve_telegram_fingerprint_bytes,
 )
 
@@ -196,18 +197,26 @@ class FingerprintBudget:
                     or data["bytes_reserved"] < 0
                     or type(data.get("updated_at")) not in (int, float)):
                 raise ValueError("Invalid pHash transfer ledger")
+            recorded_size = data.get("total_size")
+            if recorded_size is not None and (
+                    type(recorded_size) is not int or recorded_size <= 0):
+                raise ValueError("Invalid pHash transfer ledger")
+            if recorded_size is not None:
+                self.total_size = recorded_size
             return data["bytes_reserved"]
         except FileNotFoundError:
             return 0
 
+    def _configured_rate(self) -> Optional[int]:
+        configured_rate = self.max_bytes_per_second
+        if callable(configured_rate):
+            configured_rate = configured_rate()
+        return max(1, int(configured_rate)) if configured_rate is not None else None
+
     def _reserve(self, byte_count: int) -> bool:
         """Persist the charge before network I/O so crashes cannot reset the cap."""
         with self.lock:
-            configured_rate = self.max_bytes_per_second
-            if callable(configured_rate):
-                configured_rate = configured_rate()
-            if configured_rate is not None:
-                configured_rate = max(1, int(configured_rate))
+            configured_rate = self._configured_rate()
             if self.bytes_read + byte_count > self.budget:
                 return False
             reserve_telegram_fingerprint_bytes(
@@ -219,9 +228,25 @@ class FingerprintBudget:
                 self._write_usage()
             return True
 
+    def _refund_reservation(self, byte_count: int) -> None:
+        """Undo a reservation for an explicit deferred 425 (no media bytes sent)."""
+        with self.lock:
+            self.bytes_read = max(0, self.bytes_read - int(byte_count))
+            if self.usage_path is not None:
+                self._write_usage()
+            try:
+                refund_telegram_fingerprint_bytes(
+                    int(byte_count), max_bytes_per_second=self._configured_rate(),
+                    allow_rate_above_configured=self.allow_rate_above_configured,
+                )
+            except Exception:
+                logger.debug("Could not refund deferred fingerprint reservation", exc_info=True)
+
     def _write_usage(self) -> None:
         payload = json.dumps({
-            "bytes_reserved": self.bytes_read, "updated_at": time.time(),
+            "bytes_reserved": self.bytes_read,
+            "total_size": self.total_size,
+            "updated_at": time.time(),
         }).encode("utf-8")
         fd, temporary = tempfile.mkstemp(prefix="usage-", dir=self.cache_dir)
         try:
@@ -270,6 +295,8 @@ class FingerprintBudget:
             raise PlaybackDeferred("pHash transfer deferred for active playback")
 
     def load_size(self) -> int:
+        if self.total_size is not None:
+            return self.total_size
         self._check_playback_gate()
         with self.http_client.stream("HEAD", self.stream_url, timeout=15.0) as response:
             response.raise_for_status()
@@ -277,6 +304,8 @@ class FingerprintBudget:
             if not raw or not raw.isdigit():
                 raise ValueError("Resolver did not provide a video size")
             self.total_size = int(raw)
+        if self.usage_path is not None:
+            self._write_usage()
         return self.total_size
 
     def _validated_range(self, start: int, requested_end: int) -> int:
@@ -358,6 +387,11 @@ class FingerprintBudget:
         for attempt in range(1, attempts + 1):
             try:
                 return self._stream_block(fetch_start, end, length)
+            except PlaybackDeferred:
+                # The deferred 425 carried no bytes: release the pre-charge
+                # before yielding so resuming does not pay for this block twice.
+                self._refund_reservation(length)
+                raise
             except (httpx.TimeoutException, httpx.TransportError, TimeoutError,
                     ConnectionError, RetryableRangeBlockError) as exc:
                 last_error = exc

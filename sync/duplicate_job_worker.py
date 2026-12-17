@@ -7,6 +7,8 @@ logger = logging.getLogger(__name__)
 
 from sync import duplicate_jobs as _core  # noqa: E402
 from common.job_queue import MAX_JOB_ATTEMPTS, fail_exhausted_jobs  # noqa: E402
+from common import transfer_priority  # noqa: E402
+from common.transfer_priority import PlaybackDeferred  # noqa: E402
 from common.queue_primitives import generate_lease_token  # noqa: E402
 from sync import duplicate_job_external_handlers as _external_handlers  # noqa: E402
 from sync.duplicate_job_undo import _run_undo  # noqa: E402
@@ -28,11 +30,20 @@ class _JobRun:
         self.catalog_committed = False
 
 
-def _claim_next_job(conn, worker_actions, deferred, services):
+def _claim_next_job(conn, worker_actions, deferred, services, excluded_actions=()):
     """Atomically move the oldest queued job to 'processing'. Returns None when no job can be claimed."""
     try:
         conn.execute('BEGIN')
-        job = conn.execute("SELECT id, action, payload FROM video_duplicate_jobs WHERE state='queued' AND (action = ANY(%s) OR starts_with(action, %s)) AND NOT id = ANY(%s) AND attempts < %s ORDER BY created_at, id LIMIT 1 FOR UPDATE SKIP LOCKED", (list(worker_actions), _AUDIT_REPAIR_ACTION_PREFIX, deferred, MAX_JOB_ATTEMPTS)).fetchone()
+        query = ("SELECT id, action, payload FROM video_duplicate_jobs "
+                 "WHERE state='queued' AND (action = ANY(%s) OR starts_with(action, %s)) "
+                 "AND NOT id = ANY(%s)")
+        params = [list(worker_actions), _AUDIT_REPAIR_ACTION_PREFIX, deferred]
+        if excluded_actions:
+            query += " AND NOT action = ANY(%s)"
+            params.append(list(excluded_actions))
+        query += " AND attempts < %s ORDER BY created_at, id LIMIT 1 FOR UPDATE SKIP LOCKED"
+        params.append(MAX_JOB_ATTEMPTS)
+        job = conn.execute(query, tuple(params)).fetchone()
         if not job:
             conn.commit()
             return None
@@ -218,7 +229,7 @@ def _handle_system_schedule_finish(conn: _core.db.Connection, job_id: str, actio
             maybe_enqueue_backup_history_cleanup(conn, payload)
 
 
-def process_video_duplicate_jobs_locked(conn: _core.db.Connection, media_dir: _core.Path, services: _core.DuplicateJobServices, *, include_long_running: bool=False) -> int:
+def process_video_duplicate_jobs_locked(conn: _core.db.Connection, media_dir: _core.Path, services: _core.DuplicateJobServices, *, include_long_running: bool=False) -> int:  # noqa: C901 - deferral branches
     """Run queued duplicate decisions in the sync process, with file quarantine and undo snapshots."""
     worker_actions = tuple((action for action in _core.WORKER_ACTIONS if include_long_running or action not in _core._LONG_RUNNING_WORKER_ACTIONS))
     now = int(_core.time.time())
@@ -244,7 +255,11 @@ def process_video_duplicate_jobs_locked(conn: _core.db.Connection, media_dir: _c
     # the rest of the queue. Deferred ids are skipped for the rest of this pass.
     deferred: list[str] = []
     while True:
-        claimed = _claim_next_job(conn, worker_actions, deferred, services)
+        excluding = ()
+        if transfer_priority.priority_enabled() and transfer_priority.playback_active():
+            excluding = tuple(sorted(transfer_priority.PLAYBACK_DEFERRED_ACTIONS))
+        claimed = _claim_next_job(conn, worker_actions, deferred, services,
+                                  excluded_actions=excluding)
         if claimed is None:
             break
         job_id, action, payload_raw, now, lease_token = claimed
@@ -281,6 +296,19 @@ def process_video_duplicate_jobs_locked(conn: _core.db.Connection, media_dir: _c
                 )
             deferred.append(job_id)
             services.logger.info("Channel removal is still active; deferred job %s to the next pass: %s", job_id, retry_exc)
+        except PlaybackDeferred as deferred_exc:
+            # A viewer is active: return the job to the queue without spending
+            # an attempt, and skip it for the rest of this pass so local jobs
+            # behind it (including backups) still make progress.
+            with conn:
+                conn.execute(
+                    "UPDATE video_duplicate_jobs SET state='queued', "
+                    "attempts=GREATEST(attempts-1,0), lease_token=NULL, updated_at=%s "
+                    "WHERE id=%s AND state='processing' AND lease_token=%s",
+                    (int(_core.time.time()), job_id, lease_token),
+                )
+            deferred.append(job_id)
+            services.logger.info("Duplicate job %s deferred for active playback: %s", job_id, deferred_exc)
         except Exception as exc:
             if not run.catalog_committed and action != 'orphan_file_operation':
                 _compensate_moves(run.moved, services)

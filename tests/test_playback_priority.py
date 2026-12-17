@@ -529,20 +529,97 @@ class BackgroundGateTests(unittest.TestCase):
                 reader.fetch(0, 99)
             reserve.assert_not_called()
 
-    def test_sync_phash_wait_does_not_record_error_or_consume_retry(self):
+    def test_sync_phash_deferral_raises_without_error_or_retry(self):
         from sync import scene_scraper_fingerprint_backfill as backfill
 
-        outcome = {"queued": False, "skipped_disabled": True}
+        conn = MagicMock()
         with patch.object(backfill, "_store_one_telegram_phash",
-                          side_effect=[PlaybackDeferred("viewer"), outcome]) as store, \
-             patch.object(transfer_priority, "wait_for_playback_end", return_value=True) as wait, \
+                          side_effect=PlaybackDeferred("viewer")) as store, \
              patch.object(backfill, "_record_error_attempt") as record:
-            ok, paused = backfill._generate_one_telegram_phash(
-                object(), "telegram:-100:1:9", 120, 1024, 30, 1000)
-        self.assertEqual((ok, paused), (True, False))
-        self.assertEqual(store.call_count, 2)
-        wait.assert_called_once_with()
+            with self.assertRaises(PlaybackDeferred):
+                backfill._generate_one_telegram_phash(
+                    conn, "telegram:-100:1:9", 120, 1024, 30, 1000)
+        store.assert_called_once()
         record.assert_not_called()
+        conn.commit.assert_called()
+
+    def test_generate_phashes_defers_before_touching_work(self):
+        from sync import scene_scraper_fingerprint_backfill as backfill
+
+        conn = MagicMock()
+        with patch.object(backfill, "_fetch_phash_candidate_rows",
+                          return_value=[("telegram:-100:1:9", 120)]) as rows, \
+             patch.object(backfill, "_store_one_telegram_phash") as store, \
+             patch.object(transfer_priority, "priority_enabled", return_value=True), \
+             patch.object(transfer_priority, "playback_active", return_value=True):
+            with self.assertRaises(PlaybackDeferred):
+                backfill.generate_telegram_phashes(conn, video_ids=["telegram:-100:1:9"],
+                                                   sleep_sec=0)
+        rows.assert_called_once()
+        store.assert_not_called()
+        conn.commit.assert_called()
+
+    def test_backfill_video_pauses_on_deferral_without_error_attempt(self):
+        from sync import scene_scraper_fingerprint_backfill as backfill
+
+        conn = MagicMock()
+        with patch.object(backfill, "_find_telegram_match", side_effect=PlaybackDeferred("v")), \
+             patch.object(backfill, "_record_error_attempt") as record:
+            updated, paused = backfill._backfill_telegram_video(
+                conn, Path("/tmp"), "telegram:-100:1:9", 120, None, "telegram_fingerprint")
+        self.assertEqual((updated, paused), (0, True))
+        record.assert_not_called()
+
+    def test_oshash_backfill_pauses_on_deferral_without_error_attempt(self):
+        from sync import scene_scraper_fingerprint_backfill as backfill
+
+        conn = MagicMock()
+        with patch.object(backfill, "_fetch_missing_oshash_rows",
+                          return_value=[("telegram:-100:1:9",)]), \
+             patch.object(backfill, "_store_telegram_oshash", side_effect=PlaybackDeferred("v")), \
+             patch.object(backfill, "_record_error_attempt") as record:
+            self.assertEqual(backfill.backfill_missing_telegram_oshashes(
+                conn, limit=10, sleep_sec=0), (1, 0))
+        record.assert_not_called()
+
+    def test_artwork_generation_defers_before_extraction_and_keeps_backup_local(self):
+        from sync import duplicate_job_external_handlers as handlers
+
+        with patch.object(transfer_priority, "playback_active", return_value=True), \
+             patch.object(transfer_priority, "priority_enabled", return_value=True):
+            self.assertTrue(transfer_priority.action_deferred("artwork_generate"))
+            self.assertTrue(transfer_priority.action_deferred("phash_generation"))
+            self.assertFalse(transfer_priority.action_deferred("backup_create"))
+            self.assertFalse(transfer_priority.action_deferred("backup_restore_test"))
+            with self.assertRaises(PlaybackDeferred):
+                handlers.execute_external_operation(
+                    "artwork_generate", MagicMock(), "job", {"video_id": "v"},
+                    Path("/tmp"), MagicMock())
+            with self.assertRaises(PlaybackDeferred):
+                handlers._action_artwork_generate(MagicMock(), "job", {"video_id": "v"},
+                                                  Path("/tmp"), MagicMock())
+
+    def test_artwork_extraction_425_is_deferred_not_placeholder(self):
+        from sync import duplicate_job_external_handlers as handlers
+
+        self.assertTrue(handlers._is_deferred_artwork_error("HTTP 425 background deferred"))
+        self.assertTrue(handlers._is_deferred_artwork_error("playback deferred"))
+        self.assertFalse(handlers._is_deferred_artwork_error("HTTP 404 not found"))
+
+    def test_visual_worker_claims_only_local_jobs_while_viewer_watches(self):
+        from resolver import video_visual_worker as worker
+
+        local_job = {"id": "vp-1", "kind": "verify_pair", "lease_token": "t"}
+        with patch.object(worker, "claim_next", return_value=local_job) as claim, \
+             patch.object(transfer_priority, "priority_enabled", return_value=True), \
+             patch.object(transfer_priority, "playback_active", return_value=True), \
+             patch.object(worker, "heartbeat", return_value=True), \
+             patch.object(worker, "_comparison") as comparison, \
+             patch.object(worker, "_resolver_ready", return_value=True), \
+             patch.object(worker, "DB_URL", "db"):
+            worker._run_cycle()
+        claim.assert_called_once_with("db", excluded_kinds=("signature",))
+        comparison.assert_called_once_with(local_job)
 
     def test_phash_worker_defers_without_failure_and_skips_claim_during_viewer(self):
         from resolver import phash_worker
@@ -762,6 +839,126 @@ class ResolverRoutePriorityTests(unittest.TestCase):
         })
         self.assertEqual(response.status_code, 200)
         self.assertTrue(provider.lease_seen_before_first_chunk)
+
+
+class CacheAndRefundTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory(prefix="phash-cache-")
+        self.addCleanup(self.tmp.cleanup)
+        self.cache_dir = self.tmp.name
+        self.env = patch.dict(os.environ, {
+            "PHASH_PREFETCH_BYTES": str(64 * 1024),
+            "PLAYBACK_PRIORITY_ENABLED": "true",
+        })
+        self.env.start()
+        self.addCleanup(self.env.stop)
+
+    @staticmethod
+    def _client(payload, *, status=206, headers=None, calls=None):
+        class Response:
+            def __init__(self, start, end, code):
+                self.status_code = code
+                self.headers = dict(headers or {})
+                if code == 206:
+                    self.headers.setdefault("content-range", f"bytes {start}-{end}/{len(payload)}")
+                    self.data = payload[start:end + 1]
+                else:
+                    self.data = b""
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *_args):
+                return False
+
+            def iter_bytes(self):
+                yield self.data
+
+        class Client:
+            def stream(self, method, _url, *, headers=None, timeout=None):
+                if calls is not None:
+                    calls.append((method, dict(headers or {})))
+                if method == "HEAD":
+                    return type("Head", (), {
+                        "status_code": 200,
+                        "headers": {"content-length": str(len(payload))},
+                        "raise_for_status": lambda s: None,
+                        "__enter__": lambda s: s,
+                        "__exit__": lambda s, *a: False,
+                    })()
+                start, end = map(int, headers["Range"].removeprefix("bytes=").split("-"))
+                return Response(start, end, status)
+
+        return Client()
+
+    def test_persisted_cache_and_size_are_usable_while_viewer_is_active(self):
+        payload = bytes((i * 11) % 251 for i in range(3 * 64 * 1024))
+        first = FingerprintBudget("telegram:-100:1:42", budget=2 * 64 * 1024,
+                                  cache_dir=self.cache_dir, cache_id="job-1")
+        first.http_client = self._client(payload)
+        self.assertEqual(first.load_size(), len(payload))
+        first.fetch(0, 1023)
+        usage = json.loads(Path(first.usage_path).read_text())
+        self.assertEqual(usage["total_size"], len(payload))
+
+        calls = []
+        resumed = FingerprintBudget("telegram:-100:1:42", budget=2 * 64 * 1024,
+                                    cache_dir=self.cache_dir, cache_id="job-1")
+        resumed.http_client = self._client(payload, calls=calls)
+        self.assertEqual(resumed.total_size, len(payload))
+        with patch.object(transfer_priority, "playback_active", return_value=True):
+            _end, data = resumed.fetch(0, 1023)
+            self.assertEqual(data, payload[:1024])
+            with self.assertRaises(PlaybackDeferred):
+                resumed.fetch(64 * 1024, 64 * 1024 + 1023)
+        self.assertEqual(calls, [], "cache and persisted size must avoid even HEAD while watching")
+        self.assertEqual(resumed.bytes_read, 64 * 1024, "deferred block must not be charged")
+
+    def test_deferred_425_refunds_reservation_before_resume(self):
+        payload = bytes([7]) * (2 * 64 * 1024)
+        budget = FingerprintBudget("telegram:-100:1:42", budget=2 * 64 * 1024,
+                                   cache_dir=self.cache_dir, cache_id="job-2")
+        budget.total_size = len(payload)
+        budget.http_client = self._client(
+            payload, status=425,
+            headers={"x-adult-hub-deferred": "playback", "retry-after": "1"})
+        with patch.object(transfer_priority, "playback_active", return_value=False), \
+             patch("sync.video_fingerprints.refund_telegram_fingerprint_bytes") as refund:
+            with self.assertRaises(PlaybackDeferred):
+                budget.fetch(0, 1023)
+        self.assertEqual(budget.bytes_read, 0)
+        refund.assert_called_once_with(64 * 1024, max_bytes_per_second=None,
+                                       allow_rate_above_configured=False)
+        usage = json.loads(Path(budget.usage_path).read_text())
+        self.assertEqual(usage["bytes_reserved"], 0)
+        self.assertEqual(usage["total_size"], len(payload))
+
+    def test_oshash_deferred_425_refunds_shared_reservation(self):
+        from sync import scene_scraper_oshash as oshash
+
+        class Response:
+            status_code = 425
+            headers = {"x-adult-hub-deferred": "playback", "retry-after": "1"}
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *_args):
+                return False
+
+        class Client:
+            def stream(self, *_args, **_kwargs):
+                return Response()
+
+        reader = oshash._TelegramRangeReader(Client(), "http://resolver/stream", 1024)
+        with patch.object(transfer_priority, "priority_enabled", return_value=True), \
+             patch.object(transfer_priority, "playback_active", return_value=False), \
+             patch.object(oshash, "reserve_telegram_fingerprint_bytes") as reserve, \
+             patch.object(oshash, "refund_telegram_fingerprint_bytes") as refund:
+            with self.assertRaises(PlaybackDeferred):
+                reader.fetch(0, 511)
+        reserve.assert_called_once_with(512)
+        refund.assert_called_once_with(512)
 
 
 class DeferredOutcomeTests(unittest.TestCase):
