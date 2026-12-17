@@ -220,3 +220,27 @@ on real material — a SHADOW pilot is the only supported way to measure it.
 
 Measured timings quoted for this release come from synthetic databases; the figures are not a
 workload guarantee.
+
+0.8.3 adds one schema migration (0051, which records backup verification and restore-test
+history) and the smallest thing that makes a backup trustworthy: a way to prove the newest
+archive can still be restored. A 0.8.2 database upgrades in place in one migrator pass; a
+database rolled back to 0.8.2 keeps working because the older code never reads the new
+objects.
+
+- the panel separates four facts about one file — archive present, recorded checksum matches,
+  file verified listable, restore of exactly this version passed — and an older success can no
+  longer hide a problem with the newest copy;
+- `backup_restore_test` restores the newest archive into a brand-new disposable database on a
+  separate cluster (`BACKUP_RESTORE_DATABASE_URL`), checks catalog rows, relations, sequences
+  and a write inside a transaction, then drops it again. The primary database, the primary
+  cluster, a superuser role and an existing database of the same name are refused before
+  anything is created; with no target configured the panel says the test cannot run instead of
+  reporting success;
+- archive publication writes the dump and its `.sha256` sidecar as one pair: a failure on
+  either link rolls the new file back and keeps the previous archive under its own name;
+- the `backup-restore-test` schedule ships **disabled** (`0 6 * * 0`, Sundays 06:00
+  Europe/Warsaw). Enabling it is an operator decision, and a downgraded database now says in
+  `migrate_db.py status` when its history was written by a newer release.
+
+`INSTALL.md` now states what a database snapshot does not contain (roles, media, configuration
+and secrets) and which container runs migrations, backups and the restore test.

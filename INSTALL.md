@@ -35,6 +35,9 @@ For a fast three-command setup on a new system, see the [Quick Start in README.m
 7. [Backup and Database Restoration](#7-backup-and-database-restoration)
    - [Automated Scheduled Backups](#automated-scheduled-backups)
    - [Manual Database Snapshots](#manual-database-snapshots)
+   - [Restore Test of the Newest Backup (0.8.3, Default OFF)](#restore-test-of-the-newest-backup-083-default-off)
+   - [What a Database Snapshot Does Not Contain](#what-a-database-snapshot-does-not-contain)
+   - [Which Container Runs What](#which-container-runs-what)
    - [Restoring from a Backup](#restoring-from-a-backup)
 8. [Catalog Clients and Companion Players](#8-catalog-clients-and-companion-players)
    - [Artwork Storage](#artwork-storage)
@@ -506,6 +509,67 @@ curl -X POST http://127.0.0.1:8090/admin/api/v2/backups/create \
 # Direct host execution (requires pg_dump/pg_restore client binaries on host PATH and DATABASE_URL)
 python3 backup_db.py --db-url "$DATABASE_URL" --dest-dir ./standalone/data/backups --keep 7
 ```
+
+### Restore Test of the Newest Backup (0.8.3, Default OFF)
+
+A snapshot that has never been restored is a hope, not a backup. The restore test proves one
+specific archive can still be read: it copies that file, checks it against its own `.sha256`
+sidecar, decompresses it, restores it into a **brand-new disposable database** on a separate
+cluster, compares the catalog, relations, sequences and a write inside a transaction, then
+drops that database again. It never touches the primary database or the archive it read.
+
+- **Where**: Admin → Backup (`/admin/backups`). The panel separates four facts about one file:
+  the archive exists, the recorded checksum matches the file, the file was verified listable,
+  and a restore of exactly this version passed. The `Test restore` button is only offered for
+  the newest archive while a recent verification of that same version exists.
+- **Manual run**: `POST /admin/api/v2/backups/restore-test` queues a durable
+  `backup_restore_test` job for the sync worker; the history row appears in the panel and in
+  `backup_restore_test_history`.
+- **Scheduled run**: system schedule `backup-restore-test`, seeded **disabled** with
+  `0 6 * * 0` (Sundays 06:00 Europe/Warsaw). Enable it in Admin → Schedules, or leave it off
+  and use the button. A scheduled run only tests the newest archive and does not fall back to
+  an older one when the newest is broken.
+- **Required configuration**: `BACKUP_RESTORE_DATABASE_URL`, pointing at a dedicated
+  PostgreSQL cluster that is **not** the production cluster, with a dedicated login that has
+  `CREATEDB` (plus `pg_monitor` for `pg_control_system()`) and **no** superuser rights. These
+  targets are refused before anything is created: the primary database, the primary cluster
+  (even under a different database name), a superuser role, or a database that already exists
+  under the disposable name. With no target configured the panel says the test cannot run; it
+  never reports success.
+- **Not a substitute for**: a restore you have practised on the real host with the real
+  archive. The test restores into a scratch database on another cluster; it does not exercise
+  your reverse proxy, media mount, or Compose files.
+
+### What a Database Snapshot Does Not Contain
+
+`backup_create` / `backup_db.py` run `pg_dump` against one database. Recovering the database
+is **not** the same as recovering the installation:
+
+- PostgreSQL **roles and passwords** (the disposable restore target needs its own role, and the
+  application role is created by the stack, not by the dump);
+- **media files** (`./data/media`, `./standalone/media`) and generated artwork caches;
+- **configuration and secrets**: `config.yaml`, `.env`, `ADMIN_ACCESS_TOKEN`,
+  `BACKUP_RESTORE_DATABASE_URL`, TLS certificates, and Telegram session files under
+  `./data/` that are not part of the database schema;
+- other databases on the cluster and any second application instance;
+- the **images and Compose files** themselves, so a full recovery needs the release artifacts
+  and `VERSION` from the same commit.
+
+Keep a copy of the configuration, the release tag and the media outside the host to call the
+installation recoverable. Copying them to a second machine is a separate project and is not
+performed by this release.
+
+### Which Container Runs What
+
+- Schema migrations run from the **resolver** image: it carries `migrate_db.py` and the
+  PostgreSQL 19 client. The `sync` image does not include `migrate_db.py`, so
+  `docker compose exec sync python3 migrate_db.py ...` is not a supported command — use the
+  ephemeral `migration` service (`docker compose run --rm migration`) or `exec resolver`.
+- `backup_create`, `backup_restore_test` and pruning run inside **`sync`**, which ships
+  `backup_db.py`, `restore_db.py` and `pg_dump`/`pg_restore` (PostgreSQL 19 client) for that
+  reason.
+- Checksum verification, the `Test restore` button and the issue list run inside
+  **`resolver`**, which ships the same client tools.
 
 ### Restoring from a Backup
 
