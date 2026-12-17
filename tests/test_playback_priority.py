@@ -141,6 +141,17 @@ class ActivityLedgerTests(unittest.TestCase):
             clock.now += 11.0
             self.assertFalse(activity.has_active_playback())
 
+    def test_delayed_refresh_after_expiry_restores_protection(self):
+        clock = _Clock(2500.0)
+        with patch.object(activity, "_now", clock):
+            handle = activity.begin_playback()
+            clock.now += 31.0
+            self.assertFalse(activity.has_active_playback(),
+                             "an overdue heartbeat lets the lease expire")
+            activity.refresh_playback(handle)
+            self.assertTrue(activity.has_active_playback(),
+                            "the next heartbeat restores protection")
+
     def test_repeated_end_does_not_extend_grace(self):
         clock = _Clock(3000.0)
         with patch.object(activity, "_now", clock):
@@ -901,16 +912,18 @@ class BackgroundGateTests(unittest.TestCase):
             budget.fetch(0, 99)
         self.assertNotIsInstance(raised.exception, PlaybackDeferred)
 
-    def test_prewarm_waits_for_viewer_before_touching_provider(self):
+    def test_prewarm_waits_for_viewer_and_runs_as_background(self):
         from resolver import playback_prewarm
 
         async def run():
             class Provider:
                 def __init__(self):
                     self.calls = []
+                    self.roles = []
 
                 async def download_range(self, raw_id, offset, length):
                     self.calls.append((offset, length))
+                    self.roles.append(transfer_priority.current_transfer_role())
                     async def gen():
                         yield b"data"
                     return gen()
@@ -921,13 +934,16 @@ class BackgroundGateTests(unittest.TestCase):
             provider = Provider()
             with patch.dict(os.environ, {"TELEGRAM_PARALLEL_STREAM_ENABLED": "true"}), \
                  patch.object(transfer_priority, "priority_enabled", return_value=True), \
-                 patch.object(transfer_priority, "playback_active", return_value=False), \
+                 patch.object(transfer_priority, "playback_active", return_value=True), \
                  patch.object(transfer_priority, "async_wait_for_playback_end",
-                              new=AsyncMock(return_value=True)):
+                              new=AsyncMock(return_value=True)) as wait:
                 await playback_prewarm._read_range(provider, "ref", 0, 4)
-            return provider.calls
+            return provider.calls, provider.roles, wait.await_count
 
-        self.assertEqual(asyncio.run(run()), [(0, 4)])
+        calls, roles, waits = asyncio.run(run())
+        self.assertEqual(calls, [(0, 4)])
+        self.assertEqual(roles, ["background"])
+        self.assertEqual(waits, 1)
 
 
 class ResolverRoutePriorityTests(unittest.TestCase):
@@ -1265,6 +1281,44 @@ class DeferredOutcomeTests(unittest.TestCase):
             json.loads(out.getvalue()),
             {"ok": False, "error_code": "playback_deferred", "retryable": False},
         )
+
+    def test_thumbnail_job_defers_through_the_same_requeue_path(self):
+        from resolver import phash_worker
+
+        queue = MagicMock()
+        queue.defer_for_playback.return_value = True
+        job = {"id": "thumb-1", "job_kind": "thumbnail", "lease_token": "tok"}
+        with patch.object(phash_worker, "phash_jobs", queue), \
+             patch.object(phash_worker, "DB_URL", "db"):
+            phash_worker._record_failed_result(
+                job, {"ok": False, "error_code": "playback_deferred", "retryable": False})
+        queue.defer_for_playback.assert_called_once_with("db", job)
+        queue.finish_failure.assert_not_called()
+
+    def test_oshash_plain_425_is_a_real_failure(self):
+        from sync import scene_scraper_oshash as oshash
+
+        class Response:
+            status_code = 425
+            headers = {}
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *_args):
+                return False
+
+        class Client:
+            def stream(self, *_args, **_kwargs):
+                return Response()
+
+        reader = oshash._TelegramRangeReader(Client(), "http://resolver/stream", 1024)
+        with patch.object(transfer_priority, "priority_enabled", return_value=True), \
+             patch.object(transfer_priority, "playback_active", return_value=False), \
+             patch.object(oshash, "reserve_telegram_fingerprint_bytes"):
+            with self.assertRaises(ValueError) as raised:
+                reader.fetch(0, 99)
+        self.assertNotIsInstance(raised.exception, PlaybackDeferred)
 
     def test_visual_local_comparison_runs_but_signature_defers(self):
         from resolver import video_visual_worker as worker
