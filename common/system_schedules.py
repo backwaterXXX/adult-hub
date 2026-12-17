@@ -19,6 +19,7 @@ _RUN_LOCKS = {
     "phash-generation": 0x41485505,
     "catalog-audit": 0x41485506,
     "catalog-automation": 0x41485507,
+    "backup-restore-test": 0x41485508,
 }
 _ACTIVE_RUNS = {}
 
@@ -30,6 +31,7 @@ _NAMES = {
     "phash-generation": "pHash generation",
     "catalog-audit": "Catalog integrity audit",
     "catalog-automation": "Catalog automation (DB-only)",
+    "backup-restore-test": "Weekly backup restore test",
 }
 
 _JOB_SYSTEM_SCHEDULES = {
@@ -53,6 +55,13 @@ _JOB_SYSTEM_SCHEDULES = {
         "SELECT p.enabled,p.cron_expression,p.legacy_interval_minutes,p.legacy_daily_at,"
         "p.needs_conversion,p.revision,p.next_run_at,p.last_result,p.last_finished_at,p.last_job_id "
         "FROM system_schedules p WHERE p.id=%s FOR UPDATE SKIP LOCKED",
+    ),
+    "backup-restore-test": (
+        "backup_restore_test",
+        {"automatic": True},
+        "SELECT r.enabled,r.cron_expression,r.legacy_interval_minutes,r.legacy_daily_at,"
+        "r.needs_conversion,r.revision,r.next_run_at,r.last_result,r.last_finished_at,r.last_job_id "
+        "FROM system_schedules r WHERE r.id=%s FOR UPDATE SKIP LOCKED",
     ),
 }
 
@@ -95,8 +104,10 @@ def ensure_system_schedules(db_url, *, sync_daily_at=None, sync_interval_minutes
                             phash_daily_at=None, phash_interval_minutes=240,
                             audit_daily_at="05:00",
                             automation_interval_minutes=30, automation_enabled=False,
+                            restore_test_cron="0 6 * * 0", restore_test_enabled=False,
                             include_sync=True, include_artwork=True, include_fingerprints=True,
-                            include_phash=True, include_audit=True, include_automation=True) -> None:
+                            include_phash=True, include_audit=True, include_automation=True,
+                            include_restore_test=True) -> None:
     """Seed effective defaults once; later config changes never overwrite Admin edits."""
     sync_cron, legacy_interval, legacy_daily = _defaults(sync_daily_at, sync_interval_minutes)
     if backup_daily_at:
@@ -108,6 +119,9 @@ def ensure_system_schedules(db_url, *, sync_daily_at=None, sync_interval_minutes
     phash_cron, phash_interval, phash_legacy_daily = _defaults(phash_daily_at, phash_interval_minutes)
     audit_cron, audit_interval, audit_legacy_daily = _defaults(audit_daily_at, None)
     auto_cron, auto_interval, auto_legacy_daily = _defaults(None, automation_interval_minutes)
+    restore_cron = (restore_test_cron or "").strip() or "0 6 * * 0"
+    restore_interval = None
+    restore_legacy_daily = None
     optional_rows = (
         (include_sync, "library-sync", sync_cron, legacy_interval, legacy_daily, True),
         (True, "database-backup", backup_cron, backup_interval, backup_legacy_daily, True),
@@ -116,6 +130,8 @@ def ensure_system_schedules(db_url, *, sync_daily_at=None, sync_interval_minutes
         (include_phash, "phash-generation", phash_cron, phash_interval, phash_legacy_daily, True),
         (include_audit, "catalog-audit", audit_cron, audit_interval, audit_legacy_daily, True),
         (include_automation, "catalog-automation", auto_cron, auto_interval, auto_legacy_daily, bool(automation_enabled)),
+        (include_restore_test, "backup-restore-test", restore_cron, restore_interval,
+         restore_legacy_daily, bool(restore_test_enabled)),
     )
     values = [
         (schedule_id, _NAMES[schedule_id], expr, old_int, old_day, default_en)
@@ -354,6 +370,48 @@ def _request_backup_run(conn, instant) -> dict:
     return {"outcome": "queued", "job_id": job_id}
 
 
+def _request_restore_test_run(conn, instant) -> dict:
+    row = conn.execute(
+        "SELECT enabled,cron_expression,legacy_interval_minutes,legacy_daily_at,needs_conversion,"
+        "revision,next_run_at,last_result,last_job_id FROM system_schedules "
+        "WHERE id='backup-restore-test' FOR UPDATE"
+    ).fetchone()
+    if not row:
+        conn.rollback()
+        return {"outcome": "not_found"}
+    enabled, cron_expr, leg_int, leg_daily, needs_conv, revision, next_run_at, last_result, last_job_id = row
+    if last_job_id:
+        job = conn.execute("SELECT state FROM video_duplicate_jobs WHERE id=%s", (last_job_id,)).fetchone()
+        if job and job[0] in {"queued", "processing"}:
+            conn.rollback()
+            return {"outcome": "conflict"}
+    if last_result in {"queued", "processing", "processing_manual"}:
+        conn.rollback()
+        return {"outcome": "conflict"}
+    slot_due = bool(enabled and next_run_at is not None and admin_schedules._utc(next_run_at) <= instant)
+    job_id = uuid.uuid4().hex
+    payload = {
+        "_system_schedule_id": "backup-restore-test",
+        "_system_schedule_revision": int(revision),
+        "_manual": True,
+        "_slot_due": slot_due,
+        "automatic": True,
+    }
+    epoch = int(instant.timestamp())
+    conn.execute(
+        "INSERT INTO video_duplicate_jobs (id, action, state, payload, result, created_at, updated_at) "
+        "VALUES (%s, 'backup_restore_test', 'queued', %s, NULL, %s, %s)",
+        (job_id, json.dumps(payload, ensure_ascii=False), epoch, epoch),
+    )
+    conn.execute(
+        "UPDATE system_schedules SET last_job_id=%s, last_run_at=%s, last_result='queued', updated_at=%s "
+        "WHERE id='backup-restore-test'",
+        (job_id, instant.timestamp(), instant.timestamp()),
+    )
+    conn.commit()
+    return {"outcome": "queued", "job_id": job_id}
+
+
 def _request_fingerprints_run(conn, instant) -> dict:
     row = conn.execute(
         "SELECT enabled,cron_expression,legacy_interval_minutes,legacy_daily_at,needs_conversion,"
@@ -450,6 +508,8 @@ def request_system_run(db_url, schedule_id: str, *, now=None) -> dict:
         conn.execute("BEGIN")
         if schedule_id == "database-backup":
             return _request_backup_run(conn, instant)
+        if schedule_id == "backup-restore-test":
+            return _request_restore_test_run(conn, instant)
         if schedule_id == "scene-fingerprints":
             return _request_fingerprints_run(conn, instant)
         if schedule_id == "phash-generation":
@@ -664,7 +724,12 @@ def finish_system_schedule_job(conn, job_id: str, payload: dict, *, success: boo
             return
         cron_expr, leg_int, leg_daily, needs_conv, enabled, current_rev = row
         result = "done" if success else "failed"
-        if success and enabled and int(current_rev) == revision and (not manual or slot_due):
+        # The weekly restore test advances on failure too: a broken backup
+        # must not retry every five minutes and must not be masked by a rapid
+        # loop. Its next real attempt waits for the next cron slot; job-level
+        # crash retries remain bounded by the queue's MAX_JOB_ATTEMPTS.
+        advance_slot = success or schedule_id == "backup-restore-test"
+        if advance_slot and enabled and int(current_rev) == revision and (not manual or slot_due):
             upcoming = (admin_schedules.next_run("daily" if leg_daily else "interval", leg_int, leg_daily, after=instant)
                         if needs_conv else admin_schedules.next_cron(cron_expr, after=instant))
             conn.execute(
@@ -710,7 +775,7 @@ def maybe_enqueue_backup_history_cleanup(conn, payload: dict, *, now=None) -> bo
         return True
 
 
-def recover_system_schedules(db_url, *, now=None) -> None:
+def recover_system_schedules(db_url, *, now=None) -> None:  # noqa: C901 - recovery cases
     """Recover old queued/processing rows left by previous services or crashes."""
     instant = admin_schedules._utc(now)
     conn = db.connect(db_url)
@@ -735,9 +800,50 @@ def recover_system_schedules(db_url, *, now=None) -> None:
                             "UPDATE system_schedules SET last_result='failed', updated_at=%s WHERE id='database-backup'",
                             (instant.timestamp(),),
                         )
+            restore_row = conn.execute(
+                "SELECT r.last_job_id, r.last_result, r.cron_expression, r.legacy_interval_minutes, "
+                "r.legacy_daily_at, r.needs_conversion, r.enabled FROM system_schedules r "
+                "WHERE r.id='backup-restore-test' FOR UPDATE"
+            ).fetchone()
+            if restore_row:
+                (restore_job_id, restore_result, restore_cron, restore_int,
+                 restore_daily, restore_conv, restore_enabled) = restore_row
+                lost = False
+                if restore_job_id:
+                    job = conn.execute(
+                        "SELECT state FROM video_duplicate_jobs WHERE id=%s", (restore_job_id,)
+                    ).fetchone()
+                    lost = (not job or job[0] not in {"queued", "processing"}) and restore_result in {
+                        "processing", "processing_manual", "queued"}
+                elif restore_result in {"processing", "processing_manual", "queued"}:
+                    lost = True
+                if lost:
+                    upcoming = None
+                    if restore_enabled:
+                        try:
+                            upcoming = (admin_schedules.next_run(
+                                "daily" if restore_daily else "interval",
+                                restore_int, restore_daily, after=instant)
+                                if restore_conv else
+                                admin_schedules.next_cron(restore_cron, after=instant))
+                        except ValueError:
+                            upcoming = None
+                    if upcoming is not None:
+                        conn.execute(
+                            "UPDATE system_schedules SET last_result='failed', next_run_at=%s, "
+                            "updated_at=%s WHERE id='backup-restore-test'",
+                            (upcoming, instant.timestamp()),
+                        )
+                    else:
+                        conn.execute(
+                            "UPDATE system_schedules SET last_result='failed', updated_at=%s "
+                            "WHERE id='backup-restore-test'",
+                            (instant.timestamp(),),
+                        )
             for schedule_id, lock_id in _RUN_LOCKS.items():
-                locked = conn.execute("SELECT pg_try_advisory_xact_lock(%s)", (lock_id,)).fetchone()[0]
-                if not locked:
+                lock_row = conn.execute(
+                    "SELECT pg_try_advisory_xact_lock(%s)", (lock_id,)).fetchone()
+                if not lock_row or not lock_row[0]:
                     continue
                 srow = conn.execute(
                     "SELECT last_result FROM system_schedules WHERE id=%s FOR UPDATE", (schedule_id,),
