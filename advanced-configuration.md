@@ -114,6 +114,9 @@ pHash result is still produced, and the parent records the attempt with
 | `PHASH_FACE_ANALYSIS_QUEUE` | `false` | Runs the dedicated background `face_analysis_worker` inside `resolver`. |
 | `FACE_CAST_AUTO_MODE` | `off` | Policy mode in `resolver`: `off`, `shadow` (audit simulation only), or `auto`. |
 | `FACE_CAST_AUTO_APPLY_ENABLED` | `false` | Independent kill switch in `resolver`; must be `true` before `AUTO` can write to `videos.performers`. |
+| `FACE_CAST_SHADOW_EVIDENCE_ENABLED` | `false` | `SHADOW` records the decision without the crops; `true` keeps the face cut-outs in `video_face_evidence` for a measured pilot. |
+| `FACE_CAST_SHADOW_PROPOSALS_ENABLED` | `false` | `SHADOW` writes no review proposals unless this is `true`. |
+| `FACE_ANALYSIS_RECOVERY_HOURS` | `1` | A `processing` row older than this lost its worker: it returns to the queue while its frames exist, otherwise it is closed as `failed`/`frames_missing`. |
 
 `tools/observe_face_shadow.py --since-hours 24` reports decisions per level and
 reason (including `skipped:` attempts), pHash timeouts and failures, and pHash

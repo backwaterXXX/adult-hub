@@ -641,13 +641,12 @@ class FaceCastAutoTest(PgTestCase):
             try:
                 c = db.connect(self.db_url)
                 try:
-                    with patch.dict(os.environ, _process_env(self._env("auto", "true")), clear=True):
-                        with c:
-                            out = evaluate_and_apply_face_cast(
-                                c, job_id=jid, video_id=vid,
-                                summary=self._summary(), shadow_payload=self._payload(),
-                            )
-                        results.append(out)
+                    with c:
+                        out = evaluate_and_apply_face_cast(
+                            c, job_id=jid, video_id=vid,
+                            summary=self._summary(), shadow_payload=self._payload(),
+                        )
+                    results.append(out)
                 finally:
                     c.close()
             except BaseException as exc:
@@ -655,10 +654,14 @@ class FaceCastAutoTest(PgTestCase):
 
         t1 = threading.Thread(target=worker_fn, args=("j30",))
         t2 = threading.Thread(target=worker_fn, args=("j31",))
-        t1.start()
-        t2.start()
-        t1.join(timeout=15)
-        t2.join(timeout=15)
+        # One patch for both threads: patch.dict(clear=True) is process-wide, so two
+        # threads swapping the environment restore each other's copy and leave a
+        # patched environment behind for every later test.
+        with patch.dict(os.environ, _process_env(self._env("auto", "true")), clear=True):
+            t1.start()
+            t2.start()
+            t1.join(timeout=15)
+            t2.join(timeout=15)
         self.assertEqual(errors, [])
         cast = json.loads(self.conn.execute("SELECT performers::text FROM videos WHERE id=%s", (vid,)).fetchone()[0])
         self.assertEqual(cast, ["Alice Able"])
