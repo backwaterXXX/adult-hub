@@ -115,7 +115,7 @@
     const verify = el('button', 'button button-quiet', state.verifying ? 'Verifying…' : 'Verify');
     verify.type = 'button';
     verify.disabled = Boolean(state.verifying);
-    verify.addEventListener('click', () => verifyBackup(item.name, verify));
+    verify.addEventListener('click', () => verifyBackup(item.name));
     card.appendChild(copy);
     card.appendChild(verify);
 
@@ -132,7 +132,7 @@
       restoreButton.title = canRestore
         ? 'Restore into a temporary disposable database on the dedicated target and remove it after validation.'
         : (reason || 'Restore test is temporarily unavailable.');
-      restoreButton.addEventListener('click', () => queueRestore(item.name, restoreButton));
+      restoreButton.addEventListener('click', () => queueRestore(item.name));
       card.appendChild(restoreButton);
     }
     return card;
@@ -175,7 +175,7 @@
     }
   }
 
-  async function verifyBackup(name, button) {
+  async function verifyBackup(name) {
     const state = rowStates.get(name);
     const card = rowCards.get(name);
     if (!state || !card || state.verifying) return;
@@ -214,7 +214,7 @@
     }
   }
 
-  async function queueRestore(name, button) {
+  async function queueRestore(name) {
     const state = rowStates.get(name);
     if (!state || state.queueing) return;
     const card = rowCards.get(name);
