@@ -154,31 +154,138 @@ def _action_backup_create(conn, job_id, payload, media_dir, services):
     return {"backup_created": True, "backup_name": _core.Path(backup_path).name}, True
 
 
+def _restore_failure_code(exc):
+    code = getattr(exc, "code", None)
+    if code:
+        return str(code)[:48]
+    if isinstance(exc, FileNotFoundError):
+        return "backup_missing"
+    if isinstance(exc, ValueError):
+        return "validation_failed"
+    return "restore_failed"
+
+
+def _record_restore_history(conn, *, job_id, filename, version_token, archive_sha256,
+                            outcome, failure_code, cleanup_failed, duration_ms,
+                            result, trigger_source, started_at, finished_at):
+    from common import backup_state
+    try:
+        backup_state.record_restore_test(
+            conn,
+            job_id=job_id,
+            filename=filename or "unknown",
+            version_token=version_token or "",
+            archive_sha256=archive_sha256,
+            outcome=outcome,
+            failure_code=failure_code,
+            cleanup_failed=cleanup_failed,
+            duration_ms=duration_ms,
+            catalog_rows=result.get("catalog_rows") if isinstance(result, dict) else None,
+            schema_version=result.get("schema_version") if isinstance(result, dict) else None,
+            validation=result.get("validation") if isinstance(result, dict) else None,
+            trigger_source=trigger_source,
+            started_at=started_at,
+            finished_at=finished_at,
+        )
+    except Exception:
+        logger.warning("Could not persist backup restore-test history job=%s", job_id, exc_info=True)
+
+
 def _action_backup_restore_test(conn, job_id, payload, media_dir, services):
-    _core._record_job_progress(conn, job_id, "testing_backup_restore")
-    filename = payload.get("filename")
-    backup_root = _core.Path(_core.os.getenv("BACKUP_DIR", "/data/backups")).resolve()
-    candidate_path = backup_root / str(filename or "")
-    backup_path = candidate_path.resolve()
-    if (
-        not isinstance(filename, str)
-        or _core.Path(filename).name != filename
-        or not filename.startswith("adulthub-")
-        or not filename.endswith(".dump.gz")
-        or candidate_path.is_symlink()
-        or backup_path.parent != backup_root
-    ):
-        raise ValueError("Backup restore test request is invalid.")
-    verification = _core.db.pg_restore_test(
-        backup_path,
-        _core.os.getenv("BACKUP_RESTORE_DATABASE_URL"),
-        primary_db_url=getattr(conn, "_url", None) or _core.os.getenv("DATABASE_URL"),
-        job_id=job_id,
+    from common.backup import (
+        BackupRestoreTestError,
+        BackupValidationError,
+        latest_backup_for_restore_test,
     )
-    return {
-        "restore_test": verification.get("outcome") == "passed",
-        "catalog_rows": int(verification.get("catalog_rows") or 0),
-    }, True
+    from common import backup_state
+    _core._record_job_progress(conn, job_id, "testing_backup_restore")
+    started_at = int(_core.time.time())
+    started_mono = _core.time.monotonic()
+    backup_root = _core.Path(_core.os.getenv("BACKUP_DIR", "/data/backups")).resolve()
+    automatic = (payload.get("automatic") is True
+                 or payload.get("_system_schedule_id") == "backup-restore-test")
+    trigger_source = "scheduled" if automatic else "manual"
+    filename = ""
+    version_token = ""
+    result = None
+    failure_code = None
+    cleanup_failed = False
+    try:
+        if automatic:
+            active_backup = conn.execute(
+                "SELECT 1 FROM video_duplicate_jobs WHERE action='backup_create' "
+                "AND state IN ('queued','processing') AND id<>%s LIMIT 1",
+                (job_id,),
+            ).fetchone()
+            if active_backup:
+                raise BackupRestoreTestError(
+                    "backup_in_progress", "A database backup is still queued or running.")
+            backup_path = latest_backup_for_restore_test(backup_root)
+            filename = backup_path.name
+            expected_token = None
+        else:
+            filename = payload.get("filename")
+            candidate_path = backup_root / str(filename or "")
+            backup_path = candidate_path.resolve()
+            if (
+                not isinstance(filename, str)
+                or _core.Path(filename).name != filename
+                or not filename.startswith("adulthub-")
+                or not filename.endswith(".dump.gz")
+                or candidate_path.is_symlink()
+                or backup_path.parent != backup_root
+            ):
+                raise BackupValidationError(
+                    "archive_invalid", "Backup restore test request is invalid.")
+            expected_token = payload.get("version_token")
+            if not isinstance(expected_token, str) or not expected_token:
+                raise BackupValidationError(
+                    "verification_required",
+                    "Backup version was not recorded when the test was queued.",
+                )
+        version = backup_state.try_archive_version(backup_path)
+        if version is None:
+            raise BackupValidationError("backup_missing", "Backup archive was not found.")
+        version_token = version["version_token"]
+        if expected_token is not None and expected_token != version_token:
+            raise BackupValidationError(
+                "version_changed", "Backup changed since it was verified.")
+        if automatic:
+            expected_token = version_token
+        result = _core.db.pg_restore_test(
+            backup_path,
+            _core.os.getenv("BACKUP_RESTORE_DATABASE_URL"),
+            primary_db_url=getattr(conn, "_url", None) or _core.os.getenv("DATABASE_URL"),
+            job_id=job_id,
+            expected_version_token=expected_token,
+        )
+        finished_at = int(_core.time.time())
+        duration_ms = max(0, int((_core.time.monotonic() - started_mono) * 1000))
+        _record_restore_history(
+            conn, job_id=job_id, filename=filename, version_token=version_token,
+            archive_sha256=result.get("archive_sha256") if isinstance(result, dict) else None,
+            outcome="passed", failure_code=None, cleanup_failed=False,
+            duration_ms=duration_ms, result=result, trigger_source=trigger_source,
+            started_at=started_at, finished_at=finished_at,
+        )
+        return {
+            "restore_test": True,
+            "catalog_rows": int(result.get("catalog_rows") or 0),
+            "schema_version": result.get("schema_version"),
+            "duration_ms": duration_ms,
+        }, True
+    except Exception as exc:
+        failure_code = _restore_failure_code(exc)
+        cleanup_failed = bool(getattr(exc, "cleanup_failed", False))
+        finished_at = int(_core.time.time())
+        duration_ms = max(0, int((_core.time.monotonic() - started_mono) * 1000))
+        _record_restore_history(
+            conn, job_id=job_id, filename=filename, version_token=version_token,
+            archive_sha256=None, outcome="failed", failure_code=failure_code,
+            cleanup_failed=cleanup_failed, duration_ms=duration_ms, result=result,
+            trigger_source=trigger_source, started_at=started_at, finished_at=finished_at,
+        )
+        raise
 
 
 def _action_duplicate_reconcile(conn, job_id, payload, media_dir, services):

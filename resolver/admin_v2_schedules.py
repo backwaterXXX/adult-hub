@@ -39,7 +39,8 @@ async def _queue_run(admin, request: Request, schedule_id: str, *, system: bool)
             return admin.JSONResponse({"ok": False, "error": "Schedule not found."}, status_code=404)
         if result["outcome"] == "conflict":
             return admin.JSONResponse({"ok": False, "error": "A run is already queued or processing."}, status_code=409)
-        if not system or schedule_id in {"database-backup", "scene-fingerprints", "phash-generation"}:
+        if not system or schedule_id in {
+                "database-backup", "scene-fingerprints", "phash-generation", "backup-restore-test"}:
             admin._wake_worker("jobs")
         return admin.JSONResponse({"ok": True, **result}, status_code=202)
     except Exception:
@@ -92,6 +93,11 @@ _AUTOMATION_DESCRIPTION = (
     "never assigns a cast and is bounded per pass. Either this schedule runs it, or the library "
     "sync runs it as a stage \u2014 the mode row shows which path owns it now."
 )
+_RESTORE_TEST_DESCRIPTION = (
+    "Weekly safe restore test of the newest completed database backup into a disposable database "
+    "on a separate restore-test cluster. Disabled by default; no restore is attempted without a "
+    "safe target and a verified checksum."
+)
 
 _SYSTEM_TASK_DESCRIPTIONS = {
     "artwork-generation": _ARTWORK_DESCRIPTION,
@@ -99,6 +105,7 @@ _SYSTEM_TASK_DESCRIPTIONS = {
     "phash-generation": _PHASH_DESCRIPTION,
     "catalog-audit": _AUDIT_DESCRIPTION,
     "catalog-automation": _AUTOMATION_DESCRIPTION,
+    "backup-restore-test": _RESTORE_TEST_DESCRIPTION,
 }
 
 

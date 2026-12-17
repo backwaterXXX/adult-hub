@@ -14,6 +14,7 @@ migrations appended to ``MIGRATIONS`` and mirrored in ``schema_baseline.sql``.
 from __future__ import annotations
 
 import logging
+from datetime import datetime
 from typing import Any
 
 from common import db
@@ -81,6 +82,9 @@ from common.migrations.m0049_phash_schedule_face_auto_cast import (
 from common.migrations.m0050_face_decision_auto_gate import (
     migration as face_decision_auto_gate,
 )
+from common.migrations.m0051_backup_recovery_history import (
+    migration as backup_recovery_history,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -137,6 +141,7 @@ MIGRATIONS: tuple[Migration, ...] = (
     system_schedule_catalog_automation,
     phash_schedule_face_auto_cast,
     face_decision_auto_gate,
+    backup_recovery_history,
 )
 
 
@@ -252,6 +257,8 @@ APPLICATION_TABLES: tuple[str, ...] = (
     "resolver_usage_events",
     "resolver_usage_daily",
     "resolver_playback_quality_events",
+    "backup_verification_history",
+    "backup_restore_test_history",
     *USER_STATE_TABLES,
     *AUTH_TABLES,
 )
@@ -323,6 +330,82 @@ def _pre_squash_history(applied: list[MigrationRecord]) -> RuntimeError:
     )
 
 
+def _epoch(value) -> float | None:
+    """Read a stored timestamp as epoch seconds.
+
+    ``common.db`` hands timestamptz columns back as epoch seconds, so history
+    rows carry ints here even though the dataclass says ``datetime``.
+    """
+    if isinstance(value, datetime):
+        return value.timestamp()
+    if isinstance(value, (int, float)) and not isinstance(value, bool):
+        return float(value)
+    return None
+
+
+def _classify_unknown_history(
+    applied: list[MigrationRecord],
+) -> tuple[list[int], list[int], list[int]]:
+    """Split the history rows this release cannot name into three groups.
+
+    ``renamed`` — the number belongs to an active migration under another name:
+    the migration was renamed after it ran, so re-running it is what we want.
+
+    ``leftovers`` — the numbering of the pre-0.6.0 chain, which the squash
+    replaced. A row below the end of the active chain can only come from there.
+    A row above it is a leftover only when the baseline row proves the database
+    was squashed afterwards, i.e. the row was stamped before the baseline.
+
+    ``newer`` — rows stamped at or after the baseline and above the end of the
+    chain: the database was migrated by a release that ships more migrations
+    than this one. Refusing is the only safe answer, because this release cannot
+    know what those rows did to the schema.
+    """
+    known = {(migration.version, migration.name) for migration in MIGRATIONS}
+    known_versions = {migration.version for migration in MIGRATIONS}
+    unknown = [record for record in applied if (record.version, record.name) not in known]
+    if not unknown:
+        return [], [], []
+    end_of_chain = max(known_versions, default=0)
+    baseline_at = None
+    for record in applied:
+        if record.version == baseline.version and record.name == baseline.name:
+            baseline_at = _epoch(record.applied_at)
+    renamed: list[int] = []
+    leftovers: list[int] = []
+    newer: list[int] = []
+    for record in unknown:
+        if record.version in known_versions:
+            renamed.append(record.version)
+        elif record.version <= end_of_chain:
+            leftovers.append(record.version)
+        else:
+            stamp = _epoch(record.applied_at)
+            if baseline_at is not None and stamp is not None and stamp < baseline_at:
+                leftovers.append(record.version)
+            else:
+                newer.append(record.version)
+    return sorted(renamed), sorted(leftovers), sorted(newer)
+
+
+def _unknown_history(applied: list[MigrationRecord]) -> list[int]:
+    """Recorded versions this release does not know, newest first."""
+    renamed, leftovers, newer = _classify_unknown_history(applied)
+    return sorted(set(renamed) | set(leftovers) | set(newer), reverse=True)
+
+
+def _newer_schema_history(versions: list[int]) -> RuntimeError:
+    end_of_chain = MIGRATIONS[-1].version if MIGRATIONS else 0
+    return RuntimeError(
+        "Schema history belongs to a newer release: "
+        f"schema_migrations records {', '.join(str(version) for version in versions)}, "
+        f"past the end of this release's chain ({end_of_chain}). Nothing was changed and "
+        "no row was removed. Start the release that created this database, or restore a "
+        "dump written by this release; do not delete schema_migrations rows by hand - the "
+        "rows are bookkeeping for objects and data that stay in place."
+    )
+
+
 def _prune_stale_history(
     conn: db.Connection,
     applied: list[MigrationRecord],
@@ -333,23 +416,30 @@ def _prune_stale_history(
     baseline row. Their numbers stay taken, so a new migration with the same
     number looks already applied (or collides on the primary key) and never
     reaches the schema. Once the baseline row proves this is the squashed
-    history, a row that does not name one of the active migrations describes a
-    chain that no longer exists and is dropped. Renaming a migration that is
-    already applied re-runs it, which the chain survives: every step is
-    idempotent.
+    history, a row that names a removed chain migration is dropped, and so is a
+    renamed migration of this chain: re-running it is what the rename asks for,
+    and every step is idempotent.
+
+    A row stamped at or after the baseline and past the end of the chain is not
+    a leftover but the trace of a newer release. Refusing keeps this release from
+    rewriting history it cannot explain: the rows, the data and the objects stay
+    exactly as they are (see ``_newer_schema_history``).
     """
-    known = {(migration.version, migration.name) for migration in MIGRATIONS}
-    stale = [record.version for record in applied
-             if (record.version, record.name) not in known]
+    renamed, leftovers, newer = _classify_unknown_history(applied)
+    if newer:
+        raise _newer_schema_history(newer)
+    stale = sorted(set(renamed) | set(leftovers))
     if not stale or not _baseline_is_recorded(applied):
         return applied
+    known = {(migration.version, migration.name) for migration in MIGRATIONS}
     with conn:
         conn.execute(
             f"DELETE FROM {SCHEMA_MIGRATIONS_TABLE} WHERE version = ANY(%s)",
             (stale,),
         )
     logger.info(
-        "Dropped %d bookkeeping rows of the pre-0.6.0 chain (versions %s).",
+        "Dropped %d bookkeeping rows of the pre-0.6.0 chain or renamed migrations "
+        "(versions %s).",
         len(stale), ", ".join(str(version) for version in stale),
     )
     return [record for record in applied if (record.version, record.name) in known]
@@ -383,7 +473,10 @@ def get_migration_status(conn_or_url: db.Connection | str | None = None) -> Migr
         known = {(migration.version, migration.name) for migration in MIGRATIONS}
         curr_ver = max((rec.version for rec in applied
                         if (rec.version, rec.name) in known), default=0)
-        return MigrationStatus(current_version=curr_ver, applied=applied, pending=pending)
+        _renamed, _leftovers, newer = _classify_unknown_history(applied)
+        return MigrationStatus(current_version=curr_ver, applied=applied, pending=pending,
+                               unknown_versions=tuple(_unknown_history(applied)),
+                               newer_versions=tuple(newer))
     finally:
         if owned:
             conn.close()

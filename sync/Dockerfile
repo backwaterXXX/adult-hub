@@ -6,8 +6,8 @@ WORKDIR /app
 ENV PYTHONUNBUFFERED=1
 ENV PYTHONDONTWRITEBYTECODE=1
 
-# Scheduled database backups use pg_dump/pg_restore. Match the PostgreSQL 17
-# test database rather than Debian Bookworm's older client.
+# Scheduled database backups and their restore test use pg_dump/pg_restore.
+# Pin the PostgreSQL 19 client the server runs, not Debian Bookworm's older one.
 RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates curl gnupg git \
     && install -d /usr/share/keyrings \
     && curl -fsSL --retry 5 --retry-all-errors --retry-delay 5 https://www.postgresql.org/media/keys/ACCC4CF8.asc \

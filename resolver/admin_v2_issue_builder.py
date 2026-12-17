@@ -281,8 +281,7 @@ def _build_issues(admin, now):
     db_available = collect_database_issues(admin, now, health, issues)
     collect_quality_issues(admin, now, health, issues, db_available)
     monitor_backups = os.environ.get("ADMIN_V2_MONITOR_BACKUPS", "false").strip().lower() in {"1", "true", "yes", "on"}
-    if monitor_backups:
-        collect_backup_issues(admin, now, health, issues)
+    collect_backup_issues(admin, now, health, issues, monitor_freshness=monitor_backups)
 
     # Missing configuration or database state is one explicit warning. Avoid
     # presenting failed reads as an empty issue list.
