@@ -289,6 +289,117 @@ class TestMigrationsEngine(PgTestCase):
             0,
         )
 
+    def _strip_0049_objects(self) -> None:
+        """Turn a fresh database into one the previous release created.
+
+        The baseline already mirrors 0049, so the chain alone cannot produce a
+        0.8.1-shaped database; dropping exactly what the migration adds does.
+        """
+        with self.conn:
+            for statement in (
+                "DROP TABLE IF EXISTS face_cast_decisions_audit CASCADE",
+                "DROP TABLE IF EXISTS face_cast_setting_events CASCADE",
+                "DROP TABLE IF EXISTS face_cast_settings CASCADE",
+                "DROP TABLE IF EXISTS face_cast_eligible_sources CASCADE",
+                "DROP TABLE IF EXISTS face_cast_eligible_performers CASCADE",
+                "DROP INDEX IF EXISTS video_phash_jobs_source_idx",
+                "DROP INDEX IF EXISTS video_face_analysis_jobs_source_idx",
+                "DROP INDEX IF EXISTS video_face_analysis_jobs_run_idx",
+                "ALTER TABLE video_phash_jobs DROP COLUMN IF EXISTS source_kind,"
+                " DROP COLUMN IF EXISTS run_id",
+                "ALTER TABLE video_face_analysis_jobs DROP COLUMN IF EXISTS source_kind,"
+                " DROP COLUMN IF EXISTS run_id, DROP COLUMN IF EXISTS trigger_mode",
+            ):
+                self.conn.execute(statement)
+
+    def test_migration_0049_upgrades_a_0048_database_and_keeps_existing_jobs(self):
+        """A 0.8.1 installation sitting at schema 48 upgrades in place.
+
+        Rows the pHash queue and the face queue already hold must survive, and the
+        new provenance columns must fall back to 'queue' instead of NULL.
+        """
+        _drop_everything(self.conn)
+        self.addCleanup(recreate_database, self.conn)
+        with mock.patch("common.migrations.runner.MIGRATIONS",
+                        tuple(migration for migration in MIGRATIONS if migration.version <= 48)):
+            applied = apply_migrations(self.conn)
+        self.assertEqual(applied[-1].version, 48)
+        self._strip_0049_objects()
+        self.assertNotIn("face_cast_settings", db.table_names(self.conn))
+
+        with self.conn:
+            self.conn.execute(
+                "INSERT INTO videos (id, provider, title, source_filename, duration)"
+                " VALUES ('v-49', 'telegram', 'A Film', 'a-film.mp4', 600)"
+                " ON CONFLICT (id) DO NOTHING")
+            self.conn.execute(
+                "INSERT INTO video_phash_jobs (id, video_id, algorithm_version,"
+                " decoder_profile, duration_us, submitted_by_user_id, state, job_kind)"
+                " VALUES ('p-49', 'v-49', 'stash-v1', 'default', 600000000, 'test',"
+                " 'done', 'phash') ON CONFLICT (id) DO NOTHING")
+            self.conn.execute(
+                "INSERT INTO video_face_analysis_jobs (job_id, video_id, frames_dir)"
+                " VALUES ('f-49', 'v-49', '/tmp/frames-49')"
+                " ON CONFLICT (job_id) DO NOTHING")
+
+        step = apply_migrations(self.conn)
+        self.assertEqual([migration.version for migration in step], [49])
+
+        phash_row = self.conn.execute(
+            "SELECT source_kind, run_id FROM video_phash_jobs WHERE id = 'p-49'").fetchone()
+        self.assertEqual(phash_row, ("queue", None))
+        face_row = self.conn.execute(
+            "SELECT source_kind, run_id, trigger_mode FROM video_face_analysis_jobs"
+            " WHERE job_id = 'f-49'").fetchone()
+        self.assertEqual(face_row, ("queue", None, "queue"))
+        self.assertEqual(
+            self.conn.execute(
+                "SELECT schedule_analysis_enabled, auto_apply_enabled, auto_mode"
+                " FROM face_cast_settings WHERE id = 1").fetchone(),
+            (False, False, "off"),
+        )
+        self.assertEqual(get_migration_status(self.conn).current_version, 49)
+
+    def test_previous_release_writes_still_work_on_the_0049_schema(self):
+        """0.8.1 code knows nothing about the 0049 columns or tables.
+
+        Its inserts leave the new NOT NULL columns to their defaults and the rows it
+        reads back are unchanged, so a resolver/sync rollback to 0.8.1 does not need
+        the migration reverted.
+        """
+        recreate_database(self.conn)
+        with self.conn:
+            self.conn.execute(
+                "INSERT INTO videos (id, provider, title, source_filename, duration)"
+                " VALUES ('v-old', 'telegram', 'Old Film', 'old-film.mp4', 600)"
+                " ON CONFLICT (id) DO NOTHING")
+            self.conn.execute(
+                "INSERT INTO video_phash_jobs (id, video_id, algorithm_version,"
+                " decoder_profile, duration_us, submitted_by_user_id, state, job_kind)"
+                " VALUES ('p-old', 'v-old', 'stash-v1', 'default', 600000000, 'operator',"
+                " 'queued', 'phash') ON CONFLICT (id) DO NOTHING")
+            self.conn.execute(
+                "INSERT INTO video_face_analysis_jobs (job_id, video_id, frames_dir)"
+                " VALUES ('f-old', 'v-old', '/tmp/old-frames')"
+                " ON CONFLICT (job_id) DO NOTHING")
+
+        self.assertEqual(
+            self.conn.execute(
+                "SELECT state, job_kind FROM video_phash_jobs WHERE id = 'p-old'").fetchone(),
+            ("queued", "phash"),
+        )
+        self.assertEqual(
+            self.conn.execute(
+                "SELECT state, frames_dir FROM video_face_analysis_jobs"
+                " WHERE job_id = 'f-old'").fetchone(),
+            ("queued", "/tmp/old-frames"),
+        )
+        self.assertEqual(
+            self.conn.execute(
+                "SELECT count(*) FROM video_phash_jobs WHERE state = 'queued'").fetchone()[0],
+            1,
+        )
+
     def test_apply_migrations_is_idempotent(self):
         recreate_database(self.conn)
         self.assertEqual(apply_migrations(self.conn), [])
