@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import threading
+import time
 import unittest
 from unittest import mock
 
@@ -20,17 +21,18 @@ from common.migrations.base import Migration
 from common.migrations.m0002_catalog_sort_indexes import migration as catalog_sort_indexes
 from common.migrations.m0001_baseline import SCHEMA_BASELINE_SQL, migration as baseline
 from common.migrations.runner import (
+    MIGRATION_LOCK_ID,
     _validate_active_migrations,
     ensure_schema_migrations_table,
 )
 from tests.pg_helper import PgTestCase
 
 
-def _record(conn: db.Connection, version: int, name: str) -> None:
+def _record(conn: db.Connection, version: int, name: str, *, days_ago: int = 0) -> None:
     conn.execute(
         f"INSERT INTO {SCHEMA_MIGRATIONS_TABLE} (version, name, applied_at) "
-        "VALUES (%s, %s, CURRENT_TIMESTAMP)",
-        (version, name),
+        "VALUES (%s, %s, CURRENT_TIMESTAMP - make_interval(days => %s))",
+        (version, name, days_ago),
     )
 
 
@@ -774,8 +776,9 @@ class TestMigrationsEngine(PgTestCase):
     def test_stale_rows_of_the_removed_chain_are_dropped(self):
         recreate_database(self.conn)
         with self.conn:
-            _record(self.conn, 14, "0014_admin_operation_plans")
-            _record(self.conn, 77, "0077_remove_dangling_synced_files")
+            # The removed chain was applied before the squash stamped the baseline.
+            _record(self.conn, 14, "0014_admin_operation_plans", days_ago=400)
+            _record(self.conn, 77, "0077_remove_dangling_synced_files", days_ago=400)
 
         self.assertEqual(apply_migrations(self.conn), [])
 
@@ -786,28 +789,108 @@ class TestMigrationsEngine(PgTestCase):
         self.assertEqual(status.current_version, 51)
         self.assertTrue(status.is_up_to_date)
 
-    def test_history_from_a_newer_release_is_reported_instead_of_looking_current(self):
-        """A downgraded database must not read as 'UP TO DATE' without a word.
+    def test_a_newer_schema_is_refused_before_any_write(self):
+        """A database migrated by a newer release must not be rewritten.
 
-        0.8.2 starting on a 0.8.3 database drops the 0051 row and reports the
-        schema as current; the objects of the newer release stay in place. This
-        release has to name the row it cannot explain instead of hiding it.
+        The row the newer release stamped stays, the objects and the data stay,
+        and this migrator refuses instead of dropping what it cannot explain.
         """
         recreate_database(self.conn)
+        self.addCleanup(recreate_database, self.conn)
+        with self.conn:
+            _record(self.conn, 52, "0052_from_a_newer_release")
+        with self.conn:
+            self.conn.execute(
+                "INSERT INTO videos (id, title, duration) VALUES ('kept-1', 'Kept', 600)"
+                " ON CONFLICT (id) DO NOTHING")
+        before = schema_snapshot(self.conn)
+        rows_before = [record.version for record in get_applied_migrations(self.conn)]
+
+        with self.assertRaisesRegex(RuntimeError, "belongs to a newer release"):
+            apply_migrations(self.conn)
+
+        self.assertEqual(
+            [record.version for record in get_applied_migrations(self.conn)], rows_before,
+            "refusing must not delete or add schema_migrations rows")
+        self.assertEqual(schema_snapshot(self.conn), before, "refusing must not touch the schema")
+        self.assertEqual(
+            self.conn.execute("SELECT title FROM videos WHERE id='kept-1'").fetchone()[0],
+            "Kept", "refusing must not touch application data")
+
+    def test_status_reports_a_newer_schema_instead_of_up_to_date(self):
+        recreate_database(self.conn)
+        self.addCleanup(recreate_database, self.conn)
         with self.conn:
             _record(self.conn, 52, "0052_from_a_newer_release")
 
         status = get_migration_status(self.conn)
 
         self.assertEqual(status.current_version, 51)
-        self.assertEqual(status.unknown_versions, (52,),
+        self.assertEqual(status.newer_versions, (52,),
                          "the row a newer release wrote has to be visible")
-        with self.assertLogs("common.migrations.runner", level="WARNING") as captured:
-            self.assertEqual(apply_migrations(self.conn), [])
-        self.assertTrue(
-            any("newer release" in message for message in captured.output),
-            "applying must warn that the database was migrated by a newer release",
-        )
+        self.assertTrue(status.schema_is_newer)
+        self.assertFalse(status.is_up_to_date,
+                         "a newer schema must not read as UP TO DATE")
+        self.assertEqual(status.pending, [], "there is nothing this release may apply")
+
+    def test_a_renamed_step_and_a_pre_squash_row_are_still_dropped(self):
+        """The refusal must not freeze the bookkeeping the squash relies on."""
+        recreate_database(self.conn)
+        self.addCleanup(recreate_database, self.conn)
+        with self.conn:
+            _record(self.conn, 14, "0014_admin_operation_plans", days_ago=400)
+            self.conn.execute(
+                f"DELETE FROM {SCHEMA_MIGRATIONS_TABLE} WHERE version = 21")
+            _record(self.conn, 21, "0021_old_name_for_the_same_step")
+
+        status = get_migration_status(self.conn)
+        self.assertEqual(status.newer_versions, ())
+        self.assertEqual(sorted(status.unknown_versions), [14, 21])
+
+        applied = [migration.version for migration in apply_migrations(self.conn)]
+
+        self.assertEqual(applied, [21], "the renamed step re-runs, the leftover does not")
+        versions = [record.version for record in get_applied_migrations(self.conn)]
+        self.assertNotIn(14, versions)
+        self.assertEqual(get_migration_status(self.conn).unknown_versions, ())
+
+    def test_a_migrator_waiting_on_the_lock_refuses_a_newer_schema_when_it_wins(self):
+        """A newer migrator that finishes first has to be seen before any write."""
+        recreate_database(self.conn)
+        self.addCleanup(recreate_database, self.conn)
+        other = db.connect(self.db_url)
+        self.addCleanup(other.close)
+        other.execute("SELECT pg_advisory_lock(%s)", (MIGRATION_LOCK_ID,))
+        other.commit()
+        outcome = {}
+
+        def run_apply():
+            try:
+                outcome["applied"] = [m.version for m in apply_migrations(self.conn)]
+            except RuntimeError as exc:
+                outcome["error"] = str(exc)
+            except Exception as exc:  # the test reports what actually happened
+                outcome["error"] = f"{type(exc).__name__}: {exc}"
+
+        worker = threading.Thread(target=run_apply)
+        worker.start()
+        time.sleep(0.5)
+        with other:
+            # A real migrator commits its rows before it releases the lock.
+            other.execute(
+                f"INSERT INTO {SCHEMA_MIGRATIONS_TABLE} (version, name) "
+                "VALUES (52, '0052_from_a_newer_release')")
+        other.execute("SELECT pg_advisory_unlock(%s)", (MIGRATION_LOCK_ID,))
+        other.commit()
+        worker.join(timeout=30)
+
+        self.assertFalse(worker.is_alive(), "apply must finish after the lock is released")
+        self.assertIn("belongs to a newer release", outcome.get("error", ""),
+                      "the newer row must be refused, not rewritten")
+        self.assertEqual(
+            [row[0] for row in self.conn.execute(
+                f"SELECT version FROM {SCHEMA_MIGRATIONS_TABLE} WHERE version = 52")],
+            [52], "the newer row must survive the refused run")
 
     def _a_0050_database(self) -> None:
         """The 0.8.2 end state: chain to 0050, without the backup history objects.

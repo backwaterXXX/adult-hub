@@ -42,16 +42,26 @@ def cmd_status(args: argparse.Namespace) -> int:
     print("=" * 60)
     print(f"Target Database: {url.split('@')[-1] if '@' in url else url}")
     print(f"Current Version: {status.current_version}")
-    print(f"Status:          {'UP TO DATE' if status.is_up_to_date else f'{len(status.pending)} PENDING'}")
+    if status.schema_is_newer:
+        print("Status:          NEWER SCHEMA - this release cannot upgrade it")
+    else:
+        print(f"Status:          {'UP TO DATE' if status.is_up_to_date else f'{len(status.pending)} PENDING'}")
     if status.unknown_versions:
         print(
             "Unknown history:"
             f" {', '.join(str(version) for version in status.unknown_versions)}"
             f" (this release's chain ends at {status.current_version})"
         )
+    if status.newer_versions:
         print(
-            "                 rows past the end of the chain mean a newer release"
-            " migrated this database: start that release, not this one."
+            "                 these rows were written by a newer release: start that"
+            " release instead. This migrator refuses to change the database and never"
+            " deletes the rows, the objects or the data they describe."
+        )
+    elif status.unknown_versions:
+        print(
+            "                 leftovers of the pre-0.6.0 chain or renamed migrations:"
+            " 'apply' drops that bookkeeping and re-runs the active steps."
         )
     print("-" * 60)
     print(f"{'Ver':<5} | {'Migration Name':<35} | {'Applied At'}")
@@ -75,7 +85,13 @@ def cmd_status(args: argparse.Namespace) -> int:
 def cmd_apply(args: argparse.Namespace) -> int:
     url = _resolve_url(args)
     print("Applying migrations to database...")
-    applied = apply_migrations(url)
+    try:
+        applied = apply_migrations(url)
+    except RuntimeError as exc:
+        # A refusal is an answer, not a crash: print it without a traceback so a
+        # Compose gate or an operator reads the reason and the next step.
+        print(f"Cannot migrate this database: {exc}", file=sys.stderr)
+        return 2
     if not applied:
         print("Database schema is already up to date. No migrations applied.")
     else:

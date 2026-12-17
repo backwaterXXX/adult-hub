@@ -239,8 +239,13 @@ objects.
 - archive publication writes the dump and its `.sha256` sidecar as one pair: a failure on
   either link rolls the new file back and keeps the previous archive under its own name;
 - the `backup-restore-test` schedule ships **disabled** (`0 6 * * 0`, Sundays 06:00
-  Europe/Warsaw). Enabling it is an operator decision, and a downgraded database now says in
-  `migrate_db.py status` when its history was written by a newer release.
+  Europe/Warsaw). Enabling it is an operator decision;
+- the migrator no longer rewrites a history it cannot explain: a database stamped by a newer
+  release is reported as `NEWER SCHEMA` and `apply` refuses before touching a row, an object or
+  a value. Leftovers of the pre-0.6.0 chain and renamed steps are still dropped, because
+  re-running those steps is what the squash relies on. `INSTALL.md` separates the app rollback
+  to 0.8.2 (compatible schema, nothing lost) from emergency recovery from a dump (data written
+  after the dump is gone).
 
 `INSTALL.md` now states what a database snapshot does not contain (roles, media, configuration
 and secrets) and which container runs migrations, backups and the restore test.

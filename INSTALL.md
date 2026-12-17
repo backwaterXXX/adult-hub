@@ -31,6 +31,7 @@ For a fast three-command setup on a new system, see the [Quick Start in README.m
    - [Updating Prebuilt Standalone Deployments](#updating-prebuilt-standalone-deployments)
    - [Updating Repository Standalone Deployments (`make update`)](#updating-repository-standalone-deployments-make-update)
    - [Updating Production Deployments](#updating-production-deployments)
+   - [Schema History, Rollback and Recovery](#schema-history-rollback-and-recovery)
 6. [Storage, Volumes, and Data Persistence](#6-storage-volumes-and-data-persistence)
 7. [Backup and Database Restoration](#7-backup-and-database-restoration)
    - [Automated Scheduled Backups](#automated-scheduled-backups)
@@ -453,6 +454,48 @@ For production deployments:
    ```sh
    curl http://127.0.0.1:8090/admin/health/ready
    ```
+
+### Schema History, Rollback and Recovery
+
+`schema_migrations` is bookkeeping: one row per migration step that ran. It says nothing about
+the data. `backup_verification_history` and `backup_restore_test_history` are ordinary
+application tables holding real rows about backups, and deleting a bookkeeping row never touches
+them. A "rollback" that changes the application version does not restore data either.
+
+**Returning the application to the released 0.8.2 (compatible schema, no restore).** The schema
+is additive, so the 0.8.3 objects may stay while 0.8.2 runs:
+
+1. Stop the newer services (`docker compose stop sync resolver`) — do not remove volumes.
+2. Start the 0.8.2 images with the 0.8.2 `VERSION`. 0.8.2's own migrator prunes the `0051` row
+   because it does not know it, and reports the schema as current. Its objects and their data
+   stay in place, so nothing is lost, but the bookkeeping no longer records the newer step.
+3. When 0.8.3 runs again it re-applies `0051` idempotently and the schema ends where it was.
+   This is measured behaviour, not a promise about the released 0.8.2 code: 0.8.2 cannot be
+   changed retroactively, so the trace of that downgrade exists only in 0.8.3 (see below).
+4. Do not edit `schema_migrations` by hand to "fix" the history. Re-running the newer migrator
+   is the supported path.
+
+**From 0.8.3 onwards, the migrator refuses instead of pruning.** A database whose history holds
+rows stamped after the baseline and past the end of this release's chain was written by a newer
+release. Such a run now says `Schema history belongs to a newer release …` and exits with status
+2, having changed nothing: no row deleted, no object touched, no data written. `migrate_db.py
+status` reports `NEWER SCHEMA - this release cannot upgrade it` instead of `UP TO DATE`. The
+Compose `migration` gate therefore stops the stack, which is the intended fail-safe: start the
+release that created the database, or restore a dump this release can manage.
+
+**Emergency database recovery from a dump (data loss after the dump).** Only when the database
+itself is unusable, never as a version rollback:
+
+1. Stop `sync` and `resolver` so nothing writes during the restore.
+2. Restore with the tool of the release you are running: `python3 restore_db.py --latest
+   --dry-run` first, then `python3 restore_db.py --latest`. It verifies the checksum, replaces
+   the schema objects and runs this release's migrations.
+3. Every row written after that dump is gone: films added, watch progress, favourites, proposals
+   and the backup history of that window. Note the dump's timestamp in the incident note.
+4. Restoring a dump written by a *newer* release is refused by 0.8.3, correctly: start the newer
+   release instead of forcing the older one.
+5. A restore into the live database is not the same test as the panel's `Test restore`, which
+   runs on a separate cluster. Practise the restore on a copy before you need it.
 
 ---
 

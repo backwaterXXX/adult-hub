@@ -36,10 +36,17 @@ class MigrationStatus:
     current_version: int
     applied: list[MigrationRecord]
     pending: list[Migration]
-    #: Recorded rows this release does not know. A row past the end of the chain
-    #: means the database was written by a newer release and downgraded.
+    #: Recorded rows this release does not know (removed chain, renamed steps).
     unknown_versions: tuple[int, ...] = ()
+    #: Recorded rows past the end of this chain: a newer release migrated this
+    #: database, so this release must neither plan work nor touch the history.
+    newer_versions: tuple[int, ...] = ()
 
     @property
     def is_up_to_date(self) -> bool:
-        return len(self.pending) == 0
+        return len(self.pending) == 0 and not self.newer_versions
+
+    @property
+    def schema_is_newer(self) -> bool:
+        """True when the database was written by a release newer than this one."""
+        return bool(self.newer_versions)
