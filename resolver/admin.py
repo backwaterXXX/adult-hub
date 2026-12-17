@@ -67,6 +67,23 @@ def _admin_blocked(request: Request) -> bool:
     return _via_public_domain(request)
 
 
+async def _json_body(request: Request):
+    """The request's JSON object, read only after the caller authorized it."""
+    return await admin_security.json_body(request)
+
+
+def _actor(request: Request) -> str:
+    """The operator identity recorded in audit rows.
+
+    The panel is one shared admin login, so the audit row names the caller's
+    address instead of inventing a person. It is short, stable and carries no
+    credential.
+    """
+    client = getattr(request, "client", None)
+    host = str(getattr(client, "host", "") or "").strip()
+    return f"admin:{host}"[:120] if host else "admin:panel"
+
+
 def _db_stats() -> dict:
     return admin_data.db_stats(HUB_DB_URL, CONFIG_PATH, MEDIA_DIR)
 

@@ -41,6 +41,18 @@ def _err(http_status: int, code: str, message: str, **extra: Any) -> JSONRespons
     )
 
 
+def _read_denied(admin, request: Request):
+    """Refuse an unauthenticated read before any query runs.
+
+    The four GETs here return performer names, identifiers, verification notes
+    and decision history, so they take the same block as the rest of Admin v2
+    instead of relying on a token being configured.
+    """
+    if admin._admin_blocked(request):
+        return _err(403, "forbidden", "Admin is only available locally.")
+    return None
+
+
 def _resolve_hours(hours: int | None, since_days: int | None) -> int | None:
     if hours is not None:
         return max(1, min(8760, int(hours)))
@@ -712,11 +724,22 @@ async def _handle_revert_batch(admin, batch_id: str, request: Request):
 
 def _register_control_routes(router: APIRouter, admin) -> None:
     @router.get("/api/v2/phash-cast/overview")
-    def overview(source: str = "all", hours: int | None = None, since_days: int | None = None):
+    def overview(
+        request: Request,
+        source: str = "all",
+        hours: int | None = None,
+        since_days: int | None = None,
+    ):
+        denied = _read_denied(admin, request)
+        if denied:
+            return denied
         return _handle_overview(admin, source, hours, since_days)
 
     @router.get("/api/v2/phash-cast/settings")
-    def get_settings():
+    def get_settings(request: Request):
+        denied = _read_denied(admin, request)
+        if denied:
+            return denied
         return _handle_get_settings(admin)
 
     @router.post("/api/v2/phash-cast/settings")
@@ -728,7 +751,10 @@ def _register_control_routes(router: APIRouter, admin) -> None:
         return await _handle_emergency_stop(admin, request)
 
     @router.get("/api/v2/phash-cast/eligibility")
-    def get_eligibility(limit: int = 100):
+    def get_eligibility(request: Request, limit: int = 100):
+        denied = _read_denied(admin, request)
+        if denied:
+            return denied
         return _handle_get_eligibility(admin, limit)
 
 
@@ -743,6 +769,7 @@ def _register_decision_routes(router: APIRouter, admin) -> None:
 
     @router.get("/api/v2/phash-cast/decisions")
     def list_decisions(
+        request: Request,
         source: str = "all",
         mode: str | None = None,
         outcome: str | None = None,
@@ -750,6 +777,9 @@ def _register_decision_routes(router: APIRouter, admin) -> None:
         batch_id: str | None = None,
         limit: int = 50,
     ):
+        denied = _read_denied(admin, request)
+        if denied:
+            return denied
         return _handle_list_decisions(admin, source, mode, outcome, video_id, batch_id, limit)
 
     @router.post("/api/v2/phash-cast/decisions/{decision_id}/revert")

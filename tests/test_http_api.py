@@ -448,6 +448,83 @@ class TestResolverHttpApi(BaseHttpApiTestCase):
                 self.assertEqual(response.status_code, 200, response.text)
 
 
+    def _seed_phash_cast_eligibility(self):
+        conn = db.connect(TEST_URL)
+        try:
+            conn.execute(
+                "INSERT INTO performer_catalog (id, source, source_id, name, active)"
+                " VALUES ('stashdb:alice', 'stashdb', 'alice', 'Alice Able', true)"
+                " ON CONFLICT (id) DO NOTHING")
+            conn.execute(
+                "INSERT INTO face_cast_eligible_performers (performer_id, opt_in_enabled,"
+                " adult_verified, verification_note, verified_by, verified_at)"
+                " VALUES ('stashdb:alice', true, true, 'government ID verified', 'ops',"
+                " CURRENT_TIMESTAMP)"
+                " ON CONFLICT (performer_id) DO UPDATE SET"
+                " verification_note = EXCLUDED.verification_note")
+            conn.commit()
+        finally:
+            conn.close()
+
+    def test_phash_cast_reads_are_blocked_on_the_public_host(self):
+        """F01: the new GETs must not answer where the rest of Admin v2 refuses."""
+        self._seed_phash_cast_eligibility()
+        with self.admin_config(token="", public=False):
+            for path in (
+                "/admin/api/v2/phash-cast/overview",
+                "/admin/api/v2/phash-cast/settings",
+                "/admin/api/v2/phash-cast/eligibility?limit=10",
+                "/admin/api/v2/phash-cast/decisions",
+            ):
+                with self.subTest(path=path):
+                    response = self.request("GET", path, base_url="https://media.example.org")
+                    self.assertEqual(response.status_code, 403, response.text)
+                    self.assertNotIn("Alice Able", response.text)
+                    self.assertNotIn("stashdb:alice", response.text)
+                    self.assertNotIn("government ID verified", response.text)
+            control = self.request("GET", "/admin/api/v2/jobs", base_url="https://media.example.org")
+            self.assertEqual(control.status_code, 403)
+            local = self.request("GET", "/admin/api/v2/phash-cast/eligibility?limit=10",
+                                 base_url="http://127.0.0.1")
+            self.assertEqual(local.status_code, 200, local.text)
+            self.assertIn("stashdb:alice", local.text)
+
+    def test_phash_cast_writes_answer_through_the_real_admin_helpers(self):
+        """F02: settings, opt-in and the emergency stop must not end in 500."""
+        self._seed_phash_cast_eligibility()
+        with self.admin_config(public=True):
+            headers = {"Origin": "http://localhost",
+                       "Authorization": "Bearer test-write-token"}
+            settings = self.request(
+                "POST", "/admin/api/v2/phash-cast/settings", base_url="http://localhost",
+                headers=headers,
+                json={"schedule_analysis_enabled": True, "reason": "pilot review"})
+            self.assertEqual(settings.status_code, 200, settings.text)
+            self.assertTrue(settings.json()["settings"]["schedule_analysis_wanted"])
+            events = settings.json()["events"]
+            self.assertTrue(events)
+            self.assertTrue(events[0]["actor"].startswith("admin"), events[0]["actor"])
+            self.assertNotIn("test-write-token", settings.text)
+
+            malformed = self.request(
+                "POST", "/admin/api/v2/phash-cast/settings", base_url="http://localhost",
+                headers=headers, content=b"{not json")
+            self.assertEqual(malformed.status_code, 400, malformed.text)
+
+            opt_in = self.request(
+                "POST", "/admin/api/v2/phash-cast/eligibility/performers",
+                base_url="http://localhost", headers=headers,
+                json={"performer_id": "stashdb:alice", "opt_in_enabled": True,
+                      "adult_verified": True, "verification_note": "checked"})
+            self.assertEqual(opt_in.status_code, 200, opt_in.text)
+
+            stop = self.request(
+                "POST", "/admin/api/v2/phash-cast/stop", base_url="http://localhost",
+                headers=headers, json={"reason": "test"})
+            self.assertEqual(stop.status_code, 200, stop.text)
+            self.assertEqual(stop.json()["settings"]["auto_mode_wanted"], "off")
+            self.assertFalse(stop.json()["settings"]["schedule_analysis_wanted"])
+
     def test_mutation_matrix_covers_all_admin_router_writes(self):
         # The OpenAPI schema flattens routers included by newer FastAPI versions.
         schema = resolver_app.app.openapi()
