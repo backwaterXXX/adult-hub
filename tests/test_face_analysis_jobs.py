@@ -8,6 +8,8 @@ import os
 import tempfile
 import time
 
+from unittest.mock import patch
+
 from common.face_analysis_jobs import (
     abandon,
     claim_next,
@@ -153,6 +155,136 @@ class FaceAnalysisQueueTest(PgTestCase):
 
         found = orphan_dirs(self.conn, root, hours=24)
         self.assertEqual(found, [orphan], "the referenced and the fresh one stay")
+
+    def test_f13_only_directories_of_this_application_are_ever_deleted(self):
+        """A row's frames_dir is data, not permission to delete a path."""
+        from common.phash_schedule_face import allowed_frames_path, drop_frames_dir
+
+        root = tempfile.mkdtemp(prefix="ml-root-")
+        outside = tempfile.mkdtemp(prefix="somebody-else-")
+        self.addCleanup(lambda: __import__("shutil").rmtree(outside, ignore_errors=True))
+        self.addCleanup(lambda: __import__("shutil").rmtree(root, ignore_errors=True))
+        kept_outside = os.path.join(outside, "keep.txt")
+        with open(kept_outside, "w", encoding="utf-8") as handle:
+            handle.write("not ours")
+        foreign_inside = os.path.join(root, "keep-unrelated")
+        os.makedirs(foreign_inside)
+        with open(os.path.join(foreign_inside, "keep.txt"), "w", encoding="utf-8") as handle:
+            handle.write("also not ours")
+        ours = os.path.join(root, "sched-1")
+        os.makedirs(ours)
+        with open(os.path.join(ours, "frame_00.jpg"), "w", encoding="utf-8") as handle:
+            handle.write("jpeg")
+
+        with patch.dict(os.environ, {"PHASH_ML_FRAMES_DIR": root}, clear=False):
+            self.assertIsNone(allowed_frames_path(outside), "outside the root is not ours")
+            self.assertIsNone(allowed_frames_path(foreign_inside), "a neighbour in the root is not ours")
+            self.assertIsNone(allowed_frames_path(os.path.join(root, "..")), "walking up is not ours")
+            self.assertFalse(drop_frames_dir(outside))
+            self.assertFalse(drop_frames_dir(foreign_inside))
+            self.assertTrue(os.path.exists(kept_outside), "an unrelated directory survives")
+            self.assertTrue(os.path.exists(os.path.join(foreign_inside, "keep.txt")))
+            self.assertTrue(drop_frames_dir(ours), "our own frames still go")
+            self.assertFalse(os.path.exists(ours))
+
+    def test_f13_the_worker_purge_never_deletes_a_foreign_path(self):
+        from resolver import face_analysis_worker as worker
+
+        root = tempfile.mkdtemp(prefix="ml-root-")
+        outside = tempfile.mkdtemp(prefix="outside-")
+        self.addCleanup(lambda: __import__("shutil").rmtree(outside, ignore_errors=True))
+        self.addCleanup(lambda: __import__("shutil").rmtree(root, ignore_errors=True))
+        kept = os.path.join(outside, "keep.txt")
+        with open(kept, "w", encoding="utf-8") as handle:
+            handle.write("not ours")
+        self._job()
+        enqueue(self.conn, job_id="p-1", video_id=VIDEO, frames_dir=outside)
+        self.conn.execute(
+            "UPDATE video_face_analysis_jobs SET state = 'processing',"
+            " updated_at = CURRENT_TIMESTAMP - interval '48 hours'")
+        # The purge path looks at the state and the age, never at the path only.
+        self.conn.commit()
+
+        with patch.dict(os.environ, {"PHASH_ML_FRAMES_DIR": root}, clear=False):
+            removed = worker._purge_stale(self.conn)
+
+        self.assertEqual(removed, 0)
+        self.assertTrue(os.path.exists(kept), "a path outside the frames root is never removed")
+
+    def test_f14_a_row_left_processing_by_a_dead_worker_comes_back(self):
+        from common.face_analysis_jobs import recover_processing
+
+        root = tempfile.mkdtemp(prefix="ml-root-")
+        self.addCleanup(lambda: __import__("shutil").rmtree(root, ignore_errors=True))
+        frames = os.path.join(root, "sched-recover")
+        os.makedirs(frames)
+        self._job()
+        enqueue(self.conn, job_id="p-1", video_id=VIDEO, frames_dir=frames)
+        self.conn.commit()
+        claimed = claim_next(self.conn)
+        self.conn.commit()
+        self.assertEqual(claimed["job_id"], "p-1")
+        # The worker dies here: the row stays processing and nobody can claim it.
+        self.assertIsNone(claim_next(self.conn))
+        self.conn.execute(
+            "UPDATE video_face_analysis_jobs SET updated_at = CURRENT_TIMESTAMP - interval '3 hours'")
+        self.conn.commit()
+
+        recovered = recover_processing(self.conn, hours=1)
+        self.conn.commit()
+
+        self.assertEqual(recovered, {"requeued": 1, "failed": 0})
+        row = self.conn.execute(
+            "SELECT state, error, attempts FROM video_face_analysis_jobs WHERE job_id = 'p-1'"
+        ).fetchone()
+        self.assertEqual(row[0], "queued")
+        self.assertEqual(row[1], "recovered_after_worker_loss")
+        self.assertTrue(os.path.isdir(frames), "the frames are kept while they exist")
+        again = claim_next(self.conn)
+        self.conn.commit()
+        self.assertEqual(again["job_id"], "p-1", "the lost job is offered again")
+
+    def test_f14_a_lost_job_without_frames_fails_visibly_instead_of_looping(self):
+        from common.face_analysis_jobs import recover_processing
+
+        self._job()
+        enqueue(self.conn, job_id="p-1", video_id=VIDEO,
+                frames_dir=os.path.join(tempfile.gettempdir(), "gone-frames-p-1"))
+        self.conn.commit()
+        claim_next(self.conn)
+        self.conn.execute(
+            "UPDATE video_face_analysis_jobs SET updated_at = CURRENT_TIMESTAMP - interval '3 hours'")
+        self.conn.commit()
+
+        recovered = recover_processing(self.conn, hours=1)
+        self.conn.commit()
+
+        self.assertEqual(recovered, {"requeued": 0, "failed": 1})
+        row = self.conn.execute(
+            "SELECT state, reason, error FROM video_face_analysis_jobs WHERE job_id = 'p-1'"
+        ).fetchone()
+        self.assertEqual(row, ("failed", "frames_missing", "frames_missing_after_worker_loss"))
+        self.assertIsNone(claim_next(self.conn))
+
+    def test_f14_a_fresh_claim_is_never_stolen_from_a_running_worker(self):
+        from common.face_analysis_jobs import recover_processing
+
+        root = tempfile.mkdtemp(prefix="ml-root-")
+        self.addCleanup(lambda: __import__("shutil").rmtree(root, ignore_errors=True))
+        frames = os.path.join(root, "sched-live")
+        os.makedirs(frames)
+        self._job()
+        enqueue(self.conn, job_id="p-1", video_id=VIDEO, frames_dir=frames)
+        self.conn.commit()
+        claim_next(self.conn)
+        self.conn.commit()
+
+        self.assertEqual(recover_processing(self.conn, hours=1), {"requeued": 0, "failed": 0})
+        self.conn.commit()
+        row = self.conn.execute(
+            "SELECT state FROM video_face_analysis_jobs WHERE job_id = 'p-1'"
+        ).fetchone()
+        self.assertEqual(row[0], "processing", "a worker that is still running keeps its job")
 
     def test_stats_count_every_state(self):
         self._job()

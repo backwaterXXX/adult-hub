@@ -465,6 +465,18 @@ class TestShadowIsolation(unittest.TestCase):
     }
     GALLERIES = {"performer-1": (1.0, 0.0, 0.0, 0.0)}
 
+    def setUp(self) -> None:
+        # The matcher caches the gallery for ten minutes; a test that leaves its
+        # own gallery there decides the next test's outcome.
+        self._reset_gallery_cache()
+        self.addCleanup(self._reset_gallery_cache)
+
+    @staticmethod
+    def _reset_gallery_cache() -> None:
+        face_shadow._GALLERY_CACHE["inputs"] = None
+        face_shadow._GALLERY_CACHE["loaded_at"] = 0.0
+        face_shadow._GALLERY_CACHE["model_version"] = ""
+
     def _run(self, env: dict[str, str]) -> list[str]:
         calls: list[str] = []
         with patch.object(face_shadow, "store_decision",

@@ -152,6 +152,49 @@ def stale_dirs(conn, *, hours: int = 24, limit: int = 100) -> list[str]:
     return [str(row[0]) for row in rows if row[0]]
 
 
+def recover_processing(conn, *, hours: int = 1, limit: int = 200) -> dict[str, int]:
+    """Give back the rows a killed worker left in ``processing``.
+
+    ``claim_next`` only ever takes ``queued`` rows, so a worker that is killed
+    between claiming and finishing took its job out of the queue for good: the
+    film was never scored again and nothing said so. A row whose frames still
+    exist is put back in the queue; one whose frames are gone is closed as
+    ``failed`` with ``frames_missing``, so the loss stays visible instead of
+    silently returning to a queue that will never succeed.
+    """
+    import os
+
+    rows = conn.execute(
+        "SELECT job_id, frames_dir FROM video_face_analysis_jobs"
+        " WHERE state = 'processing'"
+        "   AND updated_at < clock_timestamp() - make_interval(hours => %s)"
+        " ORDER BY updated_at FOR UPDATE SKIP LOCKED LIMIT %s",
+        (max(1, int(hours)), max(1, min(int(limit), 1000))),
+    ).fetchall()
+    requeued = 0
+    failed = 0
+    for job_id, frames_dir in rows:
+        if frames_dir and os.path.isdir(str(frames_dir)):
+            conn.execute(
+                "UPDATE video_face_analysis_jobs SET state = 'queued',"
+                " started_at = NULL, error = 'recovered_after_worker_loss',"
+                " updated_at = clock_timestamp() WHERE job_id = %s",
+                (str(job_id),),
+            )
+            requeued += 1
+        else:
+            conn.execute(
+                "UPDATE video_face_analysis_jobs SET state = 'failed',"
+                " reason = COALESCE(reason, 'frames_missing'),"
+                " error = 'frames_missing_after_worker_loss',"
+                " finished_at = clock_timestamp(), updated_at = clock_timestamp()"
+                " WHERE job_id = %s",
+                (str(job_id),),
+            )
+            failed += 1
+    return {"requeued": requeued, "failed": failed}
+
+
 def orphan_dirs(conn, root: str, *, hours: int = 24, limit: int = 100) -> list[str]:
     """Frame directories on disk that no row has ever named.
 
@@ -167,11 +210,17 @@ def orphan_dirs(conn, root: str, *, hours: int = 24, limit: int = 100) -> list[s
         import os
         import time
 
+        from common.phash_schedule_face import allowed_frames_path
+
         candidates = []
         cutoff = time.time() - max(1, int(hours)) * 3600
         for name in os.listdir(root):
             path = os.path.join(root, name)
             if not os.path.isdir(path) or path in known:
+                continue
+            # Only directories this application creates may be reclaimed; a
+            # neighbour in the same volume is somebody else's data.
+            if allowed_frames_path(path, root) is None:
                 continue
             try:
                 if os.path.getmtime(path) > cutoff:

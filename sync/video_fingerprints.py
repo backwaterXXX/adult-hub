@@ -1019,6 +1019,9 @@ def _run_ml_hooks(
         try:
             ml_stats_sink({
                 "frames": len(ml_state.frames),
+                # The analysis queue counts written frames by this name; the count
+                # above stays for existing callers.
+                "frames_written": len(ml_state.frames),
                 "bytes": ml_state.bytes_used,
                 "skipped": ml_state.skipped,
                 "width": ml_state.width,

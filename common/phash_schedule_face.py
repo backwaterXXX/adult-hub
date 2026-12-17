@@ -38,12 +38,39 @@ def ml_frames_root() -> str:
     return os.getenv("PHASH_ML_FRAMES_DIR", "/data/cache/phash-ml-frames")
 
 
-def drop_frames_dir(path: str | Path | None) -> bool:
-    """Best-effort cleanup of extracted ML frames directory."""
+FRAMES_DIR_PREFIXES = ("sched-", "ml-job-", "ml-frames-")
+
+
+def allowed_frames_path(path: str | Path | None, root: str | Path | None = None) -> Path | None:
+    """The one place that decides which directory this application may delete.
+
+    Frame directories are created by the pipeline under ``PHASH_ML_FRAMES_DIR``
+    with a known prefix. Anything else - the root itself, a parent, a relative
+    path that walks out of the root, or a directory somebody else created - is
+    refused instead of removed: a row in the database is not permission to delete
+    an arbitrary path.
+    """
     if not path:
-        return False
-    target = Path(path)
-    if not target.exists():
+        return None
+    try:
+        target = Path(path).resolve()
+        base = Path(root if root is not None else ml_frames_root()).resolve()
+    except (OSError, RuntimeError):
+        logger.warning("Could not resolve ML frames path %s; refusing to remove it", path)
+        return None
+    if target == base or not target.is_relative_to(base):
+        logger.warning("Refusing to remove a path outside the ML frames root %s: %s", base, path)
+        return None
+    if not target.name.startswith(FRAMES_DIR_PREFIXES):
+        logger.warning("Refusing to remove %s: not an ML frames directory", target)
+        return None
+    return target
+
+
+def drop_frames_dir(path: str | Path | None, *, root: str | Path | None = None) -> bool:
+    """Best-effort cleanup of an extracted ML frames directory inside the root."""
+    target = allowed_frames_path(path, root)
+    if target is None or not target.exists():
         return False
     try:
         shutil.rmtree(target, ignore_errors=False)
@@ -194,6 +221,12 @@ def _count_frame_files(frames_dir: Path | None) -> int:
     )
 
 
+SCHEDULED_PHASH_OWNER = "phash-generation"
+# A row in one of these states belongs to whoever queued it. Taking it over would
+# finish somebody else's work behind their back, so the scheduled run leaves it alone.
+ACTIVE_PHASH_STATES = ("queued", "processing")
+
+
 def _upsert_scheduled_phash_job(
     conn: Any,
     *,
@@ -203,7 +236,15 @@ def _upsert_scheduled_phash_job(
     phash: str,
     phash_bytes: int,
     run_id: str | None,
-) -> str:
+) -> str | None:
+    """Record the scheduled pHash, but never over a job somebody else is running.
+
+    The upsert used to rewrite whatever row held this video's pHash slot, which
+    silently turned an operator's ``processing`` manual job into a finished
+    scheduled one: the manual worker's lease no longer matched, its result was
+    refused, and the row's provenance was gone. The guard below keeps a foreign
+    queued or processing row untouched and reports ``None`` instead.
+    """
     duration_us = min(86_400_000_000, max(1, int(duration or 0) * 1_000_000))
     fp_value = phash if _HEX16.fullmatch(str(phash or "")) else None
     bytes_value = max(0, int(phash_bytes or 0))
@@ -229,6 +270,8 @@ def _upsert_scheduled_phash_job(
             error_detail = '',
             finished_at = CURRENT_TIMESTAMP,
             updated_at = CURRENT_TIMESTAMP
+        WHERE video_phash_jobs.submitted_by_user_id IS NOT DISTINCT FROM 'phash-generation'
+           OR video_phash_jobs.state <> ALL (%s)
         RETURNING id
         """,
         (
@@ -240,9 +283,25 @@ def _upsert_scheduled_phash_job(
             fp_value,
             bytes_value,
             run_id,
+            list(ACTIVE_PHASH_STATES),
         ),
     ).fetchone()
-    return str(row[0])
+    return str(row[0]) if row is not None else None
+
+
+def _blocking_phash_job(conn: Any, video_id: str) -> dict[str, Any] | None:
+    """The foreign pHash job that kept the scheduled run from taking the slot."""
+    row = conn.execute(
+        "SELECT id, state, submitted_by_user_id, source_kind FROM video_phash_jobs"
+        " WHERE video_id = %s AND algorithm_version = %s AND decoder_profile = %s"
+        "   AND job_kind = 'phash'",
+        (str(video_id), PHASH_ALGORITHM_VERSION, PHASH_DECODER_PROFILE),
+    ).fetchone()
+    if row is None:
+        return None
+    return {"job_id": str(row[0]), "state": str(row[1]),
+            "submitted_by": str(row[2]) if row[2] else None,
+            "source_kind": str(row[3]) if row[3] else None}
 
 
 def enqueue_scheduled_face_analysis(
@@ -267,10 +326,11 @@ def enqueue_scheduled_face_analysis(
 
     stats = ml_stats or {}
     file_count = _count_frame_files(frames_dir)
-    frame_count = max(int(stats.get("frames_written") or 0), file_count)
+    frame_count = max(int(stats.get("frames_written") or stats.get("frames") or 0), file_count)
 
     # Savepoint protects the pHash commit if the secondary face-queue insert fails.
     conn.execute("SAVEPOINT scheduled_face_enqueue")
+    stale_frames_dir: str | None = None
     try:
         actual_job_id = _upsert_scheduled_phash_job(
             conn,
@@ -281,12 +341,28 @@ def enqueue_scheduled_face_analysis(
             phash_bytes=phash_bytes,
             run_id=run_id,
         )
+        if actual_job_id is None:
+            # Somebody else owns this video's pHash slot and is still working on it.
+            # Leave their row, their frames and their provenance alone.
+            blocking = _blocking_phash_job(conn, str(video_id)) or {}
+            conn.execute("RELEASE SAVEPOINT scheduled_face_enqueue")
+            drop_frames_dir(frames_dir)
+            logger.info(
+                "Scheduled face analysis for %s waits: pHash job %s is %s (%s)",
+                video_id, blocking.get("job_id"), blocking.get("state"),
+                blocking.get("submitted_by"),
+            )
+            return {"queued": False, "phash_job_busy": True, **blocking}
+
         old_dir_row = conn.execute(
             "SELECT frames_dir FROM video_face_analysis_jobs WHERE job_id = %s",
             (actual_job_id,),
         ).fetchone()
         if old_dir_row and old_dir_row[0] and str(old_dir_row[0]) != str(frames_dir):
-            drop_frames_dir(old_dir_row[0])
+            # Deleting this now would destroy the previous job's frames even when the
+            # surrounding transaction rolls back, because files do not roll back.
+            # The caller removes it once the commit has actually happened.
+            stale_frames_dir = str(old_dir_row[0])
 
         if file_count <= 0:
             drop_frames_dir(frames_dir)
@@ -313,7 +389,8 @@ def enqueue_scheduled_face_analysis(
                 (actual_job_id, str(video_id), str(frames_dir), reason, run_id),
             )
             conn.execute("RELEASE SAVEPOINT scheduled_face_enqueue")
-            return {"queued": False, "no_frames": True, "job_id": actual_job_id, "reason": reason}
+            return {"queued": False, "no_frames": True, "job_id": actual_job_id,
+                    "reason": reason, "stale_frames_dir": stale_frames_dir}
 
         conn.execute(
             """
@@ -343,6 +420,7 @@ def enqueue_scheduled_face_analysis(
             "queued": True,
             "job_id": actual_job_id,
             "frames": frame_count,
+            "stale_frames_dir": stale_frames_dir,
         }
     except Exception as exc:
         conn.execute("ROLLBACK TO SAVEPOINT scheduled_face_enqueue")

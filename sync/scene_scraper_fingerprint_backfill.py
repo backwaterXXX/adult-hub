@@ -626,6 +626,9 @@ def _record_face_stats(face_stats: Optional[dict[str, int]], outcome: Optional[d
         face_stats["queued"] = int(face_stats.get("queued", 0)) + 1
     elif outcome.get("no_frames"):
         face_stats["no_frames"] = int(face_stats.get("no_frames", 0)) + 1
+    elif outcome.get("phash_job_busy"):
+        # The video's pHash slot is held by somebody else's job; nothing was lost.
+        face_stats["busy"] = int(face_stats.get("busy", 0)) + 1
     elif outcome.get("skipped_disabled"):
         face_stats["skipped_disabled"] = int(face_stats.get("skipped_disabled", 0)) + 1
     elif outcome.get("error"):
@@ -703,48 +706,59 @@ def _store_one_telegram_phash(
         phash_kwargs["ml_keep_frames"] = True
         phash_kwargs["ml_stats_sink"] = ml_stats
 
+    # The directory exists from here on, so every exit path has to account for it.
+    # Only the queue row's own frame directory may be deleted, and only after the
+    # transaction that recorded it has committed (see drop_frames_dir).
+    handed_over = False
+    face_outcome: dict[str, Any] = {"queued": False, "skipped_disabled": True}
     try:
         phash, _phash_bytes = telegram_phash(
             video_id, int(duration or 0), **phash_kwargs,
         )
+        with conn:
+            _core._store_video_fingerprint(conn, video_id, "PHASH", phash)
+            # Provenance is optional metadata. A savepoint keeps its failure from
+            # aborting the transaction that holds the freshly computed pHash.
+            conn.execute("SAVEPOINT phash_provenance")
+            try:
+                conn.execute(
+                    """INSERT INTO video_phash_provenance
+                       (video_id, fingerprint, generator_version, decoder_profile, submitted_by_user_id)
+                       VALUES (%s, %s, %s, %s, %s)
+                       ON CONFLICT (video_id) DO UPDATE SET
+                       fingerprint=EXCLUDED.fingerprint, generator_version=EXCLUDED.generator_version,
+                       submitted_at=CURRENT_TIMESTAMP""",
+                    (str(video_id), phash,
+                     "stash-phash-689a6b400625d6da2afb58a7f908c88bcdb6f8ab-v2:resolver-ffmpeg-stash-v2",
+                     "resolver-ffmpeg-stash-v2", "phash-generator"),
+                )
+                conn.execute("RELEASE SAVEPOINT phash_provenance")
+            except Exception:
+                conn.execute("ROLLBACK TO SAVEPOINT phash_provenance")
+                _core.logger.debug("Could not record pHash provenance for %s", video_id, exc_info=True)
+            face_outcome = enqueue_scheduled_face_analysis(
+                conn,
+                video_id=str(video_id),
+                duration=duration,
+                phash=phash,
+                phash_bytes=int(_phash_bytes or 0),
+                planned_job_id=planned_job_id,
+                frames_dir=frames_dir,
+                ml_stats=ml_stats,
+                run_id=run_id,
+            )
+        # The transaction that names these frames is durable from here on.
+        handed_over = True
     except Exception:
-        if frames_dir is not None:
+        # A failed store, commit or enqueue must not leave the extracted frames
+        # behind: nothing in the database points at them.
+        if frames_dir is not None and not handed_over:
             drop_frames_dir(frames_dir)
         raise
-
-    face_outcome: dict[str, Any] = {"queued": False, "skipped_disabled": True}
-    with conn:
-        _core._store_video_fingerprint(conn, video_id, "PHASH", phash)
-        # Provenance is optional metadata. A savepoint keeps its failure from
-        # aborting the transaction that holds the freshly computed pHash.
-        conn.execute("SAVEPOINT phash_provenance")
-        try:
-            conn.execute(
-                """INSERT INTO video_phash_provenance
-                   (video_id, fingerprint, generator_version, decoder_profile, submitted_by_user_id)
-                   VALUES (%s, %s, %s, %s, %s)
-                   ON CONFLICT (video_id) DO UPDATE SET
-                   fingerprint=EXCLUDED.fingerprint, generator_version=EXCLUDED.generator_version,
-                   submitted_at=CURRENT_TIMESTAMP""",
-                (str(video_id), phash,
-                 "stash-phash-689a6b400625d6da2afb58a7f908c88bcdb6f8ab-v2:resolver-ffmpeg-stash-v2",
-                 "resolver-ffmpeg-stash-v2", "phash-generator"),
-            )
-            conn.execute("RELEASE SAVEPOINT phash_provenance")
-        except Exception:
-            conn.execute("ROLLBACK TO SAVEPOINT phash_provenance")
-            _core.logger.debug("Could not record pHash provenance for %s", video_id, exc_info=True)
-        face_outcome = enqueue_scheduled_face_analysis(
-            conn,
-            video_id=str(video_id),
-            duration=duration,
-            phash=phash,
-            phash_bytes=int(_phash_bytes or 0),
-            planned_job_id=planned_job_id,
-            frames_dir=frames_dir,
-            ml_stats=ml_stats,
-            run_id=run_id,
-        )
+    stale_frames_dir = face_outcome.get("stale_frames_dir")
+    if stale_frames_dir:
+        # The previous job's frames are only dead once the new row is committed.
+        drop_frames_dir(stale_frames_dir)
     if _core.record_attempt:
         _core.record_attempt(conn, "video", video_id, "telegram_phash_gen", "found")
     return face_outcome
@@ -753,7 +767,7 @@ def _store_one_telegram_phash(
 def _init_face_stats(face_stats: Optional[dict[str, int]]) -> None:
     if face_stats is None:
         return
-    for key in ("queued", "no_frames", "skipped_disabled", "errors"):
+    for key in ("queued", "no_frames", "skipped_disabled", "busy", "errors"):
         face_stats.setdefault(key, 0)
 
 

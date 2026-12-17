@@ -16,7 +16,6 @@ from __future__ import annotations
 import json
 import logging
 import os
-import shutil
 import signal
 import subprocess
 import sys
@@ -29,9 +28,14 @@ from common.face_analysis_jobs import (
     abandon,
     claim_next,
     finish,
+    recover_processing,
     stale_dirs,
 )
-from common.phash_schedule_face import publish_face_worker_status, schedule_face_analysis_enabled
+from common.phash_schedule_face import (
+    drop_frames_dir,
+    publish_face_worker_status,
+    schedule_face_analysis_enabled,
+)
 from resolver.face_shadow import evaluate_face_shadow, face_shadow_enabled
 
 LOGGER = logging.getLogger(__name__)
@@ -40,6 +44,10 @@ DB_URL = os.getenv("DATABASE_URL")
 POLL_SECONDS = max(1.0, float(os.getenv("FACE_ANALYSIS_POLL_SECONDS", "5")))
 MAINTENANCE_SECONDS = 3600.0
 STALE_HOURS = max(1, int(os.getenv("FACE_ANALYSIS_STALE_HOURS", "24")))
+# A claimed row older than this lost its worker; shorter than STALE_HOURS so the
+# frames are still there when the retry happens.
+RECOVERY_HOURS = max(1, int(os.getenv("FACE_ANALYSIS_RECOVERY_HOURS", "1")))
+RECOVERY_SECONDS = float(RECOVERY_HOURS) * 3600.0
 _stop = threading.Event()
 
 
@@ -96,14 +104,13 @@ def analyse_frames(frames_dir: str, video_id: str) -> dict[str, Any]:
         "status": "skipped", "reason": "AnalysisUnreadable", "video_id": video_id}
 
 
-def _drop_frames(frames_dir: str) -> None:
-    """The frames belong to the row; once it is closed they are dead weight."""
-    if not frames_dir:
-        return
-    try:
-        shutil.rmtree(frames_dir, ignore_errors=True)
-    except Exception:
-        LOGGER.debug("Could not remove analysis frames", exc_info=True)
+def _drop_frames(frames_dir: str) -> bool:
+    """The frames belong to the row; once it is closed they are dead weight.
+
+    Only a directory this application created under the frames root is removed:
+    a row's ``frames_dir`` is data, not a permission to delete a path.
+    """
+    return drop_frames_dir(frames_dir)
 
 
 def process_one(conn, job: dict[str, Any]) -> dict[str, Any]:
@@ -140,11 +147,42 @@ def process_one(conn, job: dict[str, Any]) -> dict[str, Any]:
         _drop_frames(frames_dir)
 
 
+def _recover_lost_jobs(conn) -> dict[str, int]:
+    """Return the rows a killed worker left in ``processing`` to the queue."""
+    recovered = recover_processing(conn, hours=RECOVERY_HOURS)
+    conn.commit()
+    if recovered.get("requeued") or recovered.get("failed"):
+        LOGGER.info(
+            "Recovered %d lost analysis %s; closed %d with missing frames",
+            recovered.get("requeued", 0),
+            "job" if recovered.get("requeued") == 1 else "jobs",
+            recovered.get("failed", 0),
+        )
+    return recovered
+
+
+def _recover_lost_jobs_at_startup() -> None:
+    """First thing the process does: take back what a dead worker left behind."""
+    try:
+        conn = db.connect(DB_URL)
+    except Exception:
+        LOGGER.warning("Face analysis worker could not check for lost jobs at startup")
+        return
+    try:
+        _recover_lost_jobs(conn)
+    except Exception as exc:
+        LOGGER.warning("Startup recovery of lost analysis jobs failed (%s)", type(exc).__name__)
+        conn.rollback()
+    finally:
+        conn.close()
+
+
 def _purge_stale(conn) -> int:
     removed = 0
     for frames_dir in stale_dirs(conn, hours=STALE_HOURS):
-        if os.path.isdir(frames_dir):
-            _drop_frames(frames_dir)
+        if not os.path.isdir(frames_dir):
+            continue
+        if _drop_frames(frames_dir):
             removed += 1
     return removed
 
@@ -217,12 +255,19 @@ def main() -> int:
     if not face_shadow_enabled():
         LOGGER.warning("Biometric shadow is disabled; the analysis worker has nothing to do")
     last_maintenance = 0.0
+    last_recovery = 0.0
     last_job_at: float | None = None
     conn = None
+    _recover_lost_jobs_at_startup()
     while not _stop.is_set():
         try:
             conn = conn or db.connect(DB_URL)
             last_maintenance = _maintain(conn, last_maintenance)
+            if time.monotonic() - last_recovery >= RECOVERY_SECONDS:
+                # Same job as the startup pass, repeated so a long-lived worker
+                # also picks up rows another worker lost.
+                last_recovery = time.monotonic()
+                _recover_lost_jobs(conn)
             publish_face_worker_status(conn, running=True, last_job_at=last_job_at)
             outcome = run_cycle(conn)
             if outcome is not None:

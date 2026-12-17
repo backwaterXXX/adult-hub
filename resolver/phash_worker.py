@@ -527,15 +527,18 @@ def main() -> int:
         if time.monotonic() - last_publish >= 5:
             _publish(True)
             last_publish = time.monotonic()
-        if not os.getenv("PHASH_UPLOAD_ENABLED", "false").lower() == "true":
-            _stop.wait(POLL_SECONDS)
-            continue
         if time.monotonic() - last_cache_purge >= 3600:
             # The visual duplicate worker fills the same cache and expires it on
             # its own loop, so this one keeps touching the disk only when it works.
             _purge_range_caches_logged()
+            # Scheduled face analysis can extract frames without uploading anything,
+            # so this sweep must not wait for PHASH_UPLOAD_ENABLED: a directory left
+            # behind by a failed store would otherwise sit there for ever.
             _sweep_orphan_ml_dirs_logged()
             last_cache_purge = time.monotonic()
+        if not os.getenv("PHASH_UPLOAD_ENABLED", "false").lower() == "true":
+            _stop.wait(POLL_SECONDS)
+            continue
         if leader is None:
             leader, last_recovery = _acquire_leader(last_recovery)
             if leader is None:
