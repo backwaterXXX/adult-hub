@@ -91,6 +91,41 @@ class TestDeadStreams(PgTestCase):
                 "transient_error",
             )
 
+    def test_deferred_probe_is_transient_and_sends_probe_headers(self):
+        class ResponseContext:
+            def __enter__(self):
+                return self.response
+
+            def __exit__(self, *_args):
+                return False
+
+        class Client:
+            headers = None
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *_args):
+                return False
+
+            def stream(self, _method, _url, headers=None, **_kwargs):
+                Client.headers = dict(headers or {})
+                response = SimpleNamespace(
+                    status_code=425,
+                    headers={"x-adult-hub-deferred": "playback", "retry-after": "1"},
+                    iter_bytes=lambda _size: iter([b""]),
+                )
+                ctx = ResponseContext()
+                ctx.response = response
+                return ctx
+
+        with patch("sync.dead_streams.httpx.Client", return_value=Client()):
+            self.assertEqual(
+                probe_stream_via_resolver_outcome("telegram:sample", services=self.services),
+                "transient_error",
+            )
+        self.assertEqual(Client.headers.get("X-Adult-Hub-Transfer"), "probe")
+
     def test_denylist_and_deadlisted_ids(self):
         denylist_ids(self.conn, ["sample:vid1", "sample:vid2"], "test dead", time_fn=lambda: 1700000000.0)
         dead = deadlisted_ids(self.conn)

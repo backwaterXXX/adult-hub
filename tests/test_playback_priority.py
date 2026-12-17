@@ -567,6 +567,70 @@ class BackgroundGateTests(unittest.TestCase):
         queue.claim_next.assert_not_called()
         stop.wait.assert_called_once()
 
+    def test_role_classification_requires_server_context_when_token_is_absent(self):
+        internal = {"host": "172.18.0.5"}
+        public = {"host": "93.184.216.34"}
+        browser = "Mozilla/5.0 (TCL) AppleWebKit/537.36"
+        httpx_ua = "python-httpx/0.28.1"
+        with patch.dict(os.environ, {"INTERNAL_API_TOKEN": "secret"}, clear=False):
+            self.assertFalse(transfer_priority.request_is_trusted_background(
+                _request(headers={"X-Adult-Hub-Transfer": "phash", "User-Agent": httpx_ua},
+                         host=public["host"])))
+            self.assertFalse(transfer_priority.request_is_trusted_background(
+                _request(headers={"X-Adult-Hub-Transfer": "phash", "User-Agent": browser},
+                         host=internal["host"])))
+            self.assertFalse(transfer_priority.request_is_trusted_background(
+                _request(headers={"X-Adult-Hub-Transfer": "phash",
+                                  "X-Internal-Token": "wrong", "User-Agent": browser},
+                         host=internal["host"])))
+            self.assertTrue(transfer_priority.request_is_trusted_background(
+                _request(headers={"X-Adult-Hub-Transfer": "phash", "X-Internal-Token": "secret"},
+                         host=public["host"])))
+            self.assertTrue(transfer_priority.request_is_trusted_background(
+                _request(headers={"X-Adult-Hub-Transfer": "phash", "User-Agent": httpx_ua},
+                         host=internal["host"])), "staged old-sync compatibility")
+        with patch.dict(os.environ, {"INTERNAL_API_TOKEN": ""}, clear=False):
+            self.assertFalse(transfer_priority.request_is_trusted_background(
+                _request(headers={"X-Adult-Hub-Transfer": "phash", "User-Agent": httpx_ua},
+                         host=public["host"])))
+            self.assertFalse(transfer_priority.request_is_trusted_background(
+                _request(headers={"X-Adult-Hub-Transfer": "phash", "User-Agent": browser},
+                         host=internal["host"])))
+            self.assertTrue(transfer_priority.request_is_trusted_background(
+                _request(headers={"X-Adult-Hub-Transfer": "phash", "User-Agent": httpx_ua},
+                         host=internal["host"])))
+            self.assertTrue(transfer_priority.request_is_trusted_probe(
+                _request(headers={"X-Adult-Hub-Transfer": "probe", "User-Agent": browser},
+                         host=internal["host"])))
+            self.assertFalse(transfer_priority.request_is_trusted_probe(
+                _request(headers={"X-Adult-Hub-Transfer": "probe", "User-Agent": browser},
+                         host=public["host"])))
+
+    def test_plain_425_from_another_proxy_is_not_treated_as_deferral(self):
+        class Response:
+            status_code = 425
+            headers = {}
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *_args):
+                return False
+
+            def iter_bytes(self):
+                return iter(())
+
+        class Client:
+            def stream(self, _method, _url, *, headers, timeout):
+                return Response()
+
+        budget = FingerprintBudget("telegram:-100:1:2", budget=1024)
+        budget.total_size = 2048
+        budget.http_client = Client()
+        with self.assertRaises(Exception) as raised:
+            budget.fetch(0, 99)
+        self.assertNotIsInstance(raised.exception, PlaybackDeferred)
+
     def test_prewarm_waits_for_viewer_before_touching_provider(self):
         from resolver import playback_prewarm
 

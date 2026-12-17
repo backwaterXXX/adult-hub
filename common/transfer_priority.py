@@ -13,6 +13,7 @@ import asyncio
 from contextlib import contextmanager
 import contextvars
 import hmac
+import ipaddress
 import os
 import time
 
@@ -84,23 +85,49 @@ def _supplied_internal_token(headers) -> str:
     return ""
 
 
-def _internal_token_matches(request) -> bool:
-    token = get_internal_api_token()
-    if not token:
-        # No shared service token is configured (private/pre-upgrade install).
-        # The route context and explicit internal marker remain the signal;
-        # there is no secret to check, and spoofing the marker can only demote
-        # the caller from playback priority, never grant it.
+def _request_client_host(request) -> str:
+    client = getattr(request, "client", None)
+    return str(getattr(client, "host", "") or "").strip()
+
+
+def request_is_internal(request) -> bool:
+    """Whether a request comes from a private/container/loopback peer.
+
+    Address alone is never proof of a viewer role; it is only one part of the
+    narrow backwards-compatibility rule for pre-token sync workers.
+    """
+    host = _request_client_host(request)
+    if host in {"testclient", "localhost"}:
         return True
+    try:
+        address = ipaddress.ip_address(host.split("%", 1)[0])
+    except ValueError:
+        return False
+    return bool(address.is_private or address.is_loopback or address.is_link_local)
+
+
+def _internal_token_matches(request, marker: str) -> bool:
     headers = _request_headers(request)
-    supplied = _supplied_internal_token(headers)
-    if supplied and hmac.compare_digest(supplied.encode("utf-8"), token.encode("utf-8")):
+    token = get_internal_api_token()
+    if token:
+        supplied = _supplied_internal_token(headers)
+        if supplied and hmac.compare_digest(supplied.encode("utf-8"), token.encode("utf-8")):
+            return True
+        # Staged-upgrade compatibility: 0.8.2 sync/resolver workers used httpx
+        # from the private compose network and sent the transfer marker before
+        # this token existed.  Never trust a public client or a browser/TV user
+        # agent that merely copies the header.
+        user_agent = str(headers.get("user-agent") or "").strip().lower()
+        return request_is_internal(request) and user_agent.startswith(
+            ("python-httpx/", "python-requests/"))
+    # No shared token is configured (private/pre-upgrade install): require a
+    # server-side combination instead of trusting a header alone.  The caller
+    # must be on the internal network and either identify as the internal
+    # HTTP client (httpx) or be an explicitly marked non-viewer probe.
+    if not request_is_internal(request):
+        return False
+    if marker in PROBE_MARKERS:
         return True
-    # Staged-upgrade compatibility: 0.8.2 sync/resolver workers used httpx and
-    # sent the transfer marker before this token was introduced.  Recognize
-    # that narrow client shape as background so an old sync cannot create a
-    # false viewer lease; a browser/TV client or a spoofed ordinary request is
-    # still classified by the trusted playback route.
     user_agent = str(headers.get("user-agent") or "").strip().lower()
     return user_agent.startswith(("python-httpx/", "python-requests/"))
 
@@ -116,18 +143,20 @@ def request_is_trusted_background(request) -> bool:
     Used only by the shared legacy stream route.  Trusted playback endpoints
     pass their role explicitly and ignore any marker the client supplies.
     """
-    if _transfer_marker(request) not in BACKGROUND_MARKERS:
+    marker = _transfer_marker(request)
+    if marker not in BACKGROUND_MARKERS:
         return False
-    return _internal_token_matches(request)
+    return _internal_token_matches(request, marker)
 
 
 def request_is_trusted_probe(request) -> bool:
     """Whether a legacy stream request is a non-viewer probe."""
     if (getattr(request, "method", "GET") or "GET").upper() == "HEAD":
         return True
-    if _transfer_marker(request) not in PROBE_MARKERS:
+    marker = _transfer_marker(request)
+    if marker not in PROBE_MARKERS:
         return False
-    return _internal_token_matches(request)
+    return _internal_token_matches(request, marker)
 
 
 def background_request_headers(marker: str = "phash") -> dict[str, str]:

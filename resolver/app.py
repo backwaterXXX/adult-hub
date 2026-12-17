@@ -993,9 +993,13 @@ async def play_stream(  # noqa: C901 - request classification and failover route
     if signature_error is not None:
         return signature_error
     request.state.usage_start = time.monotonic()
-    if (request.method or "GET").upper() == "HEAD" or usage == "probe":
+    internal_peer = transfer_priority.request_is_internal(request)
+    if (request.method or "GET").upper() == "HEAD":
         transfer_role = "probe"
-    elif usage == "background" or transfer_priority.request_is_trusted_background(request):
+    elif usage == "probe" and internal_peer:
+        transfer_role = "probe"
+    elif ((usage == "background" and internal_peer)
+          or transfer_priority.request_is_trusted_background(request)):
         transfer_role = "background"
     elif transfer_priority.request_is_trusted_probe(request):
         transfer_role = "probe"

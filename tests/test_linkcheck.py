@@ -305,6 +305,18 @@ class TestOneCheck(LinkcheckHarness):
         self.assertFalse(request["follow_redirects"])
         self.assertEqual(request["timeout"], 35.0)
 
+    def test_a_deferred_resolver_response_is_skipped_not_failed(self):
+        (ok, detail), _client = self.check(FakeStream(
+            425, {"x-adult-hub-deferred": "playback", "retry-after": "1"}, [b""]))
+
+        self.assertIsNone(ok)
+        self.assertIn("deferred", detail)
+
+    def test_a_plain_425_is_still_a_real_failure(self):
+        (ok, detail), _client = self.check(FakeStream(425, {}, []))
+        self.assertFalse(ok)
+        self.assertIn("resolve HTTP 425", detail)
+
     def test_a_foreign_provider_is_resolved_in_redirect_mode(self):
         _result, client = self.check(FakeStream(200, {}, [b"ftyp"]), video_id="youtube:abc")
 

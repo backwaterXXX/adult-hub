@@ -217,6 +217,7 @@ def probe_stream_via_resolver_outcome(comp_id: str, *, services: DeadStreamServi
             with client.stream("GET", url, headers={
                 "User-Agent": services.default_headers.get("User-Agent", "Mozilla/5.0"),
                 "Range": "bytes=0-4096",
+                **transfer_priority.background_request_headers("probe"),
             }) as response:
                 status = response.status_code
                 location = response.headers.get("location")
