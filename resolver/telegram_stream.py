@@ -639,9 +639,14 @@ class ParallelTelegramStreamManager:
             job.consumers.add(consumer_token)
             job.demand_consumers.add(consumer_token)
             registered_jobs[job_map_key] = job
-            demand_priority = 2 if job.background else 0
-            if job.priority > demand_priority:
-                job.priority = demand_priority  # Promote to demand
+            if not background:
+                # A viewer needs this exact block now, even if background work
+                # started fetching it first: promote the shared job to viewer
+                # demand so it is no longer counted/preempted as background.
+                job.background = False
+                job.priority = 0
+            elif job.background and job.priority > 2:
+                job.priority = 2
         else:
             job = _Job(
                 job_key, cur_blk, blk_off, blk_len, fetch, priority=0,

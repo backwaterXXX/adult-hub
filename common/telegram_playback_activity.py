@@ -27,6 +27,7 @@ DEFAULT_PATH = "/data/cache/active-telegram-playbacks.json"
 LEASE_SECONDS = 90
 GRACE_SECONDS = 5.0
 ERROR_GRACE_SECONDS = 30.0
+LOCK_TIMEOUT_SECONDS = 0.5
 _READ_ERROR_SINCE: dict[str, float] = {}
 
 
@@ -79,31 +80,46 @@ def _read(path: Path, now: float) -> dict[str, float]:
         return {}
 
 
+def _lock_with_deadline(lock_file) -> None:
+    """Never block a worker thread or the event loop forever on a stuck lock."""
+    deadline = time.monotonic() + LOCK_TIMEOUT_SECONDS
+    while True:
+        try:
+            fcntl.flock(lock_file.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+            return
+        except BlockingIOError:
+            if time.monotonic() >= deadline:
+                raise TimeoutError("playback activity ledger lock is busy")
+            time.sleep(0.01)
+
+
 def _update(mutator):
     path, lock_path = _paths()
     path.parent.mkdir(parents=True, exist_ok=True)
     with lock_path.open("a+") as lock:
-        fcntl.flock(lock.fileno(), fcntl.LOCK_EX)
-        now = _now()
+        _lock_with_deadline(lock)
         try:
-            entries = _read(path, now)
-        except (OSError, ValueError, json.JSONDecodeError):
-            # A writer repairs a corrupt ledger by replacing it with a valid
-            # empty/updated map; this also lets a new playback restore protection.
-            entries = {}
-        result = mutator(entries, now)
-        fd, temporary = tempfile.mkstemp(prefix="telegram-playback-", dir=path.parent)
-        try:
-            with os.fdopen(fd, "w", encoding="utf-8") as output:
-                json.dump(entries, output, separators=(",", ":"))
-                output.flush()
-                os.fsync(output.fileno())
-            os.replace(temporary, path)
+            now = _now()
+            try:
+                entries = _read(path, now)
+            except (OSError, ValueError, json.JSONDecodeError):
+                # A writer repairs a corrupt ledger by replacing it with a valid
+                # empty/updated map; this also lets a new playback restore protection.
+                entries = {}
+            result = mutator(entries, now)
+            fd, temporary = tempfile.mkstemp(prefix="telegram-playback-", dir=path.parent)
+            try:
+                with os.fdopen(fd, "w", encoding="utf-8") as output:
+                    json.dump(entries, output, separators=(",", ":"))
+                    output.flush()
+                    os.fsync(output.fileno())
+                os.replace(temporary, path)
+            finally:
+                if os.path.exists(temporary):
+                    os.unlink(temporary)
+            return result
         finally:
-            if os.path.exists(temporary):
-                os.unlink(temporary)
-        fcntl.flock(lock.fileno(), fcntl.LOCK_UN)
-        return result
+            fcntl.flock(lock.fileno(), fcntl.LOCK_UN)
 
 
 def begin_playback() -> str:

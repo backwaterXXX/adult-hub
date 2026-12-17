@@ -10,6 +10,7 @@ import asyncio
 import json
 import os
 import tempfile
+import time
 import unittest
 from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -148,6 +149,42 @@ class ActivityLedgerTests(unittest.TestCase):
             clock.now += 3.0
             activity.end_playback(handle)
             clock.now += 2.1
+            self.assertFalse(activity.has_active_playback())
+
+    def test_corrupt_ledger_fails_closed_only_for_bounded_error_window(self):
+        clock = _Clock(4000.0)
+        with patch.dict(os.environ, {"TELEGRAM_PLAYBACK_ERROR_GRACE_SECONDS": "2"}), \
+             patch.object(activity, "_now", clock), \
+             patch.object(activity, "_READ_ERROR_SINCE", {}):
+            Path(self.path).write_text("{not json", encoding="utf-8")
+            self.assertTrue(activity.has_active_playback())
+            clock.now += 1.0
+            self.assertTrue(activity.has_active_playback())
+            clock.now += 2.0
+            self.assertFalse(activity.has_active_playback(),
+                             "a permanent read failure must not suspend background forever")
+            handle = activity.begin_playback()
+            self.assertTrue(activity.has_active_playback(), "a writer repairs the broken ledger")
+            activity.end_playback(handle)
+
+    def test_locked_ledger_write_is_bounded_and_does_not_block_forever(self):
+        lock_path = Path(self.path + ".lock")
+        clock = _Clock(4500.0)
+        with patch.object(activity, "_now", clock), \
+             patch.object(activity, "_READ_ERROR_SINCE", {}):
+            with lock_path.open("a+") as lock:
+                import fcntl
+
+                fcntl.flock(lock.fileno(), fcntl.LOCK_EX)
+                try:
+                    started = time.monotonic()
+                    with self.assertRaises(TimeoutError):
+                        activity.begin_playback()
+                    self.assertLess(time.monotonic() - started, 2.0)
+                    self.assertTrue(activity.has_active_playback(),
+                                    "a locked ledger stays conservatively active for readers")
+                finally:
+                    fcntl.flock(lock.fileno(), fcntl.LOCK_UN)
             self.assertFalse(activity.has_active_playback())
 
     def test_corrupt_file_and_locked_file_fail_closed(self):
@@ -296,6 +333,63 @@ class ProxyPriorityTests(unittest.IsolatedAsyncioTestCase):
         self.clock.now += 6.0
         self.assertFalse(activity.has_active_playback())
 
+    async def test_heartbeat_renews_lease_while_first_block_waits_beyond_ttl(self):
+        gate = asyncio.Event()
+        provider = _Provider(wait_gate=gate)
+        services = _services(provider, transfer_role="playback")
+        with patch.dict(os.environ, {
+            "TELEGRAM_PLAYBACK_LEASE_SECONDS": "5",
+            "TELEGRAM_PLAYBACK_HEARTBEAT_SECONDS": "0.05",
+        }):
+            task = asyncio.create_task(proxy_telegram_response(
+                _request(), f"tg://{REF}", services=services))
+            for _ in range(7):
+                await asyncio.sleep(0.07)
+                self.clock.now += 1.0
+                self.assertTrue(activity.has_active_playback(),
+                                "heartbeat must keep a stalled first block protected past TTL")
+            gate.set()
+            response = await asyncio.wait_for(task, timeout=2.0)
+            body = bytearray()
+            async for chunk in response.body_iterator:
+                body += chunk
+            await response.background()
+        self.assertEqual(bytes(body), PAYLOAD)
+        self.assertTrue(provider.lease_seen_before_first_chunk)
+        self.clock.now += 6.0
+        self.assertFalse(activity.has_active_playback())
+
+    async def test_disconnect_after_seek_releases_lease_to_short_grace_and_closes_stream(self):
+        closed = asyncio.Event()
+
+        class StreamingProvider(_Provider):
+            async def download_range(self, ref, offset, length):
+                self.download_calls.append((ref, offset, length))
+                async def chunks():
+                    try:
+                        self.lease_seen_before_first_chunk = activity.has_active_playback()
+                        yield b"S" * 128
+                        await asyncio.Event().wait()
+                    finally:
+                        closed.set()
+                return chunks()
+
+        provider = StreamingProvider()
+        services = _services(provider, transfer_role="playback")
+        response = await asyncio.wait_for(proxy_telegram_response(
+            _request(headers={"Range": "bytes=500-1999"}), f"tg://{REF}", services=services),
+            timeout=2.0)
+        self.assertEqual(response.status_code, 206)
+        self.assertTrue(provider.lease_seen_before_first_chunk)
+        iterator = response.body_iterator
+        first = await iterator.__anext__()
+        self.assertEqual(first, b"S" * 128)
+        await iterator.aclose()
+        await asyncio.wait_for(closed.wait(), timeout=2.0)
+        self.assertTrue(activity.has_active_playback(), "short grace covers a reconnect")
+        self.clock.now += 6.0
+        self.assertFalse(activity.has_active_playback())
+
     async def test_old_worker_header_alone_is_not_trusted_when_route_is_playback(self):
         provider = _Provider()
         response, _ = await self._drain(
@@ -440,6 +534,86 @@ class StreamPriorityTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(dict(mgr._jobs), {})
         self.assertEqual(mgr._reserved_inflight_bytes, 0)
         self.assertEqual(mgr._active_workers, 0)
+        await mgr.close()
+
+    async def test_viewer_promotes_shared_background_block_to_demand(self):
+        mgr = ParallelTelegramStreamManager(
+            workers=2, global_workers=2, block_size=1024,
+            read_ahead_bytes=0, max_cache_bytes=65536,
+        )
+        gate = asyncio.Event()
+        started = asyncio.Event()
+
+        async def fetch(offset, length):
+            started.set()
+            await gate.wait()
+            return b"G" * length
+
+        bg = asyncio.create_task(self._collect(mgr.stream(
+            "shared", 0, 1024, 1024, fetch, background=True)))
+        await asyncio.wait_for(started.wait(), timeout=2.0)
+        viewer = asyncio.create_task(self._collect(mgr.stream(
+            "shared", 0, 1024, 1024, fetch, background=False)))
+        for _ in range(50):
+            await asyncio.sleep(0.01)
+            jobs = list(mgr._jobs.values())
+            if jobs and jobs[0].priority == 0 and not jobs[0].background:
+                break
+        self.assertTrue(jobs and jobs[0].priority == 0 and not jobs[0].background)
+        gate.set()
+        self.assertEqual(await asyncio.wait_for(viewer, timeout=2.0), b"G" * 1024)
+        self.assertEqual(await asyncio.wait_for(bg, timeout=2.0), b"G" * 1024)
+        await asyncio.sleep(0)
+        self.assertEqual(dict(mgr._jobs), {})
+        await mgr.close()
+
+    async def test_slow_receiver_does_not_leak_slots_or_block_other_viewer(self):
+        payload = bytes((i * 17) % 251 for i in range(4096))
+        mgr = ParallelTelegramStreamManager(
+            workers=1, global_workers=1, block_size=1024,
+            read_ahead_bytes=2048, max_cache_bytes=8192,
+        )
+
+        async def fetch(offset, length):
+            await asyncio.sleep(0.005)
+            return payload[offset:offset + length]
+
+        slow = mgr.stream("slow", 0, None, len(payload), fetch)
+        it = slow.__aiter__()
+        first = await it.__anext__()
+        self.assertEqual(first, payload[:1024])
+        got = await asyncio.wait_for(
+            self._collect(mgr.stream("other", 0, 2048, len(payload), fetch)), timeout=2.0)
+        self.assertEqual(got, payload[:2048])
+        await slow.aclose()
+        await asyncio.sleep(0.05)
+        self.assertEqual(dict(mgr._jobs), {})
+        self.assertEqual(mgr._reserved_inflight_bytes, 0)
+        self.assertEqual(mgr._active_workers, 0)
+        self.assertLessEqual(mgr._current_cache_bytes, mgr.max_cache_bytes)
+        await mgr.close()
+
+    async def test_rapid_seeks_return_exact_slices_and_release_cache_reservations(self):
+        payload = bytes((i * 29) % 251 for i in range(8192))
+        mgr = ParallelTelegramStreamManager(
+            workers=2, global_workers=2, block_size=512,
+            read_ahead_bytes=1024, max_cache_bytes=8192,
+        )
+
+        async def fetch(offset, length):
+            await asyncio.sleep(0)
+            return payload[offset:offset + length]
+
+        ranges = [(0, 700), (4096, 900), (7000, 1192), (128, 2048), (0, 511), (512, 1536)]
+        for start, length in ranges:
+            got = await self._collect(mgr.stream(
+                "seek", start, length, len(payload), fetch))
+            self.assertEqual(got, payload[start:start + length])
+        await asyncio.sleep(0)
+        self.assertEqual(dict(mgr._jobs), {})
+        self.assertEqual(mgr._reserved_inflight_bytes, 0)
+        self.assertEqual(mgr._active_workers, 0)
+        self.assertLessEqual(mgr._current_cache_bytes, mgr.max_cache_bytes)
         await mgr.close()
 
     @staticmethod
@@ -793,6 +967,7 @@ class ResolverRoutePriorityTests(unittest.TestCase):
         self.assertEqual(response.status_code, 206)
         self.assertEqual(response.content, PAYLOAD[1000:2000])
         self.assertEqual(response.headers["content-range"], f"bytes 1000-1999/{len(PAYLOAD)}")
+        self.assertEqual(response.headers["content-length"], "1000")
         self.assertTrue(provider.lease_seen_before_first_chunk)
         self.clock.now += 1.0
         self.assertTrue(activity.has_active_playback(), "short grace covers the seek gap")
