@@ -15,6 +15,26 @@ from pg_helper import PgTestCase
 from resolver import admin_v2_phash_cast
 
 
+_KEPT_ENV = (
+    "PATH", "HOME", "TMPDIR", "LANG", "LC_ALL", "PYTHONPATH",
+    "ADULT_HUB_TEST_PROFILE", "ADULT_HUB_REQUIRE_TEST_DATABASE", "CONFIG_PATH",
+    "DATABASE_URL", "TEST_DATABASE_URL", "STANDALONE_DATABASE_URL",
+    "TELEGRAM_FINGERPRINT_USAGE_PATH",
+)
+
+
+def _process_env(values: dict[str, str]) -> dict[str, str]:
+    """Face-cast flags for one test while the process keeps its own environment.
+
+    ``clear=True`` has to keep meaning "no biometric flag is set", because that is
+    what the kill switch reads. Dropping ``PATH``, ``TEST_DATABASE_URL`` and the
+    peer values instead leaves the next module in the same interpreter without a
+    shell or a database, and a resolver imported inside this block would cache a
+    missing ``DATABASE_URL`` for the rest of the run.
+    """
+    return {**{name: os.environ[name] for name in _KEPT_ENV if name in os.environ}, **values}
+
+
 def _build_client(db_url: str, *, denied: bool = False) -> TestClient:
     async def _json_body(request):
         raw = await request.body()
@@ -124,7 +144,7 @@ class AdminV2PhashCastTest(PgTestCase):
             "FACE_CAST_AUTO_MODE": "shadow",
             "FACE_CAST_AUTO_APPLY_ENABLED": "false",
         }
-        with patch.dict(os.environ, env, clear=True):
+        with patch.dict(os.environ, _process_env(env), clear=True):
             r_shadow = evaluate_and_apply_face_cast(
                 self.conn, job_id="j50-2", video_id="telegram:-100:50:2",
                 summary={"level": "auto", "performer_id": "stashdb:clara", "support": 3},
@@ -133,7 +153,7 @@ class AdminV2PhashCastTest(PgTestCase):
             self.conn.commit()
 
         env_auto = {**env, "FACE_CAST_AUTO_MODE": "auto", "FACE_CAST_AUTO_APPLY_ENABLED": "true"}
-        with patch.dict(os.environ, env_auto, clear=True):
+        with patch.dict(os.environ, _process_env(env_auto), clear=True):
             r_auto = evaluate_and_apply_face_cast(
                 self.conn, job_id="j50-1", video_id="telegram:-100:50:1",
                 summary={"level": "auto", "performer_id": "stashdb:clara", "support": 3},
@@ -184,7 +204,7 @@ class AdminV2PhashCastTest(PgTestCase):
 
         with patch.dict(
             os.environ,
-            {"ADULT_HUB_BIOMETRIC_ENABLED": "true", "PHASH_FACE_SHADOW_ENABLED": "true"},
+            _process_env({"ADULT_HUB_BIOMETRIC_ENABLED": "true", "PHASH_FACE_SHADOW_ENABLED": "true"}),
             clear=True,
         ):
             ok = self.client.post(
