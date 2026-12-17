@@ -312,6 +312,113 @@ class TestMigrationsEngine(PgTestCase):
             ):
                 self.conn.execute(statement)
 
+    def _strip_0048_objects(self) -> None:
+        """Undo 0048 so the database looks like the 0.8.0 release created it."""
+        with self.conn:
+            self.conn.execute(
+                "ALTER TABLE public.system_schedules DROP CONSTRAINT IF EXISTS"
+                " system_schedules_id_check"
+            )
+            self.conn.execute(
+                "ALTER TABLE public.system_schedules ADD CONSTRAINT"
+                " system_schedules_id_check CHECK (id = ANY (ARRAY['library-sync',"
+                "'database-backup','artwork-generation','scene-fingerprints',"
+                "'phash-generation','catalog-audit']::text[]))"
+            )
+
+    def _a_080_database(self) -> None:
+        """Recreate the 0.8.0 end state: chain up to 0047, no 0048/0049 objects."""
+        _drop_everything(self.conn)
+        self.addCleanup(recreate_database, self.conn)
+        with mock.patch(
+            "common.migrations.runner.MIGRATIONS",
+            tuple(migration for migration in MIGRATIONS if migration.version <= 47),
+        ):
+            applied = apply_migrations(self.conn)
+        self.assertEqual(applied[-1].version, 47)
+        self._strip_0048_objects()
+        self._strip_0049_objects()
+
+    def _seed_a_080_library(self) -> None:
+        """The data an upgrade must not touch: cast, settings, schedules, queues."""
+        with self.conn:
+            self.conn.execute(
+                "INSERT INTO videos (id, provider, title, source_filename, duration, performers)"
+                " VALUES ('v-080', 'telegram', 'Old Film', 'old-film.mp4', 600,"
+                " '[\"Manual Choice\"]'::jsonb)"
+            )
+            self.conn.execute(
+                "INSERT INTO video_phash_jobs (id, video_id, algorithm_version,"
+                " decoder_profile, duration_us, submitted_by_user_id, state, job_kind)"
+                " VALUES ('p-080', 'v-080', 'stash-v1', 'default', 600000000, 'operator',"
+                " 'queued', 'phash')"
+            )
+            # processing and a lease arrive together: the schema ties them.
+            self.conn.execute(
+                "UPDATE video_phash_jobs SET state = 'processing', lease_token = 'lease-old',"
+                " lease_until = now() + interval '1 hour' WHERE id = 'p-080'"
+            )
+            self.conn.execute(
+                "INSERT INTO video_face_analysis_jobs (job_id, video_id, frames_dir, state)"
+                " VALUES ('f-080', 'v-080', '/tmp/frames-080', 'queued')"
+            )
+            self.conn.execute(
+                "INSERT INTO system_schedules (id, name, cron_expression, enabled, revision)"
+                " VALUES ('phash-generation', 'pHash generation', '0 3 * * *', true, 4)"
+                " ON CONFLICT (id) DO UPDATE SET enabled = true,"
+                " cron_expression = '0 3 * * *', revision = 4"
+            )
+
+    def test_a_080_database_upgrades_to_0049_in_one_run_and_keeps_the_library(self):
+        """0.8.1 is not a release: 0.8.0 must reach 0.8.2 in a single migrator pass."""
+        self._a_080_database()
+        self._seed_a_080_library()
+        self.assertEqual(get_migration_status(self.conn).current_version, 47)
+
+        step = apply_migrations(self.conn)
+
+        self.assertEqual([migration.version for migration in step], [48, 49],
+                         "the upgrade applies 0048 and 0049 in one pass, in order")
+        self.assertEqual(get_migration_status(self.conn).current_version, 49)
+        self.assertEqual(apply_migrations(self.conn), [], "a second run has nothing to do")
+
+        video = self.conn.execute(
+            "SELECT performers::text FROM videos WHERE id = 'v-080'").fetchone()
+        self.assertEqual(video[0], '["Manual Choice"]', "a manual cast is never rewritten")
+        phash = self.conn.execute(
+            "SELECT state, submitted_by_user_id, source_kind, run_id, lease_token"
+            " FROM video_phash_jobs WHERE id = 'p-080'").fetchone()
+        self.assertEqual(phash, ("processing", "operator", "queue", None, "lease-old"),
+                         "an operator's running pHash job keeps its owner and its lease")
+        face = self.conn.execute(
+            "SELECT state, source_kind, run_id, trigger_mode FROM video_face_analysis_jobs"
+            " WHERE job_id = 'f-080'").fetchone()
+        self.assertEqual(face, ("queued", "queue", None, "queue"),
+                         "the new provenance columns fall back to the queue defaults")
+        schedule = self.conn.execute(
+            "SELECT enabled, cron_expression, revision FROM system_schedules"
+            " WHERE id = 'phash-generation'").fetchone()
+        self.assertEqual(schedule, (True, "0 3 * * *", 4),
+                         "a schedule a person edited keeps its interval and revision")
+        settings = self.conn.execute(
+            "SELECT schedule_analysis_enabled, auto_apply_enabled, auto_mode"
+            " FROM face_cast_settings WHERE id = 1").fetchone()
+        self.assertEqual(settings, (False, False, "off"), "the new switches arrive OFF")
+
+    def test_an_upgraded_080_database_matches_a_fresh_install(self):
+        """The chain and the baseline must describe the same schema."""
+        self._a_080_database()
+        self._seed_a_080_library()
+        apply_migrations(self.conn)
+        upgraded = schema_snapshot(self.conn)
+
+        recreate_database(self.conn)
+        fresh = schema_snapshot(self.conn)
+
+        self.assertEqual(upgraded, fresh,
+                         "a database upgraded from 0.8.0 differs from a fresh 0.8.2 install")
+        self.assertEqual(apply_migrations(self.conn), [])
+
     def test_migration_0049_upgrades_a_0048_database_and_keeps_existing_jobs(self):
         """A 0.8.1 installation sitting at schema 48 upgrades in place.
 
@@ -399,6 +506,49 @@ class TestMigrationsEngine(PgTestCase):
                 "SELECT count(*) FROM video_phash_jobs WHERE state = 'queued'").fetchone()[0],
             1,
         )
+
+    def test_0048_and_0049_reapply_cleanly_after_a_rollback_pruned_them(self):
+        """A rollback to 0.8.0 forgets these versions; the upgrade must survive it.
+
+        0.8.0's migrator prunes history rows it does not know, so the objects of
+        0048/0049 stay in place while their stamps disappear. Upgrading again has
+        to re-run both without touching the data or failing on what already exists.
+        """
+        recreate_database(self.conn)
+        self.addCleanup(recreate_database, self.conn)
+        with self.conn:
+            self.conn.execute(
+                "INSERT INTO videos (id, provider, title, source_filename, duration)"
+                " VALUES ('v-roll', 'telegram', 'Rollback Film', 'rollback.mp4', 600)"
+                " ON CONFLICT (id) DO NOTHING")
+            self.conn.execute(
+                "INSERT INTO face_cast_settings (id, schedule_analysis_enabled,"
+                " auto_apply_enabled, auto_mode, updated_by)"
+                " VALUES (1, true, false, 'shadow', 'operator')"
+                " ON CONFLICT (id) DO UPDATE SET schedule_analysis_enabled = true,"
+                " auto_mode = 'shadow', updated_by = 'operator'")
+        before = schema_snapshot(self.conn)
+
+        with self.conn:
+            self.conn.execute(
+                f"DELETE FROM {SCHEMA_MIGRATIONS_TABLE} WHERE version IN (48, 49)")
+        self.assertEqual(get_migration_status(self.conn).current_version, 47)
+
+        step = apply_migrations(self.conn)
+
+        self.assertEqual([migration.version for migration in step], [48, 49])
+        self.assertEqual(schema_snapshot(self.conn), before,
+                         "re-applying 0048/0049 must not change the schema")
+        self.assertEqual(
+            self.conn.execute(
+                "SELECT schedule_analysis_enabled, auto_mode, updated_by"
+                " FROM face_cast_settings WHERE id = 1").fetchone(),
+            (True, "shadow", "operator"),
+            "a measured setting survives the second run",
+        )
+        self.assertEqual(
+            self.conn.execute(
+                "SELECT count(*) FROM videos WHERE id = 'v-roll'").fetchone()[0], 1)
 
     def test_apply_migrations_is_idempotent(self):
         recreate_database(self.conn)

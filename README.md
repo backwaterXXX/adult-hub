@@ -172,8 +172,14 @@ Run individual checks with `make python-test`, `make ui-contracts`, `make js-che
 
 0.6.0 replaced the numbered migration chain with a single schema baseline: `schema_migrations` holds one row, and a database created by 0.5.x upgrades without work. Databases older than that are refused instead of upgraded in place, so restore a dump or rebuild — see the upgrade note in [INSTALL.md](INSTALL.md).
 
-0.8.1 keeps the 0.8.0 features and adds one schema migration (0048, which allows a
-`catalog-automation` row in `system_schedules`) plus fixes:
+0.8.2 keeps the 0.8.0 features and adds two schema migrations (0048, which allows a
+`catalog-automation` row in `system_schedules`, and 0049, which adds the scheduled
+face-analysis queue, the settings row, its audit tables and the proposal undo trail).
+The work prepared as 0.8.1 after 0.8.0 was never published on its own; it ships here,
+so an upgrade from 0.8.0 applies 0048 and 0049 in one migrator pass and there is no
+separate 0.8.1 step.
+
+Carried in from that work:
 
 - performer portraits are chosen from a local, displayable file even when a row with an
   external image URL exists for the same name, and `photo_count`, "Only with photos" and
@@ -185,6 +191,31 @@ Run individual checks with `make python-test`, `make ui-contracts`, `make js-che
   busy slot retries after about two minutes instead of losing the interval;
 - the Admin schedule panel names the owner and reports "nothing runs it" as a problem.
 
-Measured timings quoted for this release come from synthetic databases; the figures are
-not a workload guarantee. Face analysis during `phash-generation` and automatic cast
-assignment are not part of 0.8.1.
+New in 0.8.2, default OFF:
+
+- a scheduled `phash-generation` run can extract frames and hand them to a separate face
+  analysis queue (`ADULT_HUB_BIOMETRIC_ENABLED`, `PHASH_FACE_SHADOW_ENABLED`,
+  `PHASH_SCHEDULE_FACE_ANALYSIS_ENABLED`, `PHASH_FACE_ANALYSIS_QUEUE`). With those flags
+  off the run is the 0.8.0 pHash and nothing else: no frames, no queue row, no model.
+- SHADOW measures a decision without keeping faces: crops (`video_face_evidence`) and
+  review proposals are separate opt-ins (`FACE_CAST_SHADOW_EVIDENCE_ENABLED`,
+  `FACE_CAST_SHADOW_PROPOSALS_ENABLED`), and a database switch in the panel and the
+  environment flags resolve to one effective setting that sync, the worker and the panel
+  all report.
+- the queue survives a crash: a row claimed by a worker that never finished is returned to
+  the queue after `FACE_ANALYSIS_RECOVERY_HOURS` while its frames exist, and closed as
+  `failed`/`frames_missing` when they do not. Cleanup only touches directories this
+  application created under `PHASH_ML_FRAMES_DIR`, and a scheduled run never finishes an
+  operator's own `queued` or `processing` pHash job for them.
+- the Admin panel gains the settings page, queue and job counters, the decision history and
+  the undo of an automatic assignment, with every value behind `ADMIN_ACCESS_TOKEN`.
+
+Automatic cast assignment stays blocked. It needs `FACE_CAST_AUTO_MODE=auto`, the separate
+`FACE_CAST_AUTO_APPLY_ENABLED` write switch, a verified performer and material opt-in, an
+accepted confirmation from a trusted reviewer, and a margin over the runner-up gallery; the
+release also closes the confirmation, conflict, rejection and undo gaps found in the audit of
+the unpublished 0.8.1 face work. Do not enable it until recognition quality has been measured
+on real material — a SHADOW pilot is the only supported way to measure it.
+
+Measured timings quoted for this release come from synthetic databases; the figures are not a
+workload guarantee.
