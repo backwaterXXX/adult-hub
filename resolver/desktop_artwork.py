@@ -18,6 +18,7 @@ from fastapi.responses import JSONResponse
 from common import db
 from common.client_auth.service import BoundedValidationError
 from resolver import artwork_derivatives
+from common import performer_photos as performer_photo_files
 
 logger = logging.getLogger("adult_hub.desktop_artwork")
 
@@ -261,28 +262,59 @@ def _resolve_video_artwork(conn: db.Connection, clean_id: str, db_url: str | Non
     return None
 
 
+def _image_paths_in_subdirs(media_root: Path, subdirs: list[str], stem: str) -> list[Path]:
+    """Return safe regular image files for ``stem`` in preference order (no reads)."""
+    if not performer_photo_files._safe_fallback_stem(stem):
+        return []
+    root = Path(media_root).resolve()
+    paths: list[Path] = []
+    seen_resources: set[tuple[int, int]] = set()
+    for sub in subdirs:
+        for ext in (".jpg", ".jpeg", ".png", ".webp"):
+            relative = f"{stem}{ext}" if not sub else f"{sub}/{stem}{ext}"
+            candidate, status = performer_photo_files.resolve_local_thumb(root, relative)
+            if candidate is None or status != "local_ok":
+                continue
+            try:
+                st = candidate.stat()
+            except OSError:
+                continue
+            resource = (st.st_dev, st.st_ino)
+            if resource in seen_resources:
+                continue
+            seen_resources.add(resource)
+            paths.append(candidate)
+    return paths
+
+
+def _first_servable_image_file(paths: list[Path]) -> Path | None:
+    """Pick the first file the byte loader can serve, keeping its black check consistent."""
+    for candidate in paths:
+        try:
+            if candidate.stat().st_size <= 0:
+                continue
+            if _is_black_artwork_cached(candidate):
+                continue
+            return candidate
+        except OSError:
+            continue
+    return None
+
+
 def _first_image_file_in_subdirs(media_root: Path, subdirs: list[str], stem: str) -> Path | None:
     """Return the first safe image file named stem in the given subdirectories, without reading it."""
-    for sub in subdirs:
-        sub_dir = (media_root / sub).resolve() if sub else media_root
-        if sub_dir.is_dir() and sub_dir.is_relative_to(media_root):
-            for ext in [".jpg", ".jpeg", ".png", ".webp"]:
-                candidate = (sub_dir / f"{stem}{ext}").resolve()
-                if candidate.is_file() and not stat.S_ISLNK(candidate.lstat().st_mode) and candidate.is_relative_to(media_root):
-                    return candidate
-    return None
+    return _first_servable_image_file(_image_paths_in_subdirs(media_root, subdirs, stem))
 
 
 def _first_image_in_subdirs(media_root: Path, subdirs: list[str], stem: str) -> bytes | None:
     """Return the first non-black image named stem with a known extension in the given subdirectories of the media root."""
-    from common.image_utils import is_black_image
-
-    candidate = _first_image_file_in_subdirs(media_root, subdirs, stem)
-    if candidate is None:
-        return None
-    content = candidate.read_bytes()
-    if content and not is_black_image(candidate):
-        return content
+    for candidate in _image_paths_in_subdirs(media_root, subdirs, stem):
+        try:
+            content = candidate.read_bytes()
+        except OSError:
+            continue
+        if content and not _is_black_artwork_cached(candidate):
+            return content
     return None
 
 
@@ -310,31 +342,51 @@ def _performer_canonical_name(conn: db.Connection, clean_id: str, tables: Any) -
     return canonical_name
 
 
-def _performer_thumb_file(conn: db.Connection, canonical_name: str, media_root: Path) -> Path | None:
-    """Return the thumbnail file recorded in performer_photos, without reading it."""
-    p_row = conn.execute(
-        "SELECT thumb FROM performer_photos WHERE lower(name) = lower(%s) ORDER BY CASE WHEN name = %s THEN 0 ELSE 1 END, updated_at DESC NULLS LAST, name ASC LIMIT 1",
-        (canonical_name, canonical_name),
-    ).fetchone()
-    if p_row and p_row[0]:
-        thumb_val = str(p_row[0]).strip()
-        if not thumb_val.startswith("http://") and not thumb_val.startswith("https://"):
-            candidate_path = (media_root / thumb_val).resolve()
-            if candidate_path.is_file() and not stat.S_ISLNK(candidate_path.lstat().st_mode) and candidate_path.is_relative_to(media_root):
-                return candidate_path
-    return None
+def _performer_identity_conflicted(
+    conn: db.Connection,
+    canonical_name: str,
+    clean_id: str | None,
+) -> bool:
+    from resolver.client_catalog import _get_existing_tables
+
+    return performer_photo_files.identity_conflict_for_name(
+        conn, _get_existing_tables(conn), canonical_name, clean_id=clean_id,
+    )
 
 
-def _performer_thumb_artwork(conn: db.Connection, canonical_name: str, media_root: Path) -> bytes | None:
-    """Return the thumbnail file recorded in performer_photos when it is a local regular file inside the media root."""
-    from common.image_utils import is_black_image
-
-    candidate_path = _performer_thumb_file(conn, canonical_name, media_root)
-    if candidate_path is None:
+def _performer_thumb_file(
+    conn: db.Connection,
+    canonical_name: str,
+    media_root: Path,
+    *,
+    clean_id: str | None = None,
+    check_conflict: bool = True,
+) -> Path | None:
+    """Return the first servable thumbnail file, trying later rows after a bad candidate."""
+    if check_conflict and _performer_identity_conflicted(conn, canonical_name, clean_id):
         return None
-    content = candidate_path.read_bytes()
-    if content and not is_black_image(candidate_path):
-        return content
+    paths = performer_photo_files.performer_photo_paths(conn, canonical_name, media_root)
+    return _first_servable_image_file(paths)
+
+
+def _performer_thumb_artwork(
+    conn: db.Connection,
+    canonical_name: str,
+    media_root: Path,
+    *,
+    clean_id: str | None = None,
+    check_conflict: bool = True,
+) -> bytes | None:
+    """Return the first non-black local thumbnail from performer_photos."""
+    if check_conflict and _performer_identity_conflicted(conn, canonical_name, clean_id):
+        return None
+    for candidate_path in performer_photo_files.performer_photo_paths(conn, canonical_name, media_root):
+        try:
+            content = candidate_path.read_bytes()
+        except OSError:
+            continue
+        if content and not _is_black_artwork_cached(candidate_path):
+            return content
     return None
 
 
@@ -344,9 +396,16 @@ def _resolve_performer_artwork(conn: db.Connection, clean_id: str, media_root: P
 
     tables = _get_existing_tables(conn)
     canonical_name = _performer_canonical_name(conn, clean_id, tables)
+    conflicted = bool(canonical_name) and performer_photo_files.identity_conflict_for_name(
+        conn, tables, canonical_name, clean_id=clean_id,
+    )
+    if conflicted:
+        return None
 
     if canonical_name and "performer_photos" in tables:
-        content = _performer_thumb_artwork(conn, canonical_name, media_root)
+        content = _performer_thumb_artwork(
+            conn, canonical_name, media_root, clean_id=clean_id, check_conflict=False,
+        )
         if content:
             return content
 
@@ -363,8 +422,7 @@ def _resolve_artwork_asset(
     from resolver import admin as admin_module
 
     db_url = getattr(admin_module, "HUB_DB_URL", None) or os.environ.get("DATABASE_URL")
-    media_dir = getattr(admin_module, "MEDIA_DIR", "/media/adult")
-    media_root = Path(media_dir).resolve()
+    media_root = performer_photo_files.current_media_root()
 
     if entity_type == "video":
         return _resolve_video_artwork(conn, clean_id, db_url, media_root)
@@ -403,8 +461,7 @@ def _locate_artwork_file(conn, entity_type: str, clean_id: str, kind: str) -> Pa
     from resolver import admin as admin_module
 
     db_url = getattr(admin_module, "HUB_DB_URL", None) or os.environ.get("DATABASE_URL")
-    media_dir = getattr(admin_module, "MEDIA_DIR", "/media/adult")
-    media_root = Path(media_dir).resolve()
+    media_root = performer_photo_files.current_media_root()
 
     if entity_type == "video":
         from resolver.desktop_api import _get_video_alias_ids
@@ -420,8 +477,14 @@ def _locate_artwork_file(conn, entity_type: str, clean_id: str, kind: str) -> Pa
 
         tables = _get_existing_tables(conn)
         canonical_name = _performer_canonical_name(conn, clean_id, tables)
+        if canonical_name and performer_photo_files.identity_conflict_for_name(
+            conn, tables, canonical_name, clean_id=clean_id,
+        ):
+            return None
         if canonical_name and "performer_photos" in tables:
-            path = _performer_thumb_file(conn, canonical_name, media_root)
+            path = _performer_thumb_file(
+                conn, canonical_name, media_root, clean_id=clean_id, check_conflict=False,
+            )
             if path is not None:
                 return path
         return _first_image_file_in_subdirs(media_root, [".photos", "photos", ""], canonical_name)

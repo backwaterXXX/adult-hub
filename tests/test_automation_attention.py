@@ -184,6 +184,15 @@ class Classes(Fixture):
         self.journal("m2", complete=True)
         assert attention.report(self.conn)["required"]["total"] == 0
 
+        # An undo that stopped part-way leaves the merge reading as reversed while
+        # the catalogue still has it merged; only that state is a problem.
+        self.journal("m3", complete=False)
+        report = attention.report(self.conn)
+        assert report["required"]["total"] == 1
+        group = report["required"]["groups"][0]
+        assert group["key"] == "undo:unfinished"
+        assert group["count"] == 1
+
     def test_an_unresolved_failure_older_than_seven_days_stays_visible(self):
         pid = self.proposal("test:v1")
         self.conn.execute(

@@ -10,7 +10,7 @@ from types import SimpleNamespace
 
 from sync import sync as _core
 
-from common import schedule_stages
+from common import automation_schedule, schedule_stages
 
 _SYNC_SCHEDULE = "library-sync"
 
@@ -665,13 +665,27 @@ def _run_duplicate_upkeep(sp: _SyncPass) -> None:
     _run_duplicate_jobs_checkpoint(sp.conn, sp.collected)
 
 
+def _catalog_automation_mode(conn):
+    """Return the shared resolution of which path owns catalog automation.
+
+    The configuration flag alone used to win here, so a schedule an operator
+    disabled in Admin still stopped the library-sync stage and nothing ran.
+    """
+    return automation_schedule.resolve_mode(
+        conn,
+        global_enabled=bool(getattr(_core, "CATALOG_AUTOMATION_ENABLED", True)),
+        independent_flag=bool(getattr(_core, "CATALOG_AUTOMATION_INDEPENDENT_ENABLED", False)),
+    )
+
+
 def _run_catalog_automation(sp: _SyncPass, problems: list | None = None) -> None:
     """Sort the waiting proposal queue and close the claims it may close."""
     if not getattr(_core, "CATALOG_AUTOMATION_ENABLED", True):
         return
-    if getattr(_core, "CATALOG_AUTOMATION_INDEPENDENT_ENABLED", False):
+    mode = _catalog_automation_mode(getattr(sp, "conn", None))
+    if not mode.library_sync:
         _core.logger.info(
-            "Catalog automation skipped in library-sync: independent DB-only schedule is active."
+            "Catalog automation skipped in library-sync: %s (%s)", mode.describe(), mode.mode,
         )
         return
     try:

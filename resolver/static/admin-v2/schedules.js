@@ -220,6 +220,9 @@
     addDetail('Task type', group === 'system' ? item.action || item.id : taskNames[item.action] || item.action);
     addDetail('Schedule', item.cron_expression || cadence(item));
     addDetail('Time zone', scheduleZone);
+    if (item.automation_mode_text || item.automation_mode) {
+      addDetail('Runs via', item.automation_mode_text || item.automation_mode);
+    }
     addDetail('Last result', resultNames[item.last_result] || item.last_result || item.status);
     const detailResult = /^Last result:\s*(.+?)\.?$/i.exec(String(item.details || '').trim());
     const repeatsLastResult = detailResult && item.last_result

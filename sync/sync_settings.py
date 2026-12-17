@@ -21,19 +21,36 @@ from common.logging_setup import configure_logging
 
 logger = configure_logging("sync")
 
+def _attach_activity_log(target_logger, path) -> bool:
+    """Attach the bounded activity log to ``target_logger``; True when it is in place.
+
+    The daemon writes a copy of its output to the shared data volume. A caller can
+    hold a logger without handlers (a test harness, an embedded runner), and this
+    module is imported by several of them: such a logger cannot take a file handler,
+    so the settings still import and report False instead of failing at import time.
+    """
+    from logging.handlers import RotatingFileHandler
+
+    if not hasattr(target_logger, "handlers") or not hasattr(target_logger, "addHandler"):
+        return False
+    path.parent.mkdir(parents=True, exist_ok=True)
+    if any(getattr(handler, "baseFilename", None) == str(path.resolve())
+           for handler in target_logger.handlers):
+        return True
+    handler = RotatingFileHandler(
+        path, maxBytes=2 * 1024 * 1024, backupCount=2, encoding="utf-8"
+    )
+    handler.setLevel(logging.INFO)
+    handler.setFormatter(logging.Formatter("%(asctime)s [%(levelname)s] %(message)s"))
+    target_logger.addHandler(handler)
+    return True
+
+
 # Keep a bounded copy of sync output on the shared data volume so the admin
 # panel can show progress without requiring access to container logs.
 try:
-    from logging.handlers import RotatingFileHandler
     _activity_log = Path(os.getenv("SYNC_ACTIVITY_LOG_PATH") or (get_cache_dir() / "sync_activity.log"))
-    _activity_log.parent.mkdir(parents=True, exist_ok=True)
-    if not any(getattr(handler, "baseFilename", None) == str(_activity_log.resolve()) for handler in logger.handlers):
-        _activity_handler = RotatingFileHandler(
-            _activity_log, maxBytes=2 * 1024 * 1024, backupCount=2, encoding="utf-8"
-        )
-        _activity_handler.setLevel(logging.INFO)
-        _activity_handler.setFormatter(logging.Formatter("%(asctime)s [%(levelname)s] %(message)s"))
-        logger.addHandler(_activity_handler)
+    _attach_activity_log(logger, _activity_log)
 except OSError as e:
     logger.warning("Could not open sync activity log: %s", e)
 

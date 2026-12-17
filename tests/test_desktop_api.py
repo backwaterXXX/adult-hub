@@ -2561,6 +2561,15 @@ class TestDesktopApiPostgresLive(PgTestCase):
     def test_catalog_taxonomy_postgres_flow_and_filtering(self):
         """Taxonomy catalog API end-to-end: categories, studios, tags, performers list/detail and movie filtering."""
         auth = {"Authorization": "Bearer ah_tok_tax_u1"}
+        from pathlib import Path
+        media_tmp = tempfile.TemporaryDirectory(prefix="ah_desktop_tax_media_")
+        self.addCleanup(media_tmp.cleanup)
+        media_root = Path(media_tmp.name)
+        (media_root / "performers").mkdir()
+        (media_root / "performers" / "alex.png").write_bytes(b"neutral synthetic image")
+        media_env = patch.dict(os.environ, {"MEDIA_DIR": str(media_root)})
+        media_env.start()
+        self.addCleanup(media_env.stop)
 
         with db.connect(self.db_url) as conn:
             tables = db.table_names(conn)
@@ -2635,8 +2644,8 @@ class TestDesktopApiPostgresLive(PgTestCase):
             if "performer_photos" in tables:
                 conn.execute(
                     "INSERT INTO performer_photos (name, thumb) "
-                    "VALUES ('Alex Frost', 'https://example.com/alex.jpg') "
-                    "ON CONFLICT (name) DO UPDATE SET thumb = 'https://example.com/alex.jpg'"
+                    "VALUES ('Alex Frost', 'performers/alex.png') "
+                    "ON CONFLICT (name) DO UPDATE SET thumb = 'performers/alex.png'"
                 )
             conn.commit()
 
@@ -2691,7 +2700,7 @@ class TestDesktopApiPostgresLive(PgTestCase):
         alex_ref = next(it for it in perf_data["items"] if it["name"] == "Alex Frost")
         self.assertEqual(alex_ref["id"], "stashdb:perf-uuid-1")
         self.assertEqual(alex_ref["video_count"], 2)
-        self.assertIsNone(alex_ref.get("photo_url"))
+        self.assertEqual(alex_ref.get("photo_url"), "/api/v1/artwork/performer/stashdb%3Aperf-uuid-1")
 
         sam_ref = next(it for it in perf_data["items"] if it["name"] == "Sam River")
         self.assertEqual(sam_ref["id"], "name:Sam River")

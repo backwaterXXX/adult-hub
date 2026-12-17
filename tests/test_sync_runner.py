@@ -239,7 +239,11 @@ class RunnerHarness(unittest.TestCase):
         ``init_config=False``. ``temp_files=False`` leaves the file paths the environment
         asked for, so a test can read the ones the module body picked up.
         """
-        sync = types.SimpleNamespace(
+        # A real SyncConfig: modules the daemon imports (sync_settings) read the whole
+        # sync section, so a hand-built namespace would only work while some other
+        # test had already imported them and would fail when this module runs alone.
+        from common.config_loader import SyncConfig
+        sync = SyncConfig(
             interval_minutes=interval_minutes, daily_at=daily_at, run_on_startup=run_on_startup,
             retry_backoff_base_seconds=backoff_base, retry_backoff_max_seconds=backoff_max,
             shutdown_grace_seconds=shutdown_grace)
@@ -282,7 +286,8 @@ class RunnerHarness(unittest.TestCase):
 
     @staticmethod
     def config(sync):
-        return types.SimpleNamespace(sync=sync)
+        from common.config_loader import AppConfig
+        return AppConfig(sync=sync)
 
     @contextlib.contextmanager
     def restore_signals(self):

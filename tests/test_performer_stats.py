@@ -2,7 +2,11 @@
 
 from __future__ import annotations
 
+import os
+from pathlib import Path
+import tempfile
 import threading
+import time
 import unittest
 from unittest import mock
 
@@ -23,6 +27,14 @@ def _items(page) -> list[tuple[str, str, int]]:
 class PerformerStatsTestCase(PgTestCase):
     def setUp(self):
         super().setUp()
+        self._media_tmp = tempfile.TemporaryDirectory(prefix="ah_stats_media_")
+        self.addCleanup(self._media_tmp.cleanup)
+        self.media_root = Path(self._media_tmp.name)
+        (self.media_root / "performers").mkdir()
+        (self.media_root / "performers" / "anna.png").write_bytes(b"neutral synthetic image")
+        env = mock.patch.dict(os.environ, {"MEDIA_DIR": str(self.media_root)})
+        env.start()
+        self.addCleanup(env.stop)
         with self.conn:
             self.conn.execute(
                 "INSERT INTO performer_catalog (id, source, source_id, name, active) VALUES "
@@ -31,7 +43,7 @@ class PerformerStatsTestCase(PgTestCase):
             )
             self.conn.execute(
                 "INSERT INTO performer_photos (name, thumb) VALUES "
-                "('Anna Alpha', 'thumbs/anna.jpg'),"
+                "('Anna Alpha', 'performers/anna.png'),"
                 "('Bella Beta', 'https://cdn.example.test/bella.webp')"
             )
             self.conn.execute(
@@ -60,9 +72,9 @@ class TestRefresh(PerformerStatsTestCase):
         self.assertEqual(anna[2], ["anna alpha"])
         self.assertEqual(anna[3], 3)
         self.assertTrue(anna[4])
-        # has_photo mirrors the existing photo_only filter: any stored thumbnail,
-        # including an upstream URL that the artwork route will not proxy.
-        self.assertTrue(rows["perf-bella"][4])
+        # Only displayable local artwork counts: an upstream URL the artwork
+        # route never proxies is not a photo.
+        self.assertFalse(rows["perf-bella"][4])
 
         state = performer_stats_state(self.conn)
         self.assertEqual(state["row_count"], 2)
@@ -121,10 +133,10 @@ class TestListReadsTheTable(PerformerStatsTestCase):
                          [("perf-bella", "Bella Beta", 2)])
         self.assertEqual(_items(query_catalog_performers(self.conn, letter="a")),
                          [("perf-anna", "Anna Alpha", 3)])
-        # photo_only keeps the legacy "has a stored thumbnail" meaning, so an
-        # upstream-only thumbnail still qualifies even though photo_url is None.
+        # photo_only follows displayable local artwork, so the upstream-only
+        # thumbnail does not qualify.
         self.assertEqual(_items(query_catalog_performers(self.conn, photo_only=True)),
-                         [("perf-anna", "Anna Alpha", 3), ("perf-bella", "Bella Beta", 2)])
+                         [("perf-anna", "Anna Alpha", 3)])
         self.assertEqual(
             _items(query_catalog_performers(self.conn, sort="video_count", direction="asc")),
             [("perf-bella", "Bella Beta", 2), ("perf-anna", "Anna Alpha", 3)],
@@ -170,6 +182,241 @@ class TestLegacyParity(PerformerStatsTestCase):
         self.assertEqual(page.total_count, 2)
         self.assertIsInstance(page.items[0], PerformerRef)
 
+
+
+class TestArtworkStatsConsistency(PgTestCase):
+    def setUp(self):
+        super().setUp()
+        self._media_tmp = tempfile.TemporaryDirectory(prefix="ah_stats_consistency_")
+        self.addCleanup(self._media_tmp.cleanup)
+        self.media_root = Path(self._media_tmp.name)
+        (self.media_root / "performers").mkdir()
+        (self.media_root / "photos").mkdir()
+        self._env = mock.patch.dict(os.environ, {"MEDIA_DIR": str(self.media_root)})
+        self._env.start()
+        self.addCleanup(self._env.stop)
+        self._seed()
+
+    def _image(self, relative: str, content: bytes = b"neutral synthetic image") -> Path:
+        path = self.media_root / relative
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(content)
+        return path
+
+    def _catalog(self, performer_id: str, name: str):
+        with self.conn:
+            self.conn.execute(
+                "INSERT INTO performer_catalog (id, source, source_id, name, active) "
+                "VALUES (%s, 'synthetic', %s, %s, true)",
+                (performer_id, performer_id, name),
+            )
+
+    def _video(self, video_id: str, performer_names: list[str]):
+        import json
+
+        with self.conn:
+            self.conn.execute(
+                "INSERT INTO videos (id, provider, title, duration, playable, performers) "
+                "VALUES (%s, 'telegram', 'Synthetic Video', 900, 1, %s::jsonb)",
+                (video_id, json.dumps(performer_names)),
+            )
+
+    def _photo(self, name: str, thumb: str, updated_at=None):
+        with self.conn:
+            self.conn.execute(
+                "INSERT INTO performer_photos (name, thumb, updated_at) VALUES (%s, %s, %s)",
+                (name, thumb, updated_at),
+            )
+
+    def _seed(self):
+        profiles = [
+            ("perf-dedup", "Dedup Star", "telegram:-100123:11:11"),
+            ("perf-zero", "Zero Star", "telegram:-100123:12:12"),
+            ("perf-missing", "Missing Star", "telegram:-100123:13:13"),
+            ("perf-empty", "Empty Star", "telegram:-100123:14:14"),
+            ("perf-fallback", "Fallback Star", "telegram:-100123:15:15"),
+            ("perf-case", "Case Star", "telegram:-100123:16:16"),
+        ]
+        for performer_id, name, video_id in profiles:
+            self._catalog(performer_id, name)
+            self._video(video_id, [name])
+
+        self._image("performers/dedup-a.png")
+        self._image("performers/zero.png", b"")
+        self._image("performers/case-local.png")
+        self._image("photos/Fallback Star.png")
+        self._image("performers/twin.png")
+
+        self._photo("Dedup Star", "performers/dedup-a.png", 1767312000.0)
+        self._photo("dedup star", "performers/dedup-a.png", 1767225600.0)
+        self._photo("Zero Star", "performers/zero.png")
+        self._photo("Missing Star", "performers/missing.png")
+        self._photo("Empty Star", "")
+        self._photo("Case Star", "https://cdn.invalid/case-star.png", 1769904000.0)
+        self._photo("case star", "performers/case-local.png", 1767225600.0)
+
+    def test_displayable_counts_dedupe_exclusions_and_list_detail_parity(self):
+        refresh_performer_stats(self.conn)
+        rows = {
+            row[0]: (bool(row[1]), int(row[2]))
+            for row in self.conn.execute(
+                "SELECT canonical_id, has_photo, photo_count FROM performer_stats"
+            ).fetchall()
+        }
+        self.assertEqual(rows["perf-dedup"], (True, 1))
+        self.assertEqual(rows["perf-zero"], (False, 0))
+        self.assertEqual(rows["perf-missing"], (False, 0))
+        self.assertEqual(rows["perf-empty"], (False, 0))
+        self.assertEqual(rows["perf-fallback"], (True, 1))
+        self.assertEqual(rows["perf-case"], (True, 1))
+
+        with mock.patch.object(Path, "read_bytes", side_effect=AssertionError("list must not read image bytes")):
+            page = query_catalog_performers(self.conn, limit=50)
+            detail_dedup = client_catalog.query_catalog_performer_detail(self.conn, "perf-dedup")
+            detail_fallback = client_catalog.query_catalog_performer_detail(self.conn, "perf-fallback")
+            detail_missing = client_catalog.query_catalog_performer_detail(self.conn, "perf-missing")
+
+        by_name = {item.name: item for item in page.items}
+        self.assertIsNotNone(by_name["Dedup Star"].photo_url)
+        self.assertIsNotNone(by_name["Fallback Star"].photo_url)
+        self.assertIsNotNone(by_name["Case Star"].photo_url)
+        self.assertIsNone(by_name["Zero Star"].photo_url)
+        self.assertIsNone(by_name["Missing Star"].photo_url)
+        self.assertIsNone(by_name["Empty Star"].photo_url)
+        self.assertEqual(detail_dedup.photo_url, by_name["Dedup Star"].photo_url)
+        self.assertEqual(detail_fallback.photo_url, by_name["Fallback Star"].photo_url)
+        self.assertIsNone(detail_missing.photo_url)
+        self.assertNotIn("performers/", str([item.to_dict() for item in page.items]))
+        self.assertNotIn(str(self.media_root), str([item.to_dict() for item in page.items]))
+
+        filtered = query_catalog_performers(self.conn, photo_only=True, limit=50)
+        self.assertEqual(
+            sorted(item.name for item in filtered.items),
+            ["Case Star", "Dedup Star", "Fallback Star"],
+        )
+        desc = query_catalog_performers(self.conn, sort="photo_count", direction="desc", limit=50)
+        asc = query_catalog_performers(self.conn, sort="photo_count", direction="asc", limit=50)
+        self.assertEqual(
+            [item.name for item in desc.items],
+            ["Case Star", "Dedup Star", "Fallback Star",
+             "Empty Star", "Missing Star", "Zero Star"],
+        )
+        self.assertEqual(
+            [item.name for item in asc.items],
+            ["Empty Star", "Missing Star", "Zero Star",
+             "Case Star", "Dedup Star", "Fallback Star"],
+        )
+
+        first = query_catalog_performers(self.conn, photo_only=True, sort="photo_count",
+                                         direction="desc", limit=2, offset=0)
+        second = query_catalog_performers(self.conn, photo_only=True, sort="photo_count",
+                                          direction="desc", limit=2, offset=2)
+        self.assertEqual(first.total_count, 3)
+        self.assertTrue(first.has_more)
+        self.assertFalse(second.has_more)
+        self.assertEqual([i.name for i in first.items], ["Case Star", "Dedup Star"])
+        self.assertEqual([i.name for i in second.items], ["Fallback Star"])
+
+        searched = query_catalog_performers(self.conn, q="dedup", photo_only=True, limit=50)
+        self.assertEqual([i.name for i in searched.items], ["Dedup Star"])
+        letter = query_catalog_performers(self.conn, letter="F", photo_only=True, limit=50)
+        self.assertEqual([i.name for i in letter.items], ["Fallback Star"])
+
+        with mock.patch.object(client_catalog, "PERFORMER_STATS_TABLE", "performer_stats_absent"):
+            legacy_photo = query_catalog_performers(self.conn, photo_only=True, limit=50)
+            legacy_desc = query_catalog_performers(self.conn, sort="photo_count",
+                                                   direction="desc", limit=50)
+            legacy_page = query_catalog_performers(self.conn, photo_only=True, sort="photo_count",
+                                                   direction="desc", limit=2, offset=2)
+        self.assertEqual([i.id for i in legacy_photo.items], [i.id for i in filtered.items])
+        self.assertEqual([i.id for i in legacy_desc.items], [i.id for i in desc.items])
+        self.assertEqual([i.name for i in legacy_page.items], ["Fallback Star"])
+
+    def test_stats_list_does_not_scan_photo_table_on_each_request(self):
+        refresh_performer_stats(self.conn)
+        statements: list[str] = []
+
+        inner = self.conn
+
+        class CountingConn:
+            def __getattr__(self, name):
+                return getattr(inner, name)
+
+            def execute(self, sql, params=None):
+                statements.append(sql)
+                return inner.execute(sql, params)
+
+        page = query_catalog_performers(CountingConn(), photo_only=True, sort="photo_count", limit=2)
+        self.assertEqual(page.total_count, 3)
+        self.assertFalse(any("FROM performer_photos" in sql for sql in statements))
+
+    def test_file_removal_and_fallback_addition_refresh_stats_without_restart(self):
+        refresh_performer_stats(self.conn)
+        first = query_catalog_performers(self.conn, q="Fallback Star", limit=5)
+        self.assertEqual([i.name for i in first.items], ["Fallback Star"])
+        self.assertIsNotNone(first.items[0].photo_url)
+
+        time.sleep(0.02)
+        (self.media_root / "performers" / "case-local.png").unlink()
+        after_removal = query_catalog_performers(self.conn, q="Case Star", limit=5).items[0]
+        self.assertIsNone(after_removal.photo_url)
+        detail = client_catalog.query_catalog_performer_detail(self.conn, "perf-case")
+        self.assertIsNone(detail.photo_url)
+
+        fallback_path = self.media_root / "photos" / "Case Star.png"
+        fallback_path.write_bytes(b"neutral synthetic fallback")
+        time.sleep(0.02)
+        os.utime(self.media_root / "photos", None)
+        after_addition = query_catalog_performers(self.conn, q="Case Star", limit=5).items[0]
+        self.assertIsNotNone(after_addition.photo_url)
+        detail = client_catalog.query_catalog_performer_detail(self.conn, "perf-case")
+        self.assertIsNotNone(detail.photo_url)
+
+    def test_unmounted_media_root_keeps_structural_local_counts(self):
+        refresh_performer_stats(self.conn)
+        before = {r[0]: (bool(r[1]), int(r[2])) for r in self.conn.execute(
+            "SELECT canonical_id, has_photo, photo_count FROM performer_stats"
+        ).fetchall()}
+        self.assertEqual(before["perf-dedup"], (True, 1))
+        absent = self.media_root / "not-mounted"
+        with mock.patch.dict(os.environ, {"MEDIA_DIR": str(absent)}):
+            page = query_catalog_performers(self.conn, limit=50)
+            after = {r[0]: (bool(r[1]), int(r[2])) for r in self.conn.execute(
+                "SELECT canonical_id, has_photo, photo_count FROM performer_stats"
+            ).fetchall()}
+            detail = client_catalog.query_catalog_performer_detail(self.conn, "perf-dedup")
+        by_name = {i.name: i for i in page.items}
+        self.assertTrue(after["perf-dedup"][0])
+        self.assertEqual(after["perf-dedup"][1], 1)
+        self.assertFalse(after["perf-zero"][0])
+        self.assertFalse(after["perf-missing"][0])
+        self.assertFalse(after["perf-empty"][0])
+        self.assertIsNotNone(by_name["Dedup Star"].photo_url)
+        self.assertIsNone(by_name["Zero Star"].photo_url)
+        self.assertIsNotNone(detail.photo_url)
+
+    def test_shared_canonical_name_removes_photo_from_stats_list_detail_and_artwork(self):
+        from resolver.desktop_artwork import _resolve_performer_artwork
+
+        name = "Twin Name"
+        self._video("telegram:-100123:21:21", [name])
+        self._video("telegram:-100123:22:22", [name.lower()])
+        self._photo(name, "performers/twin.png")
+        refresh_performer_stats(self.conn)
+        rows = {
+            r[0]: (bool(r[1]), int(r[2])) for r in self.conn.execute(
+                "SELECT canonical_id, has_photo, photo_count FROM performer_stats "
+                "WHERE lower(canonical_name) = lower(%s)", (name,)
+            ).fetchall()
+        }
+        self.assertEqual(len(rows), 2)
+        self.assertTrue(all(state == (False, 0) for state in rows.values()))
+        filtered = query_catalog_performers(self.conn, photo_only=True, limit=50)
+        self.assertNotIn(name.lower(), [i.name.lower() for i in filtered.items])
+        for lower_name, canonical_id in ((name, f"name:{name}"), (name.lower(), f"name:{name.lower()}")):
+            self.assertFalse(client_catalog._performer_has_photo(
+                self.conn, lower_name, canonical_id=canonical_id, media_root=self.media_root))
+            self.assertIsNone(_resolve_performer_artwork(self.conn, canonical_id, self.media_root))
 
 
 class TestSyncRefreshHook(unittest.TestCase):
