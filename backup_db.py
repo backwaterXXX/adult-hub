@@ -16,7 +16,6 @@ Exit code 0 = snapshot written and verified, 1 = failure.
 
 import argparse
 import gzip
-import hashlib
 import os
 import re
 import shutil
@@ -25,7 +24,14 @@ import sys
 import time
 import uuid
 from pathlib import Path
-from common.backup import _conninfo_without_password, _password_from_conninfo, backup_directory
+from common.backup import (
+    _conninfo_without_password,
+    _password_from_conninfo,
+    _prepare_checksum_sidecar,
+    _publish_archive_pair,
+    _sha256_file,
+    backup_directory,
+)
 
 BASE_DIR = Path(__file__).parent
 
@@ -91,7 +97,7 @@ def main() -> int:
     dest = dest_dir / f"adulthub-{stamp}-{uuid.uuid4().hex}.dump.gz"
     raw_tmp = dest_dir / f".{dest.name}.{uuid.uuid4().hex}.dump"
     gzip_tmp = dest_dir / f".{dest.name}.{uuid.uuid4().hex}.tmp"
-    sidecar_tmp = dest.with_name(dest.name + f".{uuid.uuid4().hex}.sha256.tmp")
+    sidecar_tmp = None
     try:
         env = dict(os.environ, PGPASSWORD=_password_from_conninfo(conninfo))
         proc = subprocess.run(
@@ -112,22 +118,17 @@ def main() -> int:
             print(f"dump verification failed: {verify.stderr.decode()[:300]}", file=sys.stderr)
             return 1
         tables = len(re.findall(rb"\sTABLE DATA ", verify.stdout))
-        os.replace(gzip_tmp, dest)
-        digest = hashlib.sha256()
-        with dest.open("rb") as src:
-            for chunk in iter(lambda: src.read(1024 * 1024), b""):
-                digest.update(chunk)
-        sidecar = dest.with_name(dest.name + ".sha256")
-        sidecar_tmp.write_text(f"{digest.hexdigest()}  {dest.name}\n", encoding="ascii")
-        os.replace(sidecar_tmp, sidecar)
+        digest = _sha256_file(gzip_tmp)
+        sidecar_tmp = _prepare_checksum_sidecar(dest, digest)
+        _publish_archive_pair(gzip_tmp, sidecar_tmp, dest)
     except Exception as e:
         print(f"backup failed: {e}", file=sys.stderr)
-        dest.unlink(missing_ok=True)
         return 1
     finally:
         raw_tmp.unlink(missing_ok=True)
         gzip_tmp.unlink(missing_ok=True)
-        sidecar_tmp.unlink(missing_ok=True)
+        if sidecar_tmp is not None:
+            sidecar_tmp.unlink(missing_ok=True)
 
     pruned = _prune_old_snapshots(dest_dir, dest, args.keep)
     size_kb = dest.stat().st_size // 1024

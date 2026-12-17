@@ -79,19 +79,49 @@ def _postgres_database_identity(value: str | None):
     return (*endpoint, database)
 
 
+_RESTORE_TEST_QUERY_KEYS = frozenset({
+    "host", "port", "user", "password", "dbname", "database",
+    "sslmode", "sslrootcert", "sslcert", "sslkey", "target_session_attrs",
+})
+
+
+def _restore_test_url_is_safe(value: str | None) -> bool:
+    """Reject DSN parameters that could redirect libpq away from the checked target."""
+    from urllib.parse import parse_qsl, urlsplit
+    if not isinstance(value, str) or not value.strip():
+        return False
+    try:
+        parsed = urlsplit(value.strip())
+        pairs = parse_qsl(parsed.query, keep_blank_values=True)
+    except ValueError:
+        return False
+    seen = set()
+    for key, raw_value in pairs:
+        key_folded = key.casefold()
+        if key_folded not in _RESTORE_TEST_QUERY_KEYS:
+            return False
+        if key_folded in {"dbname", "database"}:
+            continue
+        if key_folded in seen or not str(raw_value).strip():
+            return False
+        seen.add(key_folded)
+    return True
+
+
 def restore_test_target_available(restore_admin_db_url: str | None,
                                   primary_db_url: str | None) -> bool:
     """Check a restore-test URI is syntactically usable and distinct from primary.
 
-    This is a configuration check only; database reachability and CREATEDB
-    permissions are verified when a restore test job runs. Never return URI
-    details to callers.
+    This is a configuration check only; database reachability, cluster identity
+    and CREATEDB permissions are verified when a restore test job runs. Never
+    return URI details to callers.
     """
 
     try:
         target = _postgres_database_identity(restore_admin_db_url)
         primary = _postgres_database_identity(primary_db_url)
-        return target is not None and primary is not None and target != primary
+        return bool(target is not None and primary is not None and target != primary
+                    and _restore_test_url_is_safe(restore_admin_db_url))
     except (AttributeError, TypeError, ValueError):
         return False
 
@@ -746,7 +776,8 @@ def pg_restore(dump_path: "object", db_url: str | None = None, *,
 
 def pg_restore_test(dump_path: "object", restore_admin_db_url: str | None = None, *,
                     primary_db_url: str | None, job_id: str,
-                    max_uncompressed_bytes: int = 8 * 1024 * 1024 * 1024) -> dict:
+                    max_uncompressed_bytes: int = 8 * 1024 * 1024 * 1024,
+                    expected_version_token: str | None = None) -> dict:
     """Compatibility wrapper; implementation lives in ``common.backup``."""
     from common.backup import pg_restore_test as restore_test
     return restore_test(
@@ -755,4 +786,5 @@ def pg_restore_test(dump_path: "object", restore_admin_db_url: str | None = None
         primary_db_url=primary_db_url,
         job_id=job_id,
         max_uncompressed_bytes=max_uncompressed_bytes,
+        expected_version_token=expected_version_token,
     )

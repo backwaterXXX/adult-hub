@@ -94,53 +94,219 @@ class TestBackupDb(unittest.TestCase):
             "postgresql://restore:secret@localhost:5432/catalog",
         ))
 
-    def test_restore_test_preserves_unix_socket_target_for_psycopg_and_pg_restore(self):
+    def test_restore_test_preserves_unix_socket_and_isolates_restore_env(self):
+        from common.backup import _restore_env, _restore_test_target
+
+        target_url = ("postgresql://%2Fvar%2Frun%2Fpostgresql/maintenance?dbname=maintenance"
+                      "&user=restore&password=secret%2524value")
+        target = _restore_test_target(
+            target_url,
+            "postgresql://user:secret@db:5432/catalog",
+            "c" * 32,
+        )
+        with mock.patch.dict(os.environ, {
+            "PGHOST": "evil.example", "PGPORT": "9999", "PGUSER": "evil",
+            "PGSERVICE": "prod", "PGPASSFILE": "/private/.pgpass",
+            "DATABASE_URL": "postgresql://evil/db", "HUB_DB_URL": "postgresql://evil/hub",
+        }, clear=False):
+            env = _restore_env(target.clean_query, target.parts, target.disposable_name)
+
+        self.assertEqual(target.maintenance_url,
+                         "postgresql://%2Fvar%2Frun%2Fpostgresql/postgres"
+                         "?user=restore&password=secret%2524value")
+        self.assertEqual(target.target_url,
+                         "postgresql://%2Fvar%2Frun%2Fpostgresql/"
+                         "adult_hub_restore_test_" + "c" * 32 +
+                         "?user=restore&password=secret%2524value")
+        self.assertEqual(env["PGHOST"], "/var/run/postgresql")
+        self.assertEqual(env["PGPORT"], "5432")
+        self.assertEqual(env["PGUSER"], "restore")
+        self.assertEqual(env["PGPASSWORD"], "secret%24value")
+        self.assertEqual(env["PGDATABASE"], "adult_hub_restore_test_" + "c" * 32)
+        for forbidden in ("PGSERVICE", "PGPASSFILE", "DATABASE_URL", "HUB_DB_URL"):
+            self.assertNotIn(forbidden, env)
+
+    def test_restore_test_rejects_dsn_parameters_that_could_hijack_the_target(self):
+        from common.backup import _restore_test_target
+        primary = "postgresql://user:secret@db:5432/catalog"
+        for candidate in (
+            "postgresql://restore:secret@db:5433/maintenance?service=prod",
+            "postgresql://restore:secret@db:5433/maintenance?hostaddr=10.0.0.5",
+            "postgresql://restore:secret@db:5433/maintenance?passfile=/tmp/x",
+            "postgresql://restore:secret@db:5433/maintenance?options=-csearch_path=evil",
+            "postgresql://restore:secret@db:5433/maintenance?host=other",
+            "postgresql://restore:secret@db:5433/maintenance?host=one&host=two",
+        ):
+            with self.subTest(candidate=candidate):
+                with self.assertRaises(ValueError):
+                    _restore_test_target(candidate, primary, "a" * 32)
+                self.assertFalse(restore_test_target_available(candidate, primary))
+
+    def test_restore_test_refuses_a_target_on_the_primary_cluster_before_create(self):
         with tempfile.TemporaryDirectory(prefix="adult_hub_backup_") as tmp:
-            backup = Path(tmp) / "adulthub-socket-target.dump.gz"
+            backup = Path(tmp) / "adulthub-same-cluster.dump.gz"
             with gzip.open(backup, "wb") as archive:
-                archive.write(b"valid enough to pass the mocked archive listing")
+                archive.write(b"valid enough archive bytes")
             import hashlib
             Path(f"{backup}.sha256").write_text(
                 f"{hashlib.sha256(backup.read_bytes()).hexdigest()}  {backup.name}\n",
                 encoding="ascii",
             )
-
-            admin_conn = mock.MagicMock()
-            admin_conn.cursor.return_value.__enter__.return_value.fetchone.return_value = None
-            restored_conn = mock.MagicMock()
-            restored_conn.__enter__.return_value = restored_conn
-            restored_conn.cursor.return_value.__enter__.return_value.fetchone.side_effect = [
-                (True,), (7,),
-            ]
-            target = ("postgresql://%2Fvar%2Frun%2Fpostgresql/maintenance?dbname=maintenance"
-                      "&user=restore&password=secret%2524value")
-            command_results = [
-                subprocess.CompletedProcess(["pg_restore", "--list"], 0),
-                subprocess.CompletedProcess(["pg_restore", "--dbname"], 0),
-            ]
+            class Connectable:
+                closed = False
+                def __enter__(self):
+                    return self
+                def __exit__(self, *_args):
+                    return False
+                def close(self):
+                    self.closed = True
+            primary_conn, admin_conn = Connectable(), Connectable()
+            command_results = [subprocess.CompletedProcess(["pg_restore", "--list"], 0)]
             with mock.patch("shutil.which", return_value="/usr/bin/pg_restore"), \
-                 mock.patch("subprocess.run", side_effect=command_results) as run, \
-                 mock.patch("common.db.psycopg.connect", side_effect=[admin_conn, restored_conn]) as connect:
-                result = pg_restore_test(
-                    backup, target,
-                    primary_db_url="postgresql://user:secret@db:5432/catalog",
-                    job_id="c" * 32,
-                )
+                 mock.patch("subprocess.run", side_effect=command_results), \
+                 mock.patch("common.backup._query_cluster_identity", side_effect=["same", "same"]), \
+                 mock.patch("common.backup._validate_restore_target_role") as role, \
+                 mock.patch("common.backup._recreate_disposable_database") as create, \
+                 mock.patch("common.backup.psycopg.connect", side_effect=[primary_conn, admin_conn]):
+                with self.assertRaisesRegex(RuntimeError, "separate PostgreSQL cluster"):
+                    pg_restore_test(
+                        backup, "postgresql://restore:secret@db:5433/maintenance",
+                        primary_db_url="postgresql://user:secret@db:5432/catalog",
+                        job_id="a" * 32,
+                    )
+            role.assert_called_once()
+            create.assert_not_called()
 
-            self.assertEqual(result, {"outcome": "passed", "catalog_rows": 7})
-            self.assertEqual(connect.call_args_list[0].args[0],
-                             "postgresql://%2Fvar%2Frun%2Fpostgresql/postgres"
-                             "?user=restore&password=secret%2524value")
-            self.assertIn("/adult_hub_restore_test_" + "c" * 32,
-                          connect.call_args_list[1].args[0])
-            self.assertNotIn("dbname=", connect.call_args_list[1].args[0])
-            restore_environment = run.call_args_list[1].kwargs["env"]
-            self.assertEqual(restore_environment["PGHOST"], "/var/run/postgresql")
-            self.assertEqual(restore_environment["PGUSER"], "restore")
-            self.assertEqual(restore_environment["PGPASSWORD"], "secret%24value")
-            self.assertTrue(admin_conn.close.called)
+    def test_restore_target_role_must_be_dedicated_and_have_createdb(self):
+        from common.backup import _validate_restore_target_role, BackupRestoreTestError
 
-    def test_restore_test_does_not_report_pass_when_database_cleanup_fails(self):
+        class Cursor:
+            def __init__(self, row):
+                self.row = row
+            def __enter__(self):
+                return self
+            def __exit__(self, *_args):
+                return False
+            def execute(self, *_args, **_kwargs):
+                pass
+            def fetchone(self):
+                return self.row
+
+        class Conn:
+            def __init__(self, row):
+                self.cursor_obj = Cursor(row)
+            def cursor(self):
+                return self.cursor_obj
+
+        with self.assertRaisesRegex(BackupRestoreTestError, "without superuser"):
+            _validate_restore_target_role(Conn((True, True)))
+        with self.assertRaisesRegex(BackupRestoreTestError, "CREATEDB"):
+            _validate_restore_target_role(Conn((False, False)))
+        _validate_restore_target_role(Conn((False, True)))
+
+    def test_recreate_disposable_database_never_drops_an_existing_name(self):
+        from common.backup import _recreate_disposable_database, BackupRestoreTestError
+
+        class Cursor:
+            def __init__(self, existing):
+                self.existing = existing
+                self.commands = []
+            def __enter__(self):
+                return self
+            def __exit__(self, *_args):
+                return False
+            def execute(self, query, params=None):
+                self.commands.append((str(query), params))
+            def fetchone(self):
+                return (1,) if self.existing else None
+
+        class Conn:
+            def __init__(self, existing):
+                self.cursor_obj = Cursor(existing)
+            def cursor(self):
+                return self.cursor_obj
+
+        existing = Conn(True)
+        with self.assertRaisesRegex(BackupRestoreTestError, "already exists"):
+            _recreate_disposable_database(existing, "adult_hub_restore_test_" + "b" * 32, "token")
+        self.assertFalse(any("DROP" in sql for sql, _ in existing.cursor_obj.commands))
+        fresh = Conn(False)
+        _recreate_disposable_database(fresh, "adult_hub_restore_test_" + "b" * 32, "token")
+        commands = [sql for sql, _ in fresh.cursor_obj.commands]
+        self.assertTrue(any("CREATE DATABASE" in sql for sql in commands))
+        self.assertTrue(any("COMMENT ON DATABASE" in sql and "adult-hub-restore-test:token" in sql
+                            for sql in commands))
+
+    def test_cleanup_restore_test_requires_cluster_and_marker_ownership(self):  # noqa: C901 - assertions
+        from common.backup import _cleanup_restore_test, _RestoreTestTarget
+        from urllib.parse import urlsplit
+        target = _RestoreTestTarget(
+            parts=urlsplit("postgresql://restore:secret@db:5433/maintenance"),
+            clean_query="user=restore&password=secret",
+            disposable_name="adult_hub_restore_test_" + "e" * 32,
+            maintenance_url="postgresql://restore:secret@db:5433/postgres",
+            target_url="postgresql://restore:secret@db:5433/adult_hub_restore_test_" + "e" * 32,
+        )
+
+        class Cursor:
+            def __init__(self, owner, cluster="target-cluster", fail_drop=False):
+                self.owner = owner
+                self.cluster = cluster
+                self.fail_drop = fail_drop
+                self.commands = []
+            def __enter__(self):
+                return self
+            def __exit__(self, *_args):
+                return False
+            def execute(self, query, params=None):
+                sql = str(query)
+                self.commands.append((sql, params))
+                self.last = sql
+                if self.fail_drop and "DROP DATABASE" in sql:
+                    raise RuntimeError("drop denied")
+            def fetchone(self):
+                if "pg_control_system" in self.last:
+                    return (self.cluster,)
+                if "shobj_description" in self.last:
+                    return (self.owner,)
+                return None
+
+        class Conn:
+            def __init__(self, cursor):
+                self.cursor_obj = cursor
+                self.closed = False
+            def cursor(self):
+                return self.cursor_obj
+            def close(self):
+                self.closed = True
+
+        with tempfile.TemporaryDirectory(prefix="adult_hub_backup_") as tmp:
+            cur = Cursor("adult-hub-restore-test:correct")
+            conn = Conn(cur)
+            self.assertEqual(
+                _cleanup_restore_test(True, conn, target, tmp, "correct", "target-cluster"), None)
+            self.assertTrue(any("DROP DATABASE IF EXISTS" in sql for sql, _ in cur.commands))
+            self.assertTrue(conn.closed)
+        with tempfile.TemporaryDirectory(prefix="adult_hub_backup_") as tmp:
+            cur = Cursor("adult-hub-restore-test:other")
+            conn = Conn(cur)
+            result = _cleanup_restore_test(True, conn, target, tmp, "correct", "target-cluster")
+            self.assertEqual(result, "ownership_unverified")
+            self.assertFalse(any("DROP DATABASE" in sql for sql, _ in cur.commands))
+        with tempfile.TemporaryDirectory(prefix="adult_hub_backup_") as tmp:
+            cur = Cursor("adult-hub-restore-test:correct", cluster="different-cluster")
+            conn = Conn(cur)
+            result = _cleanup_restore_test(True, conn, target, tmp, "correct", "target-cluster")
+            self.assertEqual(result, "ownership_unverified")
+            self.assertFalse(any("DROP DATABASE" in sql for sql, _ in cur.commands))
+        with tempfile.TemporaryDirectory(prefix="adult_hub_backup_") as tmp:
+            cur = Cursor("adult-hub-restore-test:correct", fail_drop=True)
+            conn = Conn(cur)
+            result = _cleanup_restore_test(True, conn, target, tmp, "correct", "target-cluster")
+            self.assertEqual(result, "cleanup_failed")
+
+    def test_restore_test_cleanup_failure_is_reported_even_after_success(self):
+        import shutil
         with tempfile.TemporaryDirectory(prefix="adult_hub_backup_") as tmp:
             backup = Path(tmp) / "adulthub-cleanup-failure.dump.gz"
             with gzip.open(backup, "wb") as archive:
@@ -150,35 +316,36 @@ class TestBackupDb(unittest.TestCase):
                 f"{hashlib.sha256(backup.read_bytes()).hexdigest()}  {backup.name}\n",
                 encoding="ascii",
             )
-
-            admin_conn = mock.MagicMock()
-            admin_cursor = admin_conn.cursor.return_value.__enter__.return_value
-            admin_cursor.fetchone.return_value = None
-
-            def fail_drop(query, _params=None):
-                if "DROP DATABASE IF EXISTS" in str(query):
-                    raise RuntimeError("database still in use")
-            admin_cursor.execute.side_effect = fail_drop
-
-            restored_conn = mock.MagicMock()
-            restored_conn.__enter__.return_value = restored_conn
-            restored_conn.cursor.return_value.__enter__.return_value.fetchone.side_effect = [
-                (True,), (7,),
-            ]
-            command_results = [
-                subprocess.CompletedProcess(["pg_restore", "--list"], 0),
-                subprocess.CompletedProcess(["pg_restore", "--dbname"], 0),
-            ]
+            class Connectable:
+                def __enter__(self):
+                    return self
+                def __exit__(self, *_args):
+                    return False
+                def close(self):
+                    pass
+            def cleanup(created, admin_conn, target, temp_dir, owner_token, cluster_id):
+                shutil.rmtree(temp_dir)
+                return "cleanup_failed"
             with mock.patch("shutil.which", return_value="/usr/bin/pg_restore"), \
-                 mock.patch("subprocess.run", side_effect=command_results), \
-                 mock.patch("common.db.psycopg.connect", side_effect=[admin_conn, restored_conn]):
-                with self.assertRaisesRegex(RuntimeError, "cleanup could not be confirmed"):
+                 mock.patch("subprocess.run", return_value=subprocess.CompletedProcess(["pg_restore", "--list"], 0)), \
+                 mock.patch("common.backup._query_cluster_identity", side_effect=["primary", "target"]), \
+                 mock.patch("common.backup._validate_restore_target_role"), \
+                 mock.patch("common.backup._recreate_disposable_database"), \
+                 mock.patch("common.backup._run_restore_into_test_db"), \
+                 mock.patch("common.backup._validate_restored_database", return_value={
+                     "schema_version": 48, "catalog_rows": 0, "core_tables_ok": True,
+                     "tables_checked": 1, "video_sources_rows": 0, "orphan_counts": {},
+                     "constraints_count": 1, "sequences_ok": True, "write_test": True,
+                 }), \
+                 mock.patch("common.backup._cleanup_restore_test", side_effect=cleanup), \
+                 mock.patch("common.backup.psycopg.connect", side_effect=[Connectable(), Connectable()]):
+                with self.assertRaisesRegex(RuntimeError, "cleanup could not be confirmed") as caught:
                     pg_restore_test(
-                        backup,
-                        "postgresql://restore:secret@db:5433/maintenance",
+                        backup, "postgresql://restore:secret@db:5433/maintenance",
                         primary_db_url="postgresql://user:secret@db:5432/catalog",
                         job_id="d" * 32,
                     )
+            self.assertTrue(getattr(caught.exception, "cleanup_failed", False))
 
     def test_restore_test_rejects_checksum_mismatch_before_database_access(self):
         with tempfile.TemporaryDirectory(prefix="adult_hub_backup_") as tmp:
@@ -220,6 +387,7 @@ class TestBackupDb(unittest.TestCase):
             connect.assert_not_called()
 
     def test_restore_test_drops_disposable_database_when_restore_fails(self):
+        import shutil
         with tempfile.TemporaryDirectory(prefix="adult_hub_backup_") as tmp:
             backup = Path(tmp) / "adulthub-restore-failure.dump.gz"
             with gzip.open(backup, "wb") as archive:
@@ -227,51 +395,53 @@ class TestBackupDb(unittest.TestCase):
             import hashlib
             digest = hashlib.sha256(backup.read_bytes()).hexdigest()
             Path(f"{backup}.sha256").write_text(f"{digest}  {backup.name}\n", encoding="ascii")
-
-            class FakeCursor:
-                def __init__(self):
-                    self.commands = []
-
+            class Connectable:
                 def __enter__(self):
                     return self
-
                 def __exit__(self, *_args):
                     return False
-
-                def execute(self, query, _params=None):
-                    self.commands.append(str(query))
-
-                def fetchone(self):
-                    return None
-
-            class FakeConnection:
-                def __init__(self):
-                    self.fake_cursor = FakeCursor()
-                    self.closed = False
-
-                def cursor(self):
-                    return self.fake_cursor
-
                 def close(self):
-                    self.closed = True
-
-            connection = FakeConnection()
-            command_results = [
-                subprocess.CompletedProcess(["pg_restore", "--list"], 0),
-                subprocess.CompletedProcess(["pg_restore", "--dbname"], 1),
-            ]
+                    pass
+            cleanup_calls = []
+            def cleanup(created, admin_conn, target, temp_dir, owner_token, cluster_id):
+                cleanup_calls.append((created, target.disposable_name))
+                shutil.rmtree(temp_dir)
+                return None
             with mock.patch("shutil.which", return_value="/usr/bin/pg_restore"), \
-                 mock.patch("subprocess.run", side_effect=command_results), \
-                 mock.patch("common.db.psycopg.connect", return_value=connection) as connect:
+                 mock.patch("subprocess.run", return_value=subprocess.CompletedProcess(["pg_restore", "--list"], 0)), \
+                 mock.patch("common.backup._query_cluster_identity", side_effect=["primary", "target"]), \
+                 mock.patch("common.backup._validate_restore_target_role"), \
+                 mock.patch("common.backup._recreate_disposable_database") as create, \
+                 mock.patch("common.backup._run_restore_into_test_db", side_effect=RuntimeError(
+                     "Backup restore into the disposable database failed.")), \
+                 mock.patch("common.backup._cleanup_restore_test", side_effect=cleanup), \
+                 mock.patch("common.backup.psycopg.connect", side_effect=[Connectable(), Connectable()]):
                 with self.assertRaisesRegex(RuntimeError, "restore into the disposable database failed"):
-                    pg_restore_test(backup, "postgresql://user:secret@localhost:5432/maintenance",
-                                    primary_db_url="postgresql://user:secret@localhost:5432/catalog",
-                                    job_id="b" * 32)
+                    pg_restore_test(
+                        backup, "postgresql://user:secret@localhost:5432/maintenance",
+                        primary_db_url="postgresql://user:secret@localhost:5432/catalog",
+                        job_id="b" * 32,
+                    )
+            create.assert_called_once()
+            self.assertEqual(cleanup_calls, [(True, "adult_hub_restore_test_" + "b" * 32)])
 
-            self.assertTrue(any("CREATE DATABASE" in sql for sql in connection.fake_cursor.commands))
-            self.assertTrue(any("DROP DATABASE IF EXISTS" in sql for sql in connection.fake_cursor.commands))
-            self.assertTrue(connection.closed)
-            self.assertEqual(connect.call_count, 1)
+    def test_restore_test_rejects_changed_file_between_verify_and_restore(self):
+        with tempfile.TemporaryDirectory(prefix="adult_hub_backup_") as tmp:
+            backup = Path(tmp) / "adulthub-changed.dump.gz"
+            with gzip.open(backup, "wb") as archive:
+                archive.write(b"valid enough archive bytes")
+            import hashlib
+            Path(f"{backup}.sha256").write_text(
+                f"{hashlib.sha256(backup.read_bytes()).hexdigest()}  {backup.name}\n",
+                encoding="ascii",
+            )
+            with self.assertRaisesRegex(ValueError, "changed since it was verified"):
+                pg_restore_test(
+                    backup, "postgresql://restore:secret@db:5433/maintenance",
+                    primary_db_url="postgresql://user:secret@db:5432/catalog",
+                    job_id="f" * 32,
+                    expected_version_token="v1:" + "0" * 64,
+                )
 
     def test_job_scoped_backup_retry_reuses_verified_artifact(self):
         with tempfile.TemporaryDirectory(prefix="adult_hub_backup_") as tmp:

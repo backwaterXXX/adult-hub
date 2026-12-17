@@ -81,6 +81,9 @@ from common.migrations.m0049_phash_schedule_face_auto_cast import (
 from common.migrations.m0050_face_decision_auto_gate import (
     migration as face_decision_auto_gate,
 )
+from common.migrations.m0051_backup_recovery_history import (
+    migration as backup_recovery_history,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -137,6 +140,7 @@ MIGRATIONS: tuple[Migration, ...] = (
     system_schedule_catalog_automation,
     phash_schedule_face_auto_cast,
     face_decision_auto_gate,
+    backup_recovery_history,
 )
 
 
@@ -252,6 +256,8 @@ APPLICATION_TABLES: tuple[str, ...] = (
     "resolver_usage_events",
     "resolver_usage_daily",
     "resolver_playback_quality_events",
+    "backup_verification_history",
+    "backup_restore_test_history",
     *USER_STATE_TABLES,
     *AUTH_TABLES,
 )

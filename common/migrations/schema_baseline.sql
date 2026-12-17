@@ -271,7 +271,7 @@ CREATE TABLE public.system_schedules (
     last_job_id text,
     last_result text,
     updated_at timestamp with time zone DEFAULT CURRENT_TIMESTAMP NOT NULL,
-    CONSTRAINT system_schedules_id_check CHECK ((id = ANY (ARRAY['library-sync'::text, 'database-backup'::text, 'artwork-generation'::text, 'scene-fingerprints'::text, 'phash-generation'::text, 'catalog-audit'::text, 'catalog-automation'::text]))),
+    CONSTRAINT system_schedules_id_check CHECK ((id = ANY (ARRAY['library-sync'::text, 'database-backup'::text, 'artwork-generation'::text, 'scene-fingerprints'::text, 'phash-generation'::text, 'catalog-audit'::text, 'catalog-automation'::text, 'backup-restore-test'::text]))),
     CONSTRAINT system_schedules_revision_check CHECK ((revision >= 1)),
     CONSTRAINT system_schedules_check CHECK ((((cron_expression IS NOT NULL) AND (length(cron_expression) >= 1) AND (length(cron_expression) <= 100) AND (legacy_interval_minutes IS NULL) AND (legacy_daily_at IS NULL) AND (needs_conversion = false)) OR ((cron_expression IS NULL) AND (needs_conversion = true) AND (((legacy_interval_minutes IS NOT NULL) AND (legacy_interval_minutes >= 15) AND (legacy_interval_minutes <= 43200) AND (legacy_daily_at IS NULL)) OR ((legacy_interval_minutes IS NULL) AND (legacy_daily_at IS NOT NULL) AND (legacy_daily_at ~ '^([01][0-9]|2[0-3]):[0-5][0-9]$'::text))))))
 );
@@ -2222,3 +2222,42 @@ CREATE INDEX face_cast_decisions_audit_batch_idx ON public.face_cast_decisions_a
 CREATE INDEX face_cast_decisions_audit_video_idx ON public.face_cast_decisions_audit USING btree (video_id, created_at DESC);
 
 CREATE INDEX face_cast_decisions_audit_outcome_idx ON public.face_cast_decisions_audit USING btree (outcome, created_at DESC);
+
+CREATE TABLE public.backup_verification_history (
+    id bigint GENERATED ALWAYS AS IDENTITY,
+    filename text NOT NULL,
+    version_token text NOT NULL,
+    archive_size_bytes bigint NOT NULL,
+    archive_sha256 text NOT NULL,
+    checksum_status text NOT NULL,
+    archive_status text NOT NULL,
+    verified_ok boolean NOT NULL,
+    failure_code text,
+    trigger_source text DEFAULT 'manual'::text NOT NULL,
+    verified_at timestamp with time zone DEFAULT CURRENT_TIMESTAMP NOT NULL,
+    CONSTRAINT backup_verification_history_pkey PRIMARY KEY (id)
+);
+
+CREATE TABLE public.backup_restore_test_history (
+    id bigint GENERATED ALWAYS AS IDENTITY,
+    job_id text NOT NULL,
+    filename text NOT NULL,
+    version_token text NOT NULL,
+    archive_sha256 text,
+    outcome text NOT NULL,
+    failure_code text,
+    cleanup_failed boolean DEFAULT false NOT NULL,
+    duration_ms integer DEFAULT 0 NOT NULL,
+    catalog_rows bigint,
+    schema_version integer,
+    validation jsonb DEFAULT '{}'::jsonb NOT NULL,
+    trigger_source text DEFAULT 'manual'::text NOT NULL,
+    started_at timestamp with time zone NOT NULL,
+    finished_at timestamp with time zone DEFAULT CURRENT_TIMESTAMP NOT NULL,
+    CONSTRAINT backup_restore_test_history_pkey PRIMARY KEY (id),
+    CONSTRAINT backup_restore_test_history_job_id_key UNIQUE (job_id)
+);
+
+CREATE INDEX idx_backup_verification_history_file ON public.backup_verification_history USING btree (filename, verified_at DESC, id DESC);
+CREATE INDEX idx_backup_restore_test_history_file ON public.backup_restore_test_history USING btree (filename, finished_at DESC, id DESC);
+CREATE INDEX idx_backup_restore_test_history_outcome ON public.backup_restore_test_history USING btree (outcome, finished_at DESC);
