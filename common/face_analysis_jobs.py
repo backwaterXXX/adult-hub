@@ -33,7 +33,16 @@ class AnalysisQueueUnavailable(RuntimeError):
     """The analysis queue refused work, usually because its schema is missing."""
 
 
-def enqueue(conn, *, job_id: str, video_id: str, frames_dir: str) -> dict[str, Any]:
+def enqueue(
+    conn,
+    *,
+    job_id: str,
+    video_id: str,
+    frames_dir: str,
+    source_kind: str = "queue",
+    run_id: str | None = None,
+    trigger_mode: str = "queue",
+) -> dict[str, Any]:
     """Say that this job's frames still need scoring.
 
     A re-run of the same pHash job replaces the row: the frames of the previous
@@ -41,13 +50,17 @@ def enqueue(conn, *, job_id: str, video_id: str, frames_dir: str) -> dict[str, A
     a path that no longer exists.
     """
     row = conn.execute(
-        "INSERT INTO video_face_analysis_jobs (job_id, video_id, frames_dir, state)"
-        " VALUES (%s, %s, %s, 'queued')"
+        "INSERT INTO video_face_analysis_jobs"
+        " (job_id, video_id, frames_dir, state, source_kind, run_id, trigger_mode)"
+        " VALUES (%s, %s, %s, 'queued', %s, %s, %s)"
         " ON CONFLICT (job_id) DO UPDATE SET frames_dir = EXCLUDED.frames_dir,"
         " state = 'queued', attempts = 0, error = NULL, level = NULL, reason = NULL,"
+        " source_kind = EXCLUDED.source_kind, run_id = EXCLUDED.run_id,"
+        " trigger_mode = EXCLUDED.trigger_mode,"
         " started_at = NULL, finished_at = NULL, updated_at = clock_timestamp()"
         " RETURNING job_id, state",
-        (str(job_id), str(video_id), str(frames_dir)),
+        (str(job_id), str(video_id), str(frames_dir), str(source_kind or "queue"), run_id,
+         str(trigger_mode or "queue")),
     ).fetchone()
     return {"job_id": str(row[0]), "state": str(row[1]), "queued": True}
 
@@ -59,7 +72,8 @@ def claim_next(conn) -> dict[str, Any] | None:
     moves on to the next row instead of waiting for the first.
     """
     row = conn.execute(
-        "SELECT job_id, video_id, frames_dir, attempts FROM video_face_analysis_jobs"
+        "SELECT job_id, video_id, frames_dir, attempts, source_kind, run_id, trigger_mode"
+        " FROM video_face_analysis_jobs"
         " WHERE state = 'queued'"
         " ORDER BY created_at"
         " FOR UPDATE SKIP LOCKED"
@@ -74,8 +88,15 @@ def claim_next(conn) -> dict[str, Any] | None:
         " WHERE job_id = %s",
         (job_id,),
     )
-    return {"job_id": job_id, "video_id": str(row[1]), "frames_dir": str(row[2]),
-            "attempts": int(row[3]) + 1}
+    return {
+        "job_id": job_id,
+        "video_id": str(row[1]),
+        "frames_dir": str(row[2]),
+        "attempts": int(row[3]) + 1,
+        "source_kind": str(row[4] or "queue"),
+        "run_id": str(row[5]) if row[5] is not None else None,
+        "trigger_mode": str(row[6] or "queue"),
+    }
 
 
 def finish(conn, job_id: str, *, state: str, level: str | None = None,

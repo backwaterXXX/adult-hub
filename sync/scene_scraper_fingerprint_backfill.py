@@ -619,6 +619,19 @@ def _resolver_retry_seconds() -> float:
         return 30.0
 
 
+def _record_face_stats(face_stats: Optional[dict[str, int]], outcome: Optional[dict[str, Any]]) -> None:
+    if face_stats is None or not isinstance(outcome, dict):
+        return
+    if outcome.get("queued"):
+        face_stats["queued"] = int(face_stats.get("queued", 0)) + 1
+    elif outcome.get("no_frames"):
+        face_stats["no_frames"] = int(face_stats.get("no_frames", 0)) + 1
+    elif outcome.get("skipped_disabled"):
+        face_stats["skipped_disabled"] = int(face_stats.get("skipped_disabled", 0)) + 1
+    elif outcome.get("error"):
+        face_stats["errors"] = int(face_stats.get("errors", 0)) + 1
+
+
 def _generate_one_telegram_phash(
     conn: Any,
     video_id: Any,
@@ -626,12 +639,18 @@ def _generate_one_telegram_phash(
     budget: int,
     timeout: int,
     rate: int,
+    *,
+    run_id: Optional[str] = None,
+    face_stats: Optional[dict[str, int]] = None,
 ) -> Tuple[bool, bool]:
     """Generate and store one pHash. Returns (success, stop_the_batch)."""
     attempts = 2
     for attempt in range(attempts):
         try:
-            _store_one_telegram_phash(conn, video_id, duration, budget, timeout, rate)
+            outcome = _store_one_telegram_phash(
+                conn, video_id, duration, budget, timeout, rate, run_id=run_id,
+            )
+            _record_face_stats(face_stats, outcome)
             return True, False
         except (DailyTelegramTransferBudgetExceeded, DailyTelegramTransferBudgetUnavailable) as exc:
             _record_error_attempt(conn, video_id, "telegram_phash_gen", exc,
@@ -660,15 +679,40 @@ def _store_one_telegram_phash(
     budget: int,
     timeout: int,
     rate: int,
-) -> None:
+    *,
+    run_id: Optional[str] = None,
+) -> dict[str, Any]:
     """Compute one pHash and persist it; raises whatever the generator raises."""
+    from common.phash_schedule_face import (
+        drop_frames_dir,
+        enqueue_scheduled_face_analysis,
+        prepare_scheduled_ml_frames_dir,
+    )
     from sync.video_fingerprints import telegram_phash
 
-    phash, _phash_bytes = telegram_phash(
-        video_id, int(duration or 0), byte_budget=budget,
-        timeout_seconds=timeout, max_bytes_per_second=rate,
-        size_sink=_phash_size_sink(conn, str(video_id)),
-    )
+    planned_job_id, frames_dir = prepare_scheduled_ml_frames_dir(conn, str(video_id))
+    ml_stats: dict[str, Any] = {}
+    phash_kwargs: dict[str, Any] = {
+        "byte_budget": budget,
+        "timeout_seconds": timeout,
+        "max_bytes_per_second": rate,
+        "size_sink": _phash_size_sink(conn, str(video_id)),
+    }
+    if planned_job_id is not None and frames_dir is not None:
+        phash_kwargs["ml_frames_dir"] = frames_dir
+        phash_kwargs["ml_keep_frames"] = True
+        phash_kwargs["ml_stats_sink"] = ml_stats
+
+    try:
+        phash, _phash_bytes = telegram_phash(
+            video_id, int(duration or 0), **phash_kwargs,
+        )
+    except Exception:
+        if frames_dir is not None:
+            drop_frames_dir(frames_dir)
+        raise
+
+    face_outcome: dict[str, Any] = {"queued": False, "skipped_disabled": True}
     with conn:
         _core._store_video_fingerprint(conn, video_id, "PHASH", phash)
         # Provenance is optional metadata. A savepoint keeps its failure from
@@ -690,8 +734,27 @@ def _store_one_telegram_phash(
         except Exception:
             conn.execute("ROLLBACK TO SAVEPOINT phash_provenance")
             _core.logger.debug("Could not record pHash provenance for %s", video_id, exc_info=True)
+        face_outcome = enqueue_scheduled_face_analysis(
+            conn,
+            video_id=str(video_id),
+            duration=duration,
+            phash=phash,
+            phash_bytes=int(_phash_bytes or 0),
+            planned_job_id=planned_job_id,
+            frames_dir=frames_dir,
+            ml_stats=ml_stats,
+            run_id=run_id,
+        )
     if _core.record_attempt:
         _core.record_attempt(conn, "video", video_id, "telegram_phash_gen", "found")
+    return face_outcome
+
+
+def _init_face_stats(face_stats: Optional[dict[str, int]]) -> None:
+    if face_stats is None:
+        return
+    for key in ("queued", "no_frames", "skipped_disabled", "errors"):
+        face_stats.setdefault(key, 0)
 
 
 def generate_telegram_phashes(
@@ -700,12 +763,16 @@ def generate_telegram_phashes(
     sleep_sec: float = 0.5,
     video_ids: Optional[List[str]] = None,
     progress_callback: Optional[Callable[[int, int], None]] = None,
+    *,
+    run_id: Optional[str] = None,
+    face_stats: Optional[dict[str, int]] = None,
 ) -> Tuple[int, int]:
     """Generate visual pHash for Telegram videos in bounded batches.
 
     Generates perceptual hashes for unhashed videos and stores them in
     the database for scene identification and duplicate detection.
     """
+    _init_face_stats(face_stats)
     if not conn:
         return 0, 0
     from sync.video_fingerprints import DEFAULT_TIMEOUT_SECONDS
@@ -725,7 +792,10 @@ def generate_telegram_phashes(
         if idx and sleep_sec > 0:
             _core.time.sleep(sleep_sec)
         checked += 1
-        success, paused = _generate_one_telegram_phash(conn, video_id, duration, budget, timeout, rate)
+        success, paused = _generate_one_telegram_phash(
+            conn, video_id, duration, budget, timeout, rate,
+            run_id=run_id, face_stats=face_stats,
+        )
         if success:
             generated += 1
         if progress_callback:

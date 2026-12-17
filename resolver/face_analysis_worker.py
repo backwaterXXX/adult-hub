@@ -31,6 +31,7 @@ from common.face_analysis_jobs import (
     finish,
     stale_dirs,
 )
+from common.phash_schedule_face import schedule_face_analysis_enabled
 from resolver.face_shadow import evaluate_face_shadow, face_shadow_enabled
 
 LOGGER = logging.getLogger(__name__)
@@ -42,9 +43,13 @@ STALE_HOURS = max(1, int(os.getenv("FACE_ANALYSIS_STALE_HOURS", "24")))
 _stop = threading.Event()
 
 
-def queue_enabled() -> bool:
+def queue_enabled(conn: Any = None) -> bool:
     """The queue is opt-in: without the flag the pHash worker keeps analysing."""
-    return os.getenv("PHASH_FACE_ANALYSIS_QUEUE", "false").strip().lower() == "true"
+    if os.getenv("PHASH_FACE_ANALYSIS_QUEUE", "false").strip().lower() == "true":
+        return True
+    if conn is not None and schedule_face_analysis_enabled(conn):
+        return True
+    return False
 
 
 def analysis_timeout_seconds() -> float:
@@ -106,6 +111,11 @@ def process_one(conn, job: dict[str, Any]) -> dict[str, Any]:
     job_id = job["job_id"]
     frames_dir = job["frames_dir"]
     try:
+        if (job.get("source_kind") == "phash-generation"
+                and not schedule_face_analysis_enabled(conn)):
+            finish(conn, job_id, state="skipped", reason="disabled_while_queued")
+            LOGGER.info("Scheduled face analysis job %s skipped (flag off)", job_id)
+            return {"job_id": job_id, "state": "skipped", "reason": "disabled_while_queued"}
         payload = analyse_frames(frames_dir, job["video_id"])
         if payload.get("status") != "ok":
             reason = str(payload.get("reason") or "unavailable")

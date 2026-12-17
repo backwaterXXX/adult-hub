@@ -374,15 +374,23 @@ def generate_telegram_phashes(
     sleep_sec: float = 0.5,
     video_ids: Optional[List[str]] = None,
     progress_callback: Optional[Any] = None,
+    *,
+    run_id: Optional[str] = None,
+    face_stats: Optional[dict] = None,
 ) -> Tuple[int, int]:
     implementation = _fingerprint_backfill_module().generate_telegram_phashes
-    kwargs = {
+    params = inspect.signature(implementation).parameters
+    kwargs: dict[str, Any] = {
         "limit": limit,
         "sleep_sec": sleep_sec,
         "video_ids": video_ids,
     }
-    if "progress_callback" in inspect.signature(implementation).parameters:
+    if "progress_callback" in params:
         kwargs["progress_callback"] = progress_callback
+    if "run_id" in params:
+        kwargs["run_id"] = run_id
+    if "face_stats" in params:
+        kwargs["face_stats"] = face_stats
     return implementation(conn, **kwargs)
 
 
