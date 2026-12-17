@@ -317,6 +317,19 @@ class TestOneCheck(LinkcheckHarness):
         self.assertFalse(ok)
         self.assertIn("resolve HTTP 425", detail)
 
+    def test_a_playlist_request_never_receives_internal_headers(self):
+        playlist = FakeStream(200, {"content-type": "application/vnd.apple.mpegurl"}, [b"#EXTM3U\n"])
+        with patch.dict(os.environ, {"INTERNAL_API_TOKEN": "secret-token"}):
+            (ok, _detail), client = self.check(
+                FakeStream(302, {"location": "https://cdn.example/one.m3u8"}), playlist)
+        self.assertTrue(ok)
+        resolver_headers = client.request(0)["headers"]
+        foreign_headers = client.request(1)["headers"]
+        self.assertEqual(resolver_headers.get("X-Internal-Token"), "secret-token")
+        self.assertEqual(resolver_headers.get("X-Adult-Hub-Transfer"), "probe")
+        self.assertNotIn("X-Internal-Token", foreign_headers)
+        self.assertNotIn("X-Adult-Hub-Transfer", foreign_headers)
+
     def test_a_foreign_provider_is_resolved_in_redirect_mode(self):
         _result, client = self.check(FakeStream(200, {}, [b"ftyp"]), video_id="youtube:abc")
 

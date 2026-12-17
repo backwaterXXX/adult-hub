@@ -996,6 +996,10 @@ async def play_stream(  # noqa: C901 - request classification and failover route
     internal_peer = transfer_priority.request_is_internal(request)
     if (request.method or "GET").upper() == "HEAD":
         transfer_role = "probe"
+    elif usage == "playback":
+        # Explicit viewer intent (admin player/legacy clients) can only add
+        # protection; it must never be demoted by an internal-client fallback.
+        transfer_role = "playback"
     elif usage == "probe" and internal_peer:
         transfer_role = "probe"
     elif ((usage == "background" and internal_peer)

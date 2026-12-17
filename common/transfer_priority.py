@@ -158,8 +158,11 @@ def request_is_trusted_background(request) -> bool:
     pass their role explicitly and ignore any marker the client supplies.
     """
     marker = _transfer_marker(request)
-    if marker not in BACKGROUND_MARKERS:
+    if marker and marker not in BACKGROUND_MARKERS:
         return False
+    # An empty marker is the narrow staged-upgrade case: an old sync worker
+    # using httpx from the private network (OSHASH).  A public client, or an
+    # internal browser/TV client, still falls through to playback.
     return _internal_token_matches(request, marker)
 
 

@@ -938,16 +938,18 @@ class ResolverRoutePriorityTests(unittest.TestCase):
         self.now_patch.start()
         self.addCleanup(self.now_patch.stop)
 
-    def _load(self, provider):
+    def _load(self, provider, env=None):
         from tests.helpers.private_client import TestClient
 
-        module = self._harness.load(env={
+        environment = {
             "TELEGRAM_PLAYBACK_ACTIVITY_PATH": self.path,
             "TELEGRAM_PLAYBACK_LEASE_SECONDS": "30",
             "TELEGRAM_PLAYBACK_GRACE_SECONDS": "5",
             "PLAYBACK_PRIORITY_ENABLED": "true",
             "INTERNAL_API_TOKEN": "route-test-token",
-        })
+        }
+        environment.update(env or {})
+        module = self._harness.load(env=environment)
         self._harness.use_providers(module, telegram=provider)
         module.single_candidate = lambda video_id: [video_id]
         module._get_stream_candidate_ids = lambda video_id: [video_id]
@@ -1015,6 +1017,95 @@ class ResolverRoutePriorityTests(unittest.TestCase):
         self.assertEqual(response.status_code, 200)
         self.assertTrue(provider.lease_seen_before_first_chunk)
 
+
+    def test_no_token_ordinary_client_header_does_not_demote_viewer_but_old_sync_does(self):
+        from tests.helpers.private_client import TestClient
+
+        provider = _Provider()
+        module, _client = self._load(provider, env={"INTERNAL_API_TOKEN": ""})
+        url = "/admin/play/telegram:-1001:42/stream?mode=proxy"
+        with patch.dict(os.environ, {"INTERNAL_API_TOKEN": ""}):
+            # A normal LAN player/TCL copying the internal header stays a viewer.
+            ordinary = TestClient(module.app, client=("192.168.1.20", 5000)).get(url, headers={
+                "X-Adult-Hub-Transfer": "phash",
+                "User-Agent": "Mozilla/5.0 (TCL) AppleWebKit/537.36",
+            })
+            self.assertEqual(ordinary.status_code, 200)
+            self.assertTrue(provider.lease_seen_before_first_chunk)
+            self.clock.now += 6.0
+            self.assertFalse(activity.has_active_playback())
+
+            # Old sync OSHASH (httpx from the private service network, no marker or
+            # token) is recognised by the narrow staged-upgrade context instead of
+            # creating a false viewer lease.
+            legacy_provider = _Provider()
+            legacy_module, _legacy_client = self._load(
+                legacy_provider, env={"INTERNAL_API_TOKEN": ""})
+            legacy = TestClient(legacy_module.app, client=("172.18.0.5", 5000)).get(
+                url, headers={"User-Agent": "python-httpx/0.28.1"})
+            self.assertEqual(legacy.status_code, 200)
+            self.assertFalse(activity.has_active_playback())
+            self.assertFalse(legacy_provider.lease_seen_before_first_chunk)
+
+    def test_mismatched_service_tokens_keep_internal_background_classified(self):
+        from tests.helpers.private_client import TestClient
+
+        provider = _Provider()
+        module, _client = self._load(provider, env={"INTERNAL_API_TOKEN": "new-token"})
+        url = "/admin/play/telegram:-1001:42/stream?mode=proxy"
+        # New resolver + old sync: internal httpx with the legacy marker but no
+        # token is treated as background (not a viewer).
+        response = TestClient(module.app, client=("172.18.0.5", 5000)).get(
+            url, headers={"X-Adult-Hub-Transfer": "phash",
+                          "User-Agent": "python-httpx/0.28.1"})
+        self.assertEqual(response.status_code, 200)
+        self.assertFalse(activity.has_active_playback())
+        self.assertFalse(provider.lease_seen_before_first_chunk)
+
+        # New sync + resolver with no token configured still defers background.
+        provider2 = _Provider()
+        module2, _client2 = self._load(provider2, env={"INTERNAL_API_TOKEN": ""})
+        viewer = TestClient(module2.app, client=("192.168.1.30", 5000))
+        with patch.dict(os.environ, {"INTERNAL_API_TOKEN": ""}):
+            self.assertEqual(viewer.get(
+                "/admin/play/telegram:-1001:42/stream?mode=proxy&usage=playback",
+                headers={"Range": "bytes=0-99"}).status_code, 206)
+            self.assertTrue(activity.has_active_playback())
+            blocked = TestClient(module2.app, client=("172.18.0.5", 5000)).get(
+                url, headers={"X-Adult-Hub-Transfer": "phash", "X-Internal-Token": "old-token",
+                              "User-Agent": "python-httpx/0.28.1"})
+            self.assertEqual(blocked.status_code, 425)
+            self.assertEqual(provider2.download_calls, [(REF, 0, 100)])
+
+    def test_compose_passes_disable_switch_and_lease_tuning_to_both_services(self):
+        import yaml
+
+        class Loader(yaml.SafeLoader):
+            pass
+
+        def construct_override(loader, node):
+            if isinstance(node, yaml.SequenceNode):
+                return loader.construct_sequence(node)
+            return loader.construct_mapping(node)
+
+        Loader.add_constructor("!override", construct_override)
+        root = Path(__file__).resolve().parents[1]
+        for filename in ("docker-compose.yml", "compose.standalone.yml"):
+            data = yaml.load((root / filename).read_text(encoding="utf-8"), Loader=Loader)
+            for service in ("resolver", "sync"):
+                env = data["services"][service].get("environment") or []
+                text = "\n".join(env) if isinstance(env, list) else "\n".join(
+                    f"{key}={value}" for key, value in env.items())
+                for option in (
+                    "PLAYBACK_PRIORITY_ENABLED",
+                    "PLAYBACK_PRIORITY_POLL_SECONDS",
+                    "PLAYBACK_PRIORITY_WORKER_POLL_SECONDS",
+                    "TELEGRAM_PLAYBACK_LEASE_SECONDS",
+                    "TELEGRAM_PLAYBACK_GRACE_SECONDS",
+                    "TELEGRAM_PLAYBACK_ERROR_GRACE_SECONDS",
+                ):
+                    self.assertIn(option, text, f"{filename}:{service} lacks {option}")
+                self.assertIn("PLAYBACK_PRIORITY_ENABLED=${PLAYBACK_PRIORITY_ENABLED:-true}", text)
 
 class CacheAndRefundTests(unittest.TestCase):
     def setUp(self):
@@ -1134,7 +1225,6 @@ class CacheAndRefundTests(unittest.TestCase):
                 reader.fetch(0, 511)
         reserve.assert_called_once_with(512)
         refund.assert_called_once_with(512)
-
 
 class DeferredOutcomeTests(unittest.TestCase):
     def test_phash_subprocess_reports_playback_deferred(self):

@@ -83,6 +83,7 @@ def check_one(client: "httpx.Client", video_id: str) -> Tuple[Optional[bool], st
             follow_redirects=False,
             timeout=35.0,
             sample_size=_resolver_sample_size,
+            internal=True,
         )
     except Exception as e:
         logger.debug("Ignored exception in check_one", exc_info=True)
@@ -118,11 +119,16 @@ def check_one(client: "httpx.Client", video_id: str) -> Tuple[Optional[bool], st
 
 
 def _sample_response(client: "httpx.Client", url: str, *, follow_redirects: bool,
-                     timeout: float, sample_size) -> Tuple[int, dict, bytes]:
-    """Request the first bytes of a URL; ``sample_size(status)`` picks how many to read."""
+                     timeout: float, sample_size, internal: bool = False) -> Tuple[int, dict, bytes]:
+    """Request the first bytes of a URL; ``sample_size(status)`` picks how many to read.
+
+    Internal headers belong only to the resolver origin; a playlist URL is a
+    foreign upstream and must never receive our service token or marker.
+    """
     headers = dict(BROWSER_HEADERS)
     headers["Range"] = "bytes=0-8192"
-    headers.update(transfer_priority.background_request_headers("probe"))
+    if internal:
+        headers.update(transfer_priority.background_request_headers("probe"))
     with client.stream(
         "GET",
         url,
