@@ -131,6 +131,11 @@ class FaceCastAutoTest(PgTestCase):
             )
         self.conn.commit()
 
+    def _cast_after(self, video_id: str) -> list[str]:
+        row = self.conn.execute("SELECT performers FROM videos WHERE id = %s", (video_id,)).fetchone()
+        value = row[0] if row else []
+        return json.loads(value) if isinstance(value, str) else list(value or [])
+
     def _summary(self, *, performer_id: str = "stashdb:alice", level: str = "auto", support: int = 3) -> dict:
         return {"level": level, "performer_id": performer_id, "score": 0.91, "margin": 0.25, "support": support}
 
@@ -337,6 +342,243 @@ class FaceCastAutoTest(PgTestCase):
                 summary=self._summary(), shadow_payload=self._payload(),
             )
         self.assertEqual(r8["reason"], "lookalike_excluded")
+
+    def _review(self, video_id: str, *, source: str, performers: list[str],
+                status: str = "accepted", ext_id: str = "ext-1") -> None:
+        import uuid
+        self.conn.execute(
+            "INSERT INTO metadata_review_proposals (id, video_id, candidate_fingerprint,"
+            " changes, source, external_id, status, reviewed_at)"
+            " VALUES (%s, %s, %s, %s::jsonb, %s, %s, %s, CURRENT_TIMESTAMP)",
+            (int(uuid.uuid4().int % 10**12), video_id, f"fp-{ext_id}",
+             json.dumps({"performers": performers}), source, ext_id, status),
+        )
+
+    def _cast_proposal(self, video_id: str, *, source: str, status: str,
+                       decided_by: str | None, performer_id: str = "stashdb:alice",
+                       performer_name: str = "Alice Able") -> None:
+        import uuid
+        self.conn.execute(
+            "INSERT INTO video_cast_proposals (proposal_id, video_id, performer_id,"
+            " performer_name, source, status, decided_by, decided_at)"
+            " VALUES (%s, %s, %s, %s, %s, %s, %s, CURRENT_TIMESTAMP)",
+            (str(uuid.uuid4()), video_id, performer_id, performer_name, source,
+             status, decided_by),
+        )
+
+    def _shared_proposal(self, video_id: str, *, source: str, status: str,
+                         decided_by: str | None, payload: dict) -> None:
+        import uuid
+        self.conn.execute(
+            "INSERT INTO video_proposals (proposal_id, kind, video_id, source, payload,"
+            " status, dedupe_key, decided_by, decided_at)"
+            " VALUES (%s, 'cast', %s, %s, %s::jsonb, %s, %s, %s, CURRENT_TIMESTAMP)",
+            (str(uuid.uuid4()), video_id, source, json.dumps(payload), status,
+             str(uuid.uuid4()), decided_by),
+        )
+
+    def test_f03_only_an_accepted_review_or_approved_proposal_confirms(self):
+        """F03: a pending suggestion is not consent, and a real source still counts."""
+        self._seed_ready_environment(confirm_stashdb=False)
+        vid = "telegram:-100:20:1"
+
+        self._review(vid, source="stashdb", performers=["Alice Able"], status="pending")
+        self.conn.commit()
+        with patch.dict(os.environ, _process_env(self._env("auto", "true")), clear=True):
+            pending = evaluate_and_apply_face_cast(
+                self.conn, job_id="job-1", video_id=vid, summary=self._summary(),
+                shadow_payload=self._payload())
+        self.assertEqual(pending["outcome"], "blocked")
+        self.assertEqual(pending.get("reason"), "no_independent_confirmation")
+
+        self.conn.execute("UPDATE metadata_review_proposals SET status = 'accepted'")
+        self.conn.commit()
+        with patch.dict(os.environ, _process_env(self._env("auto", "true")), clear=True):
+            accepted = evaluate_and_apply_face_cast(
+                self.conn, job_id="job-1", video_id=vid, summary=self._summary(),
+                shadow_payload=self._payload())
+        self.assertEqual(accepted["outcome"], "applied")
+        self.assertEqual(accepted.get("confirming_source"), "metadata_review:stashdb")
+
+        # A scraper's own provenance (`stashdb:phash`) is still that provider.
+        self.conn.execute("DELETE FROM face_cast_decisions_audit")
+        self.conn.execute("UPDATE videos SET performers = '[]'::jsonb WHERE id = %s", (vid,))
+        self.conn.execute("UPDATE metadata_review_proposals SET source = 'stashdb:phash'")
+        self.conn.commit()
+        with patch.dict(os.environ, _process_env(self._env("auto", "true")), clear=True):
+            prefixed = evaluate_and_apply_face_cast(
+                self.conn, job_id="job-1", video_id=vid, summary=self._summary(),
+                shadow_payload=self._payload())
+        self.assertEqual(prefixed["outcome"], "applied")
+        self.assertEqual(prefixed.get("confirming_source"), "metadata_review:stashdb")
+
+        # A pending cast proposal is a suggestion even when the source is trusted.
+        self.conn.execute("DELETE FROM metadata_review_proposals")
+        self.conn.execute("DELETE FROM face_cast_decisions_audit")
+        self.conn.execute("UPDATE videos SET performers = '[]'::jsonb WHERE id = %s", (vid,))
+        self._cast_proposal(vid, source="stashdb", status="pending", decided_by=None)
+        self.conn.commit()
+        with patch.dict(os.environ, _process_env(self._env("auto", "true")), clear=True):
+            proposal = evaluate_and_apply_face_cast(
+                self.conn, job_id="job-1", video_id=vid, summary=self._summary(),
+                shadow_payload=self._payload())
+        self.assertEqual(proposal["outcome"], "blocked")
+        self.assertEqual(self._cast_after(vid), [])
+
+        self.conn.execute(
+            "UPDATE video_cast_proposals SET status = 'approved', decided_by = 'ops@local'")
+        self.conn.commit()
+        with patch.dict(os.environ, _process_env(self._env("auto", "true")), clear=True):
+            approved = evaluate_and_apply_face_cast(
+                self.conn, job_id="job-1", video_id=vid, summary=self._summary(),
+                shadow_payload=self._payload())
+        self.assertEqual(approved["outcome"], "applied")
+        self.assertEqual(approved.get("confirming_source"), "cast_proposal:stashdb")
+
+    def test_f04_identity_conflict_and_disagreeing_reviews_block_the_write(self):
+        """F04: a conflict, or a reviewer naming somebody else, vetoes the cast."""
+        self._seed_ready_environment(confirm_stashdb=False)
+        vid = "telegram:-100:20:1"
+        self._cast_proposal(vid, source="stashdb", status="approved", decided_by="ops@local")
+        self.conn.execute(
+            "UPDATE videos SET performer_resolution = %s::jsonb WHERE id = %s",
+            (json.dumps({"status": "conflict", "performers": ["Other Person"]}), vid))
+        self.conn.commit()
+        with patch.dict(os.environ, _process_env(self._env("auto", "true")), clear=True):
+            conflict = evaluate_and_apply_face_cast(
+                self.conn, job_id="job-1", video_id=vid, summary=self._summary(),
+                shadow_payload=self._payload())
+        self.assertEqual(conflict["outcome"], "blocked")
+        self.assertEqual(conflict.get("reason"), "conflicting_metadata_sources")
+        self.assertEqual(self._cast_after(vid), [])
+
+        # No status, but the resolution names somebody else: still a conflict.
+        self.conn.execute(
+            "UPDATE videos SET performer_resolution = %s::jsonb WHERE id = %s",
+            (json.dumps({"performers": ["Other Person"]}), vid))
+        self.conn.commit()
+        with patch.dict(os.environ, _process_env(self._env("auto", "true")), clear=True):
+            names = evaluate_and_apply_face_cast(
+                self.conn, job_id="job-1", video_id=vid, summary=self._summary(),
+                shadow_payload=self._payload())
+        self.assertEqual(names["outcome"], "blocked")
+        self.assertEqual(names.get("reason"), "conflicting_metadata_sources")
+
+        # Two trusted reviewers naming different people is a conflict, not a vote.
+        self.conn.execute(
+            "UPDATE videos SET performer_resolution = '{}'::jsonb WHERE id = %s", (vid,))
+        self._review(vid, source="stashdb", performers=["Alice Able"], ext_id="ext-a")
+        self._review(vid, source="theporndb", performers=["Other Person"], ext_id="ext-b")
+        self.conn.commit()
+        with patch.dict(os.environ, _process_env(self._env("auto", "true")), clear=True):
+            reviews = evaluate_and_apply_face_cast(
+                self.conn, job_id="job-1", video_id=vid, summary=self._summary(),
+                shadow_payload=self._payload())
+        self.assertEqual(reviews["outcome"], "blocked")
+        self.assertEqual(reviews.get("reason"), "conflicting_metadata_sources")
+
+    def test_f05_rejected_review_and_name_claim_block_the_write(self):
+        """F05: a person who rejected the name keeps that veto in every queue."""
+        self._seed_ready_environment()
+        vid = "telegram:-100:20:1"
+        self._review(vid, source="stashdb", performers=["Alice Able"], status="rejected")
+        self.conn.commit()
+        with patch.dict(os.environ, _process_env(self._env("auto", "true")), clear=True):
+            rejected = evaluate_and_apply_face_cast(
+                self.conn, job_id="job-1", video_id=vid, summary=self._summary(),
+                shadow_payload=self._payload())
+        self.assertEqual(rejected["outcome"], "blocked")
+        self.assertEqual(rejected.get("reason"), "rejected_or_skipped_claim")
+
+        self.conn.execute("DELETE FROM metadata_review_proposals")
+        self._shared_proposal(
+            vid, source="stashdb", status="rejected", decided_by="ops@local",
+            payload={"candidate": "Alice Able", "normalized": "Alice Able"})
+        self.conn.commit()
+        with patch.dict(os.environ, _process_env(self._env("auto", "true")), clear=True):
+            shared = evaluate_and_apply_face_cast(
+                self.conn, job_id="job-1", video_id=vid, summary=self._summary(),
+                shadow_payload=self._payload())
+        self.assertEqual(shared["outcome"], "blocked")
+        self.assertEqual(shared.get("reason"), "rejected_or_skipped_claim")
+
+    def test_f06_and_f11_replay_after_revert_or_conflict_never_rewrites_history(self):
+        """F06/F11: a reverted or conflicted decision is terminal, and so is a person's."""
+        self._seed_ready_environment()
+        vid = "telegram:-100:20:1"
+        with patch.dict(os.environ, _process_env(self._env("auto", "true")), clear=True):
+            applied = evaluate_and_apply_face_cast(
+                self.conn, job_id="job-1", video_id=vid, summary=self._summary(),
+                shadow_payload=self._payload())
+        self.assertEqual(applied["outcome"], "applied")
+
+        reverted = revert_face_cast_decision(
+            self.conn, applied["decision_id"], actor="ops@local", reason="human undo")
+        self.conn.commit()
+        self.assertEqual(reverted["status"], "reverted")
+        self.assertEqual(self._cast_after(vid), [])
+
+        with patch.dict(os.environ, _process_env(self._env("auto", "true")), clear=True):
+            replay = evaluate_and_apply_face_cast(
+                self.conn, job_id="job-1", video_id=vid, summary=self._summary(),
+                shadow_payload=self._payload())
+        self.assertEqual(replay["outcome"], "already_reverted")
+        self.assertEqual(self._cast_after(vid), [], "a replay must not restore a reverted cast")
+        row = self.conn.execute(
+            "SELECT outcome, reverted_at IS NOT NULL FROM face_cast_decisions_audit"
+            " WHERE decision_id = %s", (applied["decision_id"],)).fetchone()
+        self.assertEqual((row[0], bool(row[1])), ("reverted", True))
+
+        # A manual edit makes the revert a conflict; the record keeps `applied`
+        # and the refusal is a note, and a replay cannot overwrite either.
+        self.conn.execute("UPDATE face_cast_decisions_audit SET reverted_at = NULL,"
+                          " reverted_by = NULL, revert_note = NULL, outcome = 'applied'")
+        self.conn.execute("UPDATE videos SET performers = %s::jsonb WHERE id = %s",
+                          (json.dumps(["Alice Able", "Human CoStar"]), vid))
+        self.conn.commit()
+        conflict = revert_face_cast_decision(
+            self.conn, applied["decision_id"], actor="ops@local", reason="undo")
+        self.conn.commit()
+        self.assertEqual(conflict["status"], "conflict")
+        row = self.conn.execute(
+            "SELECT outcome, revert_note FROM face_cast_decisions_audit WHERE decision_id = %s",
+            (applied["decision_id"],)).fetchone()
+        self.assertEqual(row[0], "applied")
+        self.assertTrue(str(row[1]).startswith("revert_conflict:"))
+
+        with patch.dict(os.environ, _process_env(self._env("auto", "true")), clear=True):
+            after_conflict = evaluate_and_apply_face_cast(
+                self.conn, job_id="job-1", video_id=vid, summary=self._summary(),
+                shadow_payload=self._payload())
+        self.assertEqual(after_conflict["outcome"], "already_applied")
+        row = self.conn.execute(
+            "SELECT outcome FROM face_cast_decisions_audit WHERE decision_id = %s",
+            (applied["decision_id"],)).fetchone()
+        self.assertEqual(row[0], "applied", "the conflict record must survive a replay")
+
+        # F11: a person confirming later in the shared queue blocks the undo,
+        # including a confirmation that names the performer without an id.
+        self.conn.execute("DELETE FROM face_cast_decisions_audit")
+        self.conn.execute("UPDATE videos SET performers = '[]'::jsonb WHERE id = %s", (vid,))
+        self.conn.commit()
+        with patch.dict(os.environ, _process_env(self._env("auto", "true")), clear=True):
+            fresh = evaluate_and_apply_face_cast(
+                self.conn, job_id="job-1", video_id=vid, summary=self._summary(),
+                shadow_payload=self._payload())
+        self.assertEqual(fresh["outcome"], "applied")
+        self.conn.execute(
+            "INSERT INTO video_proposals (proposal_id, kind, video_id, source, payload,"
+            " status, dedupe_key, decided_by, decided_at)"
+            " VALUES ('p-late', 'cast', %s, 'stashdb', %s::jsonb, 'approved', 'p-late',"
+            " 'ops@local', CURRENT_TIMESTAMP + interval '5 seconds')",
+            (vid, json.dumps({"performer_name": "Alice Able"})))
+        self.conn.commit()
+        late = revert_face_cast_decision(
+            self.conn, fresh["decision_id"], actor="ops@local", reason="undo")
+        self.conn.commit()
+        self.assertEqual(late["status"], "conflict")
+        self.assertEqual(late["reason"], "human_confirmed_after_apply")
+        self.assertEqual(self._cast_after(vid), ["Alice Able"])
 
     def test_additive_widened_cast_dry_run_undo_batch_revert_and_conflict_guard(self):
         vid = "telegram:-100:20:20"

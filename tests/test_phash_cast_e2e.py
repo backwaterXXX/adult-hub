@@ -34,6 +34,7 @@ class PhashCastTwentyVideoE2ETest(PgTestCase):
 
         fake_admin = SimpleNamespace(
             HUB_DB_URL=self.db_url,
+            _admin_blocked=lambda _req: False,
             _write_denied=lambda _req: None,
             _json_body=_json_body,
             _actor=lambda _req: "pilot-ops",

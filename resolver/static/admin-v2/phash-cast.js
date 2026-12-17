@@ -294,9 +294,12 @@
     const src = $('#phashCastSourceFilter')?.value || 'all';
     const mode = $('#phashCastModeFilter')?.value || '';
     const outcome = $('#phashCastOutcomeFilter')?.value || '';
+    // The window belongs to both halves of the panel: films and decisions.
+    const hrs = $('#phashCastWindowFilter')?.value || '';
     params.set('source', src);
     if (mode) params.set('mode', mode);
     if (outcome) params.set('outcome', outcome);
+    if (hrs) params.set('hours', hrs);
     params.set('limit', '50');
     return params.toString();
   }

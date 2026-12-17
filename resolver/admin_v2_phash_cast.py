@@ -80,8 +80,8 @@ def _query_phash_and_queue_stats(conn: Any, source: str, hours: int | None) -> d
         f"""
         SELECT count(DISTINCT j.video_id),
                count(DISTINCT j.video_id) FILTER (WHERE j.state = 'done'),
-               count(*) FILTER (WHERE j.state = 'done'),
-               count(*) FILTER (WHERE j.state = 'failed')
+               count(*) FILTER (WHERE j.state = 'done' AND j.job_kind = 'phash'),
+               count(*) FILTER (WHERE j.state = 'failed' AND j.job_kind = 'phash')
         FROM video_phash_jobs j
         {j_where}
         """,
@@ -605,6 +605,7 @@ def _decision_clauses(
 def _handle_list_decisions(
     admin, source: str, mode: str | None, outcome: str | None,
     video_id: str | None, batch_id: str | None, limit: int,
+    hours: int | None = None, since_days: int | None = None,
 ):
     src = str(source or "all").strip().lower()
     if src not in _VALID_SOURCES:
@@ -614,7 +615,12 @@ def _handle_list_decisions(
     if outcome is not None and outcome not in _VALID_OUTCOMES:
         return _err(400, "invalid_request", f"Unsupported outcome {outcome!r}")
     clamped = max(1, min(200, int(limit)))
+    window_hours = _resolve_hours(hours, since_days)
     where, params = _decision_clauses(src, mode, outcome, video_id, batch_id)
+    if window_hours is not None:
+        where = (where + " AND " if where else "WHERE ") + (
+            "created_at >= CURRENT_TIMESTAMP - make_interval(hours => %s)")
+        params.append(int(window_hours))
 
     conn = db.connect(admin.HUB_DB_URL)
     try:
@@ -633,6 +639,7 @@ def _handle_list_decisions(
         ).fetchall()
         return {
             "limit": clamped,
+            "filters": {"source": src, "hours": window_hours},
             "decisions": [
                 {
                     "decision_id": int(r[0]),
@@ -776,11 +783,14 @@ def _register_decision_routes(router: APIRouter, admin) -> None:
         video_id: str | None = None,
         batch_id: str | None = None,
         limit: int = 50,
+        hours: int | None = None,
+        since_days: int | None = None,
     ):
         denied = _read_denied(admin, request)
         if denied:
             return denied
-        return _handle_list_decisions(admin, source, mode, outcome, video_id, batch_id, limit)
+        return _handle_list_decisions(
+            admin, source, mode, outcome, video_id, batch_id, limit, hours, since_days)
 
     @router.post("/api/v2/phash-cast/decisions/{decision_id}/revert")
     async def revert_one(decision_id: int, request: Request):

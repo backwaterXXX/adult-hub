@@ -42,6 +42,7 @@ def _build_client(db_url: str, *, denied: bool = False) -> TestClient:
 
     fake_admin = SimpleNamespace(
         HUB_DB_URL=db_url,
+        _admin_blocked=lambda _req: False,
         _write_denied=lambda _req: (
             admin_v2_phash_cast._err(403, "forbidden", "Read-only admin mode")
             if denied else None
@@ -193,6 +194,37 @@ class AdminV2PhashCastTest(PgTestCase):
             unknown_ov = self.client.get("/api/v2/phash-cast/overview").json()
         self.assertFalse(unknown_ov["services"]["sync"]["known"])
         self.assertEqual(unknown_ov["services"]["sync"]["state"], "unknown")
+
+    def test_thumbnail_jobs_stay_out_of_the_phash_counters_and_the_window_filters_decisions(self):
+        """F16: thumbnail jobs are not pHash work, and the window reaches decisions."""
+        self._seed_sample_state()
+        self.conn.execute(
+            "INSERT INTO video_phash_jobs (id, video_id, algorithm_version, decoder_profile,"
+            " duration_us, submitted_by_user_id, state, job_kind)"
+            " VALUES ('thumb-1', 'telegram:-100:50:1', 'stash-v1', 'default', 600000000,"
+            " 'operator', 'done', 'thumbnail')"
+        )
+        self.conn.commit()
+
+        overview = self.client.get("/api/v2/phash-cast/overview").json()
+        phash_done = self.conn.execute(
+            "SELECT count(*) FROM video_phash_jobs WHERE state = 'done' AND job_kind = 'phash'"
+        ).fetchone()[0]
+        self.assertEqual(overview["pipeline"]["phash_jobs_done"], phash_done)
+
+        recent = self.client.get("/api/v2/phash-cast/decisions?hours=1").json()
+        old = self.client.get("/api/v2/phash-cast/decisions?hours=1&source=all").json()
+        self.assertEqual(recent["filters"]["hours"], 1)
+        self.assertEqual(old["filters"]["hours"], 1)
+        self.conn.execute(
+            "UPDATE face_cast_decisions_audit SET created_at = CURRENT_TIMESTAMP - interval '10 days'"
+        )
+        self.conn.commit()
+        after = self.client.get("/api/v2/phash-cast/decisions?hours=1").json()
+        self.assertEqual(after["decisions"], [])
+        everything = self.client.get("/api/v2/phash-cast/decisions").json()
+        self.assertTrue(everything["decisions"])
+        self.assertIsNone(everything["filters"]["hours"])
 
     def test_settings_audit_write_protection_and_emergency_stop(self):
         self.assertEqual(self.ro_client.post("/api/v2/phash-cast/stop", json={}).status_code, 403)

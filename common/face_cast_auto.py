@@ -295,6 +295,36 @@ def _has_manual_override(conn: Any, video_id: str) -> bool:
     return isinstance(fields, dict) and "performers" in fields
 
 
+def _rejected_payload_claim(payload: Any, performer_id: str, alias_keys: set[str]) -> bool:
+    """Does a rejected shared proposal name this performer?"""
+    payload = _json_val(payload, {})
+    if str(payload.get("performer_id") or "") == str(performer_id):
+        return True
+    # `performer_name` claims carry the name under `candidate`/`normalized`.
+    for key in ("performer_name", "candidate", "normalized"):
+        if flatten_name(payload.get(key)) in alias_keys:
+            return True
+    return any(
+        flatten_name(item) in alias_keys
+        for key in ("candidate_cast", "performer_names", "withheld")
+        for item in (payload.get(key) or [])
+    )
+
+
+def _has_rejected_review(conn: Any, video_id: str, alias_keys: set[str]) -> bool:
+    """A reviewer who rejected the name keeps that veto in the metadata queue too."""
+    rows = conn.execute(
+        "SELECT changes FROM metadata_review_proposals "
+        "WHERE video_id = %s AND status = 'rejected'",
+        (str(video_id),),
+    ).fetchall()
+    return any(
+        flatten_name(name) in alias_keys
+        for (raw_changes,) in rows
+        for name in _extract_review_performers(raw_changes)
+    )
+
+
 def _has_rejected_claim(
     conn: Any, video_id: str, performer_id: str, alias_keys: set[str],
 ) -> bool:
@@ -312,15 +342,13 @@ def _has_rejected_claim(
         "WHERE video_id = %s AND status IN ('rejected', 'skipped')",
         (str(video_id),),
     ).fetchall()
-    for (raw_payload,) in prop_rows:
-        payload = _json_val(raw_payload, {})
-        if str(payload.get("performer_id") or "") == str(performer_id):
-            return True
-        if flatten_name(payload.get("performer_name")) in alias_keys:
-            return True
-        for key in ("candidate_cast", "performer_names", "withheld"):
-            if any(flatten_name(item) in alias_keys for item in (payload.get(key) or [])):
-                return True
+    if any(
+        _rejected_payload_claim(raw_payload, performer_id, alias_keys)
+        for (raw_payload,) in prop_rows
+    ):
+        return True
+    if _has_rejected_review(conn, str(video_id), alias_keys):
+        return True
 
     tg_rows = conn.execute(
         "SELECT candidate, normalized, performer_id FROM telegram_performer_proposals "
@@ -362,6 +390,21 @@ def _is_self_derived_text(*values: Any) -> bool:
     return False
 
 
+def _provider_key(source: Any) -> str:
+    """The trusted provider behind a source label such as ``stashdb:phash``.
+
+    Scrapers record their own provenance (`stashdb:phash`, `theporndb:monitor`),
+    and comparing those labels with the trusted set literally would reject every
+    real confirmation. Only the provider half is compared, and it must be one of
+    the trusted names.
+    """
+    text = str(source or "").strip().lower()
+    if not text:
+        return ""
+    provider = text.split(":", 1)[0].strip()
+    return provider if provider in TRUSTED_CONFIRMATION_SOURCES else ""
+
+
 def _extract_review_performers(changes: Any) -> list[str]:
     obj = _json_val(changes, {})
     if not isinstance(obj, dict) or "performers" not in obj:
@@ -373,24 +416,31 @@ def _extract_review_performers(changes: Any) -> list[str]:
 
 
 def _check_metadata_reviews(conn: Any, video_id: str, alias_keys: set[str]) -> tuple[str | None, bool]:
+    """A review confirms only once a person accepted it.
+
+    ``metadata_review_proposals`` holds `pending`, `accepted` and `rejected`; a
+    pending row is a suggestion, never consent. Two trusted reviewers naming
+    different performers is a conflict, not a majority vote.
+    """
     review_rows = conn.execute(
         "SELECT source, external_id, changes FROM metadata_review_proposals "
-        "WHERE video_id = %s AND status IN ('pending', 'approved', 'applied')",
+        "WHERE video_id = %s AND status = 'accepted'",
         (video_id,),
     ).fetchall()
-    review_sources: set[str] = set()
     matched_review: str | None = None
+    disagreeing: set[str] = set()
     for src, ext_id, changes in review_rows:
         performers = _extract_review_performers(changes)
-        if not performers or _is_self_derived_text(ext_id, changes):
+        provider = _provider_key(src)
+        if not performers or not provider or _is_self_derived_text(ext_id, changes):
             continue
-        src_norm = str(src or "").strip().lower()
-        if src_norm not in TRUSTED_CONFIRMATION_SOURCES:
-            continue
-        review_sources.add(src_norm)
         if _names_match_aliases(performers, alias_keys):
-            matched_review = f"metadata_review:{src_norm}"
-    return matched_review, len(review_sources) > 1 and not matched_review
+            matched_review = f"metadata_review:{provider}"
+        else:
+            disagreeing.add(provider)
+    if matched_review and disagreeing:
+        return None, True
+    return matched_review, False
 
 
 def _check_cast_proposal_confirmation(
@@ -399,17 +449,19 @@ def _check_cast_proposal_confirmation(
     cast_rows = conn.execute(
         "SELECT source, performer_id, performer_name, decided_by, applied_by, decision_job_id, note, evidence "
         "FROM video_cast_proposals "
-        "WHERE video_id = %s AND status IN ('pending', 'approved')",
+        "WHERE video_id = %s AND status = 'approved'",
         (video_id,),
     ).fetchall()
     for src, pid, pname, decided_by, applied_by, dec_job_id, note, evidence in cast_rows:
-        src_norm = str(src or "").strip().lower()
-        if src_norm not in TRUSTED_CONFIRMATION_SOURCES:
+        provider = _provider_key(src)
+        # A proposal nobody approved is a suggestion, and the machine that
+        # produced it can never approve it.
+        if not provider or not str(decided_by or "").strip():
             continue
         if dec_job_id or _is_self_derived_text(decided_by, applied_by, note, evidence):
             continue
         if (pid and str(pid) == str(performer_id)) or flatten_name(pname) in alias_keys:
-            return f"cast_proposal:{src_norm}"
+            return f"cast_proposal:{provider}"
     return None
 
 
@@ -418,12 +470,12 @@ def _check_video_proposal_confirmation(
 ) -> str | None:
     prop_rows = conn.execute(
         "SELECT source, source_ref, decided_by, applied_by, payload, evidence FROM video_proposals "
-        "WHERE video_id = %s AND status IN ('pending', 'approved')",
+        "WHERE video_id = %s AND status = 'approved'",
         (video_id,),
     ).fetchall()
     for src, src_ref, decided_by, applied_by, raw_payload, evidence in prop_rows:
-        src_norm = str(src or "").strip().lower()
-        if src_norm not in TRUSTED_CONFIRMATION_SOURCES:
+        provider = _provider_key(src)
+        if not provider or not str(decided_by or "").strip():
             continue
         if _is_self_derived_text(src_ref, decided_by, applied_by, raw_payload, evidence):
             continue
@@ -432,7 +484,7 @@ def _check_video_proposal_confirmation(
                 or flatten_name(payload.get("performer_name")) in alias_keys
                 or _names_match_aliases(payload.get("performer_names"), alias_keys)
                 or _names_match_aliases(payload.get("candidate_cast"), alias_keys)):
-            return f"proposal:{src_norm}"
+            return f"proposal:{provider}"
     return None
 
 
@@ -447,18 +499,24 @@ def _find_independent_confirmation(
     if review_conflict:
         return None, "conflicting_metadata_sources"
 
+    scene_src = str(video_row.get("scene_match_source") or "").strip().lower()
+    scene_ext = str(video_row.get("scene_match_external_id") or "").strip()
+    resolution = _json_val(video_row.get("performer_resolution"), {})
+    res_names = resolution.get("performers") or resolution.get("names") or [] \
+        if isinstance(resolution, dict) else []
     confirmed = (
         _check_cast_proposal_confirmation(conn, video_id, performer_id, alias_keys)
         or _check_video_proposal_confirmation(conn, video_id, performer_id, alias_keys)
     )
-    if confirmed:
-        return confirmed, None
-
-    scene_src = str(video_row.get("scene_match_source") or "").strip().lower()
-    scene_ext = str(video_row.get("scene_match_external_id") or "").strip()
-    resolution = _json_val(video_row.get("performer_resolution"), {})
+    # An identity conflict is a veto: a proposal cannot overrule it, and a
+    # resolution naming somebody else contradicts the candidate even when the
+    # resolution never set a status.
     if isinstance(resolution, dict) and str(resolution.get("status") or "").lower() == "conflict":
         return None, "conflicting_metadata_sources"
+    if resolution and res_names and not _names_match_aliases(res_names, alias_keys):
+        return None, "conflicting_metadata_sources"
+    if confirmed:
+        return confirmed, None
     if (scene_src in TRUSTED_CONFIRMATION_SOURCES and scene_ext
             and isinstance(resolution, dict)
             and not _is_self_derived_text(resolution.get("source"), resolution.get("method"))):
@@ -484,23 +542,42 @@ def _source_revision(video_row: dict[str, Any], phash: str | None, canonical: st
     return hashlib.sha256("|".join(parts).encode("utf-8")).hexdigest()[:16]
 
 
+TERMINAL_AUTO_OUTCOMES = frozenset({"applied", "already_in_cast", "reverted", "revert_conflict"})
+
+
 def _already_recorded_auto_apply(conn: Any, job_id: str, performer_id: str) -> dict[str, Any] | None:
+    """One job decides about one performer once, whatever the cameras saw.
+
+    Replaying a job used to re-apply a cast that a person had already reverted,
+    or overwrite the record of a conflict. Any recorded decision for the same
+    job, performer and mode is therefore returned as it stands: the audit says
+    what happened, and only the operator's own paths (an explicit revert, or a
+    new job) change it.
+    """
     row = conn.execute(
-        "SELECT decision_id, cast_before, cast_after, added_names, cast_action "
+        "SELECT decision_id, outcome, cast_before, cast_after, added_names, cast_action,"
+        " reverted_at "
         "FROM face_cast_decisions_audit "
-        "WHERE job_id = %s AND performer_id = %s AND mode = 'auto' AND outcome = 'applied'",
+        "WHERE job_id = %s AND performer_id = %s AND mode = 'auto'",
         (str(job_id), str(performer_id)),
     ).fetchone()
-    if row is None:
+    if row is None or str(row[1]) not in TERMINAL_AUTO_OUTCOMES:
         return None
+    outcome = str(row[1])
+    if outcome == "reverted" or row[6] is not None:
+        replayed = "already_reverted"
+    elif outcome == "applied":
+        replayed = "already_applied"
+    else:
+        replayed = outcome
     return {
         "action": "noop",
-        "outcome": "already_applied",
+        "outcome": replayed,
         "decision_id": int(row[0]),
-        "cast_before": _json_val(row[1], []),
-        "cast_after": _json_val(row[2], []),
-        "added": _json_val(row[3], []),
-        "cast_action": row[4],
+        "cast_before": _json_val(row[2], []),
+        "cast_after": _json_val(row[3], []),
+        "added": _json_val(row[4], []),
+        "cast_action": row[5],
         "changed": False,
     }
 
@@ -877,6 +954,76 @@ def evaluate_and_apply_face_cast(
     )
 
 
+def _alias_keys_for(conn: Any, performer_id: str, added_names: list[str]) -> set[str]:
+    canonical, alias_keys, _err = _resolve_performer(conn, performer_id)
+    keys = set(alias_keys or set())
+    for name in [canonical, performer_id, *added_names]:
+        if name:
+            keys.add(flatten_name(name))
+    return keys
+
+
+def _proposal_payload_names(payload: Any, performer_id: str, alias_keys: set[str]) -> bool:
+    payload = _json_val(payload, {})
+    if str(payload.get("performer_id") or "") == str(performer_id):
+        return True
+    if any(flatten_name(payload.get(key)) in alias_keys
+           for key in ("performer_name", "candidate", "normalized")):
+        return True
+    return any(_names_match_aliases(payload.get(key), alias_keys)
+               for key in ("performer_names", "candidate_cast"))
+
+
+def _human_confirmed_after(
+    conn: Any,
+    decision_id: int,
+    video_id: str,
+    performer_id: str,
+    added_names: list[str],
+) -> bool:
+    """Did a person confirm this performer after the automatic write?
+
+    The approval can live in the legacy cast queue, the shared proposal queue or
+    an accepted metadata review, and it can name the performer by id or by name,
+    so every queue is checked by both.
+    """
+    row = conn.execute(
+        "SELECT 1 FROM face_cast_decisions_audit WHERE decision_id = %s",
+        (decision_id,),
+    ).fetchone()
+    if row is None:
+        return False
+    applied = "(SELECT created_at FROM face_cast_decisions_audit WHERE decision_id = %s)"
+    alias_keys = _alias_keys_for(conn, performer_id, added_names)
+
+    if conn.execute(
+        "SELECT 1 FROM video_cast_proposals "
+        f"WHERE video_id = %s AND status = 'approved' AND decided_at > {applied} "
+        "AND ((performer_id IS NOT NULL AND performer_id = %s)"
+        "     OR lower(performer_name) = ANY (%s)) "
+        "LIMIT 1",
+        (video_id, decision_id, performer_id, sorted(alias_keys)),
+    ).fetchone() is not None:
+        return True
+
+    for _payload, in conn.execute(
+        "SELECT payload FROM video_proposals "
+        f"WHERE video_id = %s AND status = 'approved' AND decided_at > {applied}",
+        (video_id, decision_id),
+    ).fetchall():
+        if _proposal_payload_names(_payload, performer_id, alias_keys):
+            return True
+
+    for (changes,) in conn.execute(
+        "SELECT changes FROM metadata_review_proposals "
+        f"WHERE video_id = %s AND status = 'accepted' AND reviewed_at > {applied}",
+        (video_id, decision_id),
+    ).fetchall():
+        if _names_match_aliases(_extract_review_performers(changes), alias_keys):
+            return True
+    return False
+
+
 def _check_undo_conflict(
     conn: Any,
     *,
@@ -889,14 +1036,7 @@ def _check_undo_conflict(
 ) -> str | None:
     if _has_manual_override(conn, video_id):
         return "manual_override_present"
-    human_cast = conn.execute(
-        "SELECT 1 FROM video_cast_proposals vcp "
-        "JOIN face_cast_decisions_audit a ON a.decision_id = %s "
-        "WHERE vcp.video_id = %s AND vcp.performer_id = %s "
-        "AND vcp.status = 'approved' AND vcp.decided_at > a.created_at LIMIT 1",
-        (int(decision_id), video_id, performer_id),
-    ).fetchone()
-    if human_cast is not None:
+    if _human_confirmed_after(conn, int(decision_id), video_id, performer_id, added_names):
         return "human_confirmed_after_apply"
     if [flatten_name(x) for x in current_cast] != [flatten_name(x) for x in expected_after]:
         return "cast_modified_since_apply"
@@ -961,10 +1101,14 @@ def revert_face_cast_decision(
     )
     if conflict is not None:
         if not dry_run:
+            # `outcome` stays `applied`: the write happened and a person can
+            # still see it. The refusal carries its own note, so the history is
+            # append-only in meaning even without a new column.
             conn.execute(
-                "UPDATE face_cast_decisions_audit SET outcome = 'revert_conflict', "
-                "revert_note = %s WHERE decision_id = %s",
-                (conflict, int(decision_id)),
+                "UPDATE face_cast_decisions_audit SET "
+                "revert_note = %s, reverted_by = %s "
+                "WHERE decision_id = %s AND outcome = 'applied'",
+                (f"revert_conflict:{conflict}", str(actor)[:120] or "admin", int(decision_id)),
             )
         return {
             "changed": False,
