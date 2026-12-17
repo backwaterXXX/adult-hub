@@ -107,8 +107,14 @@ class AdminV2PhashCastTest(PgTestCase):
         )
         self.conn.execute(
             "INSERT INTO face_cast_eligible_sources (source_key, source_kind, source_value, opt_in_enabled, adult_verified, verified_by, verified_at) "
-            "VALUES (%s, 'channel', 'chan-a', true, true, 'admin', CURRENT_TIMESTAMP)",
-            (normalize_source_key("channel", "chan-a"),),
+            "VALUES (%s, 'channel', 'chan-a', true, true, 'admin', CURRENT_TIMESTAMP), "
+            "       (%s, 'video', 'telegram:-100:50:1', true, true, 'admin', CURRENT_TIMESTAMP), "
+            "       (%s, 'video', 'telegram:-100:50:2', true, true, 'admin', CURRENT_TIMESTAMP)",
+            (
+                normalize_source_key("channel", "chan-a"),
+                normalize_source_key("video", "telegram:-100:50:1"),
+                normalize_source_key("video", "telegram:-100:50:2"),
+            ),
         )
         self.conn.commit()
 
@@ -161,6 +167,12 @@ class AdminV2PhashCastTest(PgTestCase):
 
         resp_bad = self.client.get("/api/v2/phash-cast/overview?source=bogus")
         self.assertEqual(resp_bad.status_code, 400)
+
+        # Without sync heartbeat, resolver never infers sync status from local env
+        with patch.dict(os.environ, {"SYNC_FACE_CAST_STATUS_PATH": "/tmp/missing-sync-status-a56.json"}):
+            unknown_ov = self.client.get("/api/v2/phash-cast/overview").json()
+        self.assertFalse(unknown_ov["services"]["sync"]["known"])
+        self.assertEqual(unknown_ov["services"]["sync"]["state"], "unknown")
 
     def test_settings_audit_write_protection_and_emergency_stop(self):
         self.assertEqual(self.ro_client.post("/api/v2/phash-cast/stop", json={}).status_code, 403)

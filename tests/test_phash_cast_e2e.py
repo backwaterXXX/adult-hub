@@ -87,6 +87,15 @@ class PhashCastTwentyVideoE2ETest(PgTestCase):
             "VALUES (%s, 'channel', 'chan-optin', true, true, 'admin', CURRENT_TIMESTAMP)",
             (normalize_source_key("channel", "chan-optin"),),
         )
+        for i in range(1, 21):
+            if i != 12:
+                mvid = f"telegram:-100:900:{i}"
+                self.conn.execute(
+                    "INSERT INTO face_cast_eligible_sources "
+                    "(source_key, source_kind, source_value, opt_in_enabled, adult_verified, verified_by, verified_at) "
+                    "VALUES (%s, 'video', %s, true, true, 'admin', CURRENT_TIMESTAMP)",
+                    (normalize_source_key("video", mvid), mvid),
+                )
 
     def _video_spec(self, idx: int) -> tuple[str, str, str, list[str], str | None, str | None, dict]:
         cast_map = {4: ["Existing Star"], 5: ["Existing Star"], 6: ["Existing Star"], 7: ["Eva Eligible"], 8: ["Eva Eligible"]}

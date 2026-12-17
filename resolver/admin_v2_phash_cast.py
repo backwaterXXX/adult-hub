@@ -14,7 +14,11 @@ from common.face_cast_auto import (
     revert_face_cast_batch,
     revert_face_cast_decision,
 )
-from common.phash_schedule_face import VALID_AUTO_MODES, load_face_cast_settings
+from common.phash_schedule_face import (
+    VALID_AUTO_MODES,
+    build_cross_service_status,
+    load_face_cast_settings,
+)
 from resolver.admin_v2_errors import V2ErrorRoute
 
 _VALID_SOURCES = {"all", "phash-generation", "queue"}
@@ -228,6 +232,7 @@ def _update_settings(
     actor: str,
     reason: str | None,
 ) -> dict[str, Any]:
+    conn.execute("SELECT id FROM face_cast_settings WHERE id = 1 FOR UPDATE")
     before = load_face_cast_settings(conn)
     conn.execute(
         """
@@ -285,6 +290,7 @@ def _handle_overview(admin, source: str, hours: int | None, since_days: int | No
         return {
             "filters": {"source": src, "hours": window_hours},
             "settings": load_face_cast_settings(conn),
+            "services": build_cross_service_status(conn),
             "pipeline": pipeline,
             "films": {
                 "selected": pipeline["films_selected"],
@@ -320,6 +326,7 @@ def _handle_get_settings(admin):
     try:
         return {
             "settings": load_face_cast_settings(conn),
+            "services": build_cross_service_status(conn),
             "events": _recent_setting_events(conn, limit=25),
         }
     finally:

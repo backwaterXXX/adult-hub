@@ -177,23 +177,29 @@ def audit_freshness(conn) -> dict:
     ``no_vector`` galleries.
     """
     row = conn.execute(
-        "WITH a AS (SELECT max(computed_at) AS t FROM performer_lookalike_audits)"
+        "WITH a AS ("
+        "    SELECT max(computed_at) AS t, max(gallery_count) AS gc FROM performer_lookalike_audits"
+        ")"
         " SELECT a.t,"
+        "        a.gc,"
         "        count(*) FILTER (WHERE g.status <> 'no_vector' AND g.built_at > a.t),"
         "        count(*) FILTER (WHERE g.status <> 'no_vector' AND g.reference_set_updated_at > a.t),"
         "        count(*) FILTER (WHERE g.status = 'ready'),"
         "        count(*) FILTER (WHERE g.status = 'no_vector'),"
+        "        count(*) FILTER (WHERE g.status = 'no_vector' AND g.built_at > a.t),"
         "        count(*) FILTER (WHERE g.status = 'ready' AND g.built_at > a.t)"
-        " FROM performer_reference_galleries g, a GROUP BY a.t"
+        " FROM performer_reference_galleries g, a GROUP BY a.t, a.gc"
     ).fetchone()
-    audited_at, built_after, refs_after, ready, no_vector, ready_built_after = (
-        row if row else (None, 0, 0, 0, 0, 0)
+    audited_at, audited_gc, built_after, refs_after, ready, no_vector, no_vec_after, ready_built_after = (
+        row if row else (None, 0, 0, 0, 0, 0, 0, 0)
     )
     if audited_at is None:
         return {
             "audited_at": None,
             "audit_is_stale": True,
             "reason": "never_audited",
+            "audited_gallery_count": 0,
+            "ready_count_mismatch": False,
             "galleries_built_after_audit": 0,
             "galleries_updated_after_audit": 0,
             "ready_galleries": int(ready or 0),
@@ -202,14 +208,23 @@ def audit_freshness(conn) -> dict:
         }
     built_after = int(built_after or 0)
     refs_after = int(refs_after or 0)
-    stale = bool(built_after or refs_after)
+    ready_count = int(ready or 0)
+    audited_count = int(audited_gc or 0)
+    degraded_ready = bool(int(no_vec_after or 0) > 0 and ready_count < audited_count)
+    stale = bool(built_after or refs_after or degraded_ready)
+    reason = (
+        "ready_gallery_lost_or_degraded" if degraded_ready
+        else ("galleries_changed_after_audit" if stale else "current")
+    )
     return {
         "audited_at": str(audited_at),
         "audit_is_stale": stale,
-        "reason": "galleries_changed_after_audit" if stale else "current",
+        "reason": reason,
+        "audited_gallery_count": audited_count,
+        "ready_count_mismatch": ready_count != audited_count,
         "galleries_built_after_audit": built_after,
         "galleries_updated_after_audit": refs_after,
-        "ready_galleries": int(ready or 0),
+        "ready_galleries": ready_count,
         "no_vector_galleries": int(no_vector or 0),
         "ready_galleries_built_after_audit": int(ready_built_after or 0),
     }

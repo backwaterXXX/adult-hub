@@ -191,6 +191,12 @@ def publish_worker_heartbeat(running: bool = True) -> None:
         )
     except Exception as e:
         LOGGER.warning("[sync-daemon] Could not publish worker capabilities: %s", e)
+    try:
+        from common.phash_schedule_face import publish_sync_face_cast_status
+
+        publish_sync_face_cast_status(running=running)
+    except Exception as e:
+        LOGGER.debug("[sync-daemon] Could not publish sync face-cast status: %s", e)
 
 
 def worker_heartbeat_loop() -> None:

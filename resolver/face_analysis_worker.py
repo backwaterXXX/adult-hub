@@ -31,7 +31,7 @@ from common.face_analysis_jobs import (
     finish,
     stale_dirs,
 )
-from common.phash_schedule_face import schedule_face_analysis_enabled
+from common.phash_schedule_face import publish_face_worker_status, schedule_face_analysis_enabled
 from resolver.face_shadow import evaluate_face_shadow, face_shadow_enabled
 
 LOGGER = logging.getLogger(__name__)
@@ -196,13 +196,18 @@ def main() -> int:
     if not face_shadow_enabled():
         LOGGER.warning("Biometric shadow is disabled; the analysis worker has nothing to do")
     last_maintenance = 0.0
+    last_job_at: float | None = None
     conn = None
     while not _stop.is_set():
         try:
             conn = conn or db.connect(DB_URL)
             last_maintenance = _maintain(conn, last_maintenance)
+            publish_face_worker_status(conn, running=True, last_job_at=last_job_at)
             outcome = run_cycle(conn)
-            if outcome is None:
+            if outcome is not None:
+                last_job_at = time.time()
+                publish_face_worker_status(conn, running=True, last_job_at=last_job_at)
+            else:
                 _stop.wait(POLL_SECONDS)
         except Exception as exc:
             LOGGER.warning("Face analysis worker cycle failed (%s)", type(exc).__name__)

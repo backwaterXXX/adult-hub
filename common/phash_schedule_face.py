@@ -2,10 +2,13 @@
 
 from __future__ import annotations
 
+import json
 import logging
 import os
 import re
 import shutil
+import tempfile
+import time
 from pathlib import Path
 from typing import Any
 from uuid import uuid4
@@ -51,36 +54,60 @@ def drop_frames_dir(path: str | Path | None) -> bool:
         return not target.exists()
 
 
-def _read_db_settings(conn: Any) -> dict[str, Any] | None:
+def _read_db_settings(conn: Any) -> tuple[dict[str, Any] | None, str]:
     if conn is None or not hasattr(conn, "execute"):
-        return None
+        return None, "no_conn"
     try:
         row = conn.execute(
             "SELECT schedule_analysis_enabled, auto_apply_enabled, auto_mode, updated_at, updated_by "
             "FROM face_cast_settings WHERE id = 1"
         ).fetchone()
     except Exception:
-        return None
-    if row is None or not isinstance(row, (tuple, list)) or len(row) < 5:
-        return None
+        return None, "unavailable"
+    if row is None:
+        return None, "missing_row"
+    if not isinstance(row, (tuple, list)) or len(row) < 5:
+        return None, "no_conn"
     return {
         "schedule_analysis_enabled": bool(row[0]),
         "auto_apply_enabled": bool(row[1]),
         "auto_mode": _normalize_mode(row[2]),
         "updated_at": row[3],
         "updated_by": str(row[4]).strip() if row[4] else None,
-    }
+    }, "ok"
+
+
+def _resolve_block_reason(
+    *,
+    biometric_enabled: bool,
+    face_shadow_enabled: bool,
+    db_status: str,
+    mode_wanted: str,
+    env_kill_tripped: bool,
+    auto_apply_wanted: bool,
+) -> str | None:
+    if not biometric_enabled:
+        return "biometric_disabled"
+    if not face_shadow_enabled:
+        return "face_shadow_disabled"
+    if db_status == "unavailable":
+        return "database_unavailable"
+    if mode_wanted == "auto" and env_kill_tripped:
+        return "kill_switch_off"
+    if mode_wanted == "auto" and not auto_apply_wanted:
+        return "auto_apply_not_enabled"
+    return None
 
 
 def load_face_cast_settings(conn: Any = None) -> dict[str, Any]:
-    """Resolve effective settings honoring hard env kill-switches and DB runtime toggles."""
+    """Resolve effective settings honoring strict env kill-switches and DB runtime toggles."""
     biometric_enabled = _flag("ADULT_HUB_BIOMETRIC_ENABLED", False)
     face_shadow_enabled = _flag("PHASH_FACE_SHADOW_ENABLED", False)
     env_schedule = _flag("PHASH_SCHEDULE_FACE_ANALYSIS_ENABLED", False)
     env_auto_apply = _flag("FACE_CAST_AUTO_APPLY_ENABLED", False)
     env_auto_mode = _normalize_mode(os.getenv("FACE_CAST_AUTO_MODE", "off"))
 
-    db_row = _read_db_settings(conn)
+    db_row, db_status = _read_db_settings(conn)
     has_operator_override = bool(db_row and db_row.get("updated_by"))
     if has_operator_override and db_row is not None:
         schedule_wanted = bool(db_row["schedule_analysis_enabled"])
@@ -92,31 +119,41 @@ def load_face_cast_settings(conn: Any = None) -> dict[str, Any]:
         auto_apply_wanted = env_auto_apply or bool(db_row and db_row["auto_apply_enabled"])
         db_mode = _normalize_mode(db_row["auto_mode"]) if db_row else "off"
         mode_wanted = db_mode if db_mode != "off" else env_auto_mode
-        source = "environment"
+        source = "database_unavailable" if db_status == "unavailable" else "environment"
 
-    hard_kill_env_off = os.getenv("FACE_CAST_AUTO_APPLY_ENABLED")
-    if hard_kill_env_off is not None and hard_kill_env_off.strip().lower() == "false":
-        env_kill_tripped = True
-    else:
-        env_kill_tripped = False
-
-    gates_open = biometric_enabled and face_shadow_enabled
+    # Independent write kill switch MUST explicitly equal 'true' in env; missing,
+    # false, invalid, or DB-unavailable states always keep writes disabled.
+    env_kill_tripped = not env_auto_apply
+    gates_open = biometric_enabled and face_shadow_enabled and db_status != "unavailable"
     effective_schedule = bool(gates_open and schedule_wanted)
-    effective_auto_apply = bool(gates_open and auto_apply_wanted and not env_kill_tripped)
+    effective_auto_apply = bool(gates_open and env_auto_apply and auto_apply_wanted)
     effective_mode = mode_wanted if gates_open else "off"
     if effective_mode == "auto" and not effective_auto_apply:
         effective_mode = "off"
+
+    block_reason = _resolve_block_reason(
+        biometric_enabled=biometric_enabled,
+        face_shadow_enabled=face_shadow_enabled,
+        db_status=db_status,
+        mode_wanted=mode_wanted,
+        env_kill_tripped=env_kill_tripped,
+        auto_apply_wanted=auto_apply_wanted,
+    )
 
     return {
         "biometric_enabled": biometric_enabled,
         "face_shadow_enabled": face_shadow_enabled,
         "schedule_analysis_enabled": effective_schedule,
         "schedule_analysis_wanted": schedule_wanted,
+        "schedule_analysis_env_enabled": env_schedule,
         "auto_apply_enabled": effective_auto_apply,
         "auto_apply_wanted": auto_apply_wanted,
+        "auto_apply_env_enabled": env_auto_apply,
         "auto_mode": effective_mode,
         "auto_mode_wanted": mode_wanted,
         "env_kill_tripped": env_kill_tripped,
+        "db_status": db_status,
+        "block_reason": block_reason,
         "settings_source": source,
         "updated_at": str(db_row["updated_at"]) if db_row and db_row.get("updated_at") else None,
         "updated_by": db_row.get("updated_by") if db_row else None,
@@ -141,6 +178,7 @@ def prepare_scheduled_ml_frames_dir(conn: Any, video_id: str) -> tuple[str | Non
     target = Path(ml_frames_root()) / planned_id
     try:
         target.mkdir(parents=True, exist_ok=True)
+        os.chmod(target, 0o700)
     except OSError:
         logger.warning("Failed creating shared ML frames dir for %s at %s", video_id, target, exc_info=True)
         return None, None
@@ -315,3 +353,199 @@ def enqueue_scheduled_face_analysis(
             video_id, type(exc).__name__, exc_info=True,
         )
         return {"queued": False, "error": type(exc).__name__}
+
+
+def sync_status_path() -> str:
+    """Shared path where adult-sync publishes its own face-analysis env/runtime snapshot."""
+    explicit = os.getenv("SYNC_FACE_CAST_STATUS_PATH")
+    if explicit:
+        return explicit
+    cap = os.getenv("ADMIN_WORKER_CAPABILITIES_PATH", "/data/cache/worker-capabilities.json")
+    return str(Path(cap).parent / "sync-face-cast-status.json")
+
+
+def face_worker_status_path() -> str:
+    """Shared path where resolver's face_analysis_worker publishes its live heartbeat."""
+    return os.getenv(
+        "FACE_ANALYSIS_WORKER_STATUS_PATH",
+        "/data/cache/face-analysis-worker-status.json",
+    )
+
+
+def _frames_root_status() -> dict[str, Any]:
+    root = Path(ml_frames_root())
+    return {
+        "exists": root.exists(),
+        "writable": os.access(root if root.exists() else root.parent, os.W_OK),
+    }
+
+
+def publish_service_status(path: str | Path, payload: dict[str, Any]) -> None:
+    """Atomically write a secret-free service status snapshot."""
+    target = Path(path)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    data = {"schema_version": 1, "updated_at": float(time.time()), **payload}
+    fd, tmp_path = tempfile.mkstemp(prefix=f".{target.name}.", suffix=".tmp", dir=str(target.parent))
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            json.dump(data, handle, separators=(",", ":"))
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.chmod(tmp_path, 0o644)
+        os.replace(tmp_path, target)
+    except Exception:
+        try:
+            os.unlink(tmp_path)
+        except OSError:
+            pass
+        raise
+
+
+def read_service_status(path: str | Path, *, max_age_seconds: int = 30) -> dict[str, Any]:
+    """Read a service snapshot; return known=False when missing, malformed, or stale."""
+    unknown: dict[str, Any] = {"known": False, "state": "unknown", "updated_at": None, "age_seconds": None}
+    try:
+        raw = json.loads(Path(path).read_text(encoding="utf-8"))
+        if not isinstance(raw, dict) or raw.get("schema_version") != 1:
+            return unknown
+        updated_at = raw.get("updated_at")
+        if isinstance(updated_at, bool) or not isinstance(updated_at, (int, float)):
+            return unknown
+        age = float(time.time()) - float(updated_at)
+        if age < -5 or age > max_age_seconds:
+            return {**unknown, "stale": True, "updated_at": float(updated_at), "age_seconds": max(0, int(age))}
+        return {**raw, "known": True, "stale": False, "age_seconds": max(0, int(age))}
+    except (OSError, ValueError, TypeError, OverflowError):
+        return unknown
+
+
+def publish_sync_face_cast_status(conn: Any = None, *, running: bool = True) -> None:
+    """Publish adult-sync's own biometric/schedule flags for Admin V2 without assuming resolver state."""
+    settings = load_face_cast_settings(conn)
+    fs_state = _frames_root_status()
+    publish_service_status(
+        sync_status_path(),
+        {
+            "service": "sync",
+            "running": bool(running),
+            "biometric_enabled": settings["biometric_enabled"],
+            "face_shadow_enabled": settings["face_shadow_enabled"],
+            "schedule_analysis_env_enabled": settings["schedule_analysis_env_enabled"],
+            "requested_schedule_enabled": settings["schedule_analysis_wanted"],
+            "active_schedule_enabled": settings["schedule_analysis_enabled"],
+            "settings_source": settings["settings_source"],
+            "block_reason": settings["block_reason"],
+            "frames_dir_exists": fs_state["exists"],
+            "frames_dir_writable": fs_state["writable"],
+        },
+    )
+
+
+def publish_face_worker_status(
+    conn: Any = None, *, running: bool = True, last_job_at: float | None = None,
+) -> None:
+    """Publish face_analysis_worker's live configuration and activity heartbeat."""
+    settings = load_face_cast_settings(conn)
+    queue_flag = _flag("PHASH_FACE_ANALYSIS_QUEUE", False)
+    fs_state = _frames_root_status()
+    publish_service_status(
+        face_worker_status_path(),
+        {
+            "service": "face_analysis_worker",
+            "running": bool(running),
+            "queue_flag_enabled": queue_flag,
+            "biometric_enabled": settings["biometric_enabled"],
+            "face_shadow_enabled": settings["face_shadow_enabled"],
+            "auto_mode": settings["auto_mode"],
+            "auto_apply_enabled": settings["auto_apply_enabled"],
+            "settings_source": settings["settings_source"],
+            "block_reason": settings["block_reason"],
+            "frames_dir_exists": fs_state["exists"],
+            "frames_dir_writable": fs_state["writable"],
+            "last_job_at": last_job_at,
+        },
+    )
+
+
+def _sync_service_summary(sync_snap: dict[str, Any]) -> dict[str, Any]:
+    if not sync_snap.get("known"):
+        return {
+            "known": False,
+            "state": "unknown",
+            "requested_schedule_enabled": None,
+            "active_schedule_enabled": None,
+            "biometric_enabled": None,
+            "face_shadow_enabled": None,
+            "settings_source": "unknown",
+            "block_reason": "sync_status_unconfirmed",
+            "frames_dir_writable": None,
+            "updated_at": None,
+        }
+    active = bool(sync_snap.get("active_schedule_enabled"))
+    return {
+        "known": True,
+        "state": "active" if active else "off",
+        "requested_schedule_enabled": bool(sync_snap.get("requested_schedule_enabled")),
+        "active_schedule_enabled": active,
+        "biometric_enabled": bool(sync_snap.get("biometric_enabled")),
+        "face_shadow_enabled": bool(sync_snap.get("face_shadow_enabled")),
+        "settings_source": str(sync_snap.get("settings_source") or "unknown"),
+        "block_reason": sync_snap.get("block_reason"),
+        "frames_dir_writable": sync_snap.get("frames_dir_writable"),
+        "updated_at": sync_snap.get("updated_at"),
+    }
+
+
+def _resolver_service_summary(
+    res_settings: dict[str, Any], worker_snap: dict[str, Any], last_activity: dict[str, Any],
+) -> dict[str, Any]:
+    queue_flag = _flag("PHASH_FACE_ANALYSIS_QUEUE", False)
+    separate_flag = _flag("PHASH_FACE_ANALYSIS_SEPARATE", False)
+    fs_state = _frames_root_status()
+    worker_known = bool(worker_snap.get("known"))
+    return {
+        "known": True,
+        "state": res_settings["auto_mode"],
+        "requested_mode": res_settings["auto_mode_wanted"],
+        "active_mode": res_settings["auto_mode"],
+        "requested_schedule_enabled": res_settings["schedule_analysis_wanted"],
+        "active_schedule_enabled": res_settings["schedule_analysis_enabled"],
+        "auto_apply_env_enabled": res_settings["auto_apply_env_enabled"],
+        "auto_apply_enabled": res_settings["auto_apply_enabled"],
+        "biometric_enabled": res_settings["biometric_enabled"],
+        "face_shadow_enabled": res_settings["face_shadow_enabled"],
+        "queue_enabled": queue_flag,
+        "separate_enabled": separate_flag,
+        "settings_source": res_settings["settings_source"],
+        "block_reason": res_settings["block_reason"],
+        "frames_dir_writable": fs_state["writable"],
+        "worker_running": bool(worker_snap.get("running")) if worker_known else None,
+        "worker_known": worker_known,
+        "last_activity": last_activity,
+    }
+
+
+def build_cross_service_status(conn: Any) -> dict[str, Any]:
+    """Assemble honest per-service sync & resolver state without cross-container guesswork."""
+    res_settings = load_face_cast_settings(conn)
+    sync_snap = read_service_status(sync_status_path())
+    worker_snap = read_service_status(face_worker_status_path())
+
+    last_row = conn.execute(
+        """
+        SELECT
+            (SELECT max(updated_at) FROM video_phash_jobs WHERE source_kind = 'phash-generation'),
+            (SELECT max(updated_at) FROM video_face_analysis_jobs),
+            (SELECT max(created_at) FROM face_cast_decisions_audit)
+        """
+    ).fetchone()
+    last_activity = {
+        "scheduled_phash_at": str(last_row[0]) if last_row and last_row[0] else None,
+        "face_analysis_at": str(last_row[1]) if last_row and last_row[1] else None,
+        "auto_cast_decision_at": str(last_row[2]) if last_row and last_row[2] else None,
+    }
+    return {
+        "sync": _sync_service_summary(sync_snap),
+        "resolver": _resolver_service_summary(res_settings, worker_snap, last_activity),
+        "last_activity": last_activity,
+    }

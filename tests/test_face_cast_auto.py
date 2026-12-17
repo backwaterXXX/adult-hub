@@ -101,9 +101,13 @@ class FaceCastAutoTest(PgTestCase):
             self.conn.execute(
                 "INSERT INTO face_cast_eligible_sources "
                 "(source_key, source_kind, source_value, opt_in_enabled, adult_verified, verified_by, verified_at) "
-                "VALUES (%s, 'channel', %s, true, true, 'admin', CURRENT_TIMESTAMP) "
+                "VALUES (%s, 'channel', %s, true, true, 'admin', CURRENT_TIMESTAMP), "
+                "       (%s, 'video', %s, true, true, 'admin', CURRENT_TIMESTAMP) "
                 "ON CONFLICT (source_key) DO NOTHING",
-                (normalize_source_key("channel", channel_name), channel_name),
+                (
+                    normalize_source_key("channel", channel_name), channel_name,
+                    normalize_source_key("video", video_id), video_id,
+                ),
             )
         self.conn.commit()
 
@@ -212,7 +216,7 @@ class FaceCastAutoTest(PgTestCase):
             )
         self.assertEqual(r1["reason"], "performer_not_opted_in")
 
-        # 2. No opt-in source
+        # 2. No opt-in source (neither material nor channel, then material-only without channel)
         self._seed_ready_environment(
             video_id="telegram:-100:20:11", job_id="j11", channel_name="channel-untrusted", opt_in_source=False,
         )
@@ -221,7 +225,20 @@ class FaceCastAutoTest(PgTestCase):
                 self.conn, job_id="j11", video_id="telegram:-100:20:11",
                 summary=self._summary(), shadow_payload=self._payload(),
             )
-        self.assertEqual(r2["reason"], "source_not_opted_in")
+        self.assertEqual(r2["reason"], "material_not_opted_in")
+        self.conn.execute(
+            "INSERT INTO face_cast_eligible_sources "
+            "(source_key, source_kind, source_value, opt_in_enabled, adult_verified, verified_by, verified_at) "
+            "VALUES (%s, 'video', 'telegram:-100:20:11', true, true, 'admin', CURRENT_TIMESTAMP)",
+            (normalize_source_key("video", "telegram:-100:20:11"),),
+        )
+        self.conn.commit()
+        with patch.dict(os.environ, self._env("auto", "true"), clear=True):
+            r2_chan = evaluate_and_apply_face_cast(
+                self.conn, job_id="j11", video_id="telegram:-100:20:11",
+                summary=self._summary(), shadow_payload=self._payload(),
+            )
+        self.assertEqual(r2_chan["reason"], "source_not_opted_in")
 
         # 3. Promo / compilation excluded
         self._seed_ready_environment(
@@ -418,3 +435,115 @@ class FaceCastAutoTest(PgTestCase):
             ).fetchone()[0],
             0,
         )
+
+    def test_a57_kill_switch_precedence_db_unavailable_and_channel_vs_material_opt_in(self):
+        from common.phash_schedule_face import load_face_cast_settings
+
+        vid = "telegram:-100:20:40"
+        self._seed_ready_environment(video_id=vid, job_id="j40", channel_name="chan-only", opt_in_source=False)
+        # Enroll ONLY channel, NOT material -> must still block
+        self.conn.execute(
+            "INSERT INTO face_cast_eligible_sources "
+            "(source_key, source_kind, source_value, opt_in_enabled, adult_verified, verified_by, verified_at) "
+            "VALUES (%s, 'channel', 'chan-only', true, true, 'admin', CURRENT_TIMESTAMP)",
+            (normalize_source_key("channel", "chan-only"),),
+        )
+        # DB explicitly sets auto_mode='auto', auto_apply_enabled=true
+        self.conn.execute(
+            "INSERT INTO face_cast_settings (id, schedule_analysis_enabled, auto_apply_enabled, auto_mode, updated_by) "
+            "VALUES (1, true, true, 'auto', 'ops@local') ON CONFLICT (id) DO UPDATE SET "
+            "schedule_analysis_enabled=true, auto_apply_enabled=true, auto_mode='auto', updated_by='ops@local'"
+        )
+        self.conn.commit()
+
+        # Invalid or missing FACE_CAST_AUTO_APPLY_ENABLED always overrides DB 'auto'
+        for bad_val in (None, "false", "yes", "1", "garbage"):
+            env = {"ADULT_HUB_BIOMETRIC_ENABLED": "true", "PHASH_FACE_SHADOW_ENABLED": "true"}
+            if bad_val is not None:
+                env["FACE_CAST_AUTO_APPLY_ENABLED"] = bad_val
+            with patch.dict(os.environ, env, clear=True):
+                s = load_face_cast_settings(self.conn)
+                self.assertFalse(s["auto_apply_enabled"])
+                self.assertEqual(s["auto_mode"], "off")
+                self.assertEqual(s["block_reason"], "kill_switch_off")
+
+        # Unavailable DB fails closed even if env asks for auto
+        class _BrokenConn:
+            def execute(self, *_args, **_kwargs):
+                raise RuntimeError("db down")
+
+        with patch.dict(os.environ, self._env("auto", "true"), clear=True):
+            broken = load_face_cast_settings(_BrokenConn())
+            self.assertFalse(broken["auto_apply_enabled"])
+            self.assertEqual(broken["auto_mode"], "off")
+            self.assertEqual(broken["block_reason"], "database_unavailable")
+
+        # Channel opt-in without material opt-in is refused
+        with patch.dict(os.environ, self._env("auto", "true"), clear=True):
+            res_mat = evaluate_and_apply_face_cast(
+                self.conn, job_id="j40", video_id=vid, summary=self._summary(), shadow_payload=self._payload(),
+            )
+        self.assertEqual(res_mat["reason"], "material_not_opted_in")
+
+    def test_a57_rejects_self_derived_ml_proposals_stale_lost_gallery_and_revocation(self):
+        # 1. Self-derived proposal with decision_job_id / phash markers cannot confirm itself
+        vid_self = "telegram:-100:20:41"
+        self._seed_ready_environment(video_id=vid_self, job_id="j41", confirm_stashdb=False)
+        self.conn.execute(
+            "INSERT INTO video_cast_proposals "
+            "(proposal_id, video_id, performer_id, performer_name, source, status, decision_job_id, note) "
+            "VALUES ('p-self', %s, 'stashdb:alice', 'Alice Able', 'stashdb', 'pending', 'j41', 'copied phash ml_decision')",
+            (vid_self,),
+        )
+        self.conn.commit()
+        with patch.dict(os.environ, self._env("auto", "true"), clear=True):
+            r_self = evaluate_and_apply_face_cast(
+                self.conn, job_id="j41", video_id=vid_self, summary=self._summary(), shadow_payload=self._payload(),
+            )
+        self.assertEqual(r_self["reason"], "no_independent_confirmation")
+
+        # 2. Losing or deleting an audited ready gallery blocks even after no_vector correction
+        vid_stale = "telegram:-100:20:42"
+        self._seed_ready_environment(video_id=vid_stale, job_id="j42")
+        self.conn.execute(
+            "INSERT INTO performer_catalog (id, source, source_id, name, active) "
+            "VALUES ('stashdb:lost', 'stashdb', 'lost', 'Lost Vector', true)"
+        )
+        self.conn.execute(
+            "INSERT INTO performer_reference_galleries (performer_id, model_version, status, "
+            "centroid, embedding_dimensions, reference_image_count, unique_image_count, "
+            "single_face_count, accepted_reference_count, excluded_reference_count, "
+            "consensus_threshold, minimum_support, minimum_coverage, reference_set_updated_at, built_at) "
+            "VALUES ('stashdb:lost', %s, 'no_vector', NULL, NULL, 3, 3, 0, 0, 3, 0.6, 2, 0.8, "
+            "CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)",
+            (self.MODEL,),
+        )
+        # Audit claims 2 ready galleries, now only 1 is ready -> mismatch & degraded!
+        self.conn.execute(
+            "UPDATE performer_lookalike_audits SET gallery_count = 2 WHERE audit_key = 'latest'"
+        )
+        self.conn.commit()
+        fresh = audit_freshness(self.conn)
+        self.assertTrue(fresh["audit_is_stale"])
+        self.assertEqual(fresh["reason"], "ready_gallery_lost_or_degraded")
+        with patch.dict(os.environ, self._env("auto", "true"), clear=True):
+            r_stale = evaluate_and_apply_face_cast(
+                self.conn, job_id="j42", video_id=vid_stale, summary=self._summary(), shadow_payload=self._payload(),
+            )
+        self.assertEqual(r_stale["reason"], "stale_lookalike_audit")
+
+        # 3. Revoking opt-in after queueing blocks execution before write
+        vid_rev = "telegram:-100:20:43"
+        self._seed_ready_environment(video_id=vid_rev, job_id="j43")
+        self.conn.execute("UPDATE performer_lookalike_audits SET gallery_count = 1 WHERE audit_key = 'latest'")
+        self.conn.execute(
+            "UPDATE face_cast_eligible_sources SET opt_in_enabled = false, revoked_at = CURRENT_TIMESTAMP "
+            "WHERE source_key = %s",
+            (normalize_source_key("video", vid_rev),),
+        )
+        self.conn.commit()
+        with patch.dict(os.environ, self._env("auto", "true"), clear=True):
+            r_rev = evaluate_and_apply_face_cast(
+                self.conn, job_id="j43", video_id=vid_rev, summary=self._summary(), shadow_payload=self._payload(),
+            )
+        self.assertEqual(r_rev["reason"], "material_not_opted_in")

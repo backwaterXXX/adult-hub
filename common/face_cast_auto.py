@@ -52,8 +52,8 @@ def normalize_source_key(source_kind: str, source_value: str) -> str:
     return f"channel:{value.casefold()}"
 
 
-def _candidate_source_keys(video_id: str, channel_name: str | None) -> list[str]:
-    keys = [f"video:{video_id}"]
+def _candidate_channel_keys(video_id: str, channel_name: str | None) -> list[str]:
+    keys: list[str] = []
     chan = str(channel_name or "").strip()
     if chan:
         keys.append(f"channel:{chan.casefold()}")
@@ -184,23 +184,38 @@ def _check_opt_in_eligibility(
 ) -> str | None:
     perf = conn.execute(
         "SELECT opt_in_enabled, adult_verified, revoked_at "
-        "FROM face_cast_eligible_performers WHERE performer_id = %s",
+        "FROM face_cast_eligible_performers WHERE performer_id = %s FOR SHARE",
         (str(performer_id),),
     ).fetchone()
     if perf is None or not bool(perf[0]) or not bool(perf[1]) or perf[2] is not None:
         return "performer_not_opted_in"
 
-    keys = _candidate_source_keys(video_id, channel_name)
-    rows = conn.execute(
-        "SELECT source_key, allow_without_existing_cast FROM face_cast_eligible_sources "
-        "WHERE source_key = ANY(%s) AND opt_in_enabled = TRUE "
-        "AND adult_verified = TRUE AND revoked_at IS NULL",
-        (keys,),
-    ).fetchall()
-    if not rows:
+    mat_key = f"video:{video_id}"
+    mat_row = conn.execute(
+        "SELECT opt_in_enabled, adult_verified, revoked_at, allow_without_existing_cast "
+        "FROM face_cast_eligible_sources WHERE source_key = %s FOR SHARE",
+        (mat_key,),
+    ).fetchone()
+    if mat_row is None or not bool(mat_row[0]) or not bool(mat_row[1]) or mat_row[2] is not None:
+        return "material_not_opted_in"
+
+    chan_keys = _candidate_channel_keys(video_id, channel_name)
+    chan_rows = (
+        conn.execute(
+            "SELECT opt_in_enabled, adult_verified, revoked_at, allow_without_existing_cast "
+            "FROM face_cast_eligible_sources WHERE source_key = ANY(%s) FOR SHARE",
+            (chan_keys,),
+        ).fetchall()
+        if chan_keys
+        else []
+    )
+    active_chan = [r for r in chan_rows if bool(r[0]) and bool(r[1]) and r[2] is None]
+    if chan_keys and (not active_chan or any(r[2] is not None for r in chan_rows)):
         return "source_not_opted_in"
-    if not existing_cast and not any(bool(r[1]) for r in rows):
-        return "source_requires_existing_cast"
+
+    if not existing_cast:
+        if not bool(mat_row[3]) or (active_chan and not any(bool(r[3]) for r in active_chan)):
+            return "source_requires_existing_cast"
     return None
 
 
@@ -234,7 +249,11 @@ def _check_gallery_and_audit(
     if model_version and str(row[1] or "") != str(model_version):
         return "gallery_model_mismatch"
     freshness = audit_freshness(conn)
-    if freshness.get("audit_is_stale") or int(freshness.get("ready_galleries") or 0) < 1:
+    if (
+        freshness.get("audit_is_stale")
+        or freshness.get("ready_count_mismatch")
+        or int(freshness.get("ready_galleries") or 0) < 1
+    ):
         return "stale_lookalike_audit"
     excluded = conn.execute(
         "SELECT 1 FROM performer_lookalike_exclusions WHERE performer_id = %s",
@@ -320,6 +339,29 @@ def _names_match_aliases(names: Any, alias_keys: set[str]) -> bool:
     return any(flatten_name(name) in alias_keys for name in (names or []))
 
 
+_ML_DERIVED_MARKERS = (
+    "phash",
+    "face_shadow",
+    "face-cast",
+    "face_cast",
+    "automation:face_cast",
+    "decision_job_id",
+    "ml_decision",
+    "auto_cast",
+)
+
+
+def _is_self_derived_text(*values: Any) -> bool:
+    for val in values:
+        if val is None:
+            continue
+        blob = json.dumps(val, ensure_ascii=False) if isinstance(val, (dict, list)) else str(val)
+        low = blob.lower()
+        if any(marker in low for marker in _ML_DERIVED_MARKERS):
+            return True
+    return False
+
+
 def _extract_review_performers(changes: Any) -> list[str]:
     obj = _json_val(changes, {})
     if not isinstance(obj, dict) or "performers" not in obj:
@@ -332,15 +374,15 @@ def _extract_review_performers(changes: Any) -> list[str]:
 
 def _check_metadata_reviews(conn: Any, video_id: str, alias_keys: set[str]) -> tuple[str | None, bool]:
     review_rows = conn.execute(
-        "SELECT source, changes FROM metadata_review_proposals "
+        "SELECT source, external_id, changes FROM metadata_review_proposals "
         "WHERE video_id = %s AND status IN ('pending', 'approved', 'applied')",
         (video_id,),
     ).fetchall()
     review_sources: set[str] = set()
     matched_review: str | None = None
-    for src, changes in review_rows:
+    for src, ext_id, changes in review_rows:
         performers = _extract_review_performers(changes)
-        if not performers:
+        if not performers or _is_self_derived_text(ext_id, changes):
             continue
         src_norm = str(src or "").strip().lower()
         if src_norm not in TRUSTED_CONFIRMATION_SOURCES:
@@ -355,13 +397,16 @@ def _check_cast_proposal_confirmation(
     conn: Any, video_id: str, performer_id: str, alias_keys: set[str],
 ) -> str | None:
     cast_rows = conn.execute(
-        "SELECT source, performer_id, performer_name FROM video_cast_proposals "
+        "SELECT source, performer_id, performer_name, decided_by, applied_by, decision_job_id, note, evidence "
+        "FROM video_cast_proposals "
         "WHERE video_id = %s AND status IN ('pending', 'approved')",
         (video_id,),
     ).fetchall()
-    for src, pid, pname in cast_rows:
+    for src, pid, pname, decided_by, applied_by, dec_job_id, note, evidence in cast_rows:
         src_norm = str(src or "").strip().lower()
         if src_norm not in TRUSTED_CONFIRMATION_SOURCES:
+            continue
+        if dec_job_id or _is_self_derived_text(decided_by, applied_by, note, evidence):
             continue
         if (pid and str(pid) == str(performer_id)) or flatten_name(pname) in alias_keys:
             return f"cast_proposal:{src_norm}"
@@ -372,13 +417,15 @@ def _check_video_proposal_confirmation(
     conn: Any, video_id: str, performer_id: str, alias_keys: set[str],
 ) -> str | None:
     prop_rows = conn.execute(
-        "SELECT source, payload FROM video_proposals "
+        "SELECT source, source_ref, decided_by, applied_by, payload, evidence FROM video_proposals "
         "WHERE video_id = %s AND status IN ('pending', 'approved')",
         (video_id,),
     ).fetchall()
-    for src, raw_payload in prop_rows:
+    for src, src_ref, decided_by, applied_by, raw_payload, evidence in prop_rows:
         src_norm = str(src or "").strip().lower()
         if src_norm not in TRUSTED_CONFIRMATION_SOURCES:
+            continue
+        if _is_self_derived_text(src_ref, decided_by, applied_by, raw_payload, evidence):
             continue
         payload = _json_val(raw_payload, {})
         if (str(payload.get("performer_id") or "") == str(performer_id)
@@ -412,7 +459,9 @@ def _find_independent_confirmation(
     resolution = _json_val(video_row.get("performer_resolution"), {})
     if isinstance(resolution, dict) and str(resolution.get("status") or "").lower() == "conflict":
         return None, "conflicting_metadata_sources"
-    if scene_src in TRUSTED_CONFIRMATION_SOURCES and scene_ext and isinstance(resolution, dict):
+    if (scene_src in TRUSTED_CONFIRMATION_SOURCES and scene_ext
+            and isinstance(resolution, dict)
+            and not _is_self_derived_text(resolution.get("source"), resolution.get("method"))):
         res_names = resolution.get("performers") or resolution.get("names") or []
         if _names_match_aliases(res_names, alias_keys):
             return f"scene_match:{scene_src}:{scene_ext}", None
@@ -550,6 +599,8 @@ def _write_or_simulate_cast(
     video_id: str,
     performer_id: str,
     display_name: str,
+    alias_keys: set[str],
+    channel_name: str | None,
     source_kind: str,
     run_id: str | None,
     current_cast: list[str],
@@ -594,8 +645,16 @@ def _write_or_simulate_cast(
             "mode": "shadow",
         }
 
+    # Serialize cleanly against concurrent POST /stop or opt-in revocations before writing.
+    conn.execute("SELECT id FROM face_cast_settings WHERE id = 1 FOR SHARE")
     live_settings = load_face_cast_settings(conn)
-    if live_settings["auto_mode"] != "auto" or not live_settings["auto_apply_enabled"]:
+    recheck_err = (
+        ("kill_switch_off" if live_settings["auto_mode"] != "auto" or not live_settings["auto_apply_enabled"] else None)
+        or _check_opt_in_eligibility(conn, performer_id, video_id, channel_name, current_cast)
+        or ("manual_override_present" if _has_manual_override(conn, video_id) else None)
+        or ("rejected_or_skipped_claim" if _has_rejected_claim(conn, video_id, performer_id, alias_keys) else None)
+    )
+    if recheck_err:
         return _block_result(
             conn,
             batch_id=batch_id,
@@ -606,7 +665,7 @@ def _write_or_simulate_cast(
             source_kind=source_kind,
             run_id=run_id,
             mode="auto",
-            reason="kill_switch_off",
+            reason=recheck_err,
             cast_before=current_cast,
             phash_fp=phash_fp,
             model_version=model_version,
@@ -806,6 +865,8 @@ def evaluate_and_apply_face_cast(
         video_id=str(video_id),
         performer_id=performer_id,
         display_name=display_name,
+        alias_keys=alias_keys,
+        channel_name=video_row.get("channel_name"),
         source_kind=source_kind,
         run_id=run_id,
         current_cast=current_cast,
