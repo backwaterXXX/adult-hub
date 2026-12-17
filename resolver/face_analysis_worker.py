@@ -140,6 +140,13 @@ def process_one(conn, job: dict[str, Any]) -> dict[str, Any]:
             return {"job_id": job_id, "state": "failed", "reason": type(exc).__name__}
         level = str(decision.get("level") or "no_result")
         reason = str(decision.get("reason") or "")
+        if level == "skipped":
+            # The run stopped before a decision - the mode could not be read, so it
+            # was not allowed to keep anything about the film. The row says why, and
+            # the next attempt starts from the queue again instead of the history.
+            finish(conn, job_id, state="skipped", reason=reason)
+            LOGGER.info("Face analysis job %s skipped (%s)", job_id, reason)
+            return {"job_id": job_id, "state": "skipped", "reason": reason}
         finish(conn, job_id, state="done", level=level, reason=reason)
         LOGGER.info("Face analysis job %s done (%s/%s)", job_id, level, reason)
         return {"job_id": job_id, "state": "done", "level": level, "reason": reason}

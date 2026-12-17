@@ -64,6 +64,59 @@ def _candidate_channel_keys(video_id: str, channel_name: str | None) -> list[str
     return keys
 
 
+# Privilege order, not precedence: a job may fall back to a lower mode while it
+# runs, never climb to a higher one.
+_MODE_ORDER = {"off": 0, "shadow": 1, "auto": 2}
+
+
+def job_write_mode(live_mode: str, job_mode: str | None) -> str:
+    """The mode this job may write with, never wider than the one it started in.
+
+    The panel can change the mode while a job runs, and a job that began in SHADOW
+    must not apply a cast because the operator switched to AUTO a second later; that
+    is a decision the next job takes, not this one. A SHADOW job keeps counting its
+    own verdicts after the pilot is stopped, because a verdict names nobody.
+    """
+    if job_mode is None:
+        return live_mode
+    if job_mode not in _MODE_ORDER or live_mode not in _MODE_ORDER:
+        from common.phash_schedule_face import UNKNOWN_MODE
+
+        return UNKNOWN_MODE
+    if live_mode == "off" and job_mode == "shadow":
+        return "shadow"
+    return live_mode if _MODE_ORDER[live_mode] <= _MODE_ORDER[job_mode] else job_mode
+
+
+def _noop(mode: str, reason: str) -> dict[str, Any]:
+    return {"action": "noop", "outcome": "noop", "mode": mode, "reason": reason,
+            "changed": False}
+
+
+def _settings_mode(settings: dict[str, Any], job_mode: str | None) -> str:
+    """The mode this job may use, or ``unknown`` when the settings cannot be trusted."""
+    from common.phash_schedule_face import UNKNOWN_MODE
+
+    if str(settings.get("db_status") or "") == "unavailable":
+        # The row could not be read, so "off" here would be a guess. Even the blocked
+        # audit row names the candidate, so nothing is written about this person.
+        return UNKNOWN_MODE
+    return job_write_mode(settings["auto_mode"], job_mode)
+
+
+def refuse_before_gates(settings: dict[str, Any], job_mode: str | None, *,
+                        level: str, performer_id: str) -> tuple[str, dict[str, Any] | None]:
+    """The mode for this job, and the answer to return when it must stop here."""
+    mode = _settings_mode(settings, job_mode)
+    if mode not in _MODE_ORDER:
+        return mode, _noop(mode, "settings_unavailable")
+    if level != "auto" or not performer_id:
+        return mode, _noop(mode, "decision_not_auto")
+    if mode == "off" and settings["auto_mode_wanted"] == "off":
+        return mode, _noop("off", "mode_off")
+    return mode, None
+
+
 SHADOW_VERDICT_NOTE = (
     "SHADOW answers one question per film - would a write have happened, and why - "
     "and keeps that answer as a code on the anonymous decision row. It never writes "
@@ -871,19 +924,22 @@ def evaluate_and_apply_face_cast(
     video_id: str,
     summary: dict[str, Any],
     shadow_payload: dict[str, Any],
+    job_mode: str | None = None,
 ) -> dict[str, Any]:
-    """Run default-deny opt-in and multi-gate verification for one face-shadow decision."""
+    """Run default-deny opt-in and multi-gate verification for one face-shadow decision.
+
+    ``job_mode`` is the mode the job started in. It caps what this call may do, so a
+    panel switch in the middle of a job cannot turn a measurement into a write.
+    """
     settings = load_face_cast_settings(conn)
     performer_id = str(summary.get("performer_id") or "").strip()
     level = str(summary.get("level") or "no_result")
-    mode = settings["auto_mode"]
+    mode, refusal = refuse_before_gates(settings, job_mode, level=level,
+                                        performer_id=performer_id)
+    if refusal is not None:
+        return refusal
     wanted_mode = settings["auto_mode_wanted"]
     model_version = str(shadow_payload.get("model_version") or "").strip() or None
-
-    if level != "auto" or not performer_id:
-        return {"action": "noop", "outcome": "noop", "mode": mode, "reason": "decision_not_auto", "changed": False}
-    if mode == "off" and wanted_mode == "off":
-        return {"action": "noop", "outcome": "noop", "mode": "off", "reason": "mode_off", "changed": False}
 
     conn.execute("SELECT pg_advisory_xact_lock(hashtext(%s))", (f"face-cast:{video_id}",))
 

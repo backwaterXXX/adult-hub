@@ -14,6 +14,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 
+from common.phash_schedule_face import UNKNOWN_MODE
 import resolver.face_analysis_entry as face_analysis_entry
 import resolver.face_shadow as face_shadow
 import resolver.phash_subprocess_entry as phash_subprocess_entry
@@ -228,7 +229,10 @@ class TestFaceShadowEndToEnd(unittest.TestCase):
             "frames": {"frames_in": 0, "faces_usable": 0},
         }
         captured = {}
-        with patch.object(face_shadow, "store_decision",
+        # A known mode: the attempt is recorded so the table keeps its denominator.
+        # With no trustworthy mode the run stops before any row exists (D61).
+        with patch.object(face_shadow, "resolve_auto_mode", return_value="off"), \
+             patch.object(face_shadow, "store_decision",
                           side_effect=lambda _db, _job, _payload, summary, **_kw:
                           captured.setdefault("summary", summary)):
             result = face_shadow.evaluate_face_shadow("postgresql://unused", "job-skip", payload)
@@ -525,9 +529,17 @@ class TestShadowIsolation(unittest.TestCase):
              patch("resolver.face_shadow.db.connect", return_value=_FakeConn()):
             self.assertEqual(face_shadow.resolve_auto_mode("postgresql://unused"), "shadow")
 
-    def test_an_unreadable_database_counts_as_off_and_writes_nothing_extra(self):
+    def test_an_unreadable_database_has_no_mode_and_writes_nothing(self):
+        """D61: an unreadable row is not "off" - off keeps people on purpose."""
         with patch("resolver.face_shadow.db.connect", side_effect=RuntimeError("down")):
-            self.assertEqual(face_shadow.resolve_auto_mode("postgresql://unused"), "off")
+            self.assertEqual(face_shadow.resolve_auto_mode("postgresql://unused"),
+                             UNKNOWN_MODE)
+        # Nothing that names a person is allowed in the unknown state...
+        self.assertFalse(face_shadow.shadow_artifacts_allowed("evidence", mode=UNKNOWN_MODE))
+        self.assertFalse(face_shadow.shadow_artifacts_allowed("proposals", mode=UNKNOWN_MODE))
+        # ...while an explicitly chosen OFF keeps its manual review.
+        self.assertTrue(face_shadow.shadow_artifacts_allowed("evidence", mode="off"))
+        self.assertTrue(face_shadow.shadow_artifacts_allowed("proposals", mode="off"))
 
 
 class TestDecisionProposal(unittest.TestCase):

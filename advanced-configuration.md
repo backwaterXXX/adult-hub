@@ -112,7 +112,7 @@ pHash result is still produced, and the parent records the attempt with
 | `PHASH_SCHEDULE_FACE_ANALYSIS_ENABLED` | `false` | Allows scheduled `phash-generation` in `sync` to keep wide ML frames from the single stream read and enqueue `video_face_analysis_jobs` for `resolver`. |
 | `PHASH_FACE_ANALYSIS_SEPARATE` | `false` | Runs face analysis outside the pHash subprocess in `resolver`. |
 | `PHASH_FACE_ANALYSIS_QUEUE` | `false` | Runs the dedicated background `face_analysis_worker` inside `resolver`. |
-| `FACE_CAST_AUTO_MODE` | `off` | Policy mode in `resolver`: `off`, `shadow`, or `auto`. `shadow` keeps the decision row plus one verdict code per film (would apply / blocked and why) and stores no crop, proposal, name, candidate id or cast list - the mode cannot be widened by a flag. |
+| `FACE_CAST_AUTO_MODE` | `off` | Policy mode in `resolver`: `off`, `shadow`, or `auto`. `shadow` keeps the decision row plus one verdict code per film (would apply / blocked and why) and stores no crop, proposal, name, candidate id or cast list - the mode cannot be widened by a flag. A mode that cannot be read stops the run before anything is stored (`settings_unavailable`), so a transient database error never turns a measurement into a manual-review write. |
 | `FACE_CAST_AUTO_APPLY_ENABLED` | `false` | Independent kill switch in `resolver`; must be `true` before `AUTO` can write to `videos.performers`. |
 | `FACE_ANALYSIS_RECOVERY_HOURS` | `1` | A `processing` row older than this lost its worker: it returns to the queue while its frames exist, otherwise it is closed as `failed`/`frames_missing`. |
 

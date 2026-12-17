@@ -19,6 +19,10 @@ logger = logging.getLogger(__name__)
 
 _HEX16 = re.compile(r"^[0-9a-f]{16}\Z")
 VALID_AUTO_MODES = ("off", "shadow", "auto")
+# Not a mode: the settings could not be read or cannot be trusted. A run that
+# sees this must not write anything, because "off" is the manual review that
+# legitimately keeps a candidate, a crop and a proposal.
+UNKNOWN_MODE = "unknown"
 
 
 def _flag(name: str, default: bool = False) -> bool:
