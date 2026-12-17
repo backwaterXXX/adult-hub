@@ -255,6 +255,7 @@ from resolver import admin_v2_matching  # noqa: E402
 from resolver import admin_v2_proposal_queue  # noqa: E402
 from resolver import admin_v2_proposals  # noqa: E402
 from resolver import admin_v2_phash  # noqa: E402
+from resolver import admin_v2_phash_cast  # noqa: E402
 from resolver import admin_v2_phash_jobs  # noqa: E402
 from resolver import admin_v2_tasks  # noqa: E402
 from resolver import admin_v2_telegram_auth  # noqa: E402
@@ -280,6 +281,7 @@ router.include_router(admin_v2_matching.build_router(_self))
 router.include_router(admin_v2_proposals.build_router(_self))
 router.include_router(admin_v2_proposal_queue.build_router(_self))
 router.include_router(admin_v2_phash.build_router(_self))
+router.include_router(admin_v2_phash_cast.build_router(_self))
 router.include_router(admin_v2_phash_jobs.build_router(_self))
 router.include_router(admin_v2_tasks.build_router(_self))
 router.include_router(admin_v2_telegram_auth.build_router(_self))
