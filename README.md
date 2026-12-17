@@ -171,3 +171,20 @@ Run individual checks with `make python-test`, `make ui-contracts`, `make js-che
 `VERSION` defines the application version reported by the resolver and sync service. `make deploy` uses that value for image tags and the OCI version label. Keep release tags (`vX.Y.Z`), `VERSION`, source commits, and resolver/sync images aligned for deployment and rollback. Deploy compatible resolver and sync builds together.
 
 0.6.0 replaced the numbered migration chain with a single schema baseline: `schema_migrations` holds one row, and a database created by 0.5.x upgrades without work. Databases older than that are refused instead of upgraded in place, so restore a dump or rebuild — see the upgrade note in [INSTALL.md](INSTALL.md).
+
+0.8.1 keeps the 0.8.0 features and adds one schema migration (0048, which allows a
+`catalog-automation` row in `system_schedules`) plus fixes:
+
+- performer portraits are chosen from a local, displayable file even when a row with an
+  external image URL exists for the same name, and `photo_count`, "Only with photos" and
+  "Most photos" now count the pictures the profile actually shows;
+- the catalog audit separates "no artwork" from "entries that cannot be shown", a stale
+  `has_photo` flag and an unresolved identity conflict, without raising severity;
+- catalog automation reviews the waiting proposals in batched queries and records which
+  owner runs it: the `library-sync` stage (default) or the independent schedule, which a
+  busy slot retries after about two minutes instead of losing the interval;
+- the Admin schedule panel names the owner and reports "nothing runs it" as a problem.
+
+Measured timings quoted for this release come from synthetic databases; the figures are
+not a workload guarantee. Face analysis during `phash-generation` and automatic cast
+assignment are not part of 0.8.1.
