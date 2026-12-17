@@ -1,0 +1,976 @@
+"""Default-deny opt-in, multi-gate verification, and reversible auto-cast writer (A50-A51)."""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import re
+from typing import Any
+
+from common.cast_merge import cast_names, flatten_name
+from common.performer_alias_names import current_name
+from common.performer_lookalikes import audit_freshness
+from common.phash_schedule_face import load_face_cast_settings
+
+AUTO_CAST_ACTOR = "automation:face_cast_v1"
+RULE_VERSION = "face-cast-v1"
+TRUSTED_CONFIRMATION_SOURCES = frozenset({
+    "stashdb", "theporndb", "fansdb", "scene_match", "catalog", "metadata",
+})
+MIN_SUPPORT_FRAMES = 2
+MIN_TEMPORAL_GAP_SECONDS = 1.0
+MIN_GALLERY_REFERENCES = 3
+
+_PROMO_OR_COMPILATION_RE = re.compile(
+    r"(?i)\b("
+    r"trailer|teaser|preview|promo|behind the scenes|bts|making of|bloopers|"
+    r"compilation|collection|anthology|best of|vol(?:ume)?\.?\s*\d+|"
+    r"part\s*\d+\s*(?:of|/)\s*\d+|scene\s*\d+\s*(?:of|/)\s*\d+"
+    r")\b"
+)
+
+
+def _json_val(raw: Any, default: Any) -> Any:
+    if raw is None:
+        return default
+    if isinstance(raw, (str, bytes)):
+        try:
+            return json.loads(raw)
+        except (TypeError, ValueError):
+            return default
+    return raw
+
+
+def normalize_source_key(source_kind: str, source_value: str) -> str:
+    """Build canonical opt-in key for either a video material or a channel."""
+    kind = str(source_kind or "").strip().lower()
+    value = str(source_value or "").strip()
+    if kind not in {"channel", "video"} or not value:
+        raise ValueError("source_kind must be 'channel' or 'video' with non-empty source_value")
+    if kind == "video":
+        return f"video:{value}"
+    return f"channel:{value.casefold()}"
+
+
+def _candidate_source_keys(video_id: str, channel_name: str | None) -> list[str]:
+    keys = [f"video:{video_id}"]
+    chan = str(channel_name or "").strip()
+    if chan:
+        keys.append(f"channel:{chan.casefold()}")
+    if str(video_id).startswith("telegram:"):
+        parts = str(video_id).split(":", 3)
+        if len(parts) >= 2 and parts[1]:
+            keys.append(f"channel:telegram:{parts[1]}")
+    return keys
+
+
+def _record_audit(
+    conn: Any,
+    *,
+    batch_id: str,
+    job_id: str,
+    video_id: str,
+    performer_id: str,
+    performer_name: str,
+    source_kind: str,
+    run_id: str | None,
+    mode: str,
+    outcome: str,
+    reason: str,
+    cast_before: list[str],
+    cast_after: list[str] | None,
+    added_names: list[str],
+    cast_action: str | None,
+    confirming_source: str | None,
+    source_revision: str | None,
+    phash_fingerprint: str | None,
+    model_version: str | None,
+) -> int:
+    row = conn.execute(
+        """
+        INSERT INTO face_cast_decisions_audit (
+            batch_id, job_id, video_id, performer_id, performer_name,
+            source_kind, run_id, mode, outcome, reason, rule_version,
+            cast_before, cast_after, added_names, cast_action,
+            confirming_source, source_revision, phash_fingerprint, model_version,
+            decided_by
+        )
+        VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s,
+                %s::jsonb, %s::jsonb, %s::jsonb, %s, %s, %s, %s, %s, %s)
+        ON CONFLICT (job_id, performer_id, mode) DO UPDATE SET
+            outcome = EXCLUDED.outcome,
+            reason = EXCLUDED.reason,
+            cast_before = EXCLUDED.cast_before,
+            cast_after = EXCLUDED.cast_after,
+            added_names = EXCLUDED.added_names,
+            cast_action = EXCLUDED.cast_action,
+            confirming_source = COALESCE(EXCLUDED.confirming_source, face_cast_decisions_audit.confirming_source),
+            source_revision = COALESCE(EXCLUDED.source_revision, face_cast_decisions_audit.source_revision),
+            phash_fingerprint = COALESCE(EXCLUDED.phash_fingerprint, face_cast_decisions_audit.phash_fingerprint),
+            model_version = COALESCE(EXCLUDED.model_version, face_cast_decisions_audit.model_version)
+        RETURNING decision_id
+        """,
+        (
+            batch_id,
+            str(job_id),
+            str(video_id),
+            str(performer_id),
+            str(performer_name),
+            str(source_kind or "queue"),
+            run_id,
+            mode,
+            outcome,
+            reason,
+            RULE_VERSION,
+            json.dumps(cast_before, ensure_ascii=False),
+            None if cast_after is None else json.dumps(cast_after, ensure_ascii=False),
+            json.dumps(added_names, ensure_ascii=False),
+            cast_action,
+            confirming_source,
+            source_revision,
+            phash_fingerprint,
+            model_version,
+            AUTO_CAST_ACTOR,
+        ),
+    ).fetchone()
+    return int(row[0])
+
+
+def _resolve_performer(conn: Any, performer_id: str) -> tuple[str | None, set[str], str | None]:
+    row = conn.execute(
+        "SELECT id, name, active FROM performer_catalog WHERE id = %s",
+        (str(performer_id),),
+    ).fetchone()
+    if row is None or not bool(row[2]):
+        return None, set(), "performer_inactive_or_missing"
+
+    raw_name = str(row[1] or "").strip()
+    canonical = current_name(conn, raw_name) or raw_name
+    if not canonical:
+        return None, set(), "performer_name_missing"
+
+    alias_rows = conn.execute(
+        "SELECT alias, normalized FROM performer_catalog_aliases "
+        "WHERE performer_id = %s AND approved = TRUE",
+        (str(performer_id),),
+    ).fetchall()
+    alias_keys = {flatten_name(canonical), flatten_name(raw_name)}
+    for alias, normalized in alias_rows:
+        if alias:
+            alias_keys.add(flatten_name(alias))
+        if normalized:
+            alias_keys.add(flatten_name(normalized))
+    alias_keys.discard("")
+
+    conflict_name = conn.execute(
+        "SELECT id FROM performer_catalog "
+        "WHERE active = TRUE AND id <> %s AND lower(btrim(name)) = ANY(%s) LIMIT 1",
+        (str(performer_id), [flatten_name(canonical), flatten_name(raw_name)]),
+    ).fetchone()
+    conflict_alias = conn.execute(
+        "SELECT a.performer_id FROM performer_catalog_aliases a "
+        "JOIN performer_catalog c ON c.id = a.performer_id "
+        "WHERE c.active = TRUE AND a.approved = TRUE AND a.performer_id <> %s "
+        "AND a.normalized = ANY(%s) LIMIT 1",
+        (str(performer_id), sorted(alias_keys)),
+    ).fetchone()
+    if conflict_name is not None or conflict_alias is not None:
+        return canonical, alias_keys, "ambiguous_performer_alias"
+    return canonical, alias_keys, None
+
+
+def _check_opt_in_eligibility(
+    conn: Any, performer_id: str, video_id: str, channel_name: str | None, existing_cast: list[str],
+) -> str | None:
+    perf = conn.execute(
+        "SELECT opt_in_enabled, adult_verified, revoked_at "
+        "FROM face_cast_eligible_performers WHERE performer_id = %s",
+        (str(performer_id),),
+    ).fetchone()
+    if perf is None or not bool(perf[0]) or not bool(perf[1]) or perf[2] is not None:
+        return "performer_not_opted_in"
+
+    keys = _candidate_source_keys(video_id, channel_name)
+    rows = conn.execute(
+        "SELECT source_key, allow_without_existing_cast FROM face_cast_eligible_sources "
+        "WHERE source_key = ANY(%s) AND opt_in_enabled = TRUE "
+        "AND adult_verified = TRUE AND revoked_at IS NULL",
+        (keys,),
+    ).fetchall()
+    if not rows:
+        return "source_not_opted_in"
+    if not existing_cast and not any(bool(r[1]) for r in rows):
+        return "source_requires_existing_cast"
+    return None
+
+
+def _check_temporal_support(summary: dict[str, Any], shadow_payload: dict[str, Any]) -> str | None:
+    if int(summary.get("support") or 0) < MIN_SUPPORT_FRAMES:
+        return "insufficient_support"
+    timestamps: list[float] = []
+    for obs in shadow_payload.get("observations") or []:
+        if not isinstance(obs, dict):
+            continue
+        for key in ("timestamp_s", "timestamp_seconds", "timestamp", "time_s", "ts"):
+            val = obs.get(key)
+            if isinstance(val, (int, float)) and val >= 0:
+                timestamps.append(float(val))
+                break
+    if len(timestamps) >= 2 and (max(timestamps) - min(timestamps)) < MIN_TEMPORAL_GAP_SECONDS:
+        return "insufficient_temporal_gap"
+    return None
+
+
+def _check_gallery_and_audit(
+    conn: Any, performer_id: str, model_version: str | None,
+) -> str | None:
+    row = conn.execute(
+        "SELECT status, model_version, accepted_reference_count "
+        "FROM performer_reference_galleries WHERE performer_id = %s",
+        (str(performer_id),),
+    ).fetchone()
+    if row is None or str(row[0]) != "ready" or int(row[2] or 0) < MIN_GALLERY_REFERENCES:
+        return "gallery_not_ready"
+    if model_version and str(row[1] or "") != str(model_version):
+        return "gallery_model_mismatch"
+    freshness = audit_freshness(conn)
+    if freshness.get("audit_is_stale") or int(freshness.get("ready_galleries") or 0) < 1:
+        return "stale_lookalike_audit"
+    excluded = conn.execute(
+        "SELECT 1 FROM performer_lookalike_exclusions WHERE performer_id = %s",
+        (str(performer_id),),
+    ).fetchone()
+    if excluded is not None:
+        return "lookalike_excluded"
+    return None
+
+
+def _check_job_and_phash(
+    conn: Any, job_id: str, video_id: str,
+) -> tuple[str | None, str | None, str | None, str | None]:
+    job = conn.execute(
+        "SELECT video_id, state, fingerprint, source_kind, run_id FROM video_phash_jobs WHERE id = %s",
+        (str(job_id),),
+    ).fetchone()
+    if job is None or str(job[0]) != str(video_id) or str(job[1]) != "done":
+        return None, "queue", None, "phash_job_not_done"
+    fp_row = conn.execute(
+        "SELECT fingerprint FROM video_fingerprints WHERE video_id = %s AND algorithm = 'PHASH'",
+        (str(video_id),),
+    ).fetchone()
+    current_phash = str(fp_row[0]) if fp_row and fp_row[0] else None
+    job_fp = str(job[2]) if job[2] else None
+    if not current_phash or (job_fp and current_phash != job_fp):
+        return current_phash, str(job[3] or "queue"), job[4], "phash_revision_mismatch"
+    return current_phash, str(job[3] or "queue"), (str(job[4]) if job[4] else None), None
+
+
+def _has_manual_override(conn: Any, video_id: str) -> bool:
+    row = conn.execute(
+        "SELECT fields FROM video_metadata_overrides WHERE video_id = %s",
+        (str(video_id),),
+    ).fetchone()
+    if row is None:
+        return False
+    fields = _json_val(row[0], {})
+    return isinstance(fields, dict) and "performers" in fields
+
+
+def _has_rejected_claim(
+    conn: Any, video_id: str, performer_id: str, alias_keys: set[str],
+) -> bool:
+    cast_rows = conn.execute(
+        "SELECT performer_id, performer_name FROM video_cast_proposals "
+        "WHERE video_id = %s AND status IN ('rejected', 'skipped')",
+        (str(video_id),),
+    ).fetchall()
+    for pid, pname in cast_rows:
+        if (pid and str(pid) == str(performer_id)) or flatten_name(pname) in alias_keys:
+            return True
+
+    prop_rows = conn.execute(
+        "SELECT payload FROM video_proposals "
+        "WHERE video_id = %s AND status IN ('rejected', 'skipped')",
+        (str(video_id),),
+    ).fetchall()
+    for (raw_payload,) in prop_rows:
+        payload = _json_val(raw_payload, {})
+        if str(payload.get("performer_id") or "") == str(performer_id):
+            return True
+        if flatten_name(payload.get("performer_name")) in alias_keys:
+            return True
+        for key in ("candidate_cast", "performer_names", "withheld"):
+            if any(flatten_name(item) in alias_keys for item in (payload.get(key) or [])):
+                return True
+
+    tg_rows = conn.execute(
+        "SELECT candidate, normalized, performer_id FROM telegram_performer_proposals "
+        "WHERE video_id = %s AND status = 'rejected'",
+        (str(video_id),),
+    ).fetchall()
+    return any(
+        (pid and str(pid) == str(performer_id))
+        or flatten_name(cand) in alias_keys
+        or flatten_name(norm) in alias_keys
+        for cand, norm, pid in tg_rows
+    )
+
+
+def _names_match_aliases(names: Any, alias_keys: set[str]) -> bool:
+    return any(flatten_name(name) in alias_keys for name in (names or []))
+
+
+def _extract_review_performers(changes: Any) -> list[str]:
+    obj = _json_val(changes, {})
+    if not isinstance(obj, dict) or "performers" not in obj:
+        return []
+    val = obj["performers"]
+    if isinstance(val, dict):
+        val = val.get("after") or val.get("candidate") or []
+    return [str(x) for x in val] if isinstance(val, list) else []
+
+
+def _check_metadata_reviews(conn: Any, video_id: str, alias_keys: set[str]) -> tuple[str | None, bool]:
+    review_rows = conn.execute(
+        "SELECT source, changes FROM metadata_review_proposals "
+        "WHERE video_id = %s AND status IN ('pending', 'approved', 'applied')",
+        (video_id,),
+    ).fetchall()
+    review_sources: set[str] = set()
+    matched_review: str | None = None
+    for src, changes in review_rows:
+        performers = _extract_review_performers(changes)
+        if not performers:
+            continue
+        src_norm = str(src or "").strip().lower()
+        if src_norm not in TRUSTED_CONFIRMATION_SOURCES:
+            continue
+        review_sources.add(src_norm)
+        if _names_match_aliases(performers, alias_keys):
+            matched_review = f"metadata_review:{src_norm}"
+    return matched_review, len(review_sources) > 1 and not matched_review
+
+
+def _check_cast_proposal_confirmation(
+    conn: Any, video_id: str, performer_id: str, alias_keys: set[str],
+) -> str | None:
+    cast_rows = conn.execute(
+        "SELECT source, performer_id, performer_name FROM video_cast_proposals "
+        "WHERE video_id = %s AND status IN ('pending', 'approved')",
+        (video_id,),
+    ).fetchall()
+    for src, pid, pname in cast_rows:
+        src_norm = str(src or "").strip().lower()
+        if src_norm not in TRUSTED_CONFIRMATION_SOURCES:
+            continue
+        if (pid and str(pid) == str(performer_id)) or flatten_name(pname) in alias_keys:
+            return f"cast_proposal:{src_norm}"
+    return None
+
+
+def _check_video_proposal_confirmation(
+    conn: Any, video_id: str, performer_id: str, alias_keys: set[str],
+) -> str | None:
+    prop_rows = conn.execute(
+        "SELECT source, payload FROM video_proposals "
+        "WHERE video_id = %s AND status IN ('pending', 'approved')",
+        (video_id,),
+    ).fetchall()
+    for src, raw_payload in prop_rows:
+        src_norm = str(src or "").strip().lower()
+        if src_norm not in TRUSTED_CONFIRMATION_SOURCES:
+            continue
+        payload = _json_val(raw_payload, {})
+        if (str(payload.get("performer_id") or "") == str(performer_id)
+                or flatten_name(payload.get("performer_name")) in alias_keys
+                or _names_match_aliases(payload.get("performer_names"), alias_keys)
+                or _names_match_aliases(payload.get("candidate_cast"), alias_keys)):
+            return f"proposal:{src_norm}"
+    return None
+
+
+def _find_independent_confirmation(
+    conn: Any,
+    video_row: dict[str, Any],
+    performer_id: str,
+    alias_keys: set[str],
+) -> tuple[str | None, str | None]:
+    video_id = str(video_row["id"])
+    matched_review, review_conflict = _check_metadata_reviews(conn, video_id, alias_keys)
+    if review_conflict:
+        return None, "conflicting_metadata_sources"
+
+    confirmed = (
+        _check_cast_proposal_confirmation(conn, video_id, performer_id, alias_keys)
+        or _check_video_proposal_confirmation(conn, video_id, performer_id, alias_keys)
+    )
+    if confirmed:
+        return confirmed, None
+
+    scene_src = str(video_row.get("scene_match_source") or "").strip().lower()
+    scene_ext = str(video_row.get("scene_match_external_id") or "").strip()
+    resolution = _json_val(video_row.get("performer_resolution"), {})
+    if isinstance(resolution, dict) and str(resolution.get("status") or "").lower() == "conflict":
+        return None, "conflicting_metadata_sources"
+    if scene_src in TRUSTED_CONFIRMATION_SOURCES and scene_ext and isinstance(resolution, dict):
+        res_names = resolution.get("performers") or resolution.get("names") or []
+        if _names_match_aliases(res_names, alias_keys):
+            return f"scene_match:{scene_src}:{scene_ext}", None
+        if res_names and not matched_review:
+            return None, "conflicting_metadata_sources"
+
+    if matched_review:
+        return matched_review, None
+    return None, "no_independent_confirmation"
+
+
+def _source_revision(video_row: dict[str, Any], phash: str | None, canonical: str) -> str:
+    parts = [
+        str(video_row["id"]),
+        str(phash or ""),
+        str(video_row.get("scene_match_source") or ""),
+        str(video_row.get("scene_match_external_id") or ""),
+        canonical,
+    ]
+    return hashlib.sha256("|".join(parts).encode("utf-8")).hexdigest()[:16]
+
+
+def _already_recorded_auto_apply(conn: Any, job_id: str, performer_id: str) -> dict[str, Any] | None:
+    row = conn.execute(
+        "SELECT decision_id, cast_before, cast_after, added_names, cast_action "
+        "FROM face_cast_decisions_audit "
+        "WHERE job_id = %s AND performer_id = %s AND mode = 'auto' AND outcome = 'applied'",
+        (str(job_id), str(performer_id)),
+    ).fetchone()
+    if row is None:
+        return None
+    return {
+        "action": "noop",
+        "outcome": "already_applied",
+        "decision_id": int(row[0]),
+        "cast_before": _json_val(row[1], []),
+        "cast_after": _json_val(row[2], []),
+        "added": _json_val(row[3], []),
+        "cast_action": row[4],
+        "changed": False,
+    }
+
+
+def _block_result(
+    conn: Any,
+    *,
+    batch_id: str,
+    job_id: str,
+    video_id: str,
+    performer_id: str,
+    performer_name: str,
+    source_kind: str,
+    run_id: str | None,
+    mode: str,
+    reason: str,
+    cast_before: list[str],
+    phash_fp: str | None,
+    model_version: str | None,
+    source_revision: str | None = None,
+) -> dict[str, Any]:
+    decision_id = _record_audit(
+        conn,
+        batch_id=batch_id,
+        job_id=job_id,
+        video_id=video_id,
+        performer_id=performer_id,
+        performer_name=performer_name,
+        source_kind=source_kind,
+        run_id=run_id,
+        mode=mode,
+        outcome="blocked",
+        reason=reason,
+        cast_before=cast_before,
+        cast_after=None,
+        added_names=[],
+        cast_action=None,
+        confirming_source=None,
+        source_revision=source_revision,
+        phash_fingerprint=phash_fp,
+        model_version=model_version,
+    )
+    return {
+        "action": "blocked",
+        "outcome": "blocked",
+        "reason": reason,
+        "decision_id": decision_id,
+        "changed": False,
+        "mode": mode,
+    }
+
+
+def _collect_block_reason(
+    conn: Any,
+    *,
+    video_row: dict[str, Any],
+    performer_id: str,
+    alias_keys: set[str],
+    current_cast: list[str],
+    summary: dict[str, Any],
+    shadow_payload: dict[str, Any],
+    job_err: str | None,
+    perf_err: str | None,
+    model_version: str | None,
+) -> str | None:
+    video_id = str(video_row["id"])
+    reason = (
+        job_err
+        or perf_err
+        or _check_temporal_support(summary, shadow_payload)
+        or _check_opt_in_eligibility(
+            conn, performer_id, video_id, video_row.get("channel_name"), current_cast,
+        )
+        or _check_gallery_and_audit(conn, performer_id, model_version)
+    )
+    if reason:
+        return reason
+    combined_text = " ".join(
+        str(video_row.get(k) or "") for k in ("title", "source_text", "source_filename")
+    )
+    if _PROMO_OR_COMPILATION_RE.search(combined_text):
+        return "promo_or_compilation_excluded"
+    if _has_manual_override(conn, video_id):
+        return "manual_override_present"
+    if _has_rejected_claim(conn, video_id, performer_id, alias_keys):
+        return "rejected_or_skipped_claim"
+    return None
+
+
+def _write_or_simulate_cast(
+    conn: Any,
+    *,
+    mode: str,
+    batch_id: str,
+    job_id: str,
+    video_id: str,
+    performer_id: str,
+    display_name: str,
+    source_kind: str,
+    run_id: str | None,
+    current_cast: list[str],
+    confirming_source: str | None,
+    src_rev: str,
+    phash_fp: str | None,
+    model_version: str | None,
+) -> dict[str, Any]:
+    cast_after = [*current_cast, display_name]
+    cast_action = "cast_widened" if current_cast else "cast_first"
+    if mode == "shadow":
+        decision_id = _record_audit(
+            conn,
+            batch_id=batch_id,
+            job_id=job_id,
+            video_id=video_id,
+            performer_id=performer_id,
+            performer_name=display_name,
+            source_kind=source_kind,
+            run_id=run_id,
+            mode="shadow",
+            outcome="shadow_would_apply",
+            reason="shadow_simulated",
+            cast_before=current_cast,
+            cast_after=cast_after,
+            added_names=[display_name],
+            cast_action=cast_action,
+            confirming_source=confirming_source,
+            source_revision=src_rev,
+            phash_fingerprint=phash_fp,
+            model_version=model_version,
+        )
+        return {
+            "action": "shadow_would_apply",
+            "outcome": "shadow_would_apply",
+            "reason": "shadow_simulated",
+            "decision_id": decision_id,
+            "added": [display_name],
+            "cast_action": cast_action,
+            "confirming_source": confirming_source,
+            "changed": False,
+            "mode": "shadow",
+        }
+
+    live_settings = load_face_cast_settings(conn)
+    if live_settings["auto_mode"] != "auto" or not live_settings["auto_apply_enabled"]:
+        return _block_result(
+            conn,
+            batch_id=batch_id,
+            job_id=job_id,
+            video_id=video_id,
+            performer_id=performer_id,
+            performer_name=display_name,
+            source_kind=source_kind,
+            run_id=run_id,
+            mode="auto",
+            reason="kill_switch_off",
+            cast_before=current_cast,
+            phash_fp=phash_fp,
+            model_version=model_version,
+            source_revision=src_rev,
+        )
+
+    conn.execute(
+        "UPDATE videos SET performers = %s::jsonb WHERE id = %s",
+        (json.dumps(cast_after, ensure_ascii=False), video_id),
+    )
+    decision_id = _record_audit(
+        conn,
+        batch_id=batch_id,
+        job_id=job_id,
+        video_id=video_id,
+        performer_id=performer_id,
+        performer_name=display_name,
+        source_kind=source_kind,
+        run_id=run_id,
+        mode="auto",
+        outcome="applied",
+        reason="auto_applied",
+        cast_before=current_cast,
+        cast_after=cast_after,
+        added_names=[display_name],
+        cast_action=cast_action,
+        confirming_source=confirming_source,
+        source_revision=src_rev,
+        phash_fingerprint=phash_fp,
+        model_version=model_version,
+    )
+    return {
+        "action": "applied",
+        "outcome": "applied",
+        "reason": "auto_applied",
+        "decision_id": decision_id,
+        "added": [display_name],
+        "cast_before": current_cast,
+        "cast_after": cast_after,
+        "cast_action": cast_action,
+        "confirming_source": confirming_source,
+        "changed": True,
+        "mode": "auto",
+    }
+
+
+def evaluate_and_apply_face_cast(
+    conn: Any,
+    *,
+    job_id: str,
+    video_id: str,
+    summary: dict[str, Any],
+    shadow_payload: dict[str, Any],
+) -> dict[str, Any]:
+    """Run default-deny opt-in and multi-gate verification for one face-shadow decision."""
+    settings = load_face_cast_settings(conn)
+    performer_id = str(summary.get("performer_id") or "").strip()
+    level = str(summary.get("level") or "no_result")
+    mode = settings["auto_mode"]
+    wanted_mode = settings["auto_mode_wanted"]
+    model_version = str(shadow_payload.get("model_version") or "").strip() or None
+
+    if level != "auto" or not performer_id:
+        return {"action": "noop", "outcome": "noop", "mode": mode, "reason": "decision_not_auto", "changed": False}
+    if mode == "off" and wanted_mode == "off":
+        return {"action": "noop", "outcome": "noop", "mode": "off", "reason": "mode_off", "changed": False}
+
+    conn.execute("SELECT pg_advisory_xact_lock(hashtext(%s))", (f"face-cast:{video_id}",))
+
+    video_cur = conn.execute(
+        "SELECT id, title, channel_name, performers, scene_match_source, "
+        "scene_match_external_id, source_text, source_filename, performer_resolution "
+        "FROM videos WHERE id = %s FOR UPDATE",
+        (str(video_id),),
+    )
+    vrow = video_cur.fetchone()
+    if vrow is None:
+        return {"action": "noop", "outcome": "noop", "mode": mode, "reason": "unknown_video", "changed": False}
+    video_row = dict(zip([col.name for col in video_cur.description], vrow))
+    current_cast = cast_names(video_row.get("performers"))
+    phash_fp, source_kind, run_id, job_err = _check_job_and_phash(conn, job_id, str(video_id))
+    batch_id = run_id or f"job:{job_id}"
+
+    if mode == "off":
+        return _block_result(
+            conn,
+            batch_id=batch_id,
+            job_id=job_id,
+            video_id=str(video_id),
+            performer_id=performer_id,
+            performer_name=performer_id,
+            source_kind=source_kind,
+            run_id=run_id,
+            mode="auto" if wanted_mode == "auto" else "off",
+            reason="kill_switch_off",
+            cast_before=current_cast,
+            phash_fp=phash_fp,
+            model_version=model_version,
+        )
+
+    canonical, alias_keys, perf_err = _resolve_performer(conn, performer_id)
+    display_name = canonical or performer_id
+    src_rev = _source_revision(video_row, phash_fp, display_name)
+
+    if mode == "auto":
+        existing = _already_recorded_auto_apply(conn, job_id, performer_id)
+        if existing is not None:
+            return existing
+
+    block_reason = _collect_block_reason(
+        conn,
+        video_row=video_row,
+        performer_id=performer_id,
+        alias_keys=alias_keys,
+        current_cast=current_cast,
+        summary=summary,
+        shadow_payload=shadow_payload,
+        job_err=job_err,
+        perf_err=perf_err,
+        model_version=model_version,
+    )
+    if block_reason:
+        return _block_result(
+            conn,
+            batch_id=batch_id,
+            job_id=job_id,
+            video_id=str(video_id),
+            performer_id=performer_id,
+            performer_name=display_name,
+            source_kind=source_kind,
+            run_id=run_id,
+            mode=mode,
+            reason=block_reason,
+            cast_before=current_cast,
+            phash_fp=phash_fp,
+            model_version=model_version,
+            source_revision=src_rev,
+        )
+
+    if any(flatten_name(name) in alias_keys for name in current_cast):
+        decision_id = _record_audit(
+            conn,
+            batch_id=batch_id,
+            job_id=job_id,
+            video_id=str(video_id),
+            performer_id=performer_id,
+            performer_name=display_name,
+            source_kind=source_kind,
+            run_id=run_id,
+            mode=mode,
+            outcome="already_in_cast",
+            reason="already_in_cast",
+            cast_before=current_cast,
+            cast_after=current_cast,
+            added_names=[],
+            cast_action=None,
+            confirming_source=None,
+            source_revision=src_rev,
+            phash_fingerprint=phash_fp,
+            model_version=model_version,
+        )
+        return {
+            "action": "already_in_cast",
+            "outcome": "already_in_cast",
+            "reason": "already_in_cast",
+            "decision_id": decision_id,
+            "changed": False,
+            "mode": mode,
+        }
+
+    confirming_source, conf_err = _find_independent_confirmation(
+        conn, video_row, performer_id, alias_keys,
+    )
+    if conf_err:
+        return _block_result(
+            conn,
+            batch_id=batch_id,
+            job_id=job_id,
+            video_id=str(video_id),
+            performer_id=performer_id,
+            performer_name=display_name,
+            source_kind=source_kind,
+            run_id=run_id,
+            mode=mode,
+            reason=conf_err,
+            cast_before=current_cast,
+            phash_fp=phash_fp,
+            model_version=model_version,
+            source_revision=src_rev,
+        )
+
+    return _write_or_simulate_cast(
+        conn,
+        mode=mode,
+        batch_id=batch_id,
+        job_id=job_id,
+        video_id=str(video_id),
+        performer_id=performer_id,
+        display_name=display_name,
+        source_kind=source_kind,
+        run_id=run_id,
+        current_cast=current_cast,
+        confirming_source=confirming_source,
+        src_rev=src_rev,
+        phash_fp=phash_fp,
+        model_version=model_version,
+    )
+
+
+def _check_undo_conflict(
+    conn: Any,
+    *,
+    decision_id: int,
+    video_id: str,
+    performer_id: str,
+    current_cast: list[str],
+    expected_after: list[str],
+    added_names: list[str],
+) -> str | None:
+    if _has_manual_override(conn, video_id):
+        return "manual_override_present"
+    human_cast = conn.execute(
+        "SELECT 1 FROM video_cast_proposals vcp "
+        "JOIN face_cast_decisions_audit a ON a.decision_id = %s "
+        "WHERE vcp.video_id = %s AND vcp.performer_id = %s "
+        "AND vcp.status = 'approved' AND vcp.decided_at > a.created_at LIMIT 1",
+        (int(decision_id), video_id, performer_id),
+    ).fetchone()
+    if human_cast is not None:
+        return "human_confirmed_after_apply"
+    if [flatten_name(x) for x in current_cast] != [flatten_name(x) for x in expected_after]:
+        return "cast_modified_since_apply"
+    added_keys = {flatten_name(x) for x in added_names}
+    if not added_keys or not any(flatten_name(x) in added_keys for x in current_cast):
+        return "added_name_not_present"
+    return None
+
+
+def revert_face_cast_decision(
+    conn: Any,
+    decision_id: int,
+    *,
+    actor: str = "admin",
+    reason: str = "",
+    dry_run: bool = False,
+) -> dict[str, Any]:
+    """Safely revert one auto-applied face cast addition if unchanged since apply."""
+    row = conn.execute(
+        "SELECT decision_id, video_id, performer_id, performer_name, outcome, "
+        "cast_before, cast_after, added_names, created_at, reverted_at "
+        "FROM face_cast_decisions_audit WHERE decision_id = %s"
+        + ("" if dry_run else " FOR UPDATE"),
+        (int(decision_id),),
+    ).fetchone()
+    if row is None:
+        return {"changed": False, "status": "not_found", "decision_id": int(decision_id)}
+    video_id = str(row[1])
+    performer_id = str(row[2])
+    outcome = str(row[4])
+    if outcome == "reverted" or row[9] is not None:
+        return {"changed": False, "status": "already_reverted", "decision_id": int(decision_id)}
+    if outcome != "applied":
+        return {
+            "changed": False,
+            "status": "not_applied",
+            "outcome": outcome,
+            "decision_id": int(decision_id),
+        }
+
+    if not dry_run:
+        conn.execute("SELECT pg_advisory_xact_lock(hashtext(%s))", (f"face-cast:{video_id}",))
+
+    vrow = conn.execute(
+        "SELECT performers FROM videos WHERE id = %s" + ("" if dry_run else " FOR UPDATE"),
+        (video_id,),
+    ).fetchone()
+    if vrow is None:
+        return {"changed": False, "status": "video_missing", "decision_id": int(decision_id)}
+
+    current_cast = cast_names(vrow[0])
+    expected_after = [str(x) for x in (_json_val(row[6], []) or [])]
+    added_names = [str(x) for x in (_json_val(row[7], []) or [])]
+    conflict = _check_undo_conflict(
+        conn,
+        decision_id=int(decision_id),
+        video_id=video_id,
+        performer_id=performer_id,
+        current_cast=current_cast,
+        expected_after=expected_after,
+        added_names=added_names,
+    )
+    if conflict is not None:
+        if not dry_run:
+            conn.execute(
+                "UPDATE face_cast_decisions_audit SET outcome = 'revert_conflict', "
+                "revert_note = %s WHERE decision_id = %s",
+                (conflict, int(decision_id)),
+            )
+        return {
+            "changed": False,
+            "status": "conflict",
+            "reason": conflict,
+            "decision_id": int(decision_id),
+            "video_id": video_id,
+        }
+
+    added_keys = {flatten_name(x) for x in added_names}
+    restored_cast = [name for name in current_cast if flatten_name(name) not in added_keys]
+    if dry_run:
+        return {
+            "changed": False,
+            "status": "would_revert",
+            "decision_id": int(decision_id),
+            "video_id": video_id,
+            "removed_names": added_names,
+            "restored_cast": restored_cast,
+        }
+
+    conn.execute(
+        "UPDATE videos SET performers = %s::jsonb WHERE id = %s",
+        (json.dumps(restored_cast, ensure_ascii=False), video_id),
+    )
+    conn.execute(
+        "UPDATE face_cast_decisions_audit SET outcome = 'reverted', "
+        "reverted_at = CURRENT_TIMESTAMP, reverted_by = %s, revert_note = %s "
+        "WHERE decision_id = %s",
+        (str(actor)[:120] or "admin", str(reason or "manual_revert")[:500], int(decision_id)),
+    )
+    return {
+        "changed": True,
+        "status": "reverted",
+        "decision_id": int(decision_id),
+        "video_id": video_id,
+        "removed_names": added_names,
+        "restored_cast": restored_cast,
+    }
+
+
+def revert_face_cast_batch(
+    conn: Any,
+    batch_id: str,
+    *,
+    actor: str = "admin",
+    reason: str = "",
+    dry_run: bool = False,
+) -> dict[str, Any]:
+    """Revert all auto-applied decisions for ``batch_id`` in reverse chronological order."""
+    rows = conn.execute(
+        "SELECT decision_id FROM face_cast_decisions_audit "
+        "WHERE batch_id = %s AND outcome = 'applied' AND reverted_at IS NULL "
+        "ORDER BY decision_id DESC",
+        (str(batch_id),),
+    ).fetchall()
+    items = [
+        revert_face_cast_decision(
+            conn, int(decision_id), actor=actor, reason=reason, dry_run=dry_run,
+        )
+        for (decision_id,) in rows
+    ]
+    return {
+        "batch_id": str(batch_id),
+        "dry_run": bool(dry_run),
+        "total": len(items),
+        "reverted": sum(1 for i in items if i["status"] in {"reverted", "would_revert"}),
+        "conflicts": sum(1 for i in items if i["status"] == "conflict"),
+        "items": items,
+    }

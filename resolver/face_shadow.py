@@ -514,5 +514,42 @@ def evaluate_face_shadow(
     )
     store_decision(db_url, job_id, shadow_payload, summary, settings=settings, logger=log)
     store_evidence(db_url, job_id, shadow_payload, summary, galleries=galleries, logger=log)
-    record_decision_proposal(db_url, job_id, shadow_payload, summary, logger=log)
+    auto_cast = apply_auto_cast_if_enabled(db_url, job_id, shadow_payload, summary, logger=log)
+    if auto_cast is not None:
+        summary["auto_cast"] = auto_cast
+    if not (auto_cast and auto_cast.get("outcome") == "applied"):
+        record_decision_proposal(db_url, job_id, shadow_payload, summary, logger=log)
     return summary
+
+
+def apply_auto_cast_if_enabled(
+    db_url: str | None,
+    job_id: str,
+    shadow_payload: dict[str, Any],
+    summary: dict[str, Any],
+    *,
+    logger: logging.Logger | None = None,
+) -> dict[str, Any] | None:
+    """Evaluate A50-A51 auto-cast policy in its own transaction when DB is available."""
+    log = logger or LOGGER
+    video_id = str(shadow_payload.get("video_id") or "").strip()
+    if not db_url or not video_id:
+        return None
+    try:
+        from common.face_cast_auto import evaluate_and_apply_face_cast
+
+        conn = db.connect(db_url)
+        try:
+            with conn:
+                return evaluate_and_apply_face_cast(
+                    conn,
+                    job_id=job_id,
+                    video_id=video_id,
+                    summary=summary,
+                    shadow_payload=shadow_payload,
+                )
+        finally:
+            conn.close()
+    except Exception as exc:
+        log.warning("Auto-cast policy skipped for job %s (%s)", job_id, type(exc).__name__)
+        return {"action": "failed", "outcome": "failed", "reason": type(exc).__name__, "changed": False}
