@@ -970,6 +970,12 @@ class TelegramProvider(BaseProvider):
 
             target_doc_id = getattr(target_doc, "id", None) or unique_id
             canonical_cache_key = f"tg:{channel_ref}:{message_id}:{target_doc_id}:{int(total)}"
+            from common import transfer_priority
+
+            background = (
+                transfer_priority.current_transfer_role() != "playback"
+                and transfer_priority.priority_enabled()
+            )
             async for chunk in manager.stream(
                 key=canonical_cache_key,
                 offset=offset or 0,
@@ -978,6 +984,7 @@ class TelegramProvider(BaseProvider):
                 fetch=_fetch,
                 job_key=_account_id,
                 account_id=_account_id,
+                background=background,
             ):
                 yield chunk
 

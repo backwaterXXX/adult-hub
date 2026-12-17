@@ -296,7 +296,12 @@ class TestOneCheck(LinkcheckHarness):
         self.assertEqual(client.url(),
                          "http://resolver:8080/admin/play/telegram:-100:42/stream?mode=proxy")
         request = client.request()
-        self.assertEqual(request["headers"], {**self.module.BROWSER_HEADERS, "Range": "bytes=0-8192"})
+        expected_headers = {**self.module.BROWSER_HEADERS, "Range": "bytes=0-8192",
+                            "X-Adult-Hub-Transfer": "probe"}
+        token = __import__("common.config", fromlist=["get_internal_api_token"]).get_internal_api_token()
+        if token:
+            expected_headers["X-Internal-Token"] = token
+        self.assertEqual(request["headers"], expected_headers)
         self.assertFalse(request["follow_redirects"])
         self.assertEqual(request["timeout"], 35.0)
 

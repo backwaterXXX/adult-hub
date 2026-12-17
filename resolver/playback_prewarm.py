@@ -17,6 +17,8 @@ import time
 from collections import OrderedDict
 from typing import Any
 
+from common import transfer_priority
+
 logger = logging.getLogger("resolver")
 
 # Sequential streaming keeps no byte cache, so the smallest legal MTProto
@@ -54,14 +56,24 @@ def _head_bytes() -> int:
     return PREWARM_PROBE_BYTES
 
 
+async def _wait_for_playback_turn() -> None:
+    if transfer_priority.priority_enabled() and transfer_priority.playback_active():
+        await transfer_priority.async_wait_for_playback_end()
+
+
 async def _read_range(
     prov: Any, raw_id: str, offset: int, length: int | None,
     max_bytes: int = PREWARM_MAX_READ_BYTES,
 ) -> bytes:
     """Bounded read of one range through the provider's download path."""
-    stream = prov.download_range(raw_id, offset, length)
-    if inspect.isawaitable(stream):
-        stream = await stream
+    # Prewarm is background work: it must not create a viewer lease and it
+    # yields while a viewer is active.  This runs in a fire-and-forget task,
+    # never inside the client's 202 request.
+    await _wait_for_playback_turn()
+    with transfer_priority.transfer_role("background"):
+        stream = prov.download_range(raw_id, offset, length)
+        if inspect.isawaitable(stream):
+            stream = await stream
     data = bytearray()
     try:
         async for chunk in stream:
@@ -88,8 +100,10 @@ async def prewarm_stream_chain(prov: Any, raw_id: str) -> dict[str, Any]:
     if not _is_parallel_stream_enabled():
         return result
 
+    await _wait_for_playback_turn()
     file_size = getattr(prov, "file_size", None)
-    total = await file_size(raw_id) if callable(file_size) else None
+    with transfer_priority.transfer_role("background"):
+        total = await file_size(raw_id) if callable(file_size) else None
     if total:
         result["file_size"] = int(total)
     if not total or b"moov" in head:

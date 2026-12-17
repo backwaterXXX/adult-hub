@@ -20,6 +20,8 @@ from urllib.parse import quote
 import logging
 
 import httpx
+from common import transfer_priority
+from common.transfer_priority import PlaybackDeferred
 from common.telegram_transfer_budget import (
     DailyTelegramTransferBudgetExceeded,
     DailyTelegramTransferBudgetUnavailable,
@@ -263,7 +265,12 @@ class FingerprintBudget:
             if os.path.exists(temporary):
                 os.unlink(temporary)
 
+    def _check_playback_gate(self) -> None:
+        if transfer_priority.priority_enabled() and transfer_priority.playback_active():
+            raise PlaybackDeferred("pHash transfer deferred for active playback")
+
     def load_size(self) -> int:
+        self._check_playback_gate()
         with self.http_client.stream("HEAD", self.stream_url, timeout=15.0) as response:
             response.raise_for_status()
             raw = response.headers.get("content-length")
@@ -319,6 +326,10 @@ class FingerprintBudget:
 
     def _budgeted_length(self, length: int) -> Optional[int]:
         """Clamp a fetch to the remaining budget and reserve it. Returns None when the fetch loop must stop."""
+        # Cached local blocks were already served above; only a new network
+        # reservation/debit waits for the viewer.  Nothing is charged when we
+        # defer, so retry/resume never pays twice.
+        self._check_playback_gate()
         remaining = self.budget - self.bytes_read
         if remaining <= 0:
             if self.cache_dir is None:
@@ -362,13 +373,17 @@ class FingerprintBudget:
         ) from last_error
 
     def _stream_block(self, fetch_start: int, end: int, length: int) -> bytes:
+        headers = {"Range": f"bytes={fetch_start}-{end}"}
+        headers.update(transfer_priority.background_request_headers("phash"))
         with self.http_client.stream(
             "GET", self.stream_url,
-            headers={"Range": f"bytes={fetch_start}-{end}",
-                     "X-Adult-Hub-Transfer": "phash"},
+            headers=headers,
             timeout=block_timeout_seconds(),
         ) as response:
             status = int(getattr(response, "status_code", 0) or 0)
+            if transfer_priority.is_deferred_response(
+                    status, getattr(response, "headers", {}) or {}):
+                raise PlaybackDeferred("Resolver deferred pHash range during playback")
             if status != 206:
                 message = f"Resolver answered {status} for bytes {fetch_start}-{end}"
                 if status in (408, 429) or status >= 500:
@@ -485,8 +500,12 @@ def _emit_phash_size(size_sink: Optional[Callable[[int], None]], chosen_variant:
 
 def _start_range_server(budget: FingerprintBudget, duration: Optional[float] = None):
     """Serve one film to FFmpeg, sizing responses to the media around each seek."""
-    virtual_mp4 = _FaststartMP4(budget)
     server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _RangeHandler)
+    try:
+        virtual_mp4 = _FaststartMP4(budget)
+    except BaseException:
+        server.server_close()
+        raise
     server.fingerprint_budget = budget
     server.virtual_mp4 = virtual_mp4
     server.request_ranges = []
@@ -503,6 +522,9 @@ def _raise_frame_failure(server, budget: FingerprintBudget, result) -> None:
     """Raise the most specific error for a failed ffmpeg frame extraction."""
     raw_transfer_error = getattr(server, "transfer_error", None)
     transfer_error = str(raw_transfer_error or "").lower()
+    if ("playback deferred" in transfer_error
+            or "deferred for active playback" in transfer_error):
+        raise PlaybackDeferred("pHash transfer deferred for active playback")
     if "fingerprint transfer ledger" in transfer_error:
         raise DailyTelegramTransferBudgetUnavailable(transfer_error)
     if "telegram fingerprint daily transfer" in transfer_error:

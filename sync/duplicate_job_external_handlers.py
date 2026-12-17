@@ -544,7 +544,11 @@ def _action_artwork_generate(conn, job_id, payload, media_dir, services):
     variant = _artwork_variant(payload, api_base, video_id)
 
     stream_query = f"?variant={quote(str(variant), safe='')}" if variant else ""
-    stream_url = f"{api_base}/play/{quote(video_id, safe='')}/stream{stream_query}"
+    separator = "&" if stream_query else "?"
+    stream_url = (
+        f"{api_base}/play/{quote(video_id, safe='')}/stream{stream_query}"
+        f"{separator}usage=probe"
+    )
     success, error = _extract_artwork_frame(
         extract_video_frame, stream_url, dest, offset=offset, timeout=timeout,
     )

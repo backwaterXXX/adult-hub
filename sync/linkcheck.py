@@ -16,7 +16,7 @@ or failure rate above --max-fail-rate.
 
 import argparse
 import os
-from common import db
+from common import db, transfer_priority
 import sys
 import time
 from pathlib import Path
@@ -119,6 +119,7 @@ def _sample_response(client: "httpx.Client", url: str, *, follow_redirects: bool
     """Request the first bytes of a URL; ``sample_size(status)`` picks how many to read."""
     headers = dict(BROWSER_HEADERS)
     headers["Range"] = "bytes=0-8192"
+    headers.update(transfer_priority.background_request_headers("probe"))
     with client.stream(
         "GET",
         url,

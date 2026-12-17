@@ -50,6 +50,8 @@ class _Job:
         "reserved_bytes",
         "started",
         "account_id",
+        "background",
+        "preempted",
     )
 
     def __init__(
@@ -62,6 +64,7 @@ class _Job:
         priority: int,
         cache_key: Optional[str] = None,
         account_id: Optional[str] = None,
+        background: bool = False,
     ):
         self.key: str = key
         self.cache_key: str = cache_key or key
@@ -69,7 +72,11 @@ class _Job:
         self.offset: int = offset
         self.length: int = length
         self.fetch_fn = fetch_fn
-        self.priority: int = priority  # 0: DEMAND, 1: PREFETCH
+        self.background: bool = bool(background)
+        # Viewer demand 0 < viewer prefetch 1 < background demand 2 < background prefetch 3.
+        self.priority: int = (2 if self.background else 0) if priority == 0 else (
+            3 if self.background else 1)
+        self.preempted: bool = False
         self.created_at: float = time.monotonic()
         # Readiness signal only: never holds block bytes, so completed jobs
         # retained in registered_jobs cannot keep evicted blocks alive.
@@ -203,6 +210,51 @@ class ParallelTelegramStreamManager:
                 self._current_cache_bytes -= entry.size
                 self.on_eviction(k[0], k[1], entry.size)
 
+    def _background_limit_locked(self) -> int:
+        # Keep viewer slots available while background work is queued.
+        reserve = min(2, max(0, self.global_workers - 1))
+        return max(1, self.global_workers - reserve)
+
+    def _background_running_locked(self) -> int:
+        return sum(1 for j in self._jobs.values() if j.started and j.background)
+
+    def _can_start_job_locked(self, j: _Job) -> bool:
+        if self._running_jobs_by_key[j.key] >= self.workers:
+            return False
+        if (self.account_workers is not None and j.account_id
+                and self._running_jobs_by_account[j.account_id] >= self.account_workers):
+            return False
+        if j.background and self._background_running_locked() >= self._background_limit_locked():
+            return False
+        return True
+
+    def _preempt_prefetch_locked(self) -> bool:
+        """Free a worker slot held by prefetch when a viewer demand block is waiting."""
+        from common import transfer_priority
+
+        if not transfer_priority.priority_enabled():
+            return False
+        waiting_demand = [
+            j for j in self._jobs.values()
+            if not j.started and len(j.consumers) > 0 and j.priority == 0
+        ]
+        if not waiting_demand:
+            return False
+        demand_keys = {j.key for j in waiting_demand}
+        prefetches = [
+            j for j in self._jobs.values()
+            if j.started and j.priority in (1, 3) and j.fetch_task is not None
+            and not j.fetch_task.done()
+        ]
+        if not prefetches:
+            return False
+        prefetches.sort(key=lambda j: (
+            0 if j.key not in demand_keys else 1, -j.priority, j.created_at))
+        victim = prefetches[0]
+        victim.preempted = True
+        victim.fetch_task.cancel()
+        return True
+
     def _maybe_start_workers(self) -> None:
         if self._closed:
             return
@@ -213,21 +265,15 @@ class ParallelTelegramStreamManager:
             ]
             if not unstarted:
                 break
-            can_run = any(
-                self._running_jobs_by_key[j.key] < self.workers
-                and (
-                    self.account_workers is None
-                    or not j.account_id
-                    or self._running_jobs_by_account[j.account_id] < self.account_workers
-                )
-                for j in unstarted
-            )
+            can_run = any(self._can_start_job_locked(j) for j in unstarted)
             if not can_run:
                 break
             self._active_workers += 1
             task = asyncio.create_task(self._worker_loop())
             self._worker_tasks.add(task)
             task.add_done_callback(self._worker_tasks.discard)
+        if self._active_workers >= self.global_workers:
+            self._preempt_prefetch_locked()
 
     async def _worker_loop(self) -> None:
         try:
@@ -236,14 +282,8 @@ class ParallelTelegramStreamManager:
                 async with self._lock:
                     candidates = [
                         j for j in self._jobs.values()
-                        if not j.started
-                        and len(j.consumers) > 0
-                        and self._running_jobs_by_key[j.key] < self.workers
-                        and (
-                            self.account_workers is None
-                            or not j.account_id
-                            or self._running_jobs_by_account[j.account_id] < self.account_workers
-                        )
+                        if not j.started and len(j.consumers) > 0
+                        and self._can_start_job_locked(j)
                     ]
                     if not candidates:
                         # No runnable unstarted jobs
@@ -303,6 +343,7 @@ class ParallelTelegramStreamManager:
         start_time = time.monotonic()
         timeout_seconds = self.download_timeout_seconds
         attempts = 1 + self.timeout_retries
+        preempted = False
         try:
             for attempt in range(1, attempts + 1):
                 fetch_task = asyncio.create_task(job.fetch_fn(job.offset, job.length))
@@ -315,18 +356,16 @@ class ParallelTelegramStreamManager:
                 except asyncio.TimeoutError:
                     exc = asyncio.TimeoutError(f"Block fetch timed out after {timeout_seconds}s")
                     if attempt < attempts:
-                        # A timed-out fetch usually means the DC connection went
-                        # stale and Telegram is reconnecting it in the background;
-                        # retrying immediately lands on the fresh connection
-                        # instead of failing playback (a manual refresh does the
-                        # same, just slower).
                         logger.warning(
                             "Block fetch for %s block %s timed out after %ss "
                             "(attempt %d/%d); retrying",
                             job.key, job.block_index, timeout_seconds, attempt, attempts,
                         )
                 except asyncio.CancelledError:
-                    exc = asyncio.CancelledError()
+                    if job.preempted:
+                        preempted = True
+                    else:
+                        exc = asyncio.CancelledError()
                     break
                 except BaseException as e:
                     exc = e
@@ -334,13 +373,32 @@ class ParallelTelegramStreamManager:
         finally:
             job.fetch_task = None
             async with self._lock:
-                self._release_job_locked(job)
-                if exc is None and data is not None:
-                    self._store_fetched_block_locked(job, data, start_time)
+                if preempted:
+                    self._release_preempted_job_locked(job)
                 else:
-                    self._fail_job_locked(job, exc)
+                    self._release_job_locked(job)
+                    if exc is None and data is not None:
+                        self._store_fetched_block_locked(job, data, start_time)
+                    else:
+                        self._fail_job_locked(job, exc)
                 self._mem_cond.notify_all()
                 self._maybe_start_workers()
+
+    def _release_preempted_job_locked(self, job: _Job) -> None:
+        """Return a preempted prefetch job to the queue without losing consumers."""
+        if job.key in self._running_jobs_by_key:
+            self._running_jobs_by_key[job.key] -= 1
+            if self._running_jobs_by_key[job.key] <= 0:
+                self._running_jobs_by_key.pop(job.key, None)
+        if job.account_id and job.account_id in self._running_jobs_by_account:
+            self._running_jobs_by_account[job.account_id] -= 1
+            if self._running_jobs_by_account[job.account_id] <= 0:
+                self._running_jobs_by_account.pop(job.account_id, None)
+        if job.reserved_bytes > 0:
+            self._reserved_inflight_bytes = max(0, self._reserved_inflight_bytes - job.reserved_bytes)
+            job.reserved_bytes = 0
+        job.started = False
+        job.preempted = False
 
     def _release_job_locked(self, job: _Job) -> None:
         if job.key in self._running_jobs_by_key:
@@ -409,6 +467,7 @@ class ParallelTelegramStreamManager:
         fetch: Callable[[int, int], Awaitable[bytes]],
         job_key: Optional[str] = None,
         account_id: Optional[str] = None,
+        background: bool = False,
     ) -> AsyncIterator[bytes]:
         """Stream byte range with bounded parallel fetching and prefetching."""
         if self._closed:
@@ -442,6 +501,7 @@ class ParallelTelegramStreamManager:
                 entry, job = await self._acquire_block(
                     key, effective_job_key, cur_blk, total, fetch, consumer_token, registered_jobs,
                     last_block, read_ahead_blocks, account_id=effective_account_id,
+                    background=background,
                 )
                 current_pinned = entry
 
@@ -491,6 +551,7 @@ class ParallelTelegramStreamManager:
         last_block: int,
         read_ahead_blocks: int,
         account_id: Optional[str] = None,
+        background: bool = False,
     ) -> Tuple[_CacheEntry, Optional[_Job]]:
         """Pin the cache entry for one block, waiting for its fetch if needed."""
         cache_key = (key, cur_blk)
@@ -515,13 +576,14 @@ class ParallelTelegramStreamManager:
                 if entry is None:
                     job = self._attach_demand_locked(
                         key, job_key, cur_blk, total, fetch, consumer_token, registered_jobs,
-                        account_id=account_id,
+                        account_id=account_id, background=background,
                     )
 
                 # 2. Prefetch blocks ahead within window
                 self._schedule_prefetch_locked(
                     key, job_key, cur_blk, last_block, read_ahead_blocks, total, fetch,
                     consumer_token, registered_jobs, now, account_id=account_id,
+                    background=background,
                 )
 
                 self._maybe_start_workers()
@@ -565,6 +627,7 @@ class ParallelTelegramStreamManager:
         consumer_token: object,
         registered_jobs: Dict[Tuple[str, int], _Job],
         account_id: Optional[str] = None,
+        background: bool = False,
     ) -> _Job:
         """Attach the reader to an existing job or create a demand job for the block."""
         job_map_key = (job_key, cur_blk)
@@ -576,12 +639,13 @@ class ParallelTelegramStreamManager:
             job.consumers.add(consumer_token)
             job.demand_consumers.add(consumer_token)
             registered_jobs[job_map_key] = job
-            if job.priority > 0:
-                job.priority = 0  # Promote to demand
+            demand_priority = 2 if job.background else 0
+            if job.priority > demand_priority:
+                job.priority = demand_priority  # Promote to demand
         else:
             job = _Job(
                 job_key, cur_blk, blk_off, blk_len, fetch, priority=0,
-                cache_key=key, account_id=account_id,
+                cache_key=key, account_id=account_id, background=background,
             )
             job.consumers.add(consumer_token)
             job.demand_consumers.add(consumer_token)
@@ -602,12 +666,13 @@ class ParallelTelegramStreamManager:
         registered_jobs: Dict[Tuple[str, int], _Job],
         now: float,
         account_id: Optional[str] = None,
+        background: bool = False,
     ) -> None:
         prefetch_end = min(last_block + 1, cur_blk + 1 + read_ahead_blocks)
         for ahead_blk in range(cur_blk + 1, prefetch_end):
             self._schedule_prefetch_block_locked(
                 key, job_key, ahead_blk, total, fetch, consumer_token, registered_jobs, now,
-                account_id=account_id,
+                account_id=account_id, background=background,
             )
 
     def _schedule_prefetch_block_locked(
@@ -621,6 +686,7 @@ class ParallelTelegramStreamManager:
         registered_jobs: Dict[Tuple[str, int], _Job],
         now: float,
         account_id: Optional[str] = None,
+        background: bool = False,
     ) -> None:
         ahead_key = (key, ahead_blk)
         cached_entry = self._cache.get(ahead_key)
@@ -640,7 +706,7 @@ class ParallelTelegramStreamManager:
         else:
             new_job = _Job(
                 job_key, ahead_blk, blk_off, blk_len, fetch, priority=1,
-                cache_key=key, account_id=account_id,
+                cache_key=key, account_id=account_id, background=background,
             )
             new_job.consumers.add(consumer_token)
             self._jobs[ahead_job_key] = new_job

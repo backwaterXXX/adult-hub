@@ -281,6 +281,32 @@ def finish_failure(db_url: str | None, job: dict, error_code: str, *, retryable:
         conn.close()
 
 
+def defer_for_playback(db_url: str | None, job: dict) -> bool:
+    """Requeue a claimed visual job when a viewer interrupted its transfer."""
+    conn = db.connect(db_url)
+    try:
+        now = int(time.time())
+        changed = conn.execute(
+            """UPDATE video_visual_jobs SET state='queued',attempts=GREATEST(attempts-1,0),
+               available_at=%s,lease_token=NULL,lease_until=NULL,error_code=NULL,error_detail='',
+               updated_at=%s WHERE id=%s AND state='processing' AND lease_token=%s""",
+            (now, now, job["id"], job["lease_token"]),
+        ).rowcount
+        if job.get("kind") == "verify_pair":
+            conn.execute(
+                """UPDATE video_visual_comparisons SET state='queued',updated_at=%s
+                   WHERE id=%s AND state='processing'""",
+                (now, job["id"]),
+            )
+        conn.commit()
+        return changed == 1
+    except Exception:
+        conn.rollback()
+        raise
+    finally:
+        conn.close()
+
+
 def recover_expired(db_url: str | None, *, force: bool = False) -> int:
     """Return abandoned jobs to the queue, failing the ones out of attempts.
 

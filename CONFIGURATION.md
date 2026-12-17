@@ -60,6 +60,12 @@ Configure these settings in `.env` or Compose only when tuning specific performa
 | `TELEGRAM_DOWNLOAD_BLOCK_TIMEOUT_SECONDS` | `45` | Per-block stall timeout; failed blocks retry immediately. |
 | `TELEGRAM_SESSION_PATH` | `/data/telegram.session` | MTProto session database path (falls back to legacy `/cache/telegram.session` if present). |
 | `TELEGRAM_SIGNATURE_CHANNEL` | `""` | Telegram handle used in video captions to detect cast lists. |
+| `PLAYBACK_PRIORITY_ENABLED` | `true` | While a playback lease is active, yield background pHash/thumbnail/OSHASH/prewarm transfers and keep viewer demand ahead of prefetch; `false` disables the priority path without a migration. |
+| `PLAYBACK_PRIORITY_POLL_SECONDS` | `0.5` | Base polling interval for background clients waiting for the last viewer to finish (backs off to 2 s). |
+| `PLAYBACK_PRIORITY_WORKER_POLL_SECONDS` | `2` | Worker sleep while a viewer is active; the queue performs no DB probes during that wait. |
+| `TELEGRAM_PLAYBACK_LEASE_SECONDS` | `90` | Active playback lease TTL, renewed by heartbeat. |
+| `TELEGRAM_PLAYBACK_GRACE_SECONDS` | `5` | Short protection kept after a stream ends so a seek/next Range has no unprotected gap. |
+| `TELEGRAM_PLAYBACK_ERROR_GRACE_SECONDS` | `30` | Bounded fail-closed window when the shared lease file/lock is unreadable; afterwards background resumes. |
 
 ### 2.3 Fingerprinting & Video pHash Budgets
 

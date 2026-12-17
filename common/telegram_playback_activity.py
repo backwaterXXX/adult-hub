@@ -1,8 +1,13 @@
 """Cross-process leases for active Telegram playback streams.
 
 The resolver and its pHash subprocesses share ``/data``. A short file lease
-lets pHash throttle itself while a real Telegram playback request is open,
+lets background work yield while a real Telegram playback request is open,
 without relying on optional playback diagnostics.
+
+Only trusted server routes may create a playback lease.  A finished lease is
+kept for a short grace period so a seek or the next HTTP Range of the same
+player does not open an unprotected gap; after that it expires like any other
+stale entry.
 """
 
 from __future__ import annotations
@@ -20,6 +25,41 @@ logger = logging.getLogger(__name__)
 
 DEFAULT_PATH = "/data/cache/active-telegram-playbacks.json"
 LEASE_SECONDS = 90
+GRACE_SECONDS = 5.0
+ERROR_GRACE_SECONDS = 30.0
+_READ_ERROR_SINCE: dict[str, float] = {}
+
+
+def _env_seconds(name: str, default: float, minimum: float, maximum: float) -> float:
+    raw = (os.getenv(name) or "").strip()
+    if not raw:
+        return default
+    try:
+        value = float(raw)
+    except ValueError:
+        return default
+    if value < minimum or value > maximum:
+        return default
+    return value
+
+
+def lease_seconds() -> float:
+    """Lifetime of an actively refreshed lease (bounded, env-tunable)."""
+    return _env_seconds("TELEGRAM_PLAYBACK_LEASE_SECONDS", float(LEASE_SECONDS), 5.0, 900.0)
+
+
+def grace_seconds() -> float:
+    """Short protection kept after a stream ends (for seek/Range gaps)."""
+    return _env_seconds("TELEGRAM_PLAYBACK_GRACE_SECONDS", GRACE_SECONDS, 0.0, 60.0)
+
+
+def error_grace_seconds() -> float:
+    """Bounded fail-closed window when the ledger itself cannot be read."""
+    return _env_seconds("TELEGRAM_PLAYBACK_ERROR_GRACE_SECONDS", ERROR_GRACE_SECONDS, 1.0, 300.0)
+
+
+def _now() -> float:
+    return time.time()
 
 
 def _paths() -> tuple[Path, Path]:
@@ -33,7 +73,8 @@ def _read(path: Path, now: float) -> dict[str, float]:
         if not isinstance(raw, dict):
             raise ValueError("invalid playback activity file")
         return {str(key): float(expiry) for key, expiry in raw.items()
-                if isinstance(expiry, (int, float)) and expiry > now}
+                if isinstance(expiry, (int, float)) and not isinstance(expiry, bool)
+                and expiry > now}
     except FileNotFoundError:
         return {}
 
@@ -43,8 +84,13 @@ def _update(mutator):
     path.parent.mkdir(parents=True, exist_ok=True)
     with lock_path.open("a+") as lock:
         fcntl.flock(lock.fileno(), fcntl.LOCK_EX)
-        now = time.time()
-        entries = _read(path, now)
+        now = _now()
+        try:
+            entries = _read(path, now)
+        except (OSError, ValueError, json.JSONDecodeError):
+            # A writer repairs a corrupt ledger by replacing it with a valid
+            # empty/updated map; this also lets a new playback restore protection.
+            entries = {}
         result = mutator(entries, now)
         fd, temporary = tempfile.mkstemp(prefix="telegram-playback-", dir=path.parent)
         try:
@@ -63,33 +109,63 @@ def _update(mutator):
 def begin_playback() -> str:
     """Register an active playback lease and return its opaque handle."""
     handle = uuid.uuid4().hex
-    _update(lambda entries, now: entries.__setitem__(handle, now + LEASE_SECONDS))
+    _update(lambda entries, now: entries.__setitem__(handle, now + lease_seconds()))
     return handle
 
 
 def refresh_playback(handle: str) -> None:
     """Renew an active playback lease."""
     if handle:
-        _update(lambda entries, now: entries.__setitem__(handle, now + LEASE_SECONDS))
+        _update(lambda entries, now: entries.__setitem__(handle, now + lease_seconds()))
 
 
 def end_playback(handle: str) -> None:
-    """Remove an active playback lease."""
-    if handle:
-        _update(lambda entries, _now: entries.pop(handle, None))
+    """Retire a lease, keeping a short grace period for seek/Range gaps.
+
+    Repeated end calls never extend an existing grace period, and ending one
+    handle never touches other open sessions.
+    """
+    if not handle:
+        return
+    grace = grace_seconds()
+
+    def _retire(entries: dict[str, float], now: float):
+        if handle not in entries:
+            return
+        if grace <= 0:
+            entries.pop(handle, None)
+        else:
+            entries[handle] = min(entries[handle], now + grace)
+
+    _update(_retire)
 
 
 def has_active_playback() -> bool:
     """Return whether a Telegram stream is active; fail closed on ledger errors."""
     path, lock_path = _paths()
+    explicit_path = bool((os.environ.get("TELEGRAM_PLAYBACK_ACTIVITY_PATH") or "").strip())
     try:
         path.parent.mkdir(parents=True, exist_ok=True)
         with lock_path.open("a+") as lock:
-            fcntl.flock(lock.fileno(), fcntl.LOCK_SH)
-            active = bool(_read(path, time.time()))
-            fcntl.flock(lock.fileno(), fcntl.LOCK_UN)
+            # Never block a playback request behind a stuck writer: if the lock
+            # cannot be inspected, background work stays conservative.
+            fcntl.flock(lock.fileno(), fcntl.LOCK_SH | fcntl.LOCK_NB)
+            try:
+                active = bool(_read(path, _now()))
+            finally:
+                fcntl.flock(lock.fileno(), fcntl.LOCK_UN)
+            _READ_ERROR_SINCE.pop(str(path), None)
             return active
     except Exception:
         logger.debug("Ignored exception in has_active_playback", exc_info=True)
-        # An unreadable lease file must keep background reads at the safe rate.
-        return True
+        # A configured ledger that is corrupt, unreadable or locked keeps
+        # background work conservative, but only for a bounded window: a
+        # permanent failure must not suspend background queues forever.
+        if not explicit_path and not path.parent.exists():
+            return False
+        now = _now()
+        key = str(path)
+        since = _READ_ERROR_SINCE.setdefault(key, now)
+        if now - since < error_grace_seconds():
+            return True
+        return False

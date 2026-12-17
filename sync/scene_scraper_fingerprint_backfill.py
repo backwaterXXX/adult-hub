@@ -3,10 +3,12 @@ from __future__ import annotations
 
 from pathlib import Path
 from typing import Any, Callable, List, Optional, Tuple
+from common import transfer_priority
 from common.telegram_transfer_budget import (
     DailyTelegramTransferBudgetExceeded,
     DailyTelegramTransferBudgetUnavailable,
 )
+from common.transfer_priority import PlaybackDeferred
 
 from sync import scene_scrapers as _core
 
@@ -57,6 +59,14 @@ def _record_error_attempt(conn: Any, record_id: Any, source: str, exc: BaseExcep
             _core.logger.debug(debug_message, record_id)
 
 
+def _end_read_transaction(conn: Any) -> None:
+    """Close a fetched-row transaction before a possible long playback wait."""
+    try:
+        conn.commit()
+    except Exception:
+        pass
+
+
 def _fetch_missing_oshash_rows(conn: Any, limit: int):
     """Telegram videos that still need an OSHASH. None when the query is unavailable."""
     try:
@@ -94,7 +104,7 @@ def _store_telegram_oshash(conn: Any, video_id: Any, http_client: Optional[Any])
     return 1
 
 
-def backfill_missing_telegram_oshashes(
+def backfill_missing_telegram_oshashes(  # noqa: C901 - deferral and budget branches
     conn: Any,
     limit: int = 200,
     sleep_sec: float = 0.1,
@@ -106,26 +116,34 @@ def backfill_missing_telegram_oshashes(
     rows = _fetch_missing_oshash_rows(conn, limit)
     if rows is None:
         return 0, 0
+    _end_read_transaction(conn)
 
     checked = computed = 0
     for index, (video_id,) in enumerate(rows):
         if index and sleep_sec > 0:
             _core.time.sleep(sleep_sec)
         checked += 1
-        try:
-            computed += _store_telegram_oshash(conn, video_id, http_client)
-        except (DailyTelegramTransferBudgetExceeded, DailyTelegramTransferBudgetUnavailable) as exc:
-            _record_error_attempt(conn, str(video_id), "telegram_oshash", exc,
-                                  "Could not save daily Telegram transfer cap state for %s")
-            _core.logger.info(
-                "Telegram fingerprint pass paused because the shared transfer budget is exhausted or unavailable (%s)",
-                video_id,
-            )
-            break
-        except Exception as exc:
-            _record_error_attempt(conn, str(video_id), "telegram_oshash", exc,
-                                  "Could not save Telegram OSHASH retry state for %s")
-            _core.logger.warning("Telegram OSHASH calculation failed for %s (%s)", video_id, type(exc).__name__)
+        while True:
+            try:
+                computed += _store_telegram_oshash(conn, video_id, http_client)
+                break
+            except PlaybackDeferred:
+                if not transfer_priority.wait_for_playback_end():
+                    break
+                continue
+            except (DailyTelegramTransferBudgetExceeded, DailyTelegramTransferBudgetUnavailable) as exc:
+                _record_error_attempt(conn, str(video_id), "telegram_oshash", exc,
+                                      "Could not save daily Telegram transfer cap state for %s")
+                _core.logger.info(
+                    "Telegram fingerprint pass paused because the shared transfer budget is exhausted or unavailable (%s)",
+                    video_id,
+                )
+                return checked, computed
+            except Exception as exc:
+                _record_error_attempt(conn, str(video_id), "telegram_oshash", exc,
+                                      "Could not save Telegram OSHASH retry state for %s")
+                _core.logger.warning("Telegram OSHASH calculation failed for %s (%s)", video_id, type(exc).__name__)
+                break
     if rows:
         _core.logger.info("Telegram OSHASH backfill: checked=%d computed=%d", checked, computed)
     return checked, computed
@@ -302,7 +320,15 @@ def _backfill_telegram_video(conn: Any, media_dir: Path, video_id: Any, duration
     updated = 0
     observation: dict = {}
     try:
-        matched, method, total_bytes = _find_telegram_match(conn, video_id, duration, http_client, observation)
+        while True:
+            try:
+                matched, method, total_bytes = _find_telegram_match(
+                    conn, video_id, duration, http_client, observation)
+                break
+            except PlaybackDeferred:
+                if not transfer_priority.wait_for_playback_end():
+                    return updated, True
+                continue
         if matched:
             with conn:
                 updated += int(_core._apply_matched_scene(
@@ -362,23 +388,29 @@ def _network_lookup_candidate(
 ) -> Tuple[str, Any, str, int, Optional[Exception], dict]:
     observation: dict = {}
     try:
-        matched = None
-        method = "oshash"
-        if oshash:
-            matched = _core.search_scene_by_oshash(
-                oshash, http_client=http_client, duration=int(duration or 0),
-                duration_tolerance=2,
-            )
-        if matched is None and phash and _core._fingerprint_feature_enabled(
-            "TELEGRAM_PHASH_ENABLED", "LUKAYAN_PHASH_ENABLED", default=True
-        ):
-            matched = _core.search_scene_by_phash(
-                phash, http_client=http_client, duration=int(duration or 0),
-                max_distance=10, duration_tolerance=2, observation=observation,
-            )
-            if matched is not None:
-                method = "phash"
-        return video_id, matched, method, 0, None, observation
+        while True:
+            try:
+                matched = None
+                method = "oshash"
+                if oshash:
+                    matched = _core.search_scene_by_oshash(
+                        oshash, http_client=http_client, duration=int(duration or 0),
+                        duration_tolerance=2,
+                    )
+                if matched is None and phash and _core._fingerprint_feature_enabled(
+                    "TELEGRAM_PHASH_ENABLED", "LUKAYAN_PHASH_ENABLED", default=True
+                ):
+                    matched = _core.search_scene_by_phash(
+                        phash, http_client=http_client, duration=int(duration or 0),
+                        max_distance=10, duration_tolerance=2, observation=observation,
+                    )
+                    if matched is not None:
+                        method = "phash"
+                return video_id, matched, method, 0, None, observation
+            except PlaybackDeferred:
+                if not transfer_priority.wait_for_playback_end():
+                    raise
+                continue
     except Exception as exc:
         return video_id, None, "error", 0, exc, observation
 
@@ -542,6 +574,7 @@ def backfill_telegram_fingerprints(
     channel_pattern = f"telegram:{channel_id}:%" if channel_id else "telegram:%"
     attempt_source = "telegram_fingerprint"
     rows = _fetch_telegram_fingerprint_rows(conn, video_ids, channel_pattern, attempt_source, limit)
+    _end_read_transaction(conn)
 
     if progress_callback:
         progress_callback(0, len(rows))
@@ -648,20 +681,28 @@ def _generate_one_telegram_phash(
 ) -> Tuple[bool, bool]:
     """Generate and store one pHash. Returns (success, stop_the_batch)."""
     attempts = 2
-    for attempt in range(attempts):
+    failures = 0
+    while failures < attempts:
         try:
             outcome = _store_one_telegram_phash(
                 conn, video_id, duration, budget, timeout, rate, run_id=run_id,
             )
             _record_face_stats(face_stats, outcome)
             return True, False
+        except PlaybackDeferred:
+            # Waiting for a viewer is not an error and consumes no retry.
+            _end_read_transaction(conn)
+            if not transfer_priority.wait_for_playback_end():
+                return False, True
+            continue
         except (DailyTelegramTransferBudgetExceeded, DailyTelegramTransferBudgetUnavailable) as exc:
             _record_error_attempt(conn, video_id, "telegram_phash_gen", exc,
                                   "Could not save daily Telegram transfer cap state for %s")
             _core.logger.info("pHash generation paused because the shared transfer budget is exhausted or unavailable (%s)", video_id)
             return False, True
         except Exception as exc:
-            if _resolver_unreachable(exc) and attempt + 1 < attempts:
+            failures += 1
+            if _resolver_unreachable(exc) and failures < attempts:
                 _core.logger.info("pHash generation waits for the resolver to come back (%s)", video_id)
                 _core.time.sleep(_resolver_retry_seconds())
                 continue
@@ -771,7 +812,7 @@ def _init_face_stats(face_stats: Optional[dict[str, int]]) -> None:
         face_stats.setdefault(key, 0)
 
 
-def generate_telegram_phashes(
+def generate_telegram_phashes(  # noqa: C901 - deferral and batch branches
     conn: Any,
     limit: int = 20,
     sleep_sec: float = 0.5,
@@ -794,6 +835,7 @@ def generate_telegram_phashes(
     budget, timeout, rate = _phash_settings(DEFAULT_TIMEOUT_SECONDS)
     batch_limit = max(1, min(1000, int(limit)))
     rows = _fetch_phash_candidate_rows(conn, video_ids, batch_limit)
+    _end_read_transaction(conn)
 
     if not rows:
         return 0, 0
@@ -805,6 +847,9 @@ def generate_telegram_phashes(
     for idx, (video_id, duration) in enumerate(rows):
         if idx and sleep_sec > 0:
             _core.time.sleep(sleep_sec)
+        if transfer_priority.priority_enabled() and transfer_priority.playback_active():
+            if not transfer_priority.wait_for_playback_end():
+                break
         checked += 1
         success, paused = _generate_one_telegram_phash(
             conn, video_id, duration, budget, timeout, rate,

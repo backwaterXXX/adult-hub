@@ -36,6 +36,7 @@ from resolver.playback_attempts import record_playback_attempt
 from resolver import play_signing
 from resolver import client_api_access
 from resolver import client_rate_limit
+from common import transfer_priority
 from common.client_auth.service import verify_access_token
 from resolver.usage_stats import (
     KIND_SCAN,
@@ -973,13 +974,13 @@ def _playback_signature_error(request: Request, video_id: str, variant: Optional
 
 
 @api.api_route("/play/{video_id:path}/stream", methods=["GET", "HEAD"])
-async def play_stream(
+async def play_stream(  # noqa: C901 - request classification and failover route
     request: Request,
     video_id: str,
     mode: str = Query("redirect", pattern="^(redirect|proxy)$"),
     variant: Optional[str] = Query(None),
     variant_id: Optional[str] = Query(None),
-    usage: Optional[str] = Query(None, pattern="^(playback)$"),
+    usage: Optional[str] = Query(None, pattern="^(playback|background|probe)$"),
 ):
     """
     Resolve stream and redirect client (302) or proxy.
@@ -992,7 +993,31 @@ async def play_stream(
     if signature_error is not None:
         return signature_error
     request.state.usage_start = time.monotonic()
-    usage_kind = KIND_PLAYBACK if usage == "playback" else KIND_SCAN
+    if (request.method or "GET").upper() == "HEAD" or usage == "probe":
+        transfer_role = "probe"
+    elif usage == "background" or transfer_priority.request_is_trusted_background(request):
+        transfer_role = "background"
+    elif transfer_priority.request_is_trusted_probe(request):
+        transfer_role = "probe"
+    else:
+        # Legacy /admin/play is a playback-facing route by default.  Trusted
+        # client routes pass their role explicitly and never enter this branch.
+        transfer_role = "playback"
+    request.state.transfer_role = transfer_role
+    usage_kind = KIND_PLAYBACK if usage == "playback" and transfer_role == "playback" else KIND_SCAN
+    if transfer_role == "background" and transfer_priority.priority_enabled() \
+            and transfer_priority.playback_active():
+        client_ip, user_agent = client_from_request(request)
+        record_usage_event(
+            KIND_SCAN, video_id, 425, client_ip=client_ip, user_agent=user_agent,
+            detail="deferred_playback_active",
+            start_ms=0,
+        )
+        raise HTTPException(
+            status_code=425,
+            detail="Background transfer deferred while playback is active",
+            headers=transfer_priority.deferred_http_headers(),
+        )
     try:
         candidates = await asyncio.to_thread(_get_stream_candidate_ids, video_id)
     except HTTPException as exc:
@@ -1131,12 +1156,14 @@ def _record_playback_file_size(ref: str, size_bytes: int) -> None:
 async def _proxy_telegram_response(request: Request, url: str, cache_key: Optional[str] = None):
     """Compatibility facade for the Telegram HTTP range proxy."""
     is_variant = bool(cache_key and ":variant:" in cache_key)
+    role = getattr(getattr(request, "state", None), "transfer_role", None)
     services = TelegramProxyServices(
         get_provider=get_provider,
         parse_range_request=_parse_range_request,
         asyncio=asyncio,
         inspect=inspect,
         record_file_size=(None if is_variant else _record_playback_file_size),
+        transfer_role=role,
     )
     return await _proxy_telegram_response_impl(request, url, cache_key, services=services)
 
