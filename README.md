@@ -172,11 +172,12 @@ Run individual checks with `make python-test`, `make ui-contracts`, `make js-che
 
 0.6.0 replaced the numbered migration chain with a single schema baseline: `schema_migrations` holds one row, and a database created by 0.5.x upgrades without work. Databases older than that are refused instead of upgraded in place, so restore a dump or rebuild — see the upgrade note in [INSTALL.md](INSTALL.md).
 
-0.8.2 keeps the 0.8.0 features and adds two schema migrations (0048, which allows a
-`catalog-automation` row in `system_schedules`, and 0049, which adds the scheduled
-face-analysis queue, the settings row, its audit tables and the proposal undo trail).
+0.8.2 keeps the 0.8.0 features and adds three schema migrations (0048, which allows a
+`catalog-automation` row in `system_schedules`; 0049, which adds the scheduled
+face-analysis queue, the settings row, its audit tables and the proposal undo trail; and
+0050, which adds the `auto_gate` verdict columns to the face-decision row).
 The work prepared as 0.8.1 after 0.8.0 was never published on its own; it ships here,
-so an upgrade from 0.8.0 applies 0048 and 0049 in one migrator pass and there is no
+so an upgrade from 0.8.0 applies 0048, 0049 and 0050 in one migrator pass and there is no
 separate 0.8.1 step.
 
 Carried in from that work:
