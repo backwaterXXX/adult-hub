@@ -43,6 +43,16 @@ def cmd_status(args: argparse.Namespace) -> int:
     print(f"Target Database: {url.split('@')[-1] if '@' in url else url}")
     print(f"Current Version: {status.current_version}")
     print(f"Status:          {'UP TO DATE' if status.is_up_to_date else f'{len(status.pending)} PENDING'}")
+    if status.unknown_versions:
+        print(
+            "Unknown history:"
+            f" {', '.join(str(version) for version in status.unknown_versions)}"
+            f" (this release's chain ends at {status.current_version})"
+        )
+        print(
+            "                 rows past the end of the chain mean a newer release"
+            " migrated this database: start that release, not this one."
+        )
     print("-" * 60)
     print(f"{'Ver':<5} | {'Migration Name':<35} | {'Applied At'}")
     print("-" * 60)

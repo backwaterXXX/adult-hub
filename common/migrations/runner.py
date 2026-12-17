@@ -329,6 +329,37 @@ def _pre_squash_history(applied: list[MigrationRecord]) -> RuntimeError:
     )
 
 
+def _unknown_history(applied: list[MigrationRecord]) -> list[int]:
+    """Recorded versions this release does not know, newest first.
+
+    Rows of the pre-0.6.0 chain land here too, but a version past the end of the
+    active chain can only come from a release that ships more migrations than
+    this one: that database was migrated by a newer version and then downgraded.
+    """
+    known = {(migration.version, migration.name) for migration in MIGRATIONS}
+    return sorted(
+        {record.version for record in applied if (record.version, record.name) not in known},
+        reverse=True,
+    )
+
+
+def _warn_about_unknown_history(applied: list[MigrationRecord]) -> list[int]:
+    """Name the history rows this release cannot explain, loudly for newer ones."""
+    unknown = _unknown_history(applied)
+    if not unknown:
+        return unknown
+    newest_known = MIGRATIONS[-1].version if MIGRATIONS else 0
+    newer = [version for version in unknown if version > newest_known]
+    if newer:
+        logger.warning(
+            "schema_migrations records %s, past the end of this release's chain (%s): "
+            "the database was migrated by a newer release. Run that release's migrator; "
+            "this one only drops the bookkeeping and cannot undo the newer schema.",
+            ", ".join(str(version) for version in newer), newest_known,
+        )
+    return unknown
+
+
 def _prune_stale_history(
     conn: db.Connection,
     applied: list[MigrationRecord],
@@ -343,12 +374,19 @@ def _prune_stale_history(
     chain that no longer exists and is dropped. Renaming a migration that is
     already applied re-runs it, which the chain survives: every step is
     idempotent.
+
+    A row past the end of the chain is different: it belongs to a newer release
+    that migrated this database before a downgrade. It is dropped like any other
+    stale row (every step of this chain is idempotent, so the newer release
+    re-applies its own work), but the operator is warned because the schema may
+    already be newer than this release understands.
     """
     known = {(migration.version, migration.name) for migration in MIGRATIONS}
     stale = [record.version for record in applied
              if (record.version, record.name) not in known]
     if not stale or not _baseline_is_recorded(applied):
         return applied
+    _warn_about_unknown_history(applied)
     with conn:
         conn.execute(
             f"DELETE FROM {SCHEMA_MIGRATIONS_TABLE} WHERE version = ANY(%s)",
@@ -389,7 +427,9 @@ def get_migration_status(conn_or_url: db.Connection | str | None = None) -> Migr
         known = {(migration.version, migration.name) for migration in MIGRATIONS}
         curr_ver = max((rec.version for rec in applied
                         if (rec.version, rec.name) in known), default=0)
-        return MigrationStatus(current_version=curr_ver, applied=applied, pending=pending)
+        unknown = _warn_about_unknown_history(applied)
+        return MigrationStatus(current_version=curr_ver, applied=applied, pending=pending,
+                               unknown_versions=tuple(unknown))
     finally:
         if owned:
             conn.close()

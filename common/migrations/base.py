@@ -36,6 +36,9 @@ class MigrationStatus:
     current_version: int
     applied: list[MigrationRecord]
     pending: list[Migration]
+    #: Recorded rows this release does not know. A row past the end of the chain
+    #: means the database was written by a newer release and downgraded.
+    unknown_versions: tuple[int, ...] = ()
 
     @property
     def is_up_to_date(self) -> bool:

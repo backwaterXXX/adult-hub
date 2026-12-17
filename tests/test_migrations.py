@@ -786,31 +786,168 @@ class TestMigrationsEngine(PgTestCase):
         self.assertEqual(status.current_version, 51)
         self.assertTrue(status.is_up_to_date)
 
-    def test_migration_0050_upgrades_48_and_is_idempotent(self):
+    def test_history_from_a_newer_release_is_reported_instead_of_looking_current(self):
+        """A downgraded database must not read as 'UP TO DATE' without a word.
+
+        0.8.2 starting on a 0.8.3 database drops the 0051 row and reports the
+        schema as current; the objects of the newer release stay in place. This
+        release has to name the row it cannot explain instead of hiding it.
+        """
+        recreate_database(self.conn)
+        with self.conn:
+            _record(self.conn, 52, "0052_from_a_newer_release")
+
+        status = get_migration_status(self.conn)
+
+        self.assertEqual(status.current_version, 51)
+        self.assertEqual(status.unknown_versions, (52,),
+                         "the row a newer release wrote has to be visible")
+        with self.assertLogs("common.migrations.runner", level="WARNING") as captured:
+            self.assertEqual(apply_migrations(self.conn), [])
+        self.assertTrue(
+            any("newer release" in message for message in captured.output),
+            "applying must warn that the database was migrated by a newer release",
+        )
+
+    def _a_0050_database(self) -> None:
+        """The 0.8.2 end state: chain to 0050, without the backup history objects.
+
+        The squashed baseline already mirrors 0051, so dropping exactly what 0051
+        adds is what turns a fresh database into one 0.8.2 created.
+        """
         _drop_everything(self.conn)
         self.addCleanup(recreate_database, self.conn)
         with mock.patch("common.migrations.runner.MIGRATIONS",
-                        tuple(m for m in MIGRATIONS if m.version <= 48)):
+                        tuple(m for m in MIGRATIONS if m.version <= 50)):
             pre_applied = apply_migrations(self.conn)
-            self.assertEqual(pre_applied[-1].version, 48)
-        # The current squashed baseline already mirrors the 0050 end state;
-        # strip the two new tables and the new CHECK value to model a real 48 DB.
+        self.assertEqual(pre_applied[-1].version, 50)
+        self._strip_0051_objects()
+        self.assertEqual(get_migration_status(self.conn).current_version, 50)
+
+    def _strip_0051_objects(self) -> None:
         with self.conn:
             self.conn.execute(
-                "DROP TABLE IF EXISTS backup_restore_test_history, backup_verification_history CASCADE")
+                "DROP TABLE IF EXISTS backup_restore_test_history,"
+                " backup_verification_history CASCADE")
             self.conn.execute(
                 "ALTER TABLE system_schedules DROP CONSTRAINT system_schedules_id_check")
             self.conn.execute(
                 "ALTER TABLE system_schedules ADD CONSTRAINT system_schedules_id_check "
                 "CHECK (id = ANY (ARRAY['library-sync','database-backup','artwork-generation',"
-                "'scene-fingerprints','phash-generation','catalog-audit','catalog-automation']::text[]))")
+                "'scene-fingerprints','phash-generation','catalog-audit',"
+                "'catalog-automation']::text[]))")
+
+    def _seed_a_0050_install(self) -> None:
+        """Rows 0051 must not disturb: schedules, face settings, decisions, library."""
+        with self.conn:
+            self.conn.execute(
+                "INSERT INTO videos (id, provider, title, source_filename, duration, performers)"
+                " VALUES ('v-51', 'telegram', 'Measured Film', 'measured.mp4', 600,"
+                " '[\"Manual Choice\"]'::jsonb) ON CONFLICT (id) DO NOTHING")
+            self.conn.execute(
+                "INSERT INTO video_phash_jobs (id, video_id, algorithm_version,"
+                " decoder_profile, duration_us, submitted_by_user_id, state, job_kind)"
+                " VALUES ('p-51', 'v-51', 'stash-v1', 'default', 600000000, 'operator',"
+                " 'done', 'phash') ON CONFLICT (id) DO NOTHING")
+            self.conn.execute(
+                "INSERT INTO video_face_decisions (job_id, video_id, model_version, threshold,"
+                " required_margin, level, reason, performer_id, score, score_margin, support,"
+                " frames_in, frames_without_face, frames_multiple_faces, frames_small_face,"
+                " frames_invalid, faces_usable, auto_gate, auto_gate_reason)"
+                " VALUES ('p-51', 'v-51', 'arcface-v1', 0.35, 0.05, 'auto', 'auto_match',"
+                " NULL, 0.61, 0.11, 4, 12, 1, 0, 0, 0, 11, 'would_apply', 'shadow_simulated')")
+            self.conn.execute(
+                "UPDATE face_cast_settings SET auto_mode = 'shadow', updated_by = 'operator'"
+                " WHERE id = 1")
+            self.conn.execute(
+                "INSERT INTO system_schedules (id, name, cron_expression, enabled, revision)"
+                " VALUES ('phash-generation', 'pHash generation', '0 3 * * *', true, 5)"
+                " ON CONFLICT (id) DO UPDATE SET enabled = true,"
+                " cron_expression = '0 3 * * *', revision = 5")
+
+    def test_migration_0051_upgrades_a_0050_database_and_keeps_the_install(self):
+        """0.8.2 → 0.8.3 adds history tables and leaves every measurement alone."""
+        self._a_0050_database()
+        self._seed_a_0050_install()
         self.assertNotIn("backup_verification_history", db.table_names(self.conn))
+        before = schema_snapshot(self.conn)
+
         applied = apply_migrations(self.conn)
-        self.assertEqual([m.version for m in applied], [50])
+
+        self.assertEqual([m.version for m in applied], [51])
+        self.assertEqual(apply_migrations(self.conn), [], "a second run has nothing to do")
+        self.assertEqual(get_migration_status(self.conn).current_version, 51)
         self.assertIn("backup_verification_history", db.table_names(self.conn))
         self.assertIn("backup_restore_test_history", db.table_names(self.conn))
-        self.assertEqual(apply_migrations(self.conn), [])
-        self.assertEqual(get_migration_status(self.conn).current_version, 51)
+        self.assertEqual(
+            self.conn.execute(
+                "SELECT enabled, cron_expression, revision FROM system_schedules"
+                " WHERE id = 'phash-generation'").fetchone(),
+            (True, "0 3 * * *", 5),
+            "0051 must not rewrite a schedule a person edited",
+        )
+        self.assertEqual(
+            self.conn.execute(
+                "SELECT auto_mode, updated_by FROM face_cast_settings WHERE id = 1").fetchone(),
+            ("shadow", "operator"),
+            "0051 must not touch the face-cast settings",
+        )
+        self.assertEqual(
+            self.conn.execute(
+                "SELECT auto_gate, auto_gate_reason, performer_id FROM video_face_decisions"
+                " WHERE job_id = 'p-51'").fetchone(),
+            ("would_apply", "shadow_simulated", None),
+            "the SHADOW verdict row survives the upgrade",
+        )
+        self.assertEqual(
+            self.conn.execute(
+                "SELECT performers::text FROM videos WHERE id = 'v-51'").fetchone()[0],
+            '[\"Manual Choice\"]',
+        )
+        after = schema_snapshot(self.conn)
+        added = {row for row in after if row not in before}
+        self.assertTrue(
+            any(row[1].startswith("backup_verification_history.") for row in added),
+            "0051 must create the verification history columns",
+        )
+        self.assertTrue(
+            any(row[1].startswith("backup_restore_test_history.") for row in added),
+            "0051 must create the restore-test history columns",
+        )
+        # The one object 0051 rewrites on purpose is the schedule id CHECK: it has to
+        # accept 'backup-restore-test'. Nothing else may disappear.
+        removed = {row for row in before
+                   if row not in after and row[1] != "system_schedules_id_check"}
+        self.assertEqual(removed, set(), "0051 must not drop or rewrite another object")
+
+    def test_0051_reapplies_cleanly_after_a_rollback_pruned_it(self):
+        """0.8.2 keeps the tables but forgets the stamp; the upgrade must survive."""
+        recreate_database(self.conn)
+        self.addCleanup(recreate_database, self.conn)
+        with self.conn:
+            self.conn.execute(
+                "INSERT INTO backup_verification_history (filename, version_token,"
+                " archive_size_bytes, archive_sha256, checksum_status, archive_status,"
+                " verified_ok, trigger_source)"
+                " VALUES ('adulthub-job-x.dump.gz', 'tok', 10, 'sha', 'valid', 'valid',"
+                " true, 'manual')")
+        before = schema_snapshot(self.conn)
+        with self.conn:
+            self.conn.execute(
+                f"DELETE FROM {SCHEMA_MIGRATIONS_TABLE} WHERE version = 51")
+        self.assertEqual(get_migration_status(self.conn).current_version, 50)
+
+        applied = apply_migrations(self.conn)
+
+        self.assertEqual([m.version for m in applied], [51])
+        self.assertEqual(schema_snapshot(self.conn), before,
+                         "re-applying 0051 must not change the schema")
+        self.assertEqual(
+            self.conn.execute(
+                "SELECT count(*) FROM backup_verification_history").fetchone()[0],
+            1,
+            "re-applying 0051 must not empty the history",
+        )
 
     def test_migration_0017_normalizes_channel_aliases_and_clears_historical_denials(self):
         _drop_everything(self.conn)
