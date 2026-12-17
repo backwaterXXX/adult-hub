@@ -332,14 +332,21 @@ class TestVideoDuplicateJobsWorker(BaseVideoDuplicateJobsTestCase):
 
 
     def test_backup_restore_test_worker_passes_only_a_checked_backup_path(self):
+        from common import backup_state
         backup_root = self.root / "backups"
         backup_root.mkdir()
         backup = backup_root / "adulthub-test.dump.gz"
         backup.write_bytes(b"archive")
-        job_id = enqueue_job(self.db_path, "backup_restore_test", {"filename": backup.name})
+        token = backup_state.archive_version(backup)["version_token"]
+        job_id = enqueue_job(self.db_path, "backup_restore_test",
+                             {"filename": backup.name, "version_token": token})
         with patch.dict(os.environ, {"BACKUP_DIR": str(backup_root),
                                      "BACKUP_RESTORE_DATABASE_URL": "postgresql://user:secret@localhost:5432/maintenance"}), \
-             patch.object(sync.db, "pg_restore_test", return_value={"outcome": "passed", "catalog_rows": 7}) as restore:
+             patch.object(sync.db, "pg_restore_test", return_value={
+                 "outcome": "passed", "catalog_rows": 7, "schema_version": 48,
+                 "validation": {"schema_version": 48, "catalog_rows": 7},
+                 "version_token": token, "archive_sha256": "a" * 64,
+             }) as restore:
             self.assertEqual(sync.process_video_duplicate_jobs(self.conn, self.media), 1)
         state, result = self.conn.execute(
             "SELECT state,result FROM video_duplicate_jobs WHERE id=%s", (job_id,)
@@ -349,7 +356,39 @@ class TestVideoDuplicateJobsWorker(BaseVideoDuplicateJobsTestCase):
         self.assertEqual(restore.call_args.args[0], backup.resolve())
         self.assertEqual(restore.call_args.args[1], "postgresql://user:secret@localhost:5432/maintenance")
         self.assertEqual(restore.call_args.kwargs["job_id"], job_id)
+        self.assertEqual(restore.call_args.kwargs["expected_version_token"], token)
         self.assertNotIn("database_url", json.dumps(json.loads(result)))
+        history = self.conn.execute(
+            "SELECT filename, outcome, trigger_source, catalog_rows, schema_version "
+            "FROM backup_restore_test_history WHERE job_id=%s", (job_id,)
+        ).fetchone()
+        self.assertEqual(tuple(history), (backup.name, "passed", "manual", 7, 48))
+
+    def test_manual_restore_test_rejects_changed_backup_before_db_work(self):
+        from common import backup_state
+        backup_root = self.root / "backups"
+        backup_root.mkdir()
+        backup = backup_root / "adulthub-changed.dump.gz"
+        backup.write_bytes(b"archive")
+        token = backup_state.archive_version(backup)["version_token"]
+        backup.write_bytes(b"changed archive")
+        job_id = enqueue_job(self.db_path, "backup_restore_test",
+                             {"filename": backup.name, "version_token": token})
+        with patch.dict(os.environ, {"BACKUP_DIR": str(backup_root),
+                                     "BACKUP_RESTORE_DATABASE_URL": "postgresql://user:secret@localhost:5432/maintenance"}), \
+             patch.object(sync.db, "pg_restore_test") as restore:
+            self.assertEqual(sync.process_video_duplicate_jobs(self.conn, self.media), 0)
+        state, result = self.conn.execute(
+            "SELECT state,result FROM video_duplicate_jobs WHERE id=%s", (job_id,)
+        ).fetchone()
+        self.assertEqual(state, "failed")
+        self.assertIn("changed since it was verified", result)
+        restore.assert_not_called()
+        history = self.conn.execute(
+            "SELECT outcome, failure_code FROM backup_restore_test_history WHERE job_id=%s",
+            (job_id,),
+        ).fetchone()
+        self.assertEqual(tuple(history), ("failed", "version_changed"))
 
 
     def test_backup_create_worker_records_only_safe_backup_completion(self):

@@ -60,22 +60,42 @@ class TestResolverHttpApiMaintenance(BaseHttpApiTestCase):
 
 
     def test_v2_backup_restore_test_queues_only_a_safe_filename(self):
+        from common import backup_state
+        from datetime import datetime, timezone
         with tempfile.TemporaryDirectory() as directory, self.admin_config(), \
              patch.object(admin_module, "BACKUP_DIR", Path(directory)), \
              patch.object(admin_module, "BACKUP_RESTORE_DATABASE_URL", "postgresql://user:secret@localhost:5432/maintenance"), \
              patch.object(admin_module, "HUB_DB_URL", TEST_URL):
             backup = Path(directory) / "adulthub-test.dump.gz"
             backup.write_bytes(b"compressed backup placeholder")
-            denied = self.request("POST", "/admin/api/v2/backups/restore-test", base_url="http://localhost",
-                                  headers={"Origin": "http://evil.example"}, json={"filename": backup.name})
-            accepted = self.request("POST", "/admin/api/v2/backups/restore-test", base_url="http://localhost",
-                                    headers={"Origin": "http://localhost", "Authorization": "Bearer test-write-token"},
-                                    json={"filename": backup.name})
+            token = backup_state.archive_version(backup)["version_token"]
+            history = {
+                "available": True,
+                "latest_verifications": {backup.name: {
+                    "filename": backup.name, "version_token": token,
+                    "checksum_status": "valid", "archive_status": "valid",
+                    "verified_ok": True, "failure_code": None,
+                    "verified_at": datetime.now(timezone.utc).isoformat().replace("+00:00", "Z"),
+                }},
+                "latest_restore_tests": {}, "verifications": [], "restore_tests": [],
+                "restore_schedule": None,
+            }
+            with patch("common.backup_state.load_backup_state", return_value=history), \
+                 patch("resolver.admin_v2_backups._verify", return_value={
+                     "checksum_status": "valid", "archive_status": "valid", "verified_ok": True,
+                     "version_token": token, "failure_code": None, "checksum": "a" * 64,
+                 }), \
+                 patch("resolver.admin_v2_backups._record_verification", return_value=True):
+                denied = self.request("POST", "/admin/api/v2/backups/restore-test", base_url="http://localhost",
+                                      headers={"Origin": "http://evil.example"}, json={"filename": backup.name})
+                accepted = self.request("POST", "/admin/api/v2/backups/restore-test", base_url="http://localhost",
+                                        headers={"Origin": "http://localhost", "Authorization": "Bearer test-write-token"},
+                                        json={"filename": backup.name})
             job = get_job(TEST_URL, accepted.json()["job_id"])
         self.assertEqual(denied.status_code, 403)
         self.assertEqual(accepted.status_code, 202, accepted.text)
         self.assertEqual(job["action"], "backup_restore_test")
-        self.assertEqual(job["payload"], {"filename": backup.name})
+        self.assertEqual(job["payload"], {"filename": backup.name, "version_token": token})
 
 
     def test_v2_manual_backup_queues_database_only_job_and_deduplicates(self):

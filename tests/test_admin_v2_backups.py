@@ -1,7 +1,9 @@
-"""Database-free backup route, path-safety, and restore-target contracts."""
+"""Database-free backup route, path-safety, verification-state and restore-target contracts."""
 
+import hashlib
 import json
 import tempfile
+import time
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
@@ -12,6 +14,7 @@ from starlette.requests import Request
 
 
 import resolver.admin_v2_backups as admin_v2_backups
+from common import backup_state
 
 
 def request(path, payload=None, *, method="GET"):
@@ -53,6 +56,23 @@ def make_admin(directory, *, denied=None):
     )
     admin.wakes = wakes
     return admin
+
+
+def valid_history(name, token, *, verified_ok=True, failure_code=None,
+                  checksum_status="valid", archive_status="valid"):
+    return {
+        "available": True,
+        "latest_verifications": {name: {
+            "filename": name, "version_token": token,
+            "checksum_status": checksum_status, "archive_status": archive_status,
+            "verified_ok": verified_ok, "failure_code": failure_code,
+            "verified_at": "2026-12-17T10:00:00Z",
+        }},
+        "latest_restore_tests": {},
+        "verifications": [],
+        "restore_tests": [],
+        "restore_schedule": None,
+    }
 
 
 class TestAdminV2Backups(unittest.IsolatedAsyncioTestCase):
@@ -97,22 +117,69 @@ class TestAdminV2Backups(unittest.IsolatedAsyncioTestCase):
             admin = make_admin(directory)
             inventory = next(route.endpoint for route in admin_v2_backups.build_router(admin).routes
                              if route.path == "/api/v2/backups")
-
+            empty_history = {"available": False, "latest_verifications": {},
+                             "latest_restore_tests": {}, "verifications": [],
+                             "restore_tests": [], "restore_schedule": None}
             admin._backup_status = lambda: {
                 "available": False, "inventory_available": True, "count": 0,
                 "total_bytes": 0, "files": [],
             }
-            empty = await inventory(request("/admin/api/v2/backups"))
+            with patch.object(backup_state, "load_backup_state", return_value=empty_history):
+                empty = await inventory(request("/admin/api/v2/backups"))
             admin._backup_status = lambda: {
                 "available": False, "inventory_available": False, "count": 0,
                 "total_bytes": 0, "files": [],
             }
-            unreadable = await inventory(request("/admin/api/v2/backups"))
+            with patch.object(backup_state, "load_backup_state", return_value=empty_history):
+                unreadable = await inventory(request("/admin/api/v2/backups"))
 
         self.assertTrue(empty["inventory_available"])
         self.assertFalse(empty["available"])
         self.assertFalse(unreadable["inventory_available"])
         self.assertFalse(unreadable["available"])
+
+    async def test_inventory_separates_recorded_sum_valid_sum_archive_and_restore_states(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            backup = root / "adulthub-nightly.dump.gz"
+            backup.write_bytes(b"archive")
+            (root / "adulthub-nightly.dump.gz.sha256").write_text("0" * 64 + "  " + backup.name + "\n")
+            version = backup_state.archive_version(backup)
+            admin = make_admin(root)
+            history = valid_history(backup.name, version["version_token"])
+            history["latest_restore_tests"] = {backup.name: {
+                "id": 1, "job_id": "job-1", "filename": backup.name,
+                "version_token": version["version_token"], "outcome": "passed",
+                "cleanup_failed": False, "duration_ms": 123, "catalog_rows": 3,
+                "schema_version": 48, "verified_at": "2026-12-17T10:01:00Z",
+                "finished_at": "2026-12-17T10:01:00Z",
+            }}
+            admin._backup_status = lambda: {
+                "available": True, "inventory_available": True, "count": 1, "total_bytes": 7,
+                "latest": {"name": backup.name, "size_bytes": 7, "modified_at": time.time(),
+                           "backup_type": "postgres_custom_dump", "checksum_status": "recorded"},
+                "files": [{"name": backup.name, "size_bytes": 7, "modified_at": time.time(),
+                           "backup_type": "postgres_custom_dump", "checksum_status": "recorded"}],
+            }
+            inventory = next(route.endpoint for route in admin_v2_backups.build_router(admin).routes
+                             if route.path == "/api/v2/backups")
+            with patch.object(backup_state, "load_backup_state", return_value=history), \
+                 patch("resolver.admin_v2_backups.db.restore_test_target_available", return_value=True):
+                result = await inventory(request("/admin/api/v2/backups"))
+            item = result["items"][0]
+            self.assertTrue(item["checksum_recorded"])
+            self.assertTrue(item["checksum_valid"])
+            self.assertTrue(item["archive_listable"])
+            self.assertTrue(item["restore_passed"])
+            self.assertEqual(item["state"], "restore_passed")
+            self.assertEqual(item["last_restore_test"]["duration_ms"], 123)
+            history["latest_restore_tests"] = {}
+            history["latest_verifications"] = {}
+            with patch.object(backup_state, "load_backup_state", return_value=history), \
+                 patch("resolver.admin_v2_backups.db.restore_test_target_available", return_value=True):
+                unverified = await inventory(request("/admin/api/v2/backups"))
+            self.assertEqual(unverified["items"][0]["state"], "checksum_recorded")
+            self.assertFalse(unverified["items"][0]["checksum_valid"])
 
     async def test_verification_endpoint_rejects_path_traversal_and_symlinks(self):
         with tempfile.TemporaryDirectory() as directory, tempfile.TemporaryDirectory() as outside:
@@ -123,14 +190,36 @@ class TestAdminV2Backups(unittest.IsolatedAsyncioTestCase):
             admin = make_admin(root)
             verify = next(route.endpoint for route in admin_v2_backups.build_router(admin).routes
                           if route.path == "/api/v2/backups/verify")
-
-            valid = await verify(request("/admin/api/v2/backups/verify"), "adult_hub-good.db")
-            traversal = await verify(request("/admin/api/v2/backups/verify"), "../adult_hub-good.db")
-            symlink = await verify(request("/admin/api/v2/backups/verify"), "adult_hub-link.db")
+            with patch.object(admin_v2_backups, "_record_verification", return_value=True):
+                valid = await verify(request("/admin/api/v2/backups/verify"), "adult_hub-good.db")
+                traversal = await verify(request("/admin/api/v2/backups/verify"), "../adult_hub-good.db")
+                symlink = await verify(request("/admin/api/v2/backups/verify"), "adult_hub-link.db")
 
         self.assertEqual(valid["archive_status"], "unsupported_format")
+        self.assertEqual(valid["checksum_status"], "not_recorded")
         self.assertEqual(traversal.status_code, 404)
         self.assertEqual(symlink.status_code, 404)
+
+    async def test_verification_endpoint_persists_result_for_exact_file_version(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            backup = root / "adult_hub-fresh.db"
+            backup.write_bytes(b"legacy sqlite snapshot")
+            digest = hashlib.sha256(backup.read_bytes()).hexdigest()
+            Path(f"{backup}.sha256").write_text(f"{digest}  {backup.name}\n", encoding="ascii")
+            admin = make_admin(root)
+            verify = next(route.endpoint for route in admin_v2_backups.build_router(admin).routes
+                          if route.path == "/api/v2/backups/verify")
+            version = backup_state.archive_version(backup)
+            with patch.object(admin_v2_backups, "_record_verification", return_value=True) as record:
+                response = await verify(request("/admin/api/v2/backups/verify"), backup.name)
+            self.assertTrue(response["ok"])
+            self.assertEqual(response["version_token"], version["version_token"])
+            self.assertTrue(response["history_recorded"])
+            record.assert_called_once()
+            args = record.call_args.args
+            self.assertEqual(args[1], backup)
+            self.assertEqual(args[2]["version_token"], version["version_token"])
 
     async def test_restore_test_requires_a_dedicated_target_and_queues_only_safe_filename(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -148,12 +237,96 @@ class TestAdminV2Backups(unittest.IsolatedAsyncioTestCase):
             enqueue.assert_not_called()
             self.assertNotIn("restore.invalid", unavailable.body.decode())
 
+            token = backup_state.archive_version(backup)["version_token"]
             with patch("resolver.admin_v2_backups.db.restore_test_target_available", return_value=True), \
+                 patch.object(backup_state, "load_backup_state", return_value=valid_history(backup.name, token)), \
+                 patch.object(admin_v2_backups, "_verify", return_value={
+                     "checksum_status": "valid", "archive_status": "valid", "verified_ok": True,
+                     "version_token": token, "failure_code": None, "checksum": "a" * 64,
+                 }), \
+                 patch.object(admin_v2_backups, "_record_verification", return_value=True), \
                  patch("common.job_queue.enqueue_job", return_value="restore-job-1") as enqueue:
                 queued = await restore(request("/admin/api/v2/backups/restore-test", payload, method="POST"))
             self.assertEqual(queued.status_code, 202)
-            enqueue.assert_called_once_with(admin.HUB_DB_URL, "backup_restore_test", {"filename": backup.name})
+            enqueue.assert_called_once_with(
+                admin.HUB_DB_URL, "backup_restore_test",
+                {"filename": backup.name, "version_token": token})
             self.assertEqual(admin.wakes, ["jobs"])
+
+    async def test_restore_test_requires_current_valid_verification_for_that_version(self):
+        with tempfile.TemporaryDirectory() as directory:
+            backup = Path(directory) / "adulthub-nightly.dump.gz"
+            backup.write_bytes(b"archive bytes")
+            admin = make_admin(directory)
+            restore = next(route.endpoint for route in admin_v2_backups.build_router(admin).routes
+                           if route.path == "/api/v2/backups/restore-test")
+            token = backup_state.archive_version(backup)["version_token"]
+            with patch("resolver.admin_v2_backups.db.restore_test_target_available", return_value=True), \
+                 patch.object(backup_state, "load_backup_state", return_value={
+                     "available": True, "latest_verifications": {}, "latest_restore_tests": {},
+                     "verifications": [], "restore_tests": [], "restore_schedule": None,
+                 }), patch("common.job_queue.enqueue_job") as enqueue:
+                missing = await restore(request("/admin/api/v2/backups/restore-test",
+                                                {"filename": backup.name}, method="POST"))
+            self.assertEqual(missing.status_code, 409)
+            self.assertEqual(json.loads(missing.body)["code"], "verification_required")
+            enqueue.assert_not_called()
+
+            history = valid_history(backup.name, token, verified_ok=False,
+                                    failure_code="checksum_mismatch", checksum_status="mismatch")
+            with patch("resolver.admin_v2_backups.db.restore_test_target_available", return_value=True), \
+                 patch.object(backup_state, "load_backup_state", return_value=history), \
+                 patch("common.job_queue.enqueue_job") as enqueue:
+                mismatch = await restore(request("/admin/api/v2/backups/restore-test",
+                                                 {"filename": backup.name}, method="POST"))
+            self.assertEqual(mismatch.status_code, 409)
+            self.assertEqual(json.loads(mismatch.body)["code"], "checksum_mismatch")
+            enqueue.assert_not_called()
+
+    async def test_restore_test_rechecks_file_and_blocks_if_changed_before_queueing(self):
+        with tempfile.TemporaryDirectory() as directory:
+            backup = Path(directory) / "adulthub-nightly.dump.gz"
+            backup.write_bytes(b"archive bytes")
+            admin = make_admin(directory)
+            restore = next(route.endpoint for route in admin_v2_backups.build_router(admin).routes
+                           if route.path == "/api/v2/backups/restore-test")
+            token = backup_state.archive_version(backup)["version_token"]
+            with patch("resolver.admin_v2_backups.db.restore_test_target_available", return_value=True), \
+                 patch.object(backup_state, "load_backup_state", return_value=valid_history(backup.name, token)), \
+                 patch.object(admin_v2_backups, "_verify", return_value={
+                     "checksum_status": "valid", "archive_status": "valid", "verified_ok": False,
+                     "version_token": token, "failure_code": "file_changed", "checksum": "a" * 64,
+                 }), patch.object(admin_v2_backups, "_record_verification", return_value=True), \
+                 patch("common.job_queue.enqueue_job") as enqueue:
+                response = await restore(request("/admin/api/v2/backups/restore-test",
+                                                 {"filename": backup.name}, method="POST"))
+            self.assertEqual(response.status_code, 409)
+            self.assertEqual(json.loads(response.body)["code"], "file_changed")
+            enqueue.assert_not_called()
+
+    async def test_restore_test_rejects_unsafe_target_and_denied_write_before_queueing(self):
+        with tempfile.TemporaryDirectory() as directory:
+            backup = Path(directory) / "adulthub-nightly.dump.gz"
+            backup.write_bytes(b"archive bytes")
+            admin = make_admin(directory)
+            admin.BACKUP_RESTORE_DATABASE_URL = (
+                "postgresql://restore:secret@db:5433/maintenance?service=prod")
+            restore = next(route.endpoint for route in admin_v2_backups.build_router(admin).routes
+                           if route.path == "/api/v2/backups/restore-test")
+            with patch("common.job_queue.enqueue_job") as enqueue:
+                unsafe = await restore(request("/admin/api/v2/backups/restore-test",
+                                               {"filename": backup.name}, method="POST"))
+            self.assertEqual(unsafe.status_code, 503)
+            self.assertEqual(json.loads(unsafe.body)["code"], "target_unsafe")
+            enqueue.assert_not_called()
+
+            denied = JSONResponse({"error": "Read only"}, status_code=403)
+            admin._write_denied = lambda _request: denied
+            with patch("common.job_queue.enqueue_job") as enqueue:
+                blocked = await restore(request("/admin/api/v2/backups/restore-test",
+                                                {"filename": backup.name}, method="POST"))
+            self.assertEqual(blocked.status_code, 403)
+            enqueue.assert_not_called()
 
     async def test_restore_test_queue_failure_is_not_reported_as_accepted_or_woken(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -162,8 +335,13 @@ class TestAdminV2Backups(unittest.IsolatedAsyncioTestCase):
             admin = make_admin(directory)
             restore = next(route.endpoint for route in admin_v2_backups.build_router(admin).routes
                            if route.path == "/api/v2/backups/restore-test")
-
+            token = backup_state.archive_version(backup)["version_token"]
             with patch("resolver.admin_v2_backups.db.restore_test_target_available", return_value=True), \
+                 patch.object(backup_state, "load_backup_state", return_value=valid_history(backup.name, token)), \
+                 patch.object(admin_v2_backups, "_verify", return_value={
+                     "checksum_status": "valid", "archive_status": "valid", "verified_ok": True,
+                     "version_token": token, "failure_code": None, "checksum": "a" * 64,
+                 }), patch.object(admin_v2_backups, "_record_verification", return_value=True), \
                  patch("common.job_queue.enqueue_job", side_effect=RuntimeError(
                      "database unavailable: postgresql://restore:secret@db/maintenance")) as enqueue:
                 response = await restore(request(
@@ -175,8 +353,8 @@ class TestAdminV2Backups(unittest.IsolatedAsyncioTestCase):
             self.assertNotIn("job_id", json.loads(response.body))
             self.assertNotIn("secret", response.body.decode())
             enqueue.assert_called_once_with(
-                admin.HUB_DB_URL, "backup_restore_test", {"filename": backup.name}
-            )
+                admin.HUB_DB_URL, "backup_restore_test",
+                {"filename": backup.name, "version_token": token})
             self.assertEqual(admin.wakes, [])
 
     async def test_restore_test_denies_write_before_parsing_and_rejects_non_postgres_backup(self):
