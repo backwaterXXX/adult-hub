@@ -25,7 +25,7 @@
   const ISSUE_KINDS = new Set(['sync_failure', 'sync_never_run', 'sync_backlog', 'job_failure', 'job_stalled', 'unavailable_video', 'missing_metadata', 'missing_artwork', 'backup', 'quality_finding', 'quality_audit', 'system']);
   const $ = (selector, root = document) => root.querySelector(selector);
   const $$ = (selector, root = document) => [...root.querySelectorAll(selector)];
-  const state = { route: 'start', detailId: null, libraryTab: 'videos', duplicateMatch: 'catalog', performersTab: 'review', qualityTab: null, systemTab: null, peopleDirectoryQuery: '', status: null, statusLoaded: false, statusRequestSeq: 0,
+  const state = { route: 'start', detailId: null, libraryTab: 'videos', duplicateMatch: 'catalog', performersTab: 'review', automationTab: 'catalog', qualityTab: null, systemTab: null, peopleDirectoryQuery: '', status: null, statusLoaded: false, statusRequestSeq: 0,
     services: { checking: true }, problemSummary: null, systemStatusInFlight: false,
     headerStatusInFlight: false, headerStatusTimer: null, headerSyncInFlight: false, headerSyncTimer: null,
     list: null, lastSuccessfulQuery: null, offset: 0, total: null, nextOffset: null,
@@ -59,6 +59,7 @@
   };
   const LIBRARY_TABS = ['videos', 'duplicates', 'suggestions', 'quarantine', 'matching', 'proposals'];
   const PERFORMER_TABS = ['directory', 'review', 'name-variants'];
+  const AUTOMATION_TABS = ['catalog', 'phash-cast'];
   const DUPLICATE_MATCHES = ['catalog', 'visual'];
   const navOwner = route => route;
 
@@ -173,6 +174,10 @@
       return { route, primaryRoute: 'performers', detailId: null, performersTab,
         focusTarget: performersTab === 'name-variants' ? '#fuzzyTitle' : null };
     }
+    if (route === 'automation') {
+      const automationTab = AUTOMATION_TABS.includes(tab) ? tab : 'catalog';
+      return { route, primaryRoute: 'automation', detailId: null, automationTab };
+    }
     return routeInfo[route] ? { route, primaryRoute: route, detailId: null } : { route: 'start', primaryRoute: 'start', detailId: null };
   }
   function currentIssueFilterKey() {
@@ -214,7 +219,8 @@
     libraryTabList: { videos: '#libraryVideosPane', duplicates: '#libraryDuplicatesPane',
       suggestions: '#librarySuggestionsPane', quarantine: '#libraryQuarantinePane',
       matching: '#libraryMatchingPane', proposals: '#libraryProposalsPane' },
-    performersTabList: { directory: '#performerDirectoryPane', review: '#performerReviewPane', 'name-variants': '#performerNameVariantsPane' }
+    performersTabList: { directory: '#performerDirectoryPane', review: '#performerReviewPane', 'name-variants': '#performerNameVariantsPane' },
+    automationTabList: { catalog: '#automationCatalogPane', 'phash-cast': '#automationPhashCastPane' }
   };
   // Each tab anchor keeps its panel id in sync, following the <name>Tab / <name>Pane convention.
   function syncSectionTabs(listId, activeTab) {
@@ -292,6 +298,7 @@
     state.libraryTab = next.libraryTab || 'videos';
     state.duplicateMatch = next.duplicateMatch || 'catalog';
     state.performersTab = next.performersTab || 'review';
+    state.automationTab = next.automationTab || 'catalog';
     state.qualityTab = next.qualityTab || null;
     state.systemTab = next.systemTab || null;
     state.peopleDirectoryQuery = peopleDirectoryQuery;
@@ -318,6 +325,7 @@
     syncSectionTabs('libraryTabList', state.libraryTab);
     setHidden('#librarySummary', state.libraryTab !== 'videos');
     syncSectionTabs('performersTabList', state.performersTab);
+    syncSectionTabs('automationTabList', state.automationTab);
     setDuplicateMatch(state.duplicateMatch);
     if (!['start', 'library', 'performers'].includes(next.route)) {
       // Keep the canonical route in state; only the view key is shared.
@@ -401,7 +409,10 @@
     $('#systemSchedulesView').hidden = route !== 'schedules';
     $('#usageView').hidden = route !== 'usage';
     $('#automationView').hidden = route !== 'automation';
-    if (route === 'automation') window.AdminV2.loadAutomation?.();
+    if (route === 'automation') {
+      if ((routeState.automationTab || 'catalog') === 'phash-cast') window.AdminV2.loadPhashCast?.();
+      else window.AdminV2.loadAutomation?.();
+    }
     const systemTab = routeState.systemTab || 'status';
     $('#systemStatusView').hidden = route !== 'system' || systemTab !== 'status';
     $('#systemBackupView').hidden = route !== 'system' || systemTab !== 'backups';
