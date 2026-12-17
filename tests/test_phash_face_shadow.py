@@ -450,6 +450,57 @@ class TestGalleryInputsCache(unittest.TestCase):
         self.assertEqual(self.loads, 2)
 
 
+class TestShadowIsolation(unittest.TestCase):
+    """SHADOW measures; it does not leave faces or proposals behind."""
+
+    PAYLOAD = {
+        "status": "ok",
+        "video_id": "telegram:-100:9:1",
+        "model_version": "buffalo_l",
+        "frames": {"frames_in": 25, "faces_usable": 2},
+        "observations": [
+            {"embedding": [1.0, 0.0, 0.0, 0.0], "box_min_side": 128, "timestamp": 5.0},
+            {"embedding": [1.0, 0.0, 0.0, 0.0], "box_min_side": 128, "timestamp": 25.0},
+        ],
+    }
+    GALLERIES = {"performer-1": (1.0, 0.0, 0.0, 0.0)}
+
+    def _run(self, env: dict[str, str]) -> list[str]:
+        calls: list[str] = []
+        with patch.object(face_shadow, "store_decision",
+                          side_effect=lambda *a, **k: calls.append("decision")), \
+             patch.object(face_shadow, "store_evidence",
+                          side_effect=lambda *a, **k: calls.append("evidence")), \
+             patch.object(face_shadow, "record_decision_proposal",
+                          side_effect=lambda *a, **k: calls.append("proposal")), \
+             patch.object(face_shadow, "apply_auto_cast_if_enabled",
+                          return_value={"outcome": "shadow_would_apply"}), \
+             patch("resolver.face_shadow.db.connect", return_value=_FakeConn()), \
+             patch.dict(os.environ, env, clear=False):
+            face_shadow.evaluate_face_shadow(
+                "postgresql://unused", "job-shadow", self.PAYLOAD,
+                gallery_loader=lambda _conn: (self.GALLERIES, set()))
+        return calls
+
+    def test_shadow_keeps_the_decision_and_stores_no_crop_or_proposal(self):
+        """F15: the audit line is the measurement; the artefacts are not."""
+        calls = self._run({"FACE_CAST_AUTO_MODE": "shadow"})
+        self.assertEqual(calls, ["decision"])
+
+    def test_a_pilot_can_opt_in_to_the_artefacts_explicitly(self):
+        calls = self._run({
+            "FACE_CAST_AUTO_MODE": "shadow",
+            "FACE_CAST_SHADOW_EVIDENCE_ENABLED": "true",
+            "FACE_CAST_SHADOW_PROPOSALS_ENABLED": "true",
+        })
+        self.assertEqual(calls, ["decision", "evidence", "proposal"])
+
+    def test_outside_shadow_the_manual_paths_keep_their_behaviour(self):
+        """The 0.8.0 pHash review still stores what it always stored."""
+        calls = self._run({"FACE_CAST_AUTO_MODE": "off"})
+        self.assertEqual(calls, ["decision", "evidence", "proposal"])
+
+
 class TestDecisionProposal(unittest.TestCase):
     """A decision that names somebody is offered to the review queue, never applied."""
 

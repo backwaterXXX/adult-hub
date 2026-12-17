@@ -440,6 +440,24 @@ def record_decision_proposal(db_url: str | None, job_id: str, shadow_payload: di
     return True
 
 
+SHADOW_EVIDENCE_ENV = "FACE_CAST_SHADOW_EVIDENCE_ENABLED"
+SHADOW_PROPOSALS_ENV = "FACE_CAST_SHADOW_PROPOSALS_ENABLED"
+
+
+def shadow_artifacts_allowed(kind: str) -> bool:
+    """Whether a SHADOW run may keep the artefact, or only its counters.
+
+    A pilot in SHADOW is a measurement, so it stores the decision row and the
+    audit line, but not the face crop and not a proposal another process would
+    act on. Both are opt-in per pilot, and the manual paths that existed before
+    0.8.2 keep their behaviour because they are not in SHADOW mode.
+    """
+    if os.getenv("FACE_CAST_AUTO_MODE", "off").strip().lower() != "shadow":
+        return True
+    variable = SHADOW_EVIDENCE_ENV if kind == "evidence" else SHADOW_PROPOSALS_ENV
+    return os.getenv(variable, "false").strip().lower() == "true"
+
+
 def evaluate_face_shadow(
     db_url: str | None,
     job_id: str,
@@ -513,12 +531,19 @@ def evaluate_face_shadow(
         _format_frames_summary(frames_summary),
     )
     store_decision(db_url, job_id, shadow_payload, summary, settings=settings, logger=log)
-    store_evidence(db_url, job_id, shadow_payload, summary, galleries=galleries, logger=log)
+    if shadow_artifacts_allowed("evidence"):
+        store_evidence(db_url, job_id, shadow_payload, summary, galleries=galleries, logger=log)
+    else:
+        log.info("Face shadow job %s keeps the decision only; no crop is stored in SHADOW", job_id)
     auto_cast = apply_auto_cast_if_enabled(db_url, job_id, shadow_payload, summary, logger=log)
     if auto_cast is not None:
         summary["auto_cast"] = auto_cast
     if not (auto_cast and auto_cast.get("outcome") == "applied"):
-        record_decision_proposal(db_url, job_id, shadow_payload, summary, logger=log)
+        if shadow_artifacts_allowed("proposals"):
+            record_decision_proposal(db_url, job_id, shadow_payload, summary, logger=log)
+        else:
+            log.info("Face shadow job %s keeps the decision only; no proposal is queued in SHADOW",
+                     job_id)
     return summary
 
 

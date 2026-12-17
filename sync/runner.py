@@ -192,9 +192,18 @@ def publish_worker_heartbeat(running: bool = True) -> None:
     except Exception as e:
         LOGGER.warning("[sync-daemon] Could not publish worker capabilities: %s", e)
     try:
+        from common import db
         from common.phash_schedule_face import publish_sync_face_cast_status
 
-        publish_sync_face_cast_status(running=running)
+        # The operator can switch the schedule on in the database, and the panel
+        # reads this heartbeat: publish from the same settings the pipeline uses.
+        conn = None
+        try:
+            conn = db.connect(DB_URL) if DB_URL else None
+            publish_sync_face_cast_status(conn, running=running)
+        finally:
+            if conn is not None:
+                conn.close()
     except Exception as e:
         LOGGER.debug("[sync-daemon] Could not publish sync face-cast status: %s", e)
 

@@ -187,11 +187,32 @@ def _connect(conn):
     return None
 
 
+def _startup_queue_enabled() -> bool:
+    """Whether this process has work, using the database the panel writes to.
+
+    An operator can switch the schedule on from the panel, which is a database
+    row. Deciding on the environment alone left that switch with no worker: sync
+    queued films and nothing ever consumed them.
+    """
+    if os.getenv("PHASH_FACE_ANALYSIS_QUEUE", "false").strip().lower() == "true":
+        return True
+    try:
+        conn = db.connect(DB_URL)
+    except Exception:
+        LOGGER.warning("Face analysis queue could not read the database; treating it as disabled")
+        return False
+    try:
+        return queue_enabled(conn)
+    finally:
+        conn.close()
+
+
 def main() -> int:
     signal.signal(signal.SIGTERM, _handle_stop)
     signal.signal(signal.SIGINT, _handle_stop)
-    if not queue_enabled():
-        LOGGER.warning("Face analysis queue is disabled (PHASH_FACE_ANALYSIS_QUEUE); exiting")
+    if not _startup_queue_enabled():
+        LOGGER.warning(
+            "Face analysis queue is disabled (PHASH_FACE_ANALYSIS_QUEUE and the database); exiting")
         return 0
     if not face_shadow_enabled():
         LOGGER.warning("Biometric shadow is disabled; the analysis worker has nothing to do")
@@ -213,6 +234,11 @@ def main() -> int:
             LOGGER.warning("Face analysis worker cycle failed (%s)", type(exc).__name__)
             conn = _connect(conn)
             _stop.wait(POLL_SECONDS)
+    try:
+        if conn is not None:
+            publish_face_worker_status(conn, running=False, last_job_at=last_job_at)
+    except Exception:
+        LOGGER.debug("Could not publish the worker stop status", exc_info=True)
     if conn is not None:
         conn.close()
     return 0
