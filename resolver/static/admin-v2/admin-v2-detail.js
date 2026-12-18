@@ -184,6 +184,7 @@
       && video.metadata_revision !== '' && Number.isInteger(revision) && revision >= 0 ? revision : 'Unavailable';
     metadata.append(metadataHeading, create('p', 'detail-description', `Current metadata revision: ${revisionLabel}. Manual overrides are compared against this revision before they are queued.`));
     const edit = create('button', 'button button-quiet', 'Edit metadata');
+    edit.dataset.writeAction = 'metadata';
     edit.type = 'button'; edit.addEventListener('click', () => openMetadataEditor());
     metadata.append(edit);
     host.append(metadata);
@@ -213,6 +214,7 @@
     files.append(fileFields);
 
     const genArtwork = create('button', 'button button-quiet', 'Generate artwork');
+    genArtwork.dataset.writeAction = 'artwork';
     genArtwork.id = 'detailGenerateArtwork';
     genArtwork.type = 'button';
     genArtwork.addEventListener('click', async () => {
@@ -232,6 +234,7 @@
     });
 
     const downloadArtwork = create('button', 'button button-quiet', 'Download artwork');
+    downloadArtwork.dataset.writeAction = 'artwork';
     downloadArtwork.id = 'detailDownloadArtwork';
     downloadArtwork.type = 'button';
     downloadArtwork.addEventListener('click', async () => {
@@ -251,6 +254,7 @@
     });
 
     const genPhash = create('button', 'button button-quiet', video.phash ? 'Regenerate pHash' : 'Generate pHash');
+    genPhash.dataset.writeAction = 'phash';
     genPhash.id = 'detailGeneratePhash';
     genPhash.type = 'button';
     genPhash.addEventListener('click', async () => {
@@ -292,8 +296,35 @@
     const checkAvailability = create('button', 'button button-quiet', 'Check availability');
     checkAvailability.id = 'detailCheckAvailability';
     checkAvailability.type = 'button'; checkAvailability.addEventListener('click', () => reviewAvailability([String(video.id)]));
+    checkAvailability.dataset.writeAction = 'availability';
     const availabilityActions = create('div', 'detail-actions'); availabilityActions.append(checkAvailability); host.append(availabilityActions);
+    applyWriteGate(host);
     loadAvailabilityHistory(String(video.id));
+  }
+  // A button that cannot work is worse than a missing one: it invites a click that
+  // only the server can refuse. The read is fail-closed, so an unreadable
+  // capabilities answer keeps the drawer read-only instead of promising a write.
+  async function applyWriteGate(host) {
+    if (!host) return;
+    const buttons = [...host.querySelectorAll('[data-write-action]')];
+    if (!buttons.length) return;
+    let reason = 'Checking whether this panel may write…';
+    let allowed = false;
+    try {
+      const capabilities = await getJson(`${V2_API}/capabilities`);
+      allowed = capabilities?.actions_enabled === true;
+      if (!allowed) {
+        reason = ['worker_unavailable', 'worker_incompatible'].includes(capabilities?.read_only_reason)
+          ? 'Read-only: the sync worker is unavailable, so this action is paused.'
+          : 'Read-only: admin actions are disabled.';
+      }
+    } catch {
+      reason = 'Read-only: write permissions could not be verified.';
+    }
+    for (const button of buttons) {
+      button.disabled = !allowed;
+      if (!allowed) button.title = reason;
+    }
   }
   function fileSize(value) {
     const bytes = Number(value);
