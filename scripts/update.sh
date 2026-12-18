@@ -10,8 +10,6 @@ ROOT_DIR="${UPDATE_ROOT_DIR:-$(cd "${SCRIPT_DIR}/.." && pwd)}"
 
 # Configuration defaults
 DOCKER_BIN="${DOCKER_BIN:-docker}"
-APP_VERSION="${APP_VERSION:-$(tr -d '[:space:]' < "${ROOT_DIR}/VERSION" 2>/dev/null || echo dev)}"
-export APP_VERSION
 
 COMPOSE_PROJECT_NAME="adult-hub-standalone"
 COMPOSE_FILE="compose.standalone.yml"
@@ -30,6 +28,13 @@ Options:
   --docker-bin PATH        Path to Docker binary (default: docker)
   --root-dir PATH          Target installation directory root (default: repo root)
   --skip-docker-check      Skip Docker daemon connectivity check (for testing)
+
+Environment:
+  APP_VERSION              Target release tag (must match VERSION when both are set)
+  CONFIRM_SCHEMA_UPGRADE   Set to 1 only after taking and verifying a fresh backup
+                           when the database schema is behind (51 -> 52). The script
+                           checks the confirmation flag; it does not verify the backup.
+  UPDATE_MIN_FREE_DISK_MB  Minimum free space required before changing state (default: 1024)
 EOF
 }
 
@@ -62,11 +67,48 @@ done
 
 cd "${ROOT_DIR}"
 
+# -----------------------------------------------------------------------------
+# 0. Validate the target release version before changing any state
+# -----------------------------------------------------------------------------
+# Mirror common.deploy_upgrade.read_version: an explicit X.Y.Z release tag is
+# required, APP_VERSION must agree with VERSION when both are present, and the
+# version already installed/running is intentionally not compared here (an
+# update naturally targets a newer release than the running containers).
+FILE_VERSION=""
 if [ -f "${ROOT_DIR}/VERSION" ]; then
-    APP_VERSION="$(tr -d '[:space:]' < "${ROOT_DIR}/VERSION" 2>/dev/null || echo dev)"
-else
-    APP_VERSION="${APP_VERSION:-dev}"
+    FILE_VERSION="$(sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//' "${ROOT_DIR}/VERSION" 2>/dev/null || true)"
+    FILE_VERSION="${FILE_VERSION%$'\r'}"
 fi
+ENV_APP_VERSION="${APP_VERSION:-}"
+ENV_APP_VERSION="$(printf '%s' "${ENV_APP_VERSION}" | sed 's/^[[:space:]]*//;s/[[:space:]]*$//')"
+
+if [ -n "${ENV_APP_VERSION}" ] && [ -n "${FILE_VERSION}" ] && [ "${ENV_APP_VERSION}" != "${FILE_VERSION}" ]; then
+    echo "[ERROR] Refusing to update: APP_VERSION '${ENV_APP_VERSION}' disagrees with the VERSION file ('${FILE_VERSION}')." >&2
+    echo "        Set the target release in VERSION, or unset APP_VERSION, so the checkout is not labelled as another release." >&2
+    exit 2
+fi
+
+if [ -n "${ENV_APP_VERSION}" ]; then
+    TARGET_VERSION="${ENV_APP_VERSION}"
+else
+    TARGET_VERSION="${FILE_VERSION}"
+fi
+
+LOWER_TARGET_VERSION="$(printf '%s' "${TARGET_VERSION}" | tr '[:upper:]' '[:lower:]')"
+case "${LOWER_TARGET_VERSION}" in
+    ""|dev|latest|main|master|edge|none)
+        echo "[ERROR] Refusing to update with target version '${TARGET_VERSION}': production images need an explicit release tag." >&2
+        echo "        Set VERSION to an X.Y.Z release (for example 0.8.5); empty, dev, latest and partial versions are not allowed." >&2
+        exit 2
+        ;;
+esac
+if ! [[ "${TARGET_VERSION}" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+    echo "[ERROR] Refusing to update with invalid target version '${TARGET_VERSION}': expected an explicit X.Y.Z release tag." >&2
+    echo "        Set VERSION to an X.Y.Z release (for example 0.8.5); partial or hand-typed tags are not allowed." >&2
+    exit 2
+fi
+
+APP_VERSION="${TARGET_VERSION}"
 export APP_VERSION
 
 # -----------------------------------------------------------------------------
@@ -145,11 +187,6 @@ if ! "${DOCKER_BIN}" compose --env-file .env -p "${COMPOSE_PROJECT_NAME}" -f "${
     exit 1
 fi
 
-echo "================================================================================"
-echo "Updating Adult Hub Standalone to version ${APP_VERSION}"
-echo "================================================================================"
-
-
 # -----------------------------------------------------------------------------
 # Shared helpers: one place that asks Docker about a service
 # -----------------------------------------------------------------------------
@@ -161,9 +198,115 @@ UPDATE_READY_TIMEOUT_SECONDS="${UPDATE_READY_TIMEOUT_SECONDS:-180}"
 # Schema that still predates this release's migration (0052). Below or equal to
 # it, an old image is still compatible; above it, an old image must not return.
 MAX_OLD_SCHEMA=51
+LATEST_SCHEMA=52
+MIN_FREE_DISK_MB="${UPDATE_MIN_FREE_DISK_MB:-1024}"
 
 compose_standalone() {
     "${DOCKER_BIN}" compose --env-file .env -p "${COMPOSE_PROJECT_NAME}" -f "${COMPOSE_FILE}" "$@"
+}
+
+# Return 0 when the service has a running container, 1 when it is not running,
+# and 2 when Docker/compose cannot be asked (an error is never "not running").
+service_is_running() {
+    local service="$1" ids
+    if ! ids="$(compose_standalone ps --status running -q "${service}" 2>/dev/null)"; then
+        return 2
+    fi
+    ids="$(printf '%s\n' "${ids}" | sed '/^[[:space:]]*$/d')"
+    [ -n "${ids}" ]
+}
+
+# Resolve the standalone data directory from .env to an absolute host path.
+host_data_dir() {
+    local value
+    value="$(grep -E '^[[:space:]]*STANDALONE_DATA_DIR=' .env | cut -d= -f2- | tr -d '\"'\'' ' || true)"
+    value="${value:-./standalone/data}"
+    if [[ "${value}" != /* ]]; then
+        value="${ROOT_DIR}/${value#./}"
+    fi
+    printf '%s' "${value}"
+}
+
+# Refuse before any state change when the filesystem cannot prove enough free
+# space for the image build/backup window. UPDATE_MIN_FREE_DISK_MB can tune the
+# threshold for a host, but a failed/unreadable df is never treated as enough.
+check_free_space() {
+    local label="$1" path="$2" existing available_kb available_mb
+    if ! [[ "${MIN_FREE_DISK_MB}" =~ ^[0-9]+$ ]]; then
+        echo "[ERROR] UPDATE_MIN_FREE_DISK_MB must be a whole number of MiB, got '${MIN_FREE_DISK_MB}'." >&2
+        exit 1
+    fi
+    existing="${path}"
+    while [ ! -e "${existing}" ] && [ "${existing}" != "/" ]; do
+        existing="$(dirname "${existing}")"
+    done
+    if ! available_kb="$(df -Pk -- "${existing}" 2>/dev/null | awk 'NR == 2 { print $4 }')" || [ -z "${available_kb}" ]; then
+        echo "[ERROR] Cannot determine free disk space for ${label} (${path}); refusing to change state." >&2
+        exit 1
+    fi
+    if ! [[ "${available_kb}" =~ ^[0-9]+$ ]]; then
+        echo "[ERROR] Unexpected df output while checking ${label} (${path}); refusing to change state." >&2
+        exit 1
+    fi
+    available_mb=$((available_kb / 1024))
+    if [ "${available_kb}" -lt $((MIN_FREE_DISK_MB * 1024)) ]; then
+        echo "[ERROR] Not enough free disk space for ${label} (${path}): ${available_mb} MiB available, ${MIN_FREE_DISK_MB} MiB required." >&2
+        echo "        Free disk space or lower UPDATE_MIN_FREE_DISK_MB deliberately, then retry; nothing was changed." >&2
+        exit 1
+    fi
+    echo "[SUCCESS] Free disk space for ${label}: ${available_mb} MiB (minimum ${MIN_FREE_DISK_MB} MiB)."
+}
+
+# Classify schema status output exactly like common/deploy_upgrade.py
+# parse_status (state names: fresh, behind, current, newer, unknown).
+# Prints "<state> <current>" on one line; current is -1 when unreadable.
+classify_schema_status() {
+    local text="$1" current pending
+    current="$(printf '%s\n' "${text}" | sed -n 's/^Current Version:[[:space:]]*\([0-9][0-9]*\)[[:space:]]*$/\1/p' | head -1)"
+    [ -n "${current}" ] || current=-1
+    if printf '%s' "${text}" | grep -q 'NEWER SCHEMA'; then
+        printf 'newer %s\n' "${current}"
+        return 0
+    fi
+    if printf '%s' "${text}" | grep -q 'Unknown history:'; then
+        printf 'unknown %s\n' "${current}"
+        return 0
+    fi
+    if [ "${current}" -lt 0 ]; then
+        printf 'unknown -1\n'
+        return 0
+    fi
+    pending="$(printf '%s\n' "${text}" | sed -n 's/^Status:[[:space:]]*\([0-9][0-9]*\) PENDING[[:space:]]*$/\1/p' | head -1)"
+    if [ -n "${pending}" ]; then
+        if [ "${current}" -ge "${LATEST_SCHEMA}" ] && [ "${pending}" -ne 0 ]; then
+            printf 'unknown %s\n' "${current}"
+            return 0
+        fi
+        if [ "${current}" -eq 0 ]; then
+            printf 'fresh 0\n'
+        else
+            printf 'behind %s\n' "${current}"
+        fi
+        return 0
+    fi
+    if printf '%s' "${text}" | grep -Eq '^Status:[[:space:]]*UP TO DATE[[:space:]]*$'; then
+        if [ "${current}" -eq "${LATEST_SCHEMA}" ]; then
+            printf 'current %s\n' "${current}"
+        elif [ "${current}" -lt "${LATEST_SCHEMA}" ]; then
+            printf 'behind %s\n' "${current}"
+        else
+            printf 'newer %s\n' "${current}"
+        fi
+        return 0
+    fi
+    printf 'unknown %s\n' "${current}"
+}
+
+read_schema_status() {
+    local text="$1" classification
+    classification="$(classify_schema_status "${text}")"
+    SCHEMA_STATE="${classification%% *}"
+    SCHEMA_CURRENT="${classification##* }"
 }
 
 # Print "<state>|<health>" for one service.
@@ -279,11 +422,78 @@ database_schema_version() {
     printf '%s' "${version}"
 }
 
-# Stop the services this update started, without ever starting older images.
+# Stop only the services this update actually started, never the database and
+# never a service that was already running before our start attempt.
+STARTED_SERVICES=()
 stop_started_services() {
-    compose_standalone stop -t 30 sync >/dev/null 2>&1 || true
-    compose_standalone stop -t 30 resolver >/dev/null 2>&1 || true
+    local service
+    if [ "${#STARTED_SERVICES[@]}" -gt 0 ]; then
+        for service in "${STARTED_SERVICES[@]}"; do
+            echo "==> Stopping ${service} (started by this update)..."
+            if ! compose_standalone stop -t 30 "${service}" >/dev/null 2>&1; then
+                echo "[WARN] Could not stop ${service} started by this update; stop it manually." >&2
+            fi
+        done
+    fi
+    STARTED_SERVICES=()
 }
+
+# Start updated application services and clean up only what this attempt started
+# if compose fails partway. The database is never touched here.
+start_services() {
+    local -a services=("$@")
+    local service probe_rc=0 rc=0
+    for service in "${services[@]}"; do
+        probe_rc=0
+        service_is_running "${service}" || probe_rc=$?
+        if [ "${probe_rc}" -eq 2 ]; then
+            echo "[ERROR] Cannot ask Docker whether ${service} is already running; refusing to start updated services." >&2
+            return 1
+        fi
+        if [ "${probe_rc}" -eq 0 ]; then
+            echo "[ERROR] ${service} is already running before this update started it; refusing to start or stop it." >&2
+            return 1
+        fi
+    done
+
+    if compose_standalone up -d --no-build "${services[@]}"; then
+        for service in "${services[@]}"; do
+            STARTED_SERVICES+=("${service}")
+        done
+        return 0
+    else
+        rc=$?
+    fi
+
+    # Compose may have started some services before returning non-zero. They
+    # were just verified not running, so only running targets belong to this
+    # attempt and may be stopped. If state is unreadable, stop the target too so
+    # a partial start is not left behind, and report it.
+    for service in "${services[@]}"; do
+        probe_rc=0
+        service_is_running "${service}" || probe_rc=$?
+        if [ "${probe_rc}" -eq 0 ]; then
+            STARTED_SERVICES+=("${service}")
+        elif [ "${probe_rc}" -eq 2 ]; then
+            echo "[WARN] Cannot read whether ${service} started after the failed up; attempting to stop that target." >&2
+            STARTED_SERVICES+=("${service}")
+        fi
+    done
+    stop_started_services
+    return "${rc}"
+}
+
+# Preflight checks that must happen before any stop/build/up/migration.
+echo "==> Checking free disk space..."
+HOST_DATA_DIR="$(host_data_dir)"
+check_free_space "installation root" "${ROOT_DIR}"
+if [ "${HOST_DATA_DIR}" != "${ROOT_DIR}" ] && [[ "${HOST_DATA_DIR}" != "${ROOT_DIR}/"* ]]; then
+    check_free_space "standalone data directory" "${HOST_DATA_DIR}"
+fi
+
+echo "================================================================================"
+echo "Updating Adult Hub Standalone to version ${APP_VERSION}"
+echo "================================================================================"
 
 # -----------------------------------------------------------------------------
 # 3. Graceful shutdown of sync service
@@ -291,10 +501,16 @@ stop_started_services() {
 # The sync child answers SIGTERM between channels or stages; the runner waits up to
 # sync.shutdown_grace_seconds (180s). We grant 240s (-t 240) to match stop_grace_period: 4m.
 SYNC_WAS_RUNNING=0
-if "${DOCKER_BIN}" compose --env-file .env -p "${COMPOSE_PROJECT_NAME}" -f "${COMPOSE_FILE}" ps --status running -q sync 2>/dev/null | grep -q .; then
+sync_probe_rc=0
+service_is_running sync || sync_probe_rc=$?
+if [ "${sync_probe_rc}" -eq 2 ]; then
+    echo "[ERROR] Cannot ask Docker whether sync is running; refusing to stop or update anything." >&2
+    echo "        Start the Docker daemon (or fix the compose project) and run the update again." >&2
+    exit 1
+elif [ "${sync_probe_rc}" -eq 0 ]; then
     SYNC_WAS_RUNNING=1
     echo "==> Gracefully stopping sync worker (waiting up to 4m for current channel to finish)..."
-    if ! "${DOCKER_BIN}" compose --env-file .env -p "${COMPOSE_PROJECT_NAME}" -f "${COMPOSE_FILE}" stop -t 240 sync; then
+    if ! compose_standalone stop -t 240 sync; then
         echo "[ERROR] Failed to stop sync worker gracefully." >&2
         exit 1
     fi
@@ -331,19 +547,14 @@ echo "[SUCCESS] Container images built successfully."
 # 5. Ensure database is running and healthy
 # -----------------------------------------------------------------------------
 echo "==> Ensuring database service is running..."
-"${DOCKER_BIN}" compose --env-file .env -p "${COMPOSE_PROJECT_NAME}" -f "${COMPOSE_FILE}" up -d database
-
-db_ready=0
-for attempt in $(seq 1 30); do
-    if "${DOCKER_BIN}" compose --env-file .env -p "${COMPOSE_PROJECT_NAME}" -f "${COMPOSE_FILE}" ps database --format json 2>/dev/null | grep -qi '"healthy"'; then
-        db_ready=1
-        break
-    fi
-    sleep 1
-done
-
-if [ "${db_ready}" -ne 1 ]; then
-    echo "[WARN] Database readiness timed out. Continuing with migration attempt..."
+if ! compose_standalone up -d database; then
+    echo "[ERROR] Failed to start the database container; refusing to read or migrate the schema." >&2
+    exit 1
+fi
+if ! wait_for_service_healthy database; then
+    echo "[ERROR] The database is not healthy; refusing to read or migrate the schema." >&2
+    echo "        No migration was attempted and no application service was started." >&2
+    exit 1
 fi
 
 # -----------------------------------------------------------------------------
@@ -384,7 +595,10 @@ done
 echo "[SUCCESS] No old writer is running."
 
 echo "==> Reading the database schema with the new image..."
-if ! schema_status="$(compose_standalone run --rm --no-deps resolver python3 migrate_db.py status 2>&1)"; then
+schema_status=""
+schema_read_rc=0
+schema_status="$(compose_standalone run --rm --no-deps resolver python3 migrate_db.py status 2>&1)" || schema_read_rc=$?
+if [ "${schema_read_rc}" -ne 0 ]; then
     echo "" >&2
     echo "[ERROR] Reading the database schema failed (the migrator exited non-zero)." >&2
     printf '%s\n' "${schema_status}" | sed -n '1,6p' >&2
@@ -393,7 +607,8 @@ if ! schema_status="$(compose_standalone run --rm --no-deps resolver python3 mig
     exit 2
 fi
 printf '%s\n' "${schema_status}" | sed -n '1,6p'
-if printf '%s' "${schema_status}" | grep -q -e 'NEWER SCHEMA' -e 'Unknown history:'; then
+read_schema_status "${schema_status}"
+if [ "${SCHEMA_STATE}" = "newer" ]; then
     echo "" >&2
     echo "[ERROR] The database was written by a newer release; this update refuses to touch it." >&2
     echo "        Nothing was migrated and no service was started. Start the release that" >&2
@@ -402,76 +617,137 @@ if printf '%s' "${schema_status}" | grep -q -e 'NEWER SCHEMA' -e 'Unknown histor
     echo "        schema_migrations and do not start an older release on top of it." >&2
     exit 2
 fi
-CURRENT_SCHEMA="$(printf '%s\n' "${schema_status}" | sed -n 's/^Current Version:[[:space:]]*\([0-9][0-9]*\)$/\1/p' | head -1)"
-if [ -z "${CURRENT_SCHEMA}" ]; then
+if [ "${SCHEMA_STATE}" = "unknown" ]; then
     echo "" >&2
-    echo "[ERROR] The database schema could not be read, so this update will not change it." >&2
+    echo "[ERROR] The database schema could not be read or classified safely, so this update will not change it." >&2
+    echo "        The status was unreadable, inconsistent, or has unknown schema history." >&2
     echo "        Nothing was migrated and no service was started. Check the database and the" >&2
     echo "        DATABASE_URL in .env, then run the update again. If the schema really is newer" >&2
     echo "        than this release, start the release that created it instead." >&2
     exit 2
 fi
-echo "[SUCCESS] Database schema read: version ${CURRENT_SCHEMA}."
+CURRENT_SCHEMA="${SCHEMA_CURRENT}"
+echo "[SUCCESS] Database schema read: version ${CURRENT_SCHEMA} (${SCHEMA_STATE})."
 
 # -----------------------------------------------------------------------------
 # 7. Execute database schema migrations using the migration service
 # -----------------------------------------------------------------------------
-echo "==> Running database schema migrations..."
-if ! "${DOCKER_BIN}" compose --env-file .env -p "${COMPOSE_PROJECT_NAME}" -f "${COMPOSE_FILE}" run --rm --no-deps migration; then
-    echo "" >&2
-    echo "================================================================================" >&2
-    echo "[ERROR] Database schema migration failed during update!" >&2
-    echo "================================================================================" >&2
-    echo "Application services have NOT been replaced to prevent database inconsistency." >&2
-    echo "Check database logs and migration output above." >&2
-    echo "================================================================================" >&2
-    exit 1
-fi
-echo "[SUCCESS] Database migration completed successfully."
+case "${SCHEMA_STATE}" in
+    current)
+        echo "==> Database schema is already current (version ${CURRENT_SCHEMA}); skipping migration."
+        ;;
+    fresh|behind)
+        if [ "${SCHEMA_STATE}" = "behind" ] && [ "${CONFIRM_SCHEMA_UPGRADE:-}" != "1" ]; then
+            echo "" >&2
+            echo "================================================================================" >&2
+            echo "[REFUSED] Schema upgrade ${CURRENT_SCHEMA} -> ${LATEST_SCHEMA} requires confirmation of a fresh, verified database backup." >&2
+            echo "================================================================================" >&2
+            echo "Take and verify a fresh backup of the current database first, for example:" >&2
+            echo "  python3 backup_db.py --db-url \"\$DATABASE_URL\" --dest-dir ./standalone/data/backups --keep 7" >&2
+            echo "  # verify the archive and its .sha256 sidecar, note the timestamp" >&2
+            echo "Then repeat the update non-interactively with the confirmation:" >&2
+            echo "  CONFIRM_SCHEMA_UPGRADE=1 make update" >&2
+            echo "" >&2
+            echo "This script only checks the confirmation flag; it does not inspect or verify the backup itself." >&2
+            echo "Nothing was migrated and no application service was started; the old writers stay stopped." >&2
+            echo "Do not start an older release on a newer schema and do not raise this flag without a fresh backup." >&2
+            exit 2
+        fi
 
-after_read_ok=1
-if ! after_status="$(compose_standalone run --rm --no-deps resolver python3 migrate_db.py status 2>&1)"; then
-    after_read_ok=0
-fi
-if [ "${after_read_ok}" -eq 0 ] || ! printf '%s' "${after_status}" | grep -q 'Status:[[:space:]]*UP TO DATE'; then
-    echo "" >&2
-    echo "[ERROR] The database is not at this release's schema after migrating." >&2
-    printf '%s\n' "${after_status}" | sed -n '1,6p' >&2
-    echo "        Services stay stopped. Fix the cause and run the update again; do not start" >&2
-    echo "        an older release against this database." >&2
-    exit 1
-fi
-echo "[SUCCESS] Database schema verified after migration."
+        echo "==> Running database schema migrations..."
+        migration_rc=0
+        compose_standalone run --rm --no-deps migration || migration_rc=$?
+        if [ "${migration_rc}" -ne 0 ]; then
+            echo "" >&2
+            echo "================================================================================" >&2
+            echo "[ERROR] Database schema migration failed during update (exit ${migration_rc})!" >&2
+            echo "================================================================================" >&2
+            echo "Application services have NOT been replaced to prevent database inconsistency." >&2
+            echo "Running an independent schema read with the new image; the migration output is not trusted..." >&2
+            probe_status=""
+            probe_rc=0
+            probe_status="$(compose_standalone run --rm --no-deps resolver python3 migrate_db.py status 2>&1)" || probe_rc=$?
+            probe_state="unknown"
+            probe_current="-1"
+            if [ "${probe_rc}" -eq 0 ]; then
+                read_schema_status "${probe_status}"
+                probe_state="${SCHEMA_STATE}"
+                probe_current="${SCHEMA_CURRENT}"
+                printf '%s\n' "${probe_status}" | sed -n '1,6p' >&2
+            else
+                echo "[ERROR] The independent schema read also failed (exit ${probe_rc})." >&2
+                printf '%s\n' "${probe_status}" | sed -n '1,6p' >&2
+            fi
+            case "${probe_state}" in
+                current)
+                    echo "[ERROR] The migration command failed or timed out (exit ${migration_rc}), but the independent status read with the new image confirms schema ${probe_current} (UP TO DATE)." >&2
+                    echo "        Application services stay stopped; the previous release is not restarted automatically." >&2
+                    echo "        Do not start an older release against schema ${probe_current}; inspect the logs and rerun the update." >&2
+                    ;;
+                fresh|behind)
+                    echo "[ERROR] The migration command failed or timed out (exit ${migration_rc}); the independent status read with the new image reports schema ${probe_current} (${probe_state}, not upgraded)." >&2
+                    echo "        Application services stay stopped; the previous release is not restarted automatically." >&2
+                    echo "        The database was preserved. Fix the cause and rerun the update." >&2
+                    ;;
+                *)
+                    echo "[ERROR] The migration command failed or timed out, and the independent status read with the new image could not determine the schema (schema is unknown; state: ${probe_state})." >&2
+                    echo "        Application services stay stopped; the previous release is not restarted automatically." >&2
+                    echo "        Inspect the database manually before retrying; do not start an older release." >&2
+                    ;;
+            esac
+            echo "        Check database logs and migration output above." >&2
+            echo "================================================================================" >&2
+            exit 1
+        fi
+        echo "[SUCCESS] Database migration completed successfully."
+
+        after_status=""
+        after_rc=0
+        after_status="$(compose_standalone run --rm --no-deps resolver python3 migrate_db.py status 2>&1)" || after_rc=$?
+        if [ "${after_rc}" -ne 0 ]; then
+            echo "" >&2
+            echo "[ERROR] The database is not at this release's schema after migrating (status read failed)." >&2
+            printf '%s\n' "${after_status}" | sed -n '1,6p' >&2
+            echo "        Services stay stopped. Fix the cause and run the update again; do not start" >&2
+            echo "        an older release against this database." >&2
+            exit 1
+        fi
+        read_schema_status "${after_status}"
+        if [ "${SCHEMA_STATE}" != "current" ]; then
+            echo "" >&2
+            echo "[ERROR] The database is not at this release's schema after migrating (state: ${SCHEMA_STATE}, version ${SCHEMA_CURRENT})." >&2
+            printf '%s\n' "${after_status}" | sed -n '1,6p' >&2
+            echo "        Services stay stopped. Fix the cause and run the update again; do not start" >&2
+            echo "        an older release against this database." >&2
+            exit 1
+        fi
+        echo "[SUCCESS] Database schema verified after migration."
+        ;;
+esac
 
 # -----------------------------------------------------------------------------
 # 8. Check Telegram authorization before starting worker/resolver
 # -----------------------------------------------------------------------------
 # The resolver was already stopped before the schema was read, so the session
 # database is free. Stop it again only if something restarted it meanwhile.
-HOST_DATA_DIR="$(grep -E '^[[:space:]]*STANDALONE_DATA_DIR=' .env | cut -d= -f2- | tr -d '\"'\'' ' || true)"
-HOST_DATA_DIR="${HOST_DATA_DIR:-./standalone/data}"
-if [[ "${HOST_DATA_DIR}" != /* ]]; then
-    HOST_DATA_DIR="${ROOT_DIR}/${HOST_DATA_DIR#./}"
-fi
-
 is_authed=0
 if "${DOCKER_BIN}" compose --env-file .env -p "${COMPOSE_PROJECT_NAME}" -f "${COMPOSE_FILE}" run --rm --no-deps resolver python3 -m resolver.providers.telegram_auth check 2>/dev/null; then
     is_authed=1
 fi
 
 # Ensure core services (database) are running
-"${DOCKER_BIN}" compose --env-file .env -p "${COMPOSE_PROJECT_NAME}" -f "${COMPOSE_FILE}" up -d database
+compose_standalone up -d database
 
 if [ "${is_authed}" -eq 1 ]; then
     echo "==> Telegram session authorized. Updating and starting resolver and sync..."
-    if ! "${DOCKER_BIN}" compose --env-file .env -p "${COMPOSE_PROJECT_NAME}" -f "${COMPOSE_FILE}" up -d --no-build resolver sync; then
-        echo "[ERROR] Failed to start updated application services." >&2
+    if ! start_services resolver sync; then
+        echo "[ERROR] Failed to start updated application services; this update stopped only the services it started and preserved the database." >&2
         exit 1
     fi
 else
     echo "==> Telegram session not authorized. Starting resolver (sync remains withheld)..."
-    if ! "${DOCKER_BIN}" compose --env-file .env -p "${COMPOSE_PROJECT_NAME}" -f "${COMPOSE_FILE}" up -d --no-build resolver; then
-        echo "[ERROR] Failed to start updated resolver service." >&2
+    if ! start_services resolver; then
+        echo "[ERROR] Failed to start updated resolver service; this update stopped only the services it started and preserved the database." >&2
         exit 1
     fi
 fi
