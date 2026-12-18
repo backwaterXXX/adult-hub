@@ -232,7 +232,15 @@ if printf '%s' "${schema_status}" | grep -q -e 'NEWER SCHEMA' -e 'Unknown histor
     exit 2
 fi
 CURRENT_SCHEMA="$(printf '%s\n' "${schema_status}" | sed -n 's/^Current Version:[[:space:]]*\([0-9][0-9]*\)$/\1/p' | head -1)"
-echo "[SUCCESS] Database schema read: version ${CURRENT_SCHEMA:-unknown}."
+if [ -z "${CURRENT_SCHEMA}" ]; then
+    echo "" >&2
+    echo "[ERROR] The database schema could not be read, so this update will not change it." >&2
+    echo "        Nothing was migrated and no service was started. Check the database and the" >&2
+    echo "        DATABASE_URL in .env, then run the update again. If the schema really is newer" >&2
+    echo "        than this release, start the release that created it instead." >&2
+    exit 2
+fi
+echo "[SUCCESS] Database schema read: version ${CURRENT_SCHEMA}."
 
 # -----------------------------------------------------------------------------
 # 7. Execute database schema migrations using the migration service

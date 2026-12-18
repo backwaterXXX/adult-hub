@@ -41,6 +41,7 @@ def make_mock_docker(
     build_ok=True,
     auth_check_ok=True,
     resolver_healthy=True,
+    schema_status="current",
 ):
     """Create a mock docker executable script for isolated update workflow testing."""
     mock_bin = directory / filename
@@ -54,6 +55,14 @@ def make_mock_docker(
     migration_resp = "exit 0" if migration_ok else "echo 'Migration failed' >&2; exit 1"
     auth_resp = "exit 0" if auth_check_ok else "exit 1"
     daemon_resp = "exit 0" if daemon_ok else "echo 'Cannot connect to daemon' >&2; exit 1"
+    status_payloads = {
+        "current": "Current Version: 52\nStatus:          UP TO DATE",
+        "newer": ("Current Version: 53\n"
+                  "Status:          NEWER SCHEMA - this release cannot upgrade it\n"
+                  "Unknown history: 53 (this release's chain ends at 53)"),
+        "unreadable": "Traceback: could not connect to server",
+    }
+    schema_status_resp = status_payloads[schema_status]
 
     content = f"""#!/usr/bin/env bash
 cmd="$1"
@@ -93,10 +102,12 @@ case "$cmd" in
         fi
         if [[ "$all_args" =~ (^|[[:space:]])ps([[:space:]]|$) ]]; then
             if [[ "$all_args" =~ "sync" ]]; then
+                if [ -f "{directory}/.sync_stopped" ]; then exit 0; fi
                 {sync_resp}
                 exit 0
             fi
             if [[ "$all_args" =~ "resolver" ]]; then
+                if [ -f "{directory}/.resolver_stopped" ]; then exit 0; fi
                 if [[ "$all_args" =~ "--format" ]]; then
                     echo '{resolver_json}'
                     exit 0
@@ -108,6 +119,8 @@ case "$cmd" in
             exit 0
         fi
         if [[ "$all_args" =~ (^|[[:space:]])stop([[:space:]]|$) ]]; then
+            if [[ "$all_args" =~ "resolver" ]]; then touch "{directory}/.resolver_stopped"; fi
+            if [[ "$all_args" =~ "sync" ]]; then touch "{directory}/.sync_stopped"; fi
             exit 0
         fi
         if [[ "$all_args" =~ (^|[[:space:]])build([[:space:]]|$) ]]; then
@@ -117,9 +130,14 @@ case "$cmd" in
             if [[ "$all_args" =~ "migration" ]]; then
                 {migration_resp}
             fi
+            rm -f "{directory}/.resolver_stopped" "{directory}/.sync_stopped"
             exit 0
         fi
         if [[ "$all_args" =~ (^|[[:space:]])run([[:space:]]|$) ]]; then
+            if [[ "$all_args" =~ "migrate_db.py status" ]]; then
+                printf '%s\n' "{schema_status_resp}"
+                exit 0
+            fi
             if [[ "$all_args" =~ "migration" ]]; then
                 {migration_resp}
             fi
@@ -357,8 +375,8 @@ class TestMaintenanceUpdateWorkflow(unittest.TestCase):
         calls = (self.isolated_root / "docker_calls.log").read_text()
         self.assertNotIn("up -d --no-build sync", calls)
 
-    def test_update_stops_running_resolver_before_telegram_auth_check(self):
-        """Running resolver must be gracefully stopped before checking Telegram auth with one-off container."""
+    def test_update_stops_running_resolver_before_the_schema_is_read(self):
+        """An old resolver has no schema gate, so it stops before the schema is read or changed."""
         mock_docker = make_mock_docker(self.isolated_root, resolver_running=True)
         self.init_standalone_env(mock_docker)
 
@@ -366,15 +384,53 @@ class TestMaintenanceUpdateWorkflow(unittest.TestCase):
 
         res = self.run_update(["--docker-bin", mock_docker, "--root-dir", str(self.isolated_root)])
         self.assertEqual(res.returncode, 0, f"Update failed:\n{res.stderr}")
-        self.assertIn("Gracefully stopping running resolver before Telegram authorization check...", res.stdout)
+        self.assertIn("Gracefully stopping the resolver before the schema changes...", res.stdout)
+        self.assertIn("No old writer is running.", res.stdout)
 
         calls = (self.isolated_root / "docker_calls.log").read_text()
-        self.assertIn("stop -t 30 resolver", calls)
         stop_idx = calls.find("stop -t 30 resolver")
+        status_idx = calls.find("migrate_db.py status")
+        migrate_idx = calls.find("run --rm --no-deps migration")
+        start_idx = calls.find("up -d --no-build resolver sync")
         auth_idx = calls.find("telegram_auth check")
-        self.assertNotEqual(stop_idx, -1)
-        self.assertNotEqual(auth_idx, -1)
-        self.assertLess(stop_idx, auth_idx, "Resolver stop must precede telegram_auth check")
+        for name, index in (("stop", stop_idx), ("schema read", status_idx),
+                            ("migration", migrate_idx), ("services", start_idx),
+                            ("telegram auth", auth_idx)):
+            self.assertNotEqual(index, -1, f"{name} must happen")
+        self.assertLess(stop_idx, status_idx, "the resolver must stop before anything reads the schema")
+        self.assertLess(status_idx, migrate_idx, "the schema is read before it is changed")
+        self.assertLess(migrate_idx, start_idx, "services start only after the migration")
+        self.assertLess(stop_idx, auth_idx, "the resolver must be down before the session check")
+
+    def test_update_refuses_a_newer_schema_and_starts_nothing(self):
+        """A database written by a later release is refused with instructions, not migrated."""
+        mock_docker = make_mock_docker(self.isolated_root, schema_status="newer")
+        self.init_standalone_env(mock_docker)
+
+        (self.isolated_root / "docker_calls.log").write_text("")
+
+        res = self.run_update(["--docker-bin", mock_docker, "--root-dir", str(self.isolated_root)])
+        self.assertEqual(res.returncode, 2, f"expected a refusal, got:\n{res.stdout}\n{res.stderr}")
+        self.assertIn("written by a newer release", res.stderr)
+        self.assertNotIn("Running database schema migrations", res.stdout)
+
+        calls = (self.isolated_root / "docker_calls.log").read_text()
+        self.assertNotIn("run --rm --no-deps migration", calls)
+        self.assertNotIn("up -d --no-build resolver sync", calls)
+        self.assertNotIn("up -d --no-build resolver", calls)
+
+    def test_update_refuses_an_unreadable_schema(self):
+        """No readable status means no migration: the update stops instead of guessing."""
+        mock_docker = make_mock_docker(self.isolated_root, schema_status="unreadable")
+        self.init_standalone_env(mock_docker)
+
+        (self.isolated_root / "docker_calls.log").write_text("")
+
+        res = self.run_update(["--docker-bin", mock_docker, "--root-dir", str(self.isolated_root)])
+        self.assertEqual(res.returncode, 2)
+        calls = (self.isolated_root / "docker_calls.log").read_text()
+        self.assertNotIn("run --rm --no-deps migration", calls)
+        self.assertNotIn("up -d --no-build resolver sync", calls)
 
     def test_update_withholds_sync_when_telegram_not_authorized(self):
         """When Telegram is not authorized, update starts resolver but withholds sync."""
