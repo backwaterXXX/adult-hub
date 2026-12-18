@@ -36,7 +36,14 @@ COPY VERSION /opt/adult-hub/VERSION
 COPY sync/ ./sync/
 COPY resolver/ ./resolver/
 COPY migrate_db.py ./migrate_db.py
+# Operator tools that the documentation promises must exist in the image, not
+# only in a host checkout: the emergency stop has to work when the panel and
+# the services are the reason you are at a shell.
 COPY tools/__init__.py ./tools/__init__.py
+COPY tools/catalog_automation.py ./tools/catalog_automation.py
+COPY tools/face_cast_control.py ./tools/face_cast_control.py
+COPY tools/apply_approved_cast.py ./tools/apply_approved_cast.py
+COPY tools/undo_performer_merge.py ./tools/undo_performer_merge.py
 COPY tools/export_video_duplicate_review_corpus.py ./tools/export_video_duplicate_review_corpus.py
 COPY tools/backfill_telegram_file_sizes.py ./tools/backfill_telegram_file_sizes.py
 COPY tools/build_performer_reference_galleries.py ./tools/build_performer_reference_galleries.py

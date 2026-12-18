@@ -199,7 +199,43 @@ if [ "${db_ready}" -ne 1 ]; then
 fi
 
 # -----------------------------------------------------------------------------
-# 6. Execute database schema migrations using the migration service
+# 6. Read the schema with the new image before anything writes
+# -----------------------------------------------------------------------------
+# The old resolver has no schema gate: it would keep writing through the
+# migration, and `restart: unless-stopped` would bring it back after a kill.
+# `stop` is what survives a restart policy, so stop it here and verify it is
+# gone before the schema is read with the new image. A database this release
+# cannot manage is refused below, with nothing migrated and nothing started.
+if "${DOCKER_BIN}" compose --env-file .env -p "${COMPOSE_PROJECT_NAME}" -f "${COMPOSE_FILE}" ps --status running -q resolver 2>/dev/null | grep -q .; then
+    echo "==> Gracefully stopping the resolver before the schema changes..."
+    if ! "${DOCKER_BIN}" compose --env-file .env -p "${COMPOSE_PROJECT_NAME}" -f "${COMPOSE_FILE}" stop -t 30 resolver; then
+        echo "[ERROR] Failed to stop the resolver; refusing to migrate while it may write." >&2
+        exit 1
+    fi
+fi
+if "${DOCKER_BIN}" compose --env-file .env -p "${COMPOSE_PROJECT_NAME}" -f "${COMPOSE_FILE}" ps --status running -q resolver 2>/dev/null | grep -q .; then
+    echo "[ERROR] The resolver is still running; stop it (docker compose rm -f resolver) and repeat." >&2
+    exit 1
+fi
+echo "[SUCCESS] No old writer is running."
+
+echo "==> Reading the database schema with the new image..."
+schema_status="$("${DOCKER_BIN}" compose --env-file .env -p "${COMPOSE_PROJECT_NAME}" -f "${COMPOSE_FILE}" run --rm --no-deps resolver python3 migrate_db.py status 2>&1 || true)"
+printf '%s\n' "${schema_status}" | sed -n '1,6p'
+if printf '%s' "${schema_status}" | grep -q -e 'NEWER SCHEMA' -e 'Unknown history:'; then
+    echo "" >&2
+    echo "[ERROR] The database was written by a newer release; this update refuses to touch it." >&2
+    echo "        Nothing was migrated and no service was started. Start the release that" >&2
+    echo "        created this schema, or restore a dump this release can manage" >&2
+    echo "        (python3 restore_db.py --latest --dry-run first). Do not delete rows from" >&2
+    echo "        schema_migrations and do not start an older release on top of it." >&2
+    exit 2
+fi
+CURRENT_SCHEMA="$(printf '%s\n' "${schema_status}" | sed -n 's/^Current Version:[[:space:]]*\([0-9][0-9]*\)$/\1/p' | head -1)"
+echo "[SUCCESS] Database schema read: version ${CURRENT_SCHEMA:-unknown}."
+
+# -----------------------------------------------------------------------------
+# 7. Execute database schema migrations using the migration service
 # -----------------------------------------------------------------------------
 echo "==> Running database schema migrations..."
 if ! "${DOCKER_BIN}" compose --env-file .env -p "${COMPOSE_PROJECT_NAME}" -f "${COMPOSE_FILE}" run --rm --no-deps migration; then
@@ -214,23 +250,26 @@ if ! "${DOCKER_BIN}" compose --env-file .env -p "${COMPOSE_PROJECT_NAME}" -f "${
 fi
 echo "[SUCCESS] Database migration completed successfully."
 
+after_status="$("${DOCKER_BIN}" compose --env-file .env -p "${COMPOSE_PROJECT_NAME}" -f "${COMPOSE_FILE}" run --rm --no-deps resolver python3 migrate_db.py status 2>&1 || true)"
+if ! printf '%s' "${after_status}" | grep -q 'Status:[[:space:]]*UP TO DATE'; then
+    echo "" >&2
+    echo "[ERROR] The database is not at this release's schema after migrating." >&2
+    printf '%s\n' "${after_status}" | sed -n '1,6p' >&2
+    echo "        Services stay stopped. Fix the cause and run the update again; do not start" >&2
+    echo "        an older release against this database." >&2
+    exit 1
+fi
+echo "[SUCCESS] Database schema verified after migration."
+
 # -----------------------------------------------------------------------------
-# 7. Check Telegram authorization before starting worker/resolver
+# 8. Check Telegram authorization before starting worker/resolver
 # -----------------------------------------------------------------------------
+# The resolver was already stopped before the schema was read, so the session
+# database is free. Stop it again only if something restarted it meanwhile.
 HOST_DATA_DIR="$(grep -E '^[[:space:]]*STANDALONE_DATA_DIR=' .env | cut -d= -f2- | tr -d '\"'\'' ' || true)"
 HOST_DATA_DIR="${HOST_DATA_DIR:-./standalone/data}"
 if [[ "${HOST_DATA_DIR}" != /* ]]; then
     HOST_DATA_DIR="${ROOT_DIR}/${HOST_DATA_DIR#./}"
-fi
-
-# Stop running resolver if active to prevent SQLite session database lock conflicts
-if "${DOCKER_BIN}" compose --env-file .env -p "${COMPOSE_PROJECT_NAME}" -f "${COMPOSE_FILE}" ps --status running -q resolver 2>/dev/null | grep -q .; then
-    echo "==> Gracefully stopping running resolver before Telegram authorization check..."
-    if ! "${DOCKER_BIN}" compose --env-file .env -p "${COMPOSE_PROJECT_NAME}" -f "${COMPOSE_FILE}" stop -t 30 resolver; then
-        echo "[ERROR] Failed to stop resolver gracefully." >&2
-        exit 1
-    fi
-    echo "[SUCCESS] Resolver stopped cleanly."
 fi
 
 is_authed=0
@@ -256,7 +295,7 @@ else
 fi
 
 # -----------------------------------------------------------------------------
-# 8. Readiness verification
+# 9. Readiness verification
 # -----------------------------------------------------------------------------
 echo "==> Verifying resolver readiness..."
 resolver_ready=0

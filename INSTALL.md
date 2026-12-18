@@ -489,19 +489,46 @@ created by `migrate_db.py apply` on 0.8.5 is identical to a 0.8.4 database upgra
 
 **Upgrade order matters more than in 0.8.4, because the schema changes.**
 
+Production (`/app/adult-hub`, `make deploy`): the order is not a checklist any more, it is the
+deploy itself (`common/deploy_upgrade.py`, tested on stubs in
+`tests/test_deploy_upgrade_085.py`):
+
 1. Take and verify a backup of the 0051 database, and record `python3 migrate_db.py status`.
-2. Stop the old `sync` before the migration. The old sync also starts migrations itself, and it
-   cannot be restarted once the database is at 0052.
-3. Apply `0052` before the first 0.8.5 service starts reading or writing:
-   - standalone / prebuilt: `scripts/update.sh` already runs the `migration` service after
-     stopping sync and before replacing the resolver, and exits without touching the services if
-     that step fails;
-   - production (`docker-compose.yml` + `make deploy`): `docker-compose.yml` has no `migration`
-     service, so run `python3 migrate_db.py apply` explicitly, after stopping sync, before
-     `make deploy`. Do not rely on the new sync to migrate the database after the new resolver is
-     already serving.
-4. Start `resolver`, then `sync`, from the same release and confirm
-   `python3 migrate_db.py status` reports `52 UP TO DATE`.
+2. Run `make deploy`. When the schema is behind, add the confirmation it asks for:
+   ```sh
+   CONFIRM_SCHEMA_UPGRADE=1 make deploy
+   ```
+   A fresh installation and a database that is already current need no flag.
+3. `make deploy` then, in this order: builds the images; **stops every writer** — `sync`,
+   `resolver` and, when the `deploy` profile is used, `resolver-standby` — and proves they stopped;
+   reads the schema with the **new** image; refuses a newer or unreadable history; applies `0052`
+   only when the schema is behind; verifies the schema afterwards; and only then starts the
+   standby, the resolver and sync, checking that each container runs the image id it just built.
+4. Failure is explicit. Exit code `2` means *refused*: nothing was written and nothing was
+   started. Exit code `3` means *failed after the migration began*: a migration step runs in one
+   transaction, so the schema is unchanged, and the services stay stopped for you to fix the
+   cause. Neither outcome is repaired by starting 0.8.4 — see below.
+
+Two details matter more than they look:
+
+- **`stop` is the reliable way to take a writer down**, not `kill` or `docker rm -f` on a service
+  with `restart: unless-stopped`: a stopped container stays stopped, a killed one is restarted by
+  its policy. The deploy relies on that, and it verifies the result before touching the database.
+- **The image has to be the image.** `make deploy` refuses a version that is `dev`, `latest`, a
+  partial tag, or an `APP_VERSION` that disagrees with `VERSION`, so a checkout is never labelled
+  as another release. `docker-compose.yml` no longer falls back to a `dev` tag: it fails to
+  resolve without `APP_VERSION`, which `make deploy` exports. Verify what is running with:
+
+  ```sh
+  docker compose ps -q resolver | xargs docker inspect --format '{{.Image}}'
+  docker image inspect adult-hub-resolver:0.8.5 --format '{{.Id}}'
+  ```
+
+Standalone / prebuilt (`scripts/update.sh`): stop `sync`, stop `resolver`, rebuild, then read the
+schema with the new image (a newer or unreadable history is refused with exit 2 and nothing is
+started), run the `migration` service, verify `UP TO DATE`, and only then start the new services.
+The `migration` gate in `compose.standalone.yml` (`service_completed_successfully`) keeps a failed
+migration from starting the resolver or sync at all.
 
 **0.8.4 is not a rollback for a database at 0052.** After `0052`, the 0.8.4 `migrate_db.py apply`
 answers `Schema history belongs to a newer release …` and exits with status 2, the old
@@ -530,14 +557,43 @@ rows are counted and inspected outside the UI:
 docker compose exec sync python3 tools/catalog_automation.py --policy-summary
 ```
 
+**Automation off is not an application outage.** These are two different levers and they do not
+substitute for each other:
+
+- `--stop` stops *automatic catalog writes* (schedule, fallback stage, rule decisions, automatic
+  cast-spelling corrections, the legacy policy pass). The resolver keeps serving, playback keeps
+  working, watch progress and favourites keep saving, manual decisions keep working, backups keep
+  running. Use it when the automation is the problem.
+- An application outage — the resolver does not become ready, sync refuses to start, the database
+  is unreadable — is not fixed by `--stop`. Fix forward inside 0.8.5 (a corrected image, a
+  configuration fix, a restore that you decided on deliberately); do not start 0.8.4 against a
+  schema it refuses to manage.
+
 **Stopping catalog automation without the panel.** 0.8.5 ships a reversible, audited switch that
-needs no schema change; on a production stack run it in the `resolver` or `sync` container:
+needs no schema change. Both images (`adult-hub-resolver` and `adult-hub-sync`) contain the
+operator tools `tools/catalog_automation.py`, `tools/face_cast_control.py`,
+`tools/apply_approved_cast.py` and `tools/undo_performer_merge.py`, so the switch works from the
+image itself and never depends on a checkout on the host:
 
 ```sh
+# the normal case: the service is running
 docker compose exec sync python3 tools/catalog_automation.py --stop --actor "your name" --reason "why"
 docker compose exec sync python3 tools/catalog_automation.py --status
 docker compose exec sync python3 tools/catalog_automation.py --resume --actor "your name"
+
+# the service is stopped, crash-looping, or you are mid-update: a one-off container does the same
+docker compose run --rm --no-deps sync python3 tools/catalog_automation.py --status
+docker compose run --rm --no-deps sync python3 tools/catalog_automation.py --policy-summary
+
+# no compose project at all, only the image and a database URL
+docker run --rm -e DATABASE_URL="postgresql://user:pass@host:5432/adulthub" \
+  ghcr.io/backwaterxxx/adult-hub-sync:0.8.5 python3 tools/catalog_automation.py --status
 ```
+
+The face switch is separate and equally available:
+`docker compose exec sync python3 tools/face_cast_control.py --status --json` and
+`--off --actor "your name" --reason "why"`. It never turns anything on and it never touches the
+catalog stop.
 
 - It stops automatic catalog writes only: the catalog-automation schedule, the library-sync
   fallback stage, rule-driven decisions, automatic cast-spelling corrections and the legacy
@@ -550,7 +606,9 @@ docker compose exec sync python3 tools/catalog_automation.py --resume --actor "y
 - Exit codes: `0` the requested state is in force, `2` it is not (already in the other state or
   not confirmed), `3` the stored state cannot be read. An unreadable record fails closed — the
   automation stays blocked — and the CLI refuses to overwrite it so the audit history is not
-  lost. Repair it deliberately, then use the CLI again:
+  lost. Repair it deliberately, then use the CLI again (from a container that can reach the
+  database, e.g. `docker compose run --rm --no-deps sync psql "$DATABASE_URL" -c ...` if the
+  client is available, or from your own psql):
   `DELETE FROM meta WHERE key = 'catalog_automation_stop';`
 - The stop protects only while every automatic writer is 0.8.5. A 0.8.4 sync still running after
   the upgrade ignores it, so stop or remove old writers first.

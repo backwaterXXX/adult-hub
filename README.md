@@ -311,6 +311,13 @@ What changes for the operator:
 
 Upgrade order is stricter than 0.8.4's, and the reverse is not symmetric: after `0052` the 0.8.4
 migrator and sync refuse the database, while the 0.8.4 resolver still reports a green readiness
-probe without understanding `deferred`. Apply `0052` before the first 0.8.5 service starts, and
-roll back forward inside 0.8.5 rather than to 0.8.4 — `INSTALL.md` has the procedure, the
-`restore_db.py --skip-migrations` caveat and the stop-switch commands.
+probe without understanding `deferred`. `make deploy` now enforces the order itself: it stops
+every writer (`sync`, `resolver`, `resolver-standby`) and verifies they stopped, reads the schema
+with the new image, refuses a newer or unreadable history, applies `0052` only when the schema is
+behind (`CONFIRM_SCHEMA_UPGRADE=1` is the explicit backup acknowledgement), verifies the result
+and only then starts the containers — checking that each one runs the image id it just built.
+`docker-compose.yml` no longer falls back to a `dev` tag, and the standalone compose files name
+the release instead of `0.6.12`. Roll forward inside 0.8.5 rather than to 0.8.4 — `INSTALL.md`
+has the procedure, the `restore_db.py --skip-migrations` caveat and the stop-switch commands,
+which now run from the images themselves (`tools/catalog_automation.py`,
+`tools/face_cast_control.py`, `tools/apply_approved_cast.py`, `tools/undo_performer_merge.py`).
