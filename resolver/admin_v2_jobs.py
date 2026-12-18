@@ -15,6 +15,7 @@ from resolver.admin_v2_duplicate_routes import (
     MAX_DUPLICATE_ACTION_BYTES as MAX_DUPLICATE_ACTION_BYTES,
     register_duplicate_routes,
 )
+from resolver.admin_v2_video_reads import register_video_read_routes
 
 logger = logging.getLogger(__name__)
 
@@ -365,6 +366,7 @@ def build_router(admin):
     router = APIRouter(route_class=V2ErrorRoute)
 
     register_duplicate_routes(router, admin)
+    register_video_read_routes(router, admin)
     _route_retry_job(router, admin)
     _route_cancel_job(router, admin)
     _route_admin_v2_jobs(router, admin)
