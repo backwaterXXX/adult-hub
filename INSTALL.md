@@ -634,10 +634,11 @@ deploy itself (`common/deploy_upgrade.py`, tested on stubs in
    database was read or changed*: nothing was migrated and nothing was started — an ambiguous
    version, a writer Docker could not confirm stopped (`compose ps` itself failing counts here),
    a newer or unreadable schema, or a missing `CONFIRM_SCHEMA_UPGRADE=1`. Exit code `3` means a
-   step that had already begun failed: the migrator itself, a follow-up read that could not be
-   answered, or a service that would not start. After a failed migration the deploy reads the
-   schema again with the new image and tells you which happened — `52 UP TO DATE` (the commit
-   landed) or `unchanged at 51` (it rolled back) — instead of assuming either. Whatever the run had
+   step that had already begun failed: the migrator itself, a read of the schema that could not be
+   completed (before or after the migration), or a service that would not start. After a failed
+   migration the deploy reads the schema again with the new image and tells you which happened —
+   `52 UP TO DATE` (the commit landed) or `unchanged at 51` (it rolled back) — instead of assuming
+   either. Whatever the run had
    started is stopped again and named, so a half-up stack is never left silently behind. Neither
    outcome is repaired by starting 0.8.4 — see below.
 
