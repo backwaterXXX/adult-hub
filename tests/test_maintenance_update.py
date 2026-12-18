@@ -42,15 +42,29 @@ def make_mock_docker(
     auth_check_ok=True,
     resolver_healthy=True,
     schema_status="current",
+    sync_state=None,
+    sync_health="healthy",
+    sync_after_state=None,
+    sync_after_health=None,
+    resolver_state=None,
+    resolver_health=None,
+    resolver_after_state=None,
+    resolver_after_health=None,
+    ps_error_services=(),
+    status_rc=0,
+    status_stdout=None,
+    db_schema_version="51",
 ):
-    """Create a mock docker executable script for isolated update workflow testing."""
+    """Create a mock docker executable for the standalone update workflow.
+
+    Container state and health live in small files so the script's own
+    stop/up commands change what the next `ps`/`inspect` answers: a stopped
+    service really looks stopped, a crashed one really looks crashed.
+    """
     mock_bin = directory / filename
     prod_resp = "echo 'prod_container_id'" if active_prod_project else "exit 0"
     vol_resp = "exit 0" if volume_exists else "exit 1"
     version_resp = "echo 'Docker Compose version v2.29.2'" if compose_v2_ok else "exit 1"
-    sync_resp = "echo 'sync_running_id'" if sync_running else "exit 0"
-    resolver_ps_resp = "echo 'resolver_running_id'" if resolver_running else "exit 0"
-    resolver_json = '{"Health": "healthy", "State": "running"}' if resolver_healthy else '{"Health": "starting", "State": "running"}'
     build_resp = "exit 0" if build_ok else "echo 'Build failed' >&2; exit 1"
     migration_resp = "exit 0" if migration_ok else "echo 'Migration failed' >&2; exit 1"
     auth_resp = "exit 0" if auth_check_ok else "exit 1"
@@ -62,7 +76,28 @@ def make_mock_docker(
                   "Unknown history: 53 (this release's chain ends at 53)"),
         "unreadable": "Traceback: could not connect to server",
     }
-    schema_status_resp = status_payloads[schema_status]
+    schema_status_resp = status_stdout if status_stdout is not None else status_payloads[schema_status]
+
+    sync_initial = sync_state or ("running" if sync_running else "exited")
+    resolver_initial = resolver_state or ("running" if resolver_running else "exited")
+    resolver_health_final = resolver_health or ("healthy" if resolver_healthy else "starting")
+
+    for name, state in (("sync", sync_initial), ("resolver", resolver_initial),
+                        ("database", "running")):
+        (directory / f".state_{name}").write_text(state)
+    (directory / ".health_database").write_text("healthy")
+    (directory / ".health_sync").write_text(sync_health)
+    (directory / ".health_resolver").write_text(resolver_health_final)
+    (directory / ".ps_error_services").write_text(" ".join(ps_error_services))
+    (directory / ".db_schema_version").write_text(str(db_schema_version))
+    # A service can look fine when the update starts it and be dead a moment
+    # later; only `up` applies these, so the state before the update is separate.
+    for name, state, health in (
+        ("sync", sync_after_state, sync_after_health),
+        ("resolver", resolver_after_state, resolver_after_health),
+    ):
+        (directory / f".after_state_{name}").write_text(state or "")
+        (directory / f".after_health_{name}").write_text(health or "")
 
     content = f"""#!/usr/bin/env bash
 cmd="$1"
@@ -70,6 +105,24 @@ shift || true
 
 # Log command calls for assertions
 echo "docker $cmd $@" >> "{directory / 'docker_calls.log'}"
+
+state_of() {{ cat "{directory}/.state_$1" 2>/dev/null || echo missing; }}
+health_of() {{ cat "{directory}/.health_$1" 2>/dev/null || echo none; }}
+set_state() {{ echo "$2" > "{directory}/.state_$1"; }}
+service_of() {{
+    local out=""
+    for candidate in sync resolver resolver-standby database migration; do
+        if [[ " $* " == *"$candidate"* ]]; then out="$candidate"; fi
+    done
+    printf '%s' "$out"
+}}
+apply_after_start() {{
+    local svc="$1" f="{directory}/.after_state_$1" hf="{directory}/.after_health_$1"
+    if [ -s "$f" ]; then
+        set_state "$svc" "$(cat "$f")"
+        if [ -s "$hf" ]; then echo "$(cat "$hf")" > "{directory}/.health_$svc"; fi
+    fi
+}}
 
 case "$cmd" in
     ps)
@@ -87,9 +140,20 @@ case "$cmd" in
         fi
         exit 0
         ;;
+    inspect)
+        # The template asks for state and health; answer in the same shape.
+        container="${{@: -1}}"
+        name="${{container#cid_}}"
+        if [ -z "$name" ] || [ ! -f "{directory}/.state_$name" ]; then
+            echo "Error: No such object: $container" >&2
+            exit 1
+        fi
+        echo "$(state_of "$name")|$(health_of "$name")"
+        exit 0
+        ;;
     compose)
         all_args="$*"
-        if [[ "$all_args" == *"version"* ]]; then
+        if [[ "$all_args" =~ (^|[[:space:]])version[[:space:]]*$ ]]; then
             {version_resp}
             exit 0
         fi
@@ -101,48 +165,70 @@ case "$cmd" in
             exit 0
         fi
         if [[ "$all_args" =~ (^|[[:space:]])ps([[:space:]]|$) ]]; then
-            if [[ "$all_args" =~ "sync" ]]; then
-                if [ -f "{directory}/.sync_stopped" ]; then exit 0; fi
-                {sync_resp}
-                exit 0
-            fi
-            if [[ "$all_args" =~ "resolver" ]]; then
-                if [ -f "{directory}/.resolver_stopped" ]; then exit 0; fi
-                if [[ "$all_args" =~ "--format" ]]; then
-                    echo '{resolver_json}'
-                    exit 0
+            svc="$(service_of "$all_args")"
+            for broken in $(cat "{directory}/.ps_error_services"); do
+                if [ "$broken" = "$svc" ]; then
+                    echo "Cannot connect to the Docker daemon" >&2
+                    exit 1
                 fi
-                {resolver_ps_resp}
+            done
+            if [ -z "$svc" ]; then
+                echo '{{"Health": "healthy", "State": "running"}}'
                 exit 0
             fi
-            echo '{{"Health": "healthy", "State": "running"}}'
+            current="$(state_of "$svc")"
+            if [ "$current" = "missing" ]; then exit 0; fi
+            if [[ "$all_args" =~ "--format" ]]; then
+                printf '{{"Health": "%s", "State": "%s"}}\\n' "$(health_of "$svc")" "$current"
+                exit 0
+            fi
+            if [[ "$all_args" =~ "--status" ]] && [ "$current" != "running" ]; then
+                exit 0
+            fi
+            echo "cid_$svc"
             exit 0
         fi
         if [[ "$all_args" =~ (^|[[:space:]])stop([[:space:]]|$) ]]; then
-            if [[ "$all_args" =~ "resolver" ]]; then touch "{directory}/.resolver_stopped"; fi
-            if [[ "$all_args" =~ "sync" ]]; then touch "{directory}/.sync_stopped"; fi
+            svc="$(service_of "$all_args")"
+            if [ -n "$svc" ]; then set_state "$svc" exited; fi
             exit 0
         fi
         if [[ "$all_args" =~ (^|[[:space:]])build([[:space:]]|$) ]]; then
             {build_resp}
         fi
         if [[ "$all_args" =~ (^|[[:space:]])up([[:space:]]|$) ]]; then
-            if [[ "$all_args" =~ "migration" ]]; then
+            svc="$(service_of "$all_args")"
+            if [ "$svc" = "migration" ]; then
                 {migration_resp}
             fi
-            rm -f "{directory}/.resolver_stopped" "{directory}/.sync_stopped"
+            if [ -n "$svc" ] && [ "$svc" != "migration" ]; then
+                set_state "$svc" running
+                apply_after_start "$svc"
+            fi
+            if [[ "$all_args" == *"resolver sync"* ]]; then
+                set_state resolver running
+                set_state sync running
+                apply_after_start resolver
+                apply_after_start sync
+            fi
             exit 0
         fi
         if [[ "$all_args" =~ (^|[[:space:]])run([[:space:]]|$) ]]; then
             if [[ "$all_args" =~ "migrate_db.py status" ]]; then
                 printf '%s\n' "{schema_status_resp}"
-                exit 0
+                exit {status_rc}
             fi
             if [[ "$all_args" =~ "migration" ]]; then
                 {migration_resp}
             fi
             if [[ "$all_args" =~ "telegram_auth check" ]]; then
                 {auth_resp}
+            fi
+            exit 0
+        fi
+        if [[ "$all_args" =~ (^|[[:space:]])exec([[:space:]]|$) ]]; then
+            if [[ "$all_args" =~ "schema_migrations" ]]; then
+                cat "{directory}/.db_schema_version"
             fi
             exit 0
         fi
@@ -305,8 +391,9 @@ class TestMaintenanceUpdateWorkflow(unittest.TestCase):
         self.assertEqual(res.returncode, 0, f"Update failed:\n{res.stderr}")
         self.assertIn("Running database schema migrations...", res.stdout)
         self.assertIn("Database migration completed successfully", res.stdout)
-        self.assertIn("Verifying resolver readiness...", res.stdout)
-        self.assertIn("Resolver readiness verified", res.stdout)
+        self.assertIn("Verifying service readiness...", res.stdout)
+        self.assertIn("resolver is healthy", res.stdout)
+        self.assertIn("sync is healthy", res.stdout)
 
         calls = (self.isolated_root / "docker_calls.log").read_text()
         self.assertIn("run --rm --no-deps migration", calls)
@@ -338,10 +425,11 @@ class TestMaintenanceUpdateWorkflow(unittest.TestCase):
         sleep.chmod(0o755)
         res = self.run_update(
             ["--docker-bin", mock_docker, "--root-dir", str(self.isolated_root)],
-            env={"PATH": f"{self.isolated_root}:{os.environ['PATH']}"},
+            env={"PATH": f"{self.isolated_root}:{os.environ['PATH']}",
+                 "UPDATE_READY_TIMEOUT_SECONDS": "3"},
         )
         self.assertNotEqual(res.returncode, 0)
-        self.assertIn("Resolver did not reach healthy state", res.stderr)
+        self.assertIn("resolver did not become healthy within", res.stderr)
         self.assertNotIn("Update Succeeded", res.stdout)
 
     def test_update_build_failure_restores_sync_if_was_running(self):
@@ -446,6 +534,153 @@ class TestMaintenanceUpdateWorkflow(unittest.TestCase):
         calls = (self.isolated_root / "docker_calls.log").read_text()
         self.assertIn("up -d --no-build resolver", calls)
         self.assertNotIn("up -d --no-build resolver sync", calls)
+
+    def test_update_refuses_to_report_success_when_sync_died_after_start(self):
+        """A resolver that is healthy is not enough: the sync has to be alive too."""
+        mock_docker = make_mock_docker(self.isolated_root, sync_after_state="exited")
+        self.init_standalone_env(mock_docker)
+
+        (self.isolated_root / "docker_calls.log").write_text("")
+
+        res = self.run_update(["--docker-bin", mock_docker, "--root-dir", str(self.isolated_root)])
+        self.assertNotEqual(res.returncode, 0, "a dead sync must not be reported as success")
+        self.assertNotIn("Update Succeeded", res.stdout)
+        self.assertIn("sync", res.stderr.lower())
+
+    def test_update_refuses_to_report_success_when_sync_is_unhealthy(self):
+        mock_docker = make_mock_docker(self.isolated_root, sync_health="unhealthy")
+        self.init_standalone_env(mock_docker)
+
+        res = self.run_update(["--docker-bin", mock_docker, "--root-dir", str(self.isolated_root)])
+        self.assertNotEqual(res.returncode, 0)
+        self.assertNotIn("Update Succeeded", res.stdout)
+        self.assertIn("unhealthy", res.stderr.lower())
+
+    def test_update_reports_a_crashing_sync_distinctly(self):
+        mock_docker = make_mock_docker(self.isolated_root, sync_after_state="restarting")
+        self.init_standalone_env(mock_docker)
+
+        res = self.run_update(["--docker-bin", mock_docker, "--root-dir", str(self.isolated_root)])
+        self.assertNotEqual(res.returncode, 0)
+        self.assertIn("restart", res.stderr.lower())
+
+    def test_update_reports_a_missing_sync_container_distinctly(self):
+        mock_docker = make_mock_docker(self.isolated_root, sync_after_state="missing")
+        self.init_standalone_env(mock_docker)
+
+        res = self.run_update(["--docker-bin", mock_docker, "--root-dir", str(self.isolated_root)])
+        self.assertNotEqual(res.returncode, 0)
+        self.assertIn("missing", res.stderr.lower())
+
+    def test_update_does_not_accept_unhealthy_as_healthy(self):
+        """The old check grepped for "healthy", which "unhealthy" also contains."""
+        mock_docker = make_mock_docker(self.isolated_root, resolver_health="unhealthy")
+        self.init_standalone_env(mock_docker)
+
+        res = self.run_update(["--docker-bin", mock_docker, "--root-dir", str(self.isolated_root)])
+        self.assertNotEqual(res.returncode, 0)
+        self.assertNotIn("Update Succeeded", res.stdout)
+        self.assertIn("unhealthy", res.stderr.lower())
+
+    def test_update_succeeds_when_both_services_report_healthy(self):
+        mock_docker = make_mock_docker(
+            self.isolated_root, resolver_health="healthy", sync_health="healthy")
+        self.init_standalone_env(mock_docker)
+
+        (self.isolated_root / "docker_calls.log").write_text("")
+
+        res = self.run_update(["--docker-bin", mock_docker, "--root-dir", str(self.isolated_root)])
+        self.assertEqual(res.returncode, 0, f"Update failed:\n{res.stderr}")
+        self.assertIn("Update Succeeded", res.stdout)
+        self.assertIn("Services:           resolver healthy, sync healthy, database running",
+                      res.stdout)
+        calls = (self.isolated_root / "docker_calls.log").read_text()
+        self.assertIn("ps -q resolver", calls)
+        self.assertIn("ps -q sync", calls)
+
+    def test_update_stops_what_it_started_when_a_service_stays_unhealthy(self):
+        mock_docker = make_mock_docker(self.isolated_root, sync_health="unhealthy")
+        self.init_standalone_env(mock_docker)
+
+        (self.isolated_root / "docker_calls.log").write_text("")
+
+        res = self.run_update(["--docker-bin", mock_docker, "--root-dir", str(self.isolated_root)])
+        self.assertNotEqual(res.returncode, 0)
+        calls = (self.isolated_root / "docker_calls.log").read_text()
+        # The services it started are stopped again instead of being left half-up.
+        self.assertIn("stop -t 30 resolver", calls)
+        self.assertIn("stop -t 30 sync", calls)
+
+    def test_update_withholds_sync_and_does_not_require_its_health_when_unauthorized(self):
+        mock_docker = make_mock_docker(
+            self.isolated_root, auth_check_ok=False, sync_state="missing", sync_health="unhealthy")
+        self.init_standalone_env(mock_docker)
+
+        res = self.run_update(["--docker-bin", mock_docker, "--root-dir", str(self.isolated_root)])
+        self.assertEqual(res.returncode, 0, f"Update failed:\n{res.stderr}")
+        self.assertIn("sync withheld", res.stdout)
+
+    def test_update_does_not_migrate_when_container_state_cannot_be_read(self):
+        """An unreadable `ps` means the old writers cannot be ruled out."""
+        mock_docker = make_mock_docker(self.isolated_root, ps_error_services=("sync",))
+        self.init_standalone_env(mock_docker)
+
+        (self.isolated_root / "docker_calls.log").write_text("")
+
+        res = self.run_update(["--docker-bin", mock_docker, "--root-dir", str(self.isolated_root)])
+        self.assertNotEqual(res.returncode, 0)
+        calls = (self.isolated_root / "docker_calls.log").read_text()
+        self.assertNotIn("run --rm --no-deps migration", calls)
+        self.assertNotIn("up -d --no-build resolver sync", calls)
+
+    def test_update_does_not_migrate_when_the_status_read_failed_but_printed_a_version(self):
+        """Partial stdout from a failed status read is not evidence of schema 51."""
+        mock_docker = make_mock_docker(
+            self.isolated_root, status_rc=1,
+            status_stdout="Current Version: 51\nStatus:          1 PENDING")
+        self.init_standalone_env(mock_docker)
+
+        (self.isolated_root / "docker_calls.log").write_text("")
+
+        res = self.run_update(["--docker-bin", mock_docker, "--root-dir", str(self.isolated_root)])
+        self.assertEqual(res.returncode, 2, f"expected a refusal:\n{res.stdout}\n{res.stderr}")
+        calls = (self.isolated_root / "docker_calls.log").read_text()
+        self.assertNotIn("run --rm --no-deps migration", calls)
+
+    def test_update_does_not_restart_the_old_sync_when_the_schema_moved_on(self):
+        """After a failed build on a 52 database, an old sync must not come back."""
+        mock_docker = make_mock_docker(
+            self.isolated_root, build_ok=False, sync_running=True, db_schema_version="52")
+        self.init_standalone_env(mock_docker)
+
+        (self.isolated_root / "docker_calls.log").write_text("")
+
+        res = self.run_update(["--docker-bin", mock_docker, "--root-dir", str(self.isolated_root)])
+        self.assertEqual(res.returncode, 1)
+        calls = (self.isolated_root / "docker_calls.log").read_text()
+        self.assertNotIn("up -d --no-build sync", calls)
+        self.assertIn("not restart", (res.stdout + res.stderr).lower())
+
+    def test_update_restores_the_old_sync_after_a_failed_build_on_the_old_schema(self):
+        mock_docker = make_mock_docker(
+            self.isolated_root, build_ok=False, sync_running=True, db_schema_version="51")
+        self.init_standalone_env(mock_docker)
+
+        (self.isolated_root / "docker_calls.log").write_text("")
+
+        res = self.run_update(["--docker-bin", mock_docker, "--root-dir", str(self.isolated_root)])
+        self.assertEqual(res.returncode, 1)
+        calls = (self.isolated_root / "docker_calls.log").read_text()
+        self.assertIn("up -d --no-build sync", calls)
+
+    def test_update_deploy_paths_stay_separate(self):
+        """The standalone script polls explicitly; the production deploy uses compose --wait."""
+        standalone = UPDATE_SCRIPT.read_text()
+        self.assertNotIn("--wait", standalone,
+                         "the standalone script must not depend on compose --wait")
+        production = (ROOT / "common" / "deploy_upgrade.py").read_text()
+        self.assertIn("--wait", production,
+                      "the production deploy owns readiness through compose --wait")
 
     def test_update_preserves_env_config_media_backups_and_volumes(self):
         """Update must never alter configuration, secrets, media, backups, or named volumes."""

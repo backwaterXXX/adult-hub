@@ -149,6 +149,142 @@ echo "==========================================================================
 echo "Updating Adult Hub Standalone to version ${APP_VERSION}"
 echo "================================================================================"
 
+
+# -----------------------------------------------------------------------------
+# Shared helpers: one place that asks Docker about a service
+# -----------------------------------------------------------------------------
+# The standalone path polls explicitly instead of handing readiness to compose's
+# own wait flag (the production deploy in common/deploy_upgrade.py owns that). Docker's
+# `ps --format json` prints `"unhealthy"`, which a `grep healthy` matches, so
+# nothing here compares text: the container is inspected and its state read.
+UPDATE_READY_TIMEOUT_SECONDS="${UPDATE_READY_TIMEOUT_SECONDS:-180}"
+# Schema that still predates this release's migration (0052). Below or equal to
+# it, an old image is still compatible; above it, an old image must not return.
+MAX_OLD_SCHEMA=51
+
+compose_standalone() {
+    "${DOCKER_BIN}" compose --env-file .env -p "${COMPOSE_PROJECT_NAME}" -f "${COMPOSE_FILE}" "$@"
+}
+
+# Print "<state>|<health>" for one service.
+#   0 ok, 2 `ps` failed, 3 the container is missing, 4 `inspect` failed.
+service_runtime_state() {
+    local service="$1" ids cid state
+    if ! ids="$(compose_standalone ps -q "${service}" 2>&1)"; then
+        return 2
+    fi
+    cid="$(printf '%s\n' "${ids}" | sed -n '1p')"
+    if [ -z "${cid}" ]; then
+        return 3
+    fi
+    if ! state="$("${DOCKER_BIN}" inspect \
+        --format '{{.State.Status}}|{{if .State.Health}}{{.State.Health.Status}}{{else}}none{{end}}' \
+        "${cid}" 2>&1)"; then
+        return 4
+    fi
+    printf '%s\n' "$(printf '%s\n' "${state}" | sed -n '1p')"
+    return 0
+}
+
+# Wait until one service reports running+healthy, or fail with the reason.
+# `starting` keeps waiting; missing, restarting, exited, unhealthy and an
+# unreadable state fail immediately so a crash loop is not waited out.
+wait_for_service_healthy() {
+    local service="$1" deadline_seconds="${2:-${UPDATE_READY_TIMEOUT_SECONDS}}"
+    local deadline=$((SECONDS + deadline_seconds))
+    local rc state health
+    while :; do
+        rc=0
+        state="$(service_runtime_state "${service}")" || rc=$?
+        case "${rc}" in
+            0) ;;
+            2)
+                echo "[ERROR] Cannot ask Docker about ${service}; refusing to call it healthy." >&2
+                return 1
+                ;;
+            3)
+                echo "[ERROR] The ${service} container is missing after start-up." >&2
+                return 1
+                ;;
+            *)
+                echo "[ERROR] Cannot inspect the ${service} container." >&2
+                return 1
+                ;;
+        esac
+        local status="${state%%|*}" health="${state##*|}"
+        case "${status}" in
+            running)
+                case "${health}" in
+                    healthy)
+                        echo "[SUCCESS] ${service} is healthy."
+                        return 0
+                        ;;
+                    starting) : ;;
+                    unhealthy)
+                        echo "[ERROR] ${service} is unhealthy (its health check is failing)." >&2
+                        return 1
+                        ;;
+                    none)
+                        echo "[ERROR] ${service} reports no health status; cannot confirm it works." >&2
+                        return 1
+                        ;;
+                    *)
+                        echo "[ERROR] ${service} has an unexpected health status: ${health}." >&2
+                        return 1
+                        ;;
+                esac
+                ;;
+            created) : ;;
+            restarting)
+                echo "[ERROR] ${service} is restarting, which is a crash loop; check 'docker compose logs ${service}'." >&2
+                return 1
+                ;;
+            exited|dead)
+                echo "[ERROR] ${service} is ${status}; check 'docker compose logs ${service}'." >&2
+                return 1
+                ;;
+            *)
+                echo "[ERROR] ${service} is in an unexpected state: ${status}." >&2
+                return 1
+                ;;
+        esac
+        if [ "${SECONDS}" -ge "${deadline}" ]; then
+            echo "[ERROR] ${service} did not become healthy within ${deadline_seconds}s (state ${status}/${health})." >&2
+            return 1
+        fi
+        sleep 2
+    done
+}
+
+# Read the schema version from the database container itself, so the answer does
+# not depend on an application image: 0 when the bookkeeping table is absent.
+database_schema_version() {
+    local user db version
+    user="$(grep -E '^[[:space:]]*POSTGRES_USER=' .env | head -1 || true)"
+    user="${user#*=}"
+    user="${user//\"/}"
+    user="${user// /}"
+    db="$(grep -E '^[[:space:]]*POSTGRES_DB=' .env | head -1 || true)"
+    db="${db#*=}"
+    db="${db//\"/}"
+    db="${db// /}"
+    [ -n "${user}" ] || return 1
+    [ -n "${db}" ] || return 1
+    if ! version="$(compose_standalone exec -T database \
+        psql -U "${user}" -d "${db}" -tAc 'SELECT COALESCE(max(version),0) FROM schema_migrations' 2>/dev/null)"; then
+        return 1
+    fi
+    version="$(printf '%s' "${version}" | tr -d '[:space:]')"
+    [ -n "${version}" ] || return 1
+    printf '%s' "${version}"
+}
+
+# Stop the services this update started, without ever starting older images.
+stop_started_services() {
+    compose_standalone stop -t 30 sync >/dev/null 2>&1 || true
+    compose_standalone stop -t 30 resolver >/dev/null 2>&1 || true
+}
+
 # -----------------------------------------------------------------------------
 # 3. Graceful shutdown of sync service
 # -----------------------------------------------------------------------------
@@ -172,8 +308,20 @@ echo "==> Rebuilding application container images (version ${APP_VERSION})..."
 if ! "${DOCKER_BIN}" compose --env-file .env -p "${COMPOSE_PROJECT_NAME}" -f "${COMPOSE_FILE}" build resolver sync; then
     echo "[ERROR] Container image build failed." >&2
     if [ "${SYNC_WAS_RUNNING}" -eq 1 ]; then
-        echo "==> Restoring sync worker since build failed before migrations..."
-        "${DOCKER_BIN}" compose --env-file .env -p "${COMPOSE_PROJECT_NAME}" -f "${COMPOSE_FILE}" up -d --no-build sync || true
+        # Only an old image on the old schema may come back. After a committed
+        # 0052 the previous sync refuses the schema, and starting it anyway would
+        # resurrect an old writer on a database it does not understand.
+        previous_schema="$(database_schema_version || true)"
+        if [ -z "${previous_schema}" ]; then
+            echo "[WARN] Not restarting the previous sync: the database schema cannot be verified." >&2
+            echo "       The sync stays stopped; rerun the update once the database is reachable." >&2
+        elif [ "${previous_schema}" -le "${MAX_OLD_SCHEMA}" ] 2>/dev/null; then
+            echo "==> Restoring sync worker since build failed before migrations..."
+            compose_standalone up -d --no-build sync || true
+        else
+            echo "[WARN] Not restarting the previous sync: the database is at schema ${previous_schema}," >&2
+            echo "       so an older sync would refuse to start or write against it. Rerun the update." >&2
+        fi
     fi
     exit 1
 fi
@@ -206,21 +354,44 @@ fi
 # `stop` is what survives a restart policy, so stop it here and verify it is
 # gone before the schema is read with the new image. A database this release
 # cannot manage is refused below, with nothing migrated and nothing started.
-if "${DOCKER_BIN}" compose --env-file .env -p "${COMPOSE_PROJECT_NAME}" -f "${COMPOSE_FILE}" ps --status running -q resolver 2>/dev/null | grep -q .; then
-    echo "==> Gracefully stopping the resolver before the schema changes..."
-    if ! "${DOCKER_BIN}" compose --env-file .env -p "${COMPOSE_PROJECT_NAME}" -f "${COMPOSE_FILE}" stop -t 30 resolver; then
-        echo "[ERROR] Failed to stop the resolver; refusing to migrate while it may write." >&2
+for writer in sync resolver; do
+    running_ids=""
+    if ! running_ids="$(compose_standalone ps --status running -q "${writer}" 2>&1)"; then
+        echo "[ERROR] Cannot ask Docker whether ${writer} is running:" >&2
+        printf '%s\n' "${running_ids}" | sed -n '1,3p' >&2
+        echo "        The old writers cannot be ruled out, so the schema is not read or changed." >&2
+        echo "        Start the Docker daemon (or fix the compose project) and run the update again." >&2
         exit 1
     fi
-fi
-if "${DOCKER_BIN}" compose --env-file .env -p "${COMPOSE_PROJECT_NAME}" -f "${COMPOSE_FILE}" ps --status running -q resolver 2>/dev/null | grep -q .; then
-    echo "[ERROR] The resolver is still running; stop it (docker compose rm -f resolver) and repeat." >&2
-    exit 1
-fi
+    running_ids="$(printf '%s\n' "${running_ids}" | sed '/^[[:space:]]*$/d')"
+    if [ -n "${running_ids}" ]; then
+        echo "==> Gracefully stopping the ${writer} before the schema changes..."
+        if ! compose_standalone stop -t 30 "${writer}"; then
+            echo "[ERROR] Failed to stop ${writer}; refusing to migrate while it may write." >&2
+            exit 1
+        fi
+        if ! running_ids="$(compose_standalone ps --status running -q "${writer}" 2>&1)"; then
+            echo "[ERROR] Cannot confirm that ${writer} stopped; refusing to migrate." >&2
+            exit 1
+        fi
+        running_ids="$(printf '%s\n' "${running_ids}" | sed '/^[[:space:]]*$/d')"
+        if [ -n "${running_ids}" ]; then
+            echo "[ERROR] ${writer} is still running; stop it (docker compose rm -f ${writer}) and repeat." >&2
+            exit 1
+        fi
+    fi
+done
 echo "[SUCCESS] No old writer is running."
 
 echo "==> Reading the database schema with the new image..."
-schema_status="$("${DOCKER_BIN}" compose --env-file .env -p "${COMPOSE_PROJECT_NAME}" -f "${COMPOSE_FILE}" run --rm --no-deps resolver python3 migrate_db.py status 2>&1 || true)"
+if ! schema_status="$(compose_standalone run --rm --no-deps resolver python3 migrate_db.py status 2>&1)"; then
+    echo "" >&2
+    echo "[ERROR] Reading the database schema failed (the migrator exited non-zero)." >&2
+    printf '%s\n' "${schema_status}" | sed -n '1,6p' >&2
+    echo "        Output from a failed read is not trusted, even when it prints a version:" >&2
+    echo "        nothing was migrated and no service was started. Fix the cause and retry." >&2
+    exit 2
+fi
 printf '%s\n' "${schema_status}" | sed -n '1,6p'
 if printf '%s' "${schema_status}" | grep -q -e 'NEWER SCHEMA' -e 'Unknown history:'; then
     echo "" >&2
@@ -258,8 +429,11 @@ if ! "${DOCKER_BIN}" compose --env-file .env -p "${COMPOSE_PROJECT_NAME}" -f "${
 fi
 echo "[SUCCESS] Database migration completed successfully."
 
-after_status="$("${DOCKER_BIN}" compose --env-file .env -p "${COMPOSE_PROJECT_NAME}" -f "${COMPOSE_FILE}" run --rm --no-deps resolver python3 migrate_db.py status 2>&1 || true)"
-if ! printf '%s' "${after_status}" | grep -q 'Status:[[:space:]]*UP TO DATE'; then
+after_read_ok=1
+if ! after_status="$(compose_standalone run --rm --no-deps resolver python3 migrate_db.py status 2>&1)"; then
+    after_read_ok=0
+fi
+if [ "${after_read_ok}" -eq 0 ] || ! printf '%s' "${after_status}" | grep -q 'Status:[[:space:]]*UP TO DATE'; then
     echo "" >&2
     echo "[ERROR] The database is not at this release's schema after migrating." >&2
     printf '%s\n' "${after_status}" | sed -n '1,6p' >&2
@@ -305,20 +479,35 @@ fi
 # -----------------------------------------------------------------------------
 # 9. Readiness verification
 # -----------------------------------------------------------------------------
-echo "==> Verifying resolver readiness..."
-resolver_ready=0
-for attempt in $(seq 1 30); do
-    if "${DOCKER_BIN}" compose --env-file .env -p "${COMPOSE_PROJECT_NAME}" -f "${COMPOSE_FILE}" ps resolver --format json 2>/dev/null | grep -qi '"healthy"'; then
-        resolver_ready=1
-        break
+# A healthy resolver is not a finished update: the sync has to be alive too, and
+# an installation without an authorized Telegram session deliberately runs
+# without it. States are matched exactly, so "unhealthy" is never read as
+# "healthy" just because it contains the word.
+echo "==> Verifying service readiness..."
+readiness_failed=0
+if ! wait_for_service_healthy resolver; then
+    readiness_failed=1
+fi
+if [ "${readiness_failed}" -eq 0 ] && [ "${is_authed}" -eq 1 ]; then
+    if ! wait_for_service_healthy sync; then
+        readiness_failed=1
     fi
-    sleep 1
-done
-
-if [ "${resolver_ready}" -eq 1 ]; then
-    echo "[SUCCESS] Resolver readiness verified."
-else
-    echo "[ERROR] Resolver did not reach healthy state within the expected interval. Check 'docker compose logs resolver'." >&2
+fi
+if [ "${readiness_failed}" -ne 0 ]; then
+    echo "" >&2
+    echo "=================================================================================" >&2
+    echo "[ERROR] The update did not become healthy; it is not reported as succeeded." >&2
+    echo "=================================================================================" >&2
+    if [ "${is_authed}" -eq 1 ]; then
+        echo "        Required: resolver and sync. Check 'docker compose logs resolver sync'." >&2
+    else
+        echo "        Required: resolver (sync is withheld until Telegram is authorized)." >&2
+        echo "        Check 'docker compose logs resolver'." >&2
+    fi
+    echo "        The services this update started are being stopped so nothing is left" >&2
+    echo "        half-up. The database keeps the schema it has; do not start older images." >&2
+    echo "        Fix the cause and run the update again." >&2
+    stop_started_services
     exit 1
 fi
 
@@ -337,7 +526,7 @@ echo "==========================================================================
 echo "Version:            ${APP_VERSION}"
 echo "Admin UI:           ${RESOLVER_PUBLIC_URL}/admin/"
 if [ "${is_authed}" -eq 1 ]; then
-    echo "Services:           resolver, sync, database running"
+    echo "Services:           resolver healthy, sync healthy, database running"
 else
     echo "Services:           database, resolver running (sync withheld)"
     echo "Next Steps:         Run 'make setup' to authenticate Telegram"
