@@ -9,8 +9,6 @@
   const loadIssues = (...args) => AV.loadIssues(...args);
   const loadPeople = (...args) => AV.loadPeople(...args);
   const loadQuarantine = (...args) => AV.loadQuarantine(...args);
-  const loadMatchingOverview = (...args) => AV.loadMatchingOverview(...args);
-  const loadProposals = (...args) => AV.loadProposals(...args);
   const loadStatus = (...args) => AV.loadStatus(...args);
   const loadSystemStatus = (...args) => AV.loadSystemStatus(...args);
   const loadVideos = (...args) => AV.loadVideos(...args);
@@ -25,7 +23,7 @@
   const ISSUE_KINDS = new Set(['sync_failure', 'sync_never_run', 'sync_backlog', 'job_failure', 'job_stalled', 'unavailable_video', 'missing_metadata', 'missing_artwork', 'backup', 'quality_finding', 'quality_audit', 'system']);
   const $ = (selector, root = document) => root.querySelector(selector);
   const $$ = (selector, root = document) => [...root.querySelectorAll(selector)];
-  const state = { route: 'start', detailId: null, libraryTab: 'videos', duplicateMatch: 'catalog', performersTab: 'review', automationTab: 'catalog', qualityTab: null, systemTab: null, peopleDirectoryQuery: '', status: null, statusLoaded: false, statusRequestSeq: 0,
+  const state = { route: 'start', detailId: null, libraryTab: 'videos', duplicateMatch: 'catalog', performersTab: 'directory', maintenanceTab: 'tasks', jobView: 'tasks', sourcesTab: null, peopleDirectoryQuery: '', status: null, statusLoaded: false, statusRequestSeq: 0,
     services: { checking: true }, problemSummary: null, systemStatusInFlight: false,
     headerStatusInFlight: false, headerStatusTimer: null, headerSyncInFlight: false, headerSyncTimer: null,
     list: null, lastSuccessfulQuery: null, offset: 0, total: null, nextOffset: null,
@@ -47,20 +45,21 @@
     availabilityRequest: null,
     operationPollTimer: null, operationRefreshing: false, detailOpener: null, sideDetailId: null };
   const routeInfo = {
-    start: { title: 'Overview', intro: 'Catalog size, synchronization, tasks and open problems at a glance.' },
-    library: { title: 'Library', intro: 'Find videos and check their source and availability.' },
-    sources: { title: 'Sources', intro: 'Channels and synchronization history.' },
-    performers: { title: 'Performers', intro: 'Browse the performer catalog, or review the names that still need a decision.' },
-    jobs: { title: 'Tasks', intro: 'The operation queue and history.' },
-    schedules: { title: 'Schedules', intro: 'Recurring tasks and their schedules.' },
-    usage: { title: 'Usage', intro: 'Playback, prewarm and internal scan traffic served by the resolver.' },
-    automation: { title: 'Automation', intro: 'What the catalog rules decided on their own, and the few exceptions worth a person time.' },
-    system: { title: 'System', intro: 'Service status, backups and maintenance.' }
+    start: { title: 'Overview', intro: 'Library, synchronization and backup state, plus the problems that need a person.' },
+    library: { title: 'Library', intro: 'Find a film and, if something about it is wrong, correct that film.' },
+    performers: { title: 'People', intro: 'Browse the person catalog and correct a name, the aliases or the profile.' },
+    sources: { title: 'Sources', intro: 'Channels, synchronization history and Telegram accounts.' },
+    maintenance: { title: 'Maintenance', intro: 'Tasks, schedules, backups, service state and devices.' }
   };
-  const LIBRARY_TABS = ['videos', 'duplicates', 'suggestions', 'quarantine', 'matching', 'proposals'];
-  const PERFORMER_TABS = ['directory', 'review', 'name-variants'];
-  const AUTOMATION_TABS = ['catalog', 'phash-cast'];
+  const LIBRARY_TABS = ['videos', 'duplicates', 'quarantine'];
+  const MAINTENANCE_TABS = ['tasks', 'schedules', 'backups', 'status', 'actions', 'devices'];
+  const JOB_VIEWS = ['tasks', 'history', 'bulk'];
   const DUPLICATE_MATCHES = ['catalog', 'visual'];
+  // One element per maintenance tab; the ids predate the five-section layout.
+  const MAINTENANCE_PANES = {
+    tasks: '#mTasksPane', schedules: '#mSchedulesPane', backups: '#mBackupsPane',
+    status: '#mStatusPane', actions: '#mActionsPane', devices: '#mDevicesPane'
+  };
   const navOwner = route => route;
 
   function safeText(value, fallback = '—') {
@@ -97,44 +96,76 @@
     history[replace ? 'replaceState' : 'pushState']({}, '', url);
     renderLocation();
   }
-  // Stage 3 moved screens into Library and Performers tabs; old addresses are
-  // rewritten to the canonical one so bookmarks and issue links keep working.
+  // Two migrations are handled here: screens that moved between sections, and the
+  // screens this release retired (Automation, the suggestion queues, Usage). A
+  // retired screen lands on the section that now owns the work, never on a module
+  // that no longer exists, and the notice says what happened.
   let legacyScreenNotice = '';
+  const RETIRED_AUTOMATION_NOTICE =
+    'Automation rules and face analysis are no longer part of the admin panel. '
+    + 'They keep running in the background; the operator tools stop them without a browser.';
   function legacyHashRewrite(hash) {
     if (hash.startsWith('film/')) return null;
     const [route, query = ''] = hash.split('?', 2);
     const params = new URLSearchParams(query);
     const tab = params.get('tab') || '';
     const target = (nextRoute, nextTab, extra) => {
-      params.delete('tab'); params.delete('match'); params.delete('area');
+      params.delete('tab'); params.delete('match'); params.delete('area'); params.delete('view');
       if (nextTab) params.set('tab', nextTab);
       for (const [key, value] of Object.entries(extra || {})) params.set(key, value);
       return `#${nextRoute}${params.toString() ? `?${params}` : ''}`;
     };
-    const retired = (nextRoute = 'system', nextTab = 'status') => {
-      legacyScreenNotice = 'This screen has been retired. The related automatic work continues in the background.';
-      return target(nextRoute, nextTab === 'status' ? '' : nextTab);
-    };
-    if (route === 'jobs' && tab === 'schedules') {
-      legacyScreenNotice = 'Schedules now have their own section.';
-      return target('schedules');
+    if (route === 'automation') {
+      legacyScreenNotice = RETIRED_AUTOMATION_NOTICE;
+      return '#start';
+    }
+    if (route === 'usage') {
+      legacyScreenNotice = 'Usage is not part of the panel any more. '
+        + 'Playback and scanner traffic cannot be told apart reliably yet, so no viewer count is shown.';
+      return '#maintenance?tab=status';
+    }
+    if (route === 'schedules') {
+      return target('maintenance', 'schedules');
+    }
+    if (route === 'jobs') {
+      // target() clears view itself, so the job sub-view has to travel as an extra parameter.
+      const view = ['history', 'bulk'].includes(tab) ? tab : '';
+      return target('maintenance', 'tasks', view ? { view } : undefined);
+    }
+    if (route === 'system') {
+      if (['sync', 'sync-activity', 'sync_activity', 'history'].includes(tab)) {
+        return target('sources', 'history');
+      }
+      const moved = { status: 'status', backups: 'backups', maintenance: 'actions',
+        devices: 'devices' };
+      if (tab === '') return '#maintenance?tab=status';
+      if (moved[tab]) return target('maintenance', moved[tab]);
+      legacyScreenNotice = 'That system screen is retired. The remaining checks are in Maintenance.';
+      return target('maintenance', 'status');
     }
     if (route === 'organize') {
-      return tab === 'people' ? target('performers', 'directory')
-        : target('library', tab === 'quarantine' ? 'quarantine' : 'duplicates');
+      return tab === 'people' ? target('performers') : target('library', tab === 'quarantine' ? 'quarantine' : 'duplicates');
     }
     if (route === 'library' && tab === 'visual') return target('library', 'duplicates', { match: 'visual' });
-    if (route === 'quality' && tab === 'visual') return target('library', 'duplicates', { match: 'visual' });
-    if (route === 'quality' && tab === 'enrichment') return target('library', 'suggestions');
-    if (route === 'quality' && ['duplicates', 'quarantine'].includes(tab)) return target('library', tab);
-    if (route === 'quality' || ['catalog-health', 'cataloghealth', 'diagnostics', 'playback-diagnostics', 'admin-history', 'activity', 'linkcheck', 'enrichment-progress', 'audit-history', 'trends'].includes(route)) return retired();
-    if (route === 'system' && ['diagnostics', 'playback', 'playback-diagnostics', 'activity', 'admin-history', 'audit', 'audits', 'audit-history', 'consistency', 'linkcheck', 'links', 'availability', 'enrichment-progress', 'trends'].includes(tab)) return retired();
-    if (route === 'system' && tab === 'automation') { legacyScreenNotice = 'Schedules are available in their own section.'; return '#schedules'; }
-    if (route === 'performers' && ['proposals', 'matching'].includes(tab)) {
-      return target('performers', tab === 'matching' ? 'name-variants' : 'review');
+    if (route === 'library' && ['suggestions', 'matching', 'proposals'].includes(tab)) {
+      legacyScreenNotice = 'The suggestion and matching queues were removed. '
+        + 'Nothing was accepted or rejected; ambiguous data stays as it is and can be corrected on the film.';
+      return target('library');
     }
-    if (route === 'performers' && tab === 'review' && params.get('area') === 'name-variants') return target('performers', 'name-variants');
-    if (route === 'performers' && tab === 'review' && params.has('area')) return target('performers', 'review');
+    if (['quality', 'catalog-health', 'cataloghealth', 'diagnostics', 'playback-diagnostics',
+      'admin-history', 'activity', 'linkcheck', 'enrichment-progress', 'audit-history',
+      'trends'].includes(route)) {
+      legacyScreenNotice = 'This screen has been retired. The related automatic work continues in the background.';
+      return '#maintenance?tab=status';
+    }
+    if (route === 'performers' && ['review', 'name-variants'].includes(tab)) {
+      legacyScreenNotice = 'The name review and name variant queues were removed. '
+        + 'No proposal was decided; a name is corrected on the person or on the film.';
+      return target('performers');
+    }
+    if (route === 'people') {
+      return target('performers');
+    }
     return null;
   }
   function libraryHash(tab, match) {
@@ -156,13 +187,6 @@
     const [route, query = ''] = hash.split('?', 2);
     const params = new URLSearchParams(query);
     const tab = params.get('tab') || '';
-    if (route === 'system' && ['sync', 'sync-activity', 'sync_activity', 'history'].includes(tab)) {
-      history.replaceState({}, '', '#sources?tab=history');
-      return { route: 'sources', primaryRoute: 'sources', sourcesTab: 'history', detailId: null };
-    }
-    if (route === 'system') {
-      return { route, primaryRoute: route, systemTab: ['backups', 'maintenance', 'devices'].includes(tab) ? tab : 'status', detailId: null };
-    }
     if (route === 'library') {
       const libraryTab = LIBRARY_TABS.includes(tab) ? tab : 'videos';
       const duplicateMatch = libraryTab === 'duplicates' && params.get('match') === 'visual' ? 'visual' : 'catalog';
@@ -170,13 +194,17 @@
         focusTarget: duplicateMatch === 'visual' ? '#visualDuplicateTitle' : null };
     }
     if (route === 'performers') {
-      const performersTab = PERFORMER_TABS.includes(tab) ? tab : 'review';
-      return { route, primaryRoute: 'performers', detailId: null, performersTab,
-        focusTarget: performersTab === 'name-variants' ? '#fuzzyTitle' : null };
+      return { route, primaryRoute: 'performers', detailId: null, performersTab: 'directory' };
     }
-    if (route === 'automation') {
-      const automationTab = AUTOMATION_TABS.includes(tab) ? tab : 'catalog';
-      return { route, primaryRoute: 'automation', detailId: null, automationTab };
+    if (route === 'sources') {
+      const sourcesTab = tab === 'history' ? 'history' : 'channels';
+      return { route, primaryRoute: 'sources', detailId: null, sourcesTab };
+    }
+    if (route === 'maintenance') {
+      const maintenanceTab = MAINTENANCE_TABS.includes(tab) ? tab : 'tasks';
+      const requestedView = params.get('view');
+      const jobView = maintenanceTab === 'tasks' && JOB_VIEWS.includes(requestedView) ? requestedView : 'tasks';
+      return { route, primaryRoute: 'maintenance', detailId: null, maintenanceTab, jobView };
     }
     return routeInfo[route] ? { route, primaryRoute: route, detailId: null } : { route: 'start', primaryRoute: 'start', detailId: null };
   }
@@ -217,10 +245,7 @@
   }
   const SECTION_TAB_PANES = {
     libraryTabList: { videos: '#libraryVideosPane', duplicates: '#libraryDuplicatesPane',
-      suggestions: '#librarySuggestionsPane', quarantine: '#libraryQuarantinePane',
-      matching: '#libraryMatchingPane', proposals: '#libraryProposalsPane' },
-    performersTabList: { directory: '#performerDirectoryPane', review: '#performerReviewPane', 'name-variants': '#performerNameVariantsPane' },
-    automationTabList: { catalog: '#automationCatalogPane', 'phash-cast': '#automationPhashCastPane' }
+      quarantine: '#libraryQuarantinePane' }
   };
   // Each tab anchor keeps its panel id in sync, following the <name>Tab / <name>Pane convention.
   function syncSectionTabs(listId, activeTab) {
@@ -258,8 +283,9 @@
     const detailChanged = next.detailId !== state.detailId;
     const libraryTabChanged = (next.libraryTab || 'videos') !== state.libraryTab;
     const duplicateMatchChanged = (next.duplicateMatch || 'catalog') !== state.duplicateMatch;
-    const performersTabChanged = (next.performersTab || 'review') !== state.performersTab;
-    const systemTabChanged = (next.systemTab || null) !== state.systemTab;
+    const performersTabChanged = (next.performersTab || 'directory') !== state.performersTab;
+    const maintenanceTabChanged = (next.maintenanceTab || 'tasks') !== state.maintenanceTab;
+    const jobViewChanged = (next.jobView || 'tasks') !== state.jobView;
     const peopleDirectoryQuery = next.route === 'performers' && next.performersTab === 'directory'
       ? routeQueryParams().get('person') || '' : '';
     const peopleDirectoryQueryChanged = peopleDirectoryQuery !== state.peopleDirectoryQuery;
@@ -278,7 +304,8 @@
     clearTimeout(state.searchTimer);
     state.searchTimer = null;
     state.filterHistoryActive = false;
-    if (routeChanged || libraryTabChanged || duplicateMatchChanged || performersTabChanged) {
+    if (routeChanged || libraryTabChanged || duplicateMatchChanged || performersTabChanged
+        || maintenanceTabChanged || jobViewChanged) {
       beginOperationRequest();
       state.visualRequestSeq += 1;
       state.duplicateRequestSeq += 1;
@@ -297,10 +324,10 @@
     state.detailId = next.detailId;
     state.libraryTab = next.libraryTab || 'videos';
     state.duplicateMatch = next.duplicateMatch || 'catalog';
-    state.performersTab = next.performersTab || 'review';
-    state.automationTab = next.automationTab || 'catalog';
-    state.qualityTab = next.qualityTab || null;
-    state.systemTab = next.systemTab || null;
+    state.performersTab = next.performersTab || 'directory';
+    state.maintenanceTab = next.maintenanceTab || 'tasks';
+    state.jobView = next.jobView || 'tasks';
+    state.sourcesTab = next.sourcesTab || null;
     state.peopleDirectoryQuery = peopleDirectoryQuery;
     if (peopleDirectoryQueryChanged) {
       $('#peopleQuery').value = peopleDirectoryQuery;
@@ -310,28 +337,20 @@
       readIssueFiltersFromUrl();
       state.issueFiltersInitialized = true;
     }
-    $$('.view[data-view]').forEach(node => { node.hidden = node.dataset.view !== (['start', 'library', 'performers'].includes(state.route) ? state.route : 'operational'); });
+    const VIEWS = ['start', 'library', 'performers', 'sources', 'maintenance'];
+    $$('.view[data-view]').forEach(node => {
+      node.hidden = node.dataset.view !== (VIEWS.includes(state.route) ? state.route : 'start');
+    });
     $$('.primary-nav a[data-route]').forEach(link => {
       // Legacy screens stay reachable; the menu marks the section that owns them.
       const active = link.dataset.route === navOwner(next.primaryRoute || state.route);
       if (active) link.setAttribute('aria-current', 'page'); else link.removeAttribute('aria-current');
     });
     setText($('#crumbCurrent'), next.detailId ? 'Video details' : routeInfo[next.primaryRoute || state.route].title);
-    $('#systemSectionTabs').hidden = next.route !== 'system';
-    $$('#systemSectionTabs [data-system-tab]').forEach(link => {
-      if (link.dataset.systemTab === (next.systemTab || 'status')) link.setAttribute('aria-current', 'page');
-      else link.removeAttribute('aria-current');
-    });
     syncSectionTabs('libraryTabList', state.libraryTab);
     setHidden('#librarySummary', state.libraryTab !== 'videos');
-    syncSectionTabs('performersTabList', state.performersTab);
-    syncSectionTabs('automationTabList', state.automationTab);
     setDuplicateMatch(state.duplicateMatch);
-    if (!['start', 'library', 'performers'].includes(next.route)) {
-      // Keep the canonical route in state; only the view key is shared.
-      state.route = next.route;
-      showOperationalView(next);
-    }
+    if (state.route === 'maintenance') showMaintenanceTab(state.maintenanceTab);
     const sidebar = $('#sidebar');
     sidebar.classList.remove('is-open');
     $('#menuButton').setAttribute('aria-expanded', 'false');
@@ -341,13 +360,16 @@
       state.issues = [];
       loadIssues();
     }
-    // The service-state panel lives in System, so its own read starts there.
     if (legacyScreenNotice) {
       const notice = $('#legacyScreenNotice'); notice.hidden = false; notice.textContent = legacyScreenNotice;
       legacyScreenNotice = '';
     } else setHidden('#legacyScreenNotice', true);
-    if (next.route === 'system' && (next.systemTab || 'status') === 'status'
-      && (routeChanged || systemTabChanged)) void loadSystemStatus();
+    // The service panel owns its own read; the router only says when it is shown.
+    if (next.route === 'maintenance' && state.maintenanceTab === 'status'
+      && (routeChanged || maintenanceTabChanged)) void loadSystemStatus();
+    // The device panel also owns its own read; the router only says when it becomes visible.
+    if (next.route === 'maintenance' && state.maintenanceTab === 'devices'
+      && (routeChanged || maintenanceTabChanged)) void window.AdminV2.loadDevices?.();
     if (next.route === 'library') {
       void loadChannelFilterOptions();
       syncFiltersFromUrl();
@@ -372,17 +394,19 @@
     }
     document.dispatchEvent(new CustomEvent('adminv2:navigate', {
       detail: {
-        route: state.route, detailId: state.detailId, tab: state.qualityTab,
+        route: state.route, detailId: state.detailId,
         libraryTab: state.route === 'library' ? state.libraryTab : null,
         duplicateMatch: state.route === 'library' && state.libraryTab === 'duplicates' ? state.duplicateMatch : null,
         performersTab: state.route === 'performers' ? state.performersTab : null,
-        systemTab: state.systemTab, sourcesTab: next.sourcesTab || null
+        maintenanceTab: state.route === 'maintenance' ? state.maintenanceTab : null,
+        jobView: state.route === 'maintenance' && state.maintenanceTab === 'tasks' ? state.jobView : null,
+        sourcesTab: next.sourcesTab || null
       }
     }));
     if (next.focusTarget) requestAnimationFrame(() => {
       const target = $(next.focusTarget);
       target?.focus({ preventScroll: true });
-      if (next.duplicateMatch === 'visual' || next.performersTab === 'name-variants') {
+      if (next.duplicateMatch === 'visual') {
         target?.scrollIntoView({ behavior: 'smooth', block: 'start' });
       }
     });
@@ -395,30 +419,23 @@
       return;
     }
     if (tab === 'quarantine') loadQuarantine();
-    if (tab === 'matching') loadMatchingOverview();
-    if (tab === 'proposals') loadProposals();
   }
   function showPerformersTab(tab) {
     if (tab === 'directory') loadPeople();
   }
-  function showOperationalView(routeState) {
-    const route = routeState.route;
-    setText($('#operationalTitle'), routeInfo[route].title);
-    setText($('#operationalIntro'), routeInfo[route].intro);
-    setText($('#operationalEyebrow'), routeInfo[route].title.toUpperCase());
-    $('#systemSchedulesView').hidden = route !== 'schedules';
-    $('#usageView').hidden = route !== 'usage';
-    $('#automationView').hidden = route !== 'automation';
-    if (route === 'automation') {
-      if ((routeState.automationTab || 'catalog') === 'phash-cast') window.AdminV2.loadPhashCast?.();
-      else window.AdminV2.loadAutomation?.();
+  // One tab per maintenance pane. The panes keep their historical element ids so
+  // the feature modules that own them do not have to change.
+  function showMaintenanceTab(tab) {
+    for (const [name, selector] of Object.entries(MAINTENANCE_PANES)) {
+      const pane = $(selector);
+      if (pane) pane.hidden = name !== tab;
     }
-    const systemTab = routeState.systemTab || 'status';
-    $('#systemStatusView').hidden = route !== 'system' || systemTab !== 'status';
-    $('#systemBackupView').hidden = route !== 'system' || systemTab !== 'backups';
-    $('#systemMaintenanceView').hidden = route !== 'system' || systemTab !== 'maintenance';
-    $('#systemDevicesView').hidden = route !== 'system' || systemTab !== 'devices';
-    if (route === 'system' && systemTab === 'devices') window.AdminV2.loadDevices?.();
+    $$('#maintenanceTabList [data-maintenance-tab]').forEach(link => {
+      const selected = link.dataset.maintenanceTab === tab;
+      link.setAttribute('aria-selected', String(selected));
+      link.tabIndex = selected ? 0 : -1;
+    });
+    setText($('#operationalIntro'), routeInfo.maintenance.intro);
   }
   let channelFilterLoaded = false;
   async function loadChannelFilterOptions() {

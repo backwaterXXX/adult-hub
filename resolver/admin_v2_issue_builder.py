@@ -114,7 +114,7 @@ def _quality_issues(admin, now):
         return [_issue(
             "quality_audit", "low", "No complete quality audit",
             "The retained audit history has no completed run to summarize yet.",
-            "quality", "latest-audit", now, now, "Open System status", "/admin/v2/#system",
+            "quality", "latest-audit", now, now, "Open System status", "/admin/v2/#maintenance?tab=status",
         )]
     if status != "ready" or not isinstance(summary.get("counts"), dict):
         raise RuntimeError("Quality summary has an unexpected shape")
@@ -130,8 +130,8 @@ def _quality_issues(admin, now):
         issues.append(_issue(
             "quality_finding", "medium", label,
             f"The latest complete audit found {count} open item(s) in this category.",
-            "quality", category, latest_at, latest_at, "Open System status", "/admin/v2/#system",
-            list_route="/admin/v2/#system",
+            "quality", category, latest_at, latest_at, "Open System status", "/admin/v2/#maintenance?tab=status",
+            list_route="/admin/v2/#maintenance?tab=status",
         ))
         issues[-1]["count"] = count
     return issues
@@ -295,7 +295,7 @@ def _build_issues(admin, now):
             "system", "critical", "Could not load complete admin status",
             "Unavailable data: " + " and ".join(missing) + ". The issue list may be incomplete.",
             "system", "admin-data", now, now, "Check system settings",
-            "/admin/v2/#system",
+            "/admin/v2/#maintenance?tab=status",
         ))
 
     health["incomplete"] = bool(

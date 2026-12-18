@@ -126,15 +126,18 @@
     return safeId(job.state).toLowerCase() === 'done' ? 'Completed' : '';
   }
   function jobError(job) { return scrub(job.error || job.error_message); }
+  // Tasks is a tab of Maintenance; which of its three panes is open travels in
+  // the address as ?view=, so a link to the history or the bulk panes still works.
   function isJobsRoute() {
     const [route, query = ''] = location.hash.replace(/^#/, '').split('?', 2);
-    return route === 'jobs' && new URLSearchParams(query).get('tab') !== 'schedules';
+    if (route !== 'maintenance') return false;
+    const tab = new URLSearchParams(query).get('tab') || '';
+    return tab === '' || tab === 'tasks';
   }
   function jobsTab() {
     const hashQuery = location.hash.includes('?') ? location.hash.slice(location.hash.indexOf('?') + 1) : '';
-    const requested = new URLSearchParams(hashQuery).get('tab');
+    const requested = new URLSearchParams(hashQuery).get('view');
     if (requested === 'bulk' || requested === 'history') return requested;
-    if (requested === 'tasks') return 'tasks';
     const status = new URLSearchParams(location.search).get('job_state');
     return ['done', 'failed', 'cancelled', 'history'].includes(status) ? 'history' : 'tasks';
   }
@@ -165,7 +168,11 @@
       if (value) url.searchParams.set(key, value);
       else url.searchParams.delete(key);
     }
-    if (jobsTab() !== 'bulk') url.hash = ['history', 'done', 'failed', 'cancelled'].includes(state.filter.state) ? 'jobs?tab=history' : 'jobs';
+    // Tasks lives inside Maintenance now; the address must never point at the retired #jobs screen.
+    if (jobsTab() !== 'bulk') {
+      url.hash = ['history', 'done', 'failed', 'cancelled'].includes(state.filter.state)
+        ? 'maintenance?tab=tasks&view=history' : 'maintenance?tab=tasks';
+    }
     if (url.href === location.href) return;
     history[replace ? 'replaceState' : 'pushState']({}, '', url);
   }
@@ -915,7 +922,9 @@
   }
 
   function sync() {
-    const view = $('#jobsView');
+    // Tasks is the first pane of Maintenance now; the router shows the same pane,
+    // so this module only has to keep its own three sub-panes in step.
+    const view = $('#mTasksPane');
     if (!view) return;
     const active = isJobsRoute();
     const tab = active ? jobsTab() : '';
@@ -935,8 +944,6 @@
       return;
     }
     setText($('#crumbCurrent'), 'Tasks');
-    setText($('#operationalEyebrow'), 'OPERATIONS');
-    setText($('#operationalTitle'), tab === 'bulk' ? 'Bulk Operations' : 'Tasks');
     setText($('#operationalIntro'), tab === 'bulk'
       ? 'Review saved bulk plans and per-item outcomes.'
       : 'Monitor queued, running, and completed work. Updates every 15 seconds while this tab is open.');

@@ -142,16 +142,16 @@ const buttonOf = row => lastCell(row).children[0];
   for (const id of ['systemDevicesView', 'devicesPendingRows', 'devicesSessionRows', 'devicesRefresh', 'devicesFeedback']) {
     assert.ok(template.includes(`id="${id}"`), `the panel owns #${id}`);
   }
-  assert.ok(template.includes('data-system-tab="devices"'), 'devices is a bookmarkable System tab');
+  assert.ok(template.includes('data-maintenance-tab="devices"'),
+    'devices is a bookmarkable Maintenance tab');
+  assert.ok(template.includes('id="maintenanceTabList"'), 'the Maintenance tab list owns the anchor');
   assert.ok(template.includes('src="/admin/assets-v2/devices.js"'), 'the panel script must be loaded');
   assert.ok(template.indexOf('assets-v2/devices.js') < template.indexOf('assets-v2/admin-v2-main.js'),
     'devices.js must load before admin-v2-main.js freezes the AdminV2 namespace');
 
   const core = fs.readFileSync('resolver/static/admin-v2/admin-v2-core.js', 'utf8');
-  assert.ok(core.includes("['backups', 'maintenance', 'devices'].includes(tab)"),
-    'the router must keep the devices tab instead of falling back to status');
-  assert.ok(core.includes("$('#systemDevicesView').hidden = route !== 'system' || systemTab !== 'devices';"),
-    'the router must toggle the devices view');
+  assert.ok(core.includes("devices: '#mDevicesPane'"),
+    'the router must map the devices tab to its own pane');
   assert.ok(core.includes('window.AdminV2.loadDevices?.()'), 'the router must load the panel');
 
   console.log('PASS: Devices panel lists pairing codes and sessions, and cuts a device off');

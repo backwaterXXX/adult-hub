@@ -68,7 +68,7 @@ let releasePost;
 let holdNextPost = false;
 const context = {
   document,
-  location: { hash: '#schedules' },
+  location: { hash: '#maintenance?tab=schedules' },
   window: {
     AdminV2: {
       async getJson(path) {
@@ -104,7 +104,7 @@ const context = {
 (async () => {
   vm.runInNewContext(fs.readFileSync('resolver/static/admin-v2/schedules.js', 'utf8'), context);
   assert(calls.some(call => call.method === 'GET' && call.path === '/admin/api/v2/schedules'),
-    'opening #schedules directly loads the existing schedule API');
+    'opening the Schedules tab directly loads the existing schedule API');
   assert.equal(intervals.size, 1, 'opening the Schedules tab directly starts its bounded polling timer');
   assert.equal(elements.scheduleVideosField.hidden, false);
   await new Promise(resolve => setTimeout(resolve, 20));
@@ -288,15 +288,15 @@ const context = {
   assert.equal(elements.schedulesRows.children[0], retainedRow,
     'a failed background refresh must preserve the last rendered schedule data');
   assert.match(elements.schedulesFeedback.textContent, /Schedules may be out of date/);
-  context.location.hash = '#system';
-  documentListeners['adminv2:navigate']({ detail: { route: 'system' } });
-  assert.equal(intervals.has(pollId), false, 'leaving System clears the schedule timer');
+  context.location.hash = '#maintenance?tab=status';
+  documentListeners['adminv2:navigate']({ detail: { route: 'maintenance' } });
+  assert.equal(intervals.has(pollId), false, 'leaving the Schedules tab clears the schedule timer');
   poll.callback();
-  assert.equal(refreshCalls, 3, 'a stale timer cannot poll after leaving System');
+  assert.equal(refreshCalls, 3, 'a stale timer cannot poll after leaving the Schedules tab');
   document.hidden = true;
   context.window.AdminV2.getJson = async () => { refreshCalls += 1; return { items: [] }; };
-  context.location.hash = '#schedules';
-  documentListeners['adminv2:navigate']({ detail: { route: 'schedules' } });
+  context.location.hash = '#maintenance?tab=schedules';
+  documentListeners['adminv2:navigate']({ detail: { route: 'maintenance' } });
   assert.equal(refreshCalls, 3, 'entering System in a hidden tab waits for visibility');
   const [[hiddenPollId, hiddenPoll]] = intervals;
   hiddenPoll.callback();
@@ -305,8 +305,8 @@ const context = {
   documentListeners.visibilitychange();
   await new Promise(resolve => setImmediate(resolve));
   assert.equal(refreshCalls, 4, 'visibility restores one immediate refresh');
-  context.location.hash = '#jobs?tab=tasks';
-  documentListeners['adminv2:navigate']({ detail: { route: 'jobs' } });
+  context.location.hash = '#maintenance?tab=tasks';
+  documentListeners['adminv2:navigate']({ detail: { route: 'maintenance' } });
   assert.equal(intervals.has(hiddenPollId), false);
   context.window.AdminV2.getJson = async () => ({ items: [], system_items: [
     { id: 'library-sync', name: 'Library sync', group: 'system', enabled: true,

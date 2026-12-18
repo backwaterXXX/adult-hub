@@ -5,6 +5,7 @@
   const { $, V2_API, announce, create, first, getJson, issueFeedUrl, readIssueFiltersFromUrl, safeText,
     setHidden, setText, state } = AV;
   const displayTime = (...args) => AV.displayTime(...args);
+  const titleCase = value => AV.titleCase(value);
   function renderServiceChip() {
     const element = $('#serviceStatus');
     if (!element) return;
@@ -96,10 +97,11 @@
       banner.replaceChildren(create('span', 'spinner'), create('span', '', 'Checking system status…'));
     }
     try {
-      const [statusResult, capabilityResult, issues] = await Promise.all([
+      const [statusResult, capabilityResult, issues, backupResult] = await Promise.all([
         getJson(`${V2_API}/status`).then(value => ({ value }), error => ({ error })),
         getJson(`${V2_API}/capabilities`).then(value => ({ value }), error => ({ error })),
-        getJson(issueFeedUrl()).then(value => ({ value }), error => ({ error }))
+        getJson(issueFeedUrl()).then(value => ({ value }), error => ({ error })),
+        getJson(`${V2_API}/backups`).then(value => ({ value }), error => ({ error }))
       ]);
       if (sequence !== state.statusRequestSeq) return;
       if (statusResult.error) throw statusResult.error;
@@ -107,6 +109,7 @@
       state.status = status;
       state.statusLoaded = true;
       const capabilityData = capabilitiesPayload(capabilityResult.value);
+      state.overviewBackup = backupResult.error ? { error: backupResult.error } : (backupResult.value || null);
       updateServices({ connection: true, capabilities: capabilityData, sync: (status && status.sync) || null });
       if (issueSequence === state.issueRequestSeq && state.route === 'start') {
         if (issues.value) renderIssues(issues.value);
@@ -155,6 +158,7 @@
       state.status = status;
       state.statusLoaded = true;
       updateServices({ connection: true, capabilities: capabilityData, sync: (status && status.sync) || null });
+      renderCoverage(status);
       renderWriteAccessNotice(capabilityData, capabilityResult.error);
     } finally {
       state.systemStatusInFlight = false;
@@ -164,8 +168,9 @@
     if (!payload) return null;
     return payload.capabilities || payload;
   }
-  function metric(label, value, caption, icon) {
+  function metric(label, value, caption, icon, tone) {
     const card = create('article', 'metric-card');
+    if (tone) card.dataset.tone = tone;
     const top = create('div', 'metric-top'); top.append(create('span', '', label));
     if (icon) top.append(create('span', 'metric-icon', icon));
     card.append(top, create('strong', 'metric-value', value));
@@ -180,32 +185,126 @@
   function countLabel(value, fallback = 'No data') {
     return Number.isSafeInteger(value) && value >= 0 ? value.toLocaleString('en-US') : fallback;
   }
+  function when(value) {
+    if (!value) return 'time unknown';
+    const parsed = typeof value === 'number' ? new Date(value < 1e12 ? value * 1000 : value) : new Date(value);
+    if (Number.isNaN(parsed.getTime())) return 'time unknown';
+    return parsed.toLocaleString('en-US', { dateStyle: 'medium', timeStyle: 'short' });
+  }
+  function syncCard(sync) {
+    const data = sync && typeof sync === 'object' ? sync : null;
+    if (!data || data.available === false) {
+      return metric('Synchronization', 'Unknown',
+        safeText(data && data.status_text, 'The synchronization state could not be read.'), '↻', 'warning');
+    }
+    if (data.running) {
+      return metric('Synchronization', 'Running',
+        safeText(data.status_text, 'A scheduled run is running now.'), '↻', 'busy');
+    }
+    const last = data.last_run && typeof data.last_run === 'object' ? data.last_run : null;
+    if (!last) {
+      return metric('Synchronization', 'No run yet',
+        'No synchronization has finished on this installation.', '↻', 'unknown');
+    }
+    const status = String(last.status || last.result || '').toLowerCase();
+    const failed = ['failed', 'error', 'partial'].includes(status);
+    const value = status ? titleCase(status) : 'Finished';
+    return metric('Synchronization', value,
+      `Last run ${when(first(last, ['finished_at', 'completed_at', 'started_at', 'created_at']))}`,
+      '↻', failed ? 'danger' : 'ok');
+  }
+  function backupCard(payload) {
+    if (!payload) return metric('Backup', 'Unknown', 'The backup inventory could not be read.', '▣', 'warning');
+    if (payload.error) {
+      return metric('Backup', 'Unknown', `The backup inventory could not be read: ${payload.error.message}`, '▣', 'warning');
+    }
+    if (payload.inventory_available === false) {
+      return metric('Backup', 'Unknown',
+        'The backup directory cannot be listed from the resolver, so age and checksum are unknown.', '▣', 'warning');
+    }
+    const items = Array.isArray(payload.items) ? payload.items : [];
+    if (!items.length) {
+      return metric('Backup', 'None', 'No backup file exists yet.', '▣', 'danger');
+    }
+    const latest = payload.latest || items[0];
+    const verification = latest.verification && typeof latest.verification === 'object' ? latest.verification : {};
+    const verified = verification.verified_ok === true && verification.checksum_status === 'valid';
+    const state = String(latest.state || '');
+    const failed = !verified && /fail|invalid|corrupt/.test(state + ' ' + String(verification.checksum_status || ''));
+    const value = verified ? 'Verified' : failed ? 'Checksum failed' : 'Not verified';
+    const makesum = verified ? `checksum valid, checked ${when(verification.verified_at)}`
+      : failed ? 'the stored checksum does not match, so this copy cannot be trusted'
+        : 'no valid verification is recorded for this copy';
+    return metric('Backup', value,
+      `Newest ${when(first(latest, ['created_at', 'mtime', 'modified_at']))} — ${makesum}`,
+      '▣', verified ? 'ok' : failed ? 'danger' : 'warning');
+  }
+  function restoreCard(payload) {
+    if (!payload || payload.error) {
+      return metric('Restore test', 'Unknown', 'The restore-test history could not be read.', '⤾', 'warning');
+    }
+    if (payload.restore_test_available === false) {
+      return metric('Restore test', 'Not configured',
+        'No restore target is configured, so the test is skipped. That is missing configuration, not a failure.', '⤾', 'unknown');
+    }
+    const tests = (payload.history && Array.isArray(payload.history.restore_tests)) ? payload.history.restore_tests : [];
+    if (!tests.length) {
+      return metric('Restore test', 'Never run',
+        'A verified checksum does not prove that the backup restores.', '⤾', 'warning');
+    }
+    const latest = tests[0];
+    // Restore tests record an outcome ("passed"/"failed"), while older rows only carry status/ok.
+    const outcome = String(first(latest, ['outcome', 'status', 'result']) || '').toLowerCase();
+    const failed = latest.ok === false || /fail|error/.test(outcome);
+    const ok = !failed && (latest.ok === true || ['ok', 'passed', 'success', 'succeeded'].includes(outcome));
+    return metric('Restore test', failed ? 'Failed' : ok ? 'Passed' : 'Unknown',
+      `${when(first(latest, ['finished_at', 'created_at', 'started_at']))}`, '⤾',
+      failed ? 'danger' : ok ? 'ok' : 'warning');
+  }
   function renderOverviewCards(data) {
     const db = data.db || {};
-    const attention = data.attention || {};
     const videos = first(db, ['videos_total', 'videos', 'video_count', 'total_videos', 'total'])
       ?? first(data, ['video_count', 'videos_count']);
-    const queue = first(attention, ['pending_tasks', 'pending', 'active_jobs'])
-      ?? first(data.sync || {}, ['queued', 'queue_length']);
     const problems = state.problemSummary;
     const problemTotal = problems && Number.isSafeInteger(problems.total_open) && problems.total_open >= 0
       ? problems.total_open : null;
     const cards = $('#statusCards');
     if (!cards) return;
+    const libraryCaption = Number.isSafeInteger(videos) && videos > 0
+      ? `${countLabel(first(db, ['fresh_24h']))} added in the last 24 h`
+      : Number.isSafeInteger(videos) ? 'The library is empty'
+        : 'The catalog size could not be read.';
     cards.replaceChildren(
-      metric('Videos in library', countLabel(videos), 'Catalog records', '▤'),
-      metric('Active tasks', countLabel(queue), 'Queued or processing', '◷'),
-      metric('Problems', countLabel(problemTotal),
-        problemTotal === null ? 'The problem sources could not be read'
-          : problems.incomplete ? 'Unresolved problems; some sources are unavailable'
-            : 'Unresolved problems', '!'),
-      metric('Artwork coverage', coverageLabel(db.artwork_total, videos), '', ''),
-      metric('OSHASH coverage', coverageLabel(db.oshash_total, videos), '', ''),
-      metric('pHash coverage', coverageLabel(db.phash_total, videos), '', '')
+      metric('Library', countLabel(videos), libraryCaption, '▤',
+        Number.isSafeInteger(videos) ? 'ok' : 'warning'),
+      syncCard(data.sync),
+      backupCard(state.overviewBackup),
+      restoreCard(state.overviewBackup)
+    );
+    const summary = $('#overviewProblemsLine');
+    if (summary) {
+      summary.textContent = problemTotal === null
+        ? 'The problem count could not be read.'
+        : problems.incomplete
+          ? `${problemTotal} open ${problemTotal === 1 ? 'problem' : 'problems'}; some sources were unavailable, so this may be incomplete.`
+          : `${problemTotal} open ${problemTotal === 1 ? 'problem' : 'problems'}.`;
+    }
+  }
+  function renderCoverage(data) {
+    const host = $('#systemCoverage');
+    if (!host) return;
+    const db = (data && data.db) || {};
+    const videos = first(db, ['videos_total', 'videos', 'video_count', 'total_videos', 'total']);
+    host.replaceChildren(
+      metric('Artwork', coverageLabel(db.artwork_total, videos), 'Films with artwork'),
+      metric('OSHASH', coverageLabel(db.oshash_total, videos), 'Films with a file hash'),
+      metric('pHash', coverageLabel(db.phash_total, videos), 'Films with a perceptual hash'),
+      metric('Unplayable', countLabel(db.unplayable_total), 'Films the resolver cannot serve')
     );
   }
   function renderStatus(data) {
     renderOverviewCards(data);
+    renderCoverage(data);
   }
   function renderIssues(payload, error, append = false) {
     const completeness = $('#issueCompleteness');
@@ -255,11 +354,11 @@
     $('#issuesLoadMore').disabled = state.issueLoading;
   }
   const ISSUE_ROUTE_PATTERNS = [
-    /^\/?(?:admin\/v2\/)?#(?:library|sources|jobs|system|performers|schedules)(?:[?&/]|$)/,
+    /^\/?(?:admin\/v2\/)?#(?:library|sources|maintenance|performers|jobs|system|schedules)(?:[?&/]|$)/,
     /^\/admin\/v2\/\?source_id=[A-Za-z0-9%._~-]+#sources$/,
-    /^\/admin\/v2\/\?job_id=[A-Za-z0-9%._~-]{1,128}#jobs$/,
-    /^\/admin\/v2\/\?job_state=(?:active|queued|processing|done|failed|cancelled)#jobs$/,
-    /^\/admin\/v2\/\?job_state=(?:active|queued|processing|done|failed|cancelled)&job_action=[A-Za-z0-9%._~-]{1,64}#jobs$/
+    /^\/admin\/v2\/\?job_id=[A-Za-z0-9%._~-]{1,128}#(?:jobs|maintenance)$/,
+    /^\/admin\/v2\/\?job_state=(?:active|queued|processing|done|failed|cancelled)#(?:jobs|maintenance)$/,
+    /^\/admin\/v2\/\?job_state=(?:active|queued|processing|done|failed|cancelled)&job_action=[A-Za-z0-9%._~-]{1,64}#(?:jobs|maintenance)$/
   ];
   function safeIssueRoute(route) {
     return typeof route === 'string' && ISSUE_ROUTE_PATTERNS.some(pattern => pattern.test(route)) ? route : null;

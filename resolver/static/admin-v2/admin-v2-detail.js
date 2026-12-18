@@ -286,6 +286,9 @@
     files.append(filesActions);
     host.append(files);
 
+    const readVideoId = String(video.id);
+    window.AdminV2.renderVideoReads?.({ videoId: readVideoId, host, isCurrent: isCurrentDetail });
+
     const checkAvailability = create('button', 'button button-quiet', 'Check availability');
     checkAvailability.id = 'detailCheckAvailability';
     checkAvailability.type = 'button'; checkAvailability.addEventListener('click', () => reviewAvailability([String(video.id)]));
@@ -374,7 +377,9 @@
     const dialog = $('#metadataDialog'); const content = $('#metadataDialogContent'); content.replaceChildren();
     const heading = create('h2', '', 'Edit metadata'); heading.id = 'metadataDialogTitle';
     content.append(create('p', 'eyebrow', 'MANUAL OVERRIDES'), heading,
-      create('p', 'detail-description', 'Manual values stay in place while source metadata continues to update. Clear an override to use the latest source value.'));
+      create('p', 'detail-description', 'A manual value stays in place while the source metadata keeps updating. '
+        + 'Taking the tick off a field does not bring back an earlier manual value: it removes your override for that field only, '
+        + 'so the field follows the newest source value again. Every other manual field is left exactly as it is.'));
     for (const [field, label] of [['title', 'Title'], ['plot', 'Description'], ['studio', 'Studio'], ['performers', 'Performers'], ['tags', 'Tags'], ['date_released', 'Release date']]) {
       const stateField = video.metadata_fields?.[field] || { source: video[field] ?? '', effective: video[field] ?? '', overridden: false };
       const hasDraftChange = Object.hasOwn(draft?.changes || {}, field);
@@ -432,6 +437,10 @@
       const displayValue = value => Array.isArray(value) ? value.join(', ') : value;
       list.append(create('dt', '', labels[field] || field));
       const valuesNode = create('dd');
+      const resetFields = state.metadataRequest?.reset_fields || [];
+      if (resetFields.includes(field)) {
+        valuesNode.append(create('span', 'metadata-diff-note', 'override removed, follows the source: '));
+      }
       valuesNode.append(create('span', 'metadata-diff-before', values.before === '' || values.before === null || (Array.isArray(values.before) && !values.before.length) ? '(empty)' : String(displayValue(values.before))),
         create('span', 'metadata-diff-arrow', '→'),
         create('strong', 'metadata-diff-after', values.after === '' || values.after === null || (Array.isArray(values.after) && !values.after.length) ? '(empty)' : String(displayValue(values.after))));
@@ -505,7 +514,8 @@
     const dialog = $('#metadataDialog'); const content = $('#metadataDialogContent'); content.replaceChildren();
     const heading = create('h2', '', 'Edit metadata for selected videos'); heading.id = 'metadataDialogTitle';
     content.append(create('p', 'eyebrow', 'BULK METADATA EDIT'), heading,
-      create('p', 'detail-description', `Set the same selected fields for ${videoIds.length} videos, or reset fields to each video's latest source value. Each video is checked against its own revision before any task is queued.`));
+      create('p', 'detail-description', `Set the same selected fields for ${videoIds.length} videos, or remove the override on a field so each video follows its own latest source value again. `
+        + 'Removing an override does not restore an earlier manual value. Each video is checked against its own revision before any task is queued.'));
     for (const [field, label] of [['title', 'Title'], ['plot', 'Description'], ['studio', 'Studio'], ['performers', 'Performers'], ['tags', 'Tags'], ['date_released', 'Release date']]) {
       const section = create('section', 'metadata-edit-field');
       const inputLabel = create('label', '', label); inputLabel.htmlFor = `bulk-metadata-${field}`;
@@ -529,7 +539,7 @@
       reset.checked = draftReset;
       reset.addEventListener('change', () => { if (reset.checked) { checkbox.checked = false; input.disabled = true; } });
       checkbox.addEventListener('change', () => { if (checkbox.checked) reset.checked = false; });
-      resetLabel.append(reset, create('span', '', 'Reset to each video’s latest source value'));
+      resetLabel.append(reset, create('span', '', 'Remove the override (follow the latest source value)'));
       section.append(inputLabel, setLabel, input, resetLabel);
       content.append(section);
     }

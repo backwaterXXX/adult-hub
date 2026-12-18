@@ -561,10 +561,12 @@ docker compose -p adult-hub-standalone -f compose.standalone.yml exec sync pytho
 # Production:
 docker compose exec sync python3 backup_db.py
 
-# Via Admin System Schedules API / UI (queues a durable worker job):
-curl -X POST http://127.0.0.1:8090/admin/api/v2/system-schedules/database-backup/run \
+# Via the schedules API (queues a durable worker job):
+curl -X POST http://127.0.0.1:8090/admin/api/v2/schedules/system/database-backup/run \
   -H "Origin: http://127.0.0.1:8090" \
   -H "Authorization: Bearer $ADMIN_ACCESS_TOKEN"
+
+# The same action from the panel: Maintenance → Schedules → "Run now" on the database backup row.
 
 # Via Backups API (independent snapshot):
 curl -X POST http://127.0.0.1:8090/admin/api/v2/backups/create \
@@ -694,7 +696,7 @@ When upgrading an existing deployment to the queue-based backup architecture:
 6. **Verify State & Recovery**:
    - Inspect sync logs: `docker compose logs -f sync`
    - Verify orphaned queued/processing schedule states from prior crashes are recovered.
-   - Verify schedule status in Admin UI (`/admin/schedules`) or via API (`GET /admin/api/v2/system-schedules`).
+   - Verify schedule status in the panel (Maintenance → Schedules) or via API (`GET /admin/api/v2/schedules`).
    - Trigger a manual backup via Admin UI or API to verify end-to-end execution through the queue worker.
    - Verify daily artwork generation dispatch is active in the sync logs.
 

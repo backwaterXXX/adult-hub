@@ -475,8 +475,12 @@
     }
   });
   $('#schedulesRefresh')?.addEventListener('click', () => load());
-  function syncSchedules(route) {
-    schedulesActive = route === 'schedules';
+  function isSchedulesTab() {
+    const [route, query = ''] = location.hash.replace(/^#/, '').split('?', 2);
+    return route === 'maintenance' && new URLSearchParams(query).get('tab') === 'schedules';
+  }
+  function syncSchedules(active) {
+    schedulesActive = Boolean(active);
     if (pollTimer !== null) clearInterval(pollTimer);
     pollTimer = null;
     if (schedulesActive) {
@@ -486,11 +490,11 @@
       }, POLL_INTERVAL_MS);
     } else loadSeq += 1;
   }
-  document.addEventListener('adminv2:navigate', event => syncSchedules(event.detail?.route));
+  document.addEventListener('adminv2:navigate', () => syncSchedules(isSchedulesTab()));
   document.addEventListener('visibilitychange', () => {
     if (schedulesActive && !document.hidden) load({ silent: true });
   });
-  syncSchedules(location.hash.replace(/^#\/?/, '').split(/[/?]/)[0]);
+  syncSchedules(isSchedulesTab());
   $('#scheduleVideosField').hidden = $('#scheduleAction').value !== 'availability_check';
   previewCreateCron();
 })();

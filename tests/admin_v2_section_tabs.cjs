@@ -6,24 +6,31 @@ const template = fs.readFileSync('resolver/templates/admin_v2.html', 'utf8');
 assert(template.includes('src="/admin/assets-v2/section-tabs.js"'), 'Admin V2 must load the shared keyboard tab navigation');
 assert.doesNotMatch(template, /organize-tabs\.js/, 'the removed Organize host must not keep its own tab script');
 
+// Two tab strips survive: the Library screens and the Maintenance panes. Both are links
+// so every screen keeps an address of its own.
 const tablists = [
   ['libraryTabList', [['libraryVideosTab', '#library', 'libraryVideosPane'],
     ['libraryDuplicatesTab', '#library?tab=duplicates', 'libraryDuplicatesPane'],
-    ['librarySuggestionsTab', '#library?tab=suggestions', 'librarySuggestionsPane'],
     ['libraryQuarantineTab', '#library?tab=quarantine', 'libraryQuarantinePane']]],
-  ['performersTabList', [['performerDirectoryTab', '#performers?tab=directory', 'performerDirectoryPane'],
-    ['performerReviewTab', '#performers?tab=review', 'performerReviewPane']]],
+  ['maintenanceTabList', [['maintenanceTasksTab', '#maintenance', 'mTasksPane'],
+    ['maintenanceSchedulesTab', '#maintenance?tab=schedules', 'mSchedulesPane'],
+    ['maintenanceBackupsTab', '#maintenance?tab=backups', 'mBackupsPane'],
+    ['maintenanceStatusTab', '#maintenance?tab=status', 'mStatusPane'],
+    ['maintenanceActionsTab', '#maintenance?tab=actions', 'mActionsPane'],
+    ['maintenanceDevicesTab', '#maintenance?tab=devices', 'mDevicesPane']]],
 ];
 for (const [listId, tabs] of tablists) {
   assert(template.includes(`id="${listId}" role="tablist"`), `${listId} must be an ARIA tablist`);
   for (const [tabId, href, paneId] of tabs) {
-    assert(new RegExp(`href="${href.replace(/[?]/g, '\\?')}" id="${tabId}" role="tab"`).test(template),
+    assert(new RegExp(`href="${href.replace(/[?]/g, '\\?')}" id="${tabId}"[^>]*role="tab"`).test(template),
       `${tabId} must stay a link so the tab keeps its own address`);
     assert(template.includes(`aria-controls="${paneId}"`), `${tabId} must point to its panel`);
-    assert(template.includes(`id="${paneId}" role="tabpanel" aria-labelledby="${tabId}"`),
+    assert(new RegExp(`id="${paneId}"[^>]*role="tabpanel"[^>]*aria-labelledby="${tabId}"`).test(template),
       `${paneId} must be labelled by its controlling tab`);
   }
 }
+assert.doesNotMatch(template, /performersTabList|performerReviewTab|librarySuggestionsTab/,
+  'the retired suggestion and name-review strips must not leave a tablist behind');
 
 class Element {
   constructor(id) { this.id = id; this.attributes = {}; this.listeners = {}; this.hidden = false; this.navigation = 0; }
@@ -99,16 +106,15 @@ for (const group of groups) {
   assert.equal(tabs.filter(tab => tab.getAttribute('aria-selected') === 'true').length, 1,
     `${group.list.id} keeps exactly one selected tab`);
 }
-const performers = groups[1];
-assert.equal(performers.elements[0].getAttribute('tabindex'), '-1');
+const maintenance = groups[1];
 let outsidePrevented = false;
-performers.list.listeners.keydown[0]({ key: 'ArrowDown', preventDefault() { outsidePrevented = true; } });
+maintenance.list.listeners.keydown[0]({ key: 'ArrowDown', preventDefault() { outsidePrevented = true; } });
 assert.equal(outsidePrevented, false, 'unhandled keys must stay available to the page');
-// Each strip keeps its own tab stop, so a Library selection cannot steal the Performers stop.
+// Each strip keeps its own tab stop, so a Library selection cannot steal the Maintenance stop.
 assert.equal(groups[0].elements[1].getAttribute('tabindex'), '0');
 assert.equal(groups[1].elements[1].getAttribute('tabindex'), '0');
 assert.equal(groups[1].elements[0].getAttribute('aria-selected'), 'false');
-process.stdout.write('PASS: Library and Performers tab lists support arrow/Home/End navigation, panel selection, and a single tab stop\n');
+process.stdout.write('PASS: Library and Maintenance tab lists support arrow/Home/End navigation, panel selection, and a single tab stop\n');
 
 // Browser Back/Forward changes selection without clicking a tab.
 for (const { elements } of groups) {

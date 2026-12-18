@@ -304,7 +304,7 @@ class TestAdminV2TemplateAccessibility(unittest.TestCase):
         source = TEMPLATE.read_text(encoding="utf-8")
         self.assertRegex(
             source,
-            r'<a class="service-status" id="serviceStatus" href="#system"[^>]*data-state="checking"'
+            r'<a class="service-status" id="serviceStatus" href="#maintenance\?tab=status"[^>]*data-state="checking"'
             r'[^>]*aria-live="polite"[^>]*aria-atomic="true"[^>]*aria-label="[^"]+"',
         )
         self.assertNotIn('id="connectionState"', source)
@@ -321,7 +321,7 @@ class TestAdminV2TemplateAccessibility(unittest.TestCase):
         source = TEMPLATE.read_text(encoding="utf-8")
         self.assertRegex(
             source,
-            r'<a class="service-status active-tasks" id="activeTasks" href="#jobs\?tab=tasks"[^>]*data-state="checking"'
+            r'<a class="service-status active-tasks" id="activeTasks" href="#maintenance"[^>]*data-state="checking"'
             r'[^>]*aria-label="Checking tasks\. Open Tasks\."',
         )
         self.assertNotRegex(

@@ -46,7 +46,7 @@ class Element {
   await elements.triggerFullSync.listeners.click();
   assert.equal(elements.triggerFullSync.disabled, false);
   assert.match(elements.maintenanceFeedback.textContent, /Full sync queued as job job-sync/);
-  assert.equal(elements.maintenanceFeedback.children[2].href, '/admin/v2/?job_id=job-sync#jobs');
+  assert.equal(elements.maintenanceFeedback.children[2].href, '/admin/v2/?job_id=job-sync#maintenance');
   assert.equal(elements.maintenanceFeedback.children[2].textContent, 'Open task job-sync');
   await elements.clearResolverCache.listeners.click();
   assert.match(elements.maintenanceFeedback.textContent, /Resolver cache cleared \(4 entries\)/);
