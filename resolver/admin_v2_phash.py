@@ -10,7 +10,7 @@ import os
 import re
 
 import httpx
-from fastapi import APIRouter, Request, Response
+from fastapi import APIRouter, Request
 from resolver.admin_v2_errors import V2ErrorRoute
 from common import db
 from common.client_auth.service import verify_access_token
@@ -165,88 +165,16 @@ def _route_submit_frames(router, admin):  # noqa: C901
         return {"ok": True, "fingerprint": fingerprint, "match_found": match_found}
 
 
-def _route_generate_phash(router, admin):
-    @router.post("/api/v2/video-phash/generate")
-    async def generate_phash(request: Request):
-        """Durably enqueue Stash-compatible pHash and thumbnail generation."""
-        if not _phash_upload_enabled():
-            return admin.JSONResponse({"error": "Fingerprint generation is disabled."}, status_code=404)
-        user = await _authorized_user(admin, _bearer_token(request))
-        if user is None:
-            return admin.JSONResponse({"error": "Unauthorized."}, status_code=401)
-        try:
-            body = await request.json()
-        except Exception:
-            logger.debug("Ignored exception in generate_phash", exc_info=True)
-            return admin.JSONResponse({"error": "Invalid generation request."}, status_code=400)
-        if not _valid_generate_request(body):
-            return admin.JSONResponse({"error": "Invalid generation request."}, status_code=400)
-        if _SERVER_PROFILE not in _accepted_profiles():
-            return admin.JSONResponse({"error": "Server pHash generation is not enabled."}, status_code=404)
-        video_id = body["video_id"]
-        try:
-            from common import phash_jobs
-            exists, _already = await asyncio.to_thread(_phash_status, admin, video_id, _SERVER_PROFILE)
-            if not exists:
-                return admin.JSONResponse({"error": "Video not found."}, status_code=404)
-            result = await asyncio.to_thread(
-                phash_jobs.enqueue, admin.HUB_DB_URL,
-                video_id=video_id, duration_us=body["duration_us"],
-                algorithm_version=PHASH_ALGORITHM_VERSION, decoder_profile=_SERVER_PROFILE,
-                user_id=str(user["user_id"]),
-            )
-            return _generate_response(admin, result)
-        except Exception:
-            logger.exception("Could not enqueue server pHash generation")
-            return admin.JSONResponse({"error": "Could not queue video fingerprint generation."}, status_code=503)
-
-
-def _route_get_phash_job(router, admin):
-    @router.get("/api/v2/video-phash/jobs/{job_id}")
-    async def get_phash_job(request: Request, job_id: str):
-        if not _phash_upload_enabled():
-            return admin.JSONResponse({"error": "Fingerprint generation is disabled."}, status_code=404)
-        user = await _authorized_user(admin, _bearer_token(request))
-        if user is None:
-            return admin.JSONResponse({"error": "Unauthorized."}, status_code=401)
-        try:
-            from common.phash_jobs import read_job
-            job = await asyncio.to_thread(read_job, admin.HUB_DB_URL, job_id)
-        except Exception:
-            logger.warning("Request failed in get_phash_job", exc_info=True)
-            return admin.JSONResponse({"error": "Could not load pHash task."}, status_code=503)
-        if job is None:
-            return admin.JSONResponse({"error": "Task not found."}, status_code=404)
-        return {"ok": True, "job": job}
-
-
-def _route_get_phash_thumbnail(router, admin):
-    @router.get("/api/v2/video-phash/thumbnail")
-    async def get_phash_thumbnail(request: Request, video_id: str):
-        if not _phash_upload_enabled():
-            return admin.JSONResponse({"error": "Fingerprint generation is disabled."}, status_code=404)
-        user = await _authorized_user(admin, _bearer_token(request))
-        if user is None:
-            return admin.JSONResponse({"error": "Unauthorized."}, status_code=401)
-        if not _VIDEO_ID.fullmatch(video_id):
-            return admin.JSONResponse({"error": "Video not found."}, status_code=404)
-        try:
-            image = await asyncio.to_thread(_read_thumbnail, admin, video_id)
-        except Exception:
-            logger.warning("Request failed in get_phash_thumbnail", exc_info=True)
-            return admin.JSONResponse({"error": "Thumbnail service unavailable."}, status_code=503)
-        if image is None:
-            return admin.JSONResponse({"error": "Thumbnail not found."}, status_code=404)
-        return Response(content=image, media_type="image/jpeg", headers={"Cache-Control": "private, max-age=86400"})
-
-
 def build_router(admin):
+    # The three client-facing operations live in resolver.client_phash so that the
+    # v1 surface and this legacy alias can never drift apart.  Imported lazily to
+    # keep module initialisation one-directional.
+    from resolver.client_phash import register_routes
+
     router = APIRouter(route_class=V2ErrorRoute)
     _route_get_status(router, admin)
     _route_submit_frames(router, admin)
-    _route_generate_phash(router, admin)
-    _route_get_phash_job(router, admin)
-    _route_get_phash_thumbnail(router, admin)
+    register_routes(router, admin, prefix="/api/v2/video-phash", allow_emby_header=True)
     return router
 
 
