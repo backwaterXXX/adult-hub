@@ -41,6 +41,8 @@
       restore_timeout: 'Restore timed out',
       tools_unavailable: 'PostgreSQL restore tools are unavailable',
       verification_required: 'Verify this backup before testing restore',
+      verification_expired: 'The last verification is older than the allowed age; verify again',
+      verification_invalid: 'The recorded verification cannot be used; verify again',
     };
     return labels[code] || String(code || 'Verification failed');
   };

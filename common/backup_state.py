@@ -277,27 +277,45 @@ def load_backup_state(db_url, *, history_limit: int = 30) -> dict:
         conn.close()
 
 
-def verification_is_valid(record: dict | None, version_token: str,
-                          now: int | None = None, max_age_seconds: int | None = None) -> bool:
+def verification_state(record: dict | None, version_token: str,
+                       now: int | None = None, max_age_seconds: int | None = None) -> str:
+    """Classify one stored verification against the file version being viewed.
+
+    ``missing``  — no record for this version: never verified, or the file changed since.
+    ``failed``   — the record says the copy did not pass (checksum, archive or a recorded
+                   failure code); re-verifying will not help until the file is fixed.
+    ``expired``  — the copy passed, but the record is older than the allowed age; the file is
+                   not in question, so the operator only has to verify it again.
+    ``unusable`` — the record cannot be trusted (unreadable timestamp, passing flag without a
+                   valid checksum and archive result).
+    ``valid``    — passed and still inside the allowed age.
+    """
     if not isinstance(record, dict):
-        return False
+        return "missing"
     if record.get("version_token") != version_token:
-        return False
+        return "missing"
     if record.get("verified_ok") is not True:
-        return False
+        return "failed"
     if record.get("checksum_status") != "valid" or record.get("archive_status") != "valid":
-        return False
+        return "failed"
     if max_age_seconds is not None and now is not None:
         verified_at = record.get("verified_at")
         if not isinstance(verified_at, str):
-            return False
+            return "unusable"
         try:
             stamp = datetime.fromisoformat(verified_at.replace("Z", "+00:00")).timestamp()
         except ValueError:
-            return False
+            return "unusable"
         if now - stamp > max_age_seconds:
-            return False
-    return True
+            return "expired"
+    return "valid"
+
+
+def verification_is_valid(record: dict | None, version_token: str,
+                          now: int | None = None, max_age_seconds: int | None = None) -> bool:
+    """True only for a verification that passed and is still inside the allowed age."""
+    return verification_state(record, version_token, now=now,
+                              max_age_seconds=max_age_seconds) == "valid"
 
 
 def max_verification_age_seconds() -> int:
