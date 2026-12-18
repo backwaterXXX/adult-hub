@@ -901,6 +901,7 @@ class TelegramProvider(BaseProvider):
                 first_chunk = False
                 ttff_ms = (time.monotonic() - t_start) * 1000.0
                 router.record_buffer_init_latency(chosen_account, ttff_ms)
+                router.record_channel_success(chosen_account, str(channel_ref))
             router.record_bytes(chosen_account, len(chunk))
             yield chunk
 

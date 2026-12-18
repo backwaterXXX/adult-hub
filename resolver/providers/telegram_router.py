@@ -46,6 +46,14 @@ CHANNEL_ACCESS_RECHECK_SECONDS = float(
     os.getenv("TELEGRAM_CHANNEL_RECHECK_SECONDS", 3600.0)
 )
 
+# Per account-channel negative cache for playback/metadata selections.  A short
+# transfer blip should not disable a healthy pair for long, while an unresolved
+# entity is a heavier warm-up and gets the existing channel-access transient
+# delay.  The cache is in-process only: no schema change and no DB write per block.
+TRANSIENT_FAILURE_RETRY_SECONDS = 30.0
+ENTITY_UNRESOLVED_RETRY_SECONDS = 300.0
+PAIR_RETRY_INFLIGHT_TTL_SECONDS = 60.0
+
 # A probe fails with a session lock or a short timeout while another client
 # saves the same session file. These failures are never cached, so one short
 # retry turns them into a slower success instead of a failed request.
@@ -154,7 +162,11 @@ class TelegramAccountRouter:
         self._buffer_init_latencies: Dict[str, list[float]] = {}
         self._throughput_window: Dict[str, list[Tuple[float, int]]] = {}
         self._pool_lock = asyncio.Lock()
+        self._select_lock = asyncio.Lock()
         self._lease_event = asyncio.Event()
+        self._channel_failures: Dict[Tuple[str, str], Tuple[float, str]] = {}
+        self._channel_confirmed: Dict[Tuple[str, str], float] = {}
+        self._channel_retry_inflight: Dict[Tuple[str, str], float] = {}
         self._client_factory: Optional[Callable[..., Any]] = None  # for testing/mocking
 
     def _get_account_lock(self, account_id: str) -> asyncio.Lock:
@@ -310,19 +322,122 @@ class TelegramAccountRouter:
                 logger.debug("Could not tag Telegram client with account %s", valid_id, exc_info=True)
         return client
 
+    def _pair_key(self, account_id: str, channel_id: str) -> Tuple[str, str]:
+        clean_channel = str(channel_id or "").strip()
+        if clean_channel:
+            try:
+                from common.managed_sources import canonical_channel_id
+                clean_channel = canonical_channel_id(clean_channel) or clean_channel
+            except Exception:
+                pass
+        return (str(account_id or "").strip(), clean_channel)
+
+    def _pair_retry_allowed(self, account_id: str, channel_id: str, now: float) -> bool:
+        """Whether a previously failed account-channel pair may be tried now.
+
+        After the cooldown expires only one half-open retry is admitted at a time,
+        so a burst of parallel Range requests cannot hammer the same broken pair.
+        """
+        key = self._pair_key(account_id, channel_id)
+        failure = self._channel_failures.get(key)
+        if failure is None:
+            return True
+        retry_at, _kind = failure
+        if now < retry_at:
+            return False
+        inflight_since = self._channel_retry_inflight.get(key)
+        if (
+            inflight_since is not None
+            and (now - inflight_since) < PAIR_RETRY_INFLIGHT_TTL_SECONDS
+        ):
+            return False
+        return True
+
+    def _record_pair_failure(
+        self, account_id: str, channel_id: str, kind: str, now: float
+    ) -> None:
+        key = self._pair_key(account_id, channel_id)
+        if not key[1]:
+            return
+        if kind == "entity_unresolved":
+            retry_seconds = ENTITY_UNRESOLVED_RETRY_SECONDS
+        elif kind == "no_access":
+            retry_seconds = CHANNEL_ACCESS_RECHECK_SECONDS
+        else:
+            retry_seconds = TRANSIENT_FAILURE_RETRY_SECONDS
+        retry_at = now + retry_seconds
+        previous = self._channel_failures.get(key)
+        if previous is not None:
+            retry_at = max(retry_at, previous[0])
+        self._channel_failures[key] = (retry_at, kind)
+        self._channel_confirmed.pop(key, None)
+        self._channel_retry_inflight.pop(key, None)
+
+    def record_channel_success(self, account_id: str, channel_id: str) -> None:
+        """Clear the pair cooldown after a real read succeeded (no DB write)."""
+        key = self._pair_key(account_id, channel_id)
+        if not key[1]:
+            return
+        self._channel_failures.pop(key, None)
+        self._channel_retry_inflight.pop(key, None)
+        self._channel_confirmed[key] = self._clock()
+
+    def _account_access_tier(
+        self,
+        account_id: str,
+        channel_id: str,
+        access_map: dict,
+    ) -> int:
+        """Rank candidates by access confidence; lower is better.
+
+        0 confirmed accessible, 1 accessible with a recent failure/recheck flag,
+        2 temporary error, 3 no history/unknown, 4 unresolved entity, 5 stale
+        confirmed denial that is only being rechecked after the bounded TTL.
+        Age alone never demotes a confirmed working account.
+        """
+        key = self._pair_key(account_id, channel_id)
+        if key in self._channel_confirmed:
+            return 0
+        rec = access_map.get(account_id)
+        if rec is None:
+            return 3
+        status = (getattr(rec, "access_status", "") or "unknown").lower()
+        reason = (getattr(rec, "reason_code", "") or "").strip()
+        failure_seen = key in self._channel_failures
+        if status == "accessible":
+            degraded = (
+                bool(getattr(rec, "recheck_required", False))
+                or failure_seen
+                or reason in {
+                    "timeout",
+                    "transient_error",
+                    "session_error",
+                    "flood_wait",
+                    "entity_unresolved",
+                }
+            )
+            return 1 if degraded else 0
+        if status in ("temporary_error", "flood_wait"):
+            return 2
+        if status in ("no_access", "inaccessible"):
+            return 5
+        if reason == "entity_unresolved":
+            return 4
+        return 3
+
     def _affinity_account_checks(
         self, valid_id: str, channel_id: Optional[str] = None
     ) -> str:
         """Blocking part of affinity validation (DB reads and filesystem checks)."""
         acc = get_account(valid_id)
         if not acc:
-            raise RuntimeError(f"Affinity account '{valid_id}' not found.")
+            raise RuntimeError("Affinity account not found.")
         if not acc.enabled:
-            raise RuntimeError(f"Affinity account '{valid_id}' is disabled.")
+            raise RuntimeError("Affinity account is disabled.")
         if self.is_account_cooling_down(valid_id):
             remaining = self.get_cooldown_remaining(valid_id)
             raise RuntimeError(
-                f"Affinity account '{valid_id}' is in FloodWait cooldown (wait {remaining}s)."
+                f"Affinity account is in FloodWait cooldown (wait {remaining}s)."
             )
         session_path = (
             acc.session_file
@@ -331,7 +446,7 @@ class TelegramAccountRouter:
         )
         if not os.path.isfile(session_path) or os.path.getsize(session_path) == 0:
             raise RuntimeError(
-                f"Telegram session file is missing for affinity account '{valid_id}'. Log in first."
+                "Telegram session file is missing for affinity account. Log in first."
             )
         if channel_id:
             clean_channel = str(channel_id).strip()
@@ -347,7 +462,7 @@ class TelegramAccountRouter:
                     )
                     if not recheck_expired:
                         raise RuntimeError(
-                            f"Affinity account '{valid_id}' has confirmed no access to channel {clean_channel}."
+                            f"Affinity account has confirmed no access to channel {clean_channel}."
                         )
         return valid_id
 
@@ -390,9 +505,12 @@ class TelegramAccountRouter:
         excluded: set[str],
         access_map: dict,
         now_ts: float,
+        channel_id: str = "",
     ) -> bool:
         a_id = acc.account_id
         if a_id in excluded or not acc.enabled or self.is_account_cooling_down(a_id):
+            return False
+        if channel_id and not self._pair_retry_allowed(a_id, channel_id, self._clock()):
             return False
         if (
             self._max_leases_per_account is not None
@@ -438,29 +556,27 @@ class TelegramAccountRouter:
         candidates = [
             acc.account_id
             for acc in accounts
-            if self._is_candidate_eligible(acc, excluded, access_map, now_ts)
+            if self._is_candidate_eligible(acc, excluded, access_map, now_ts, clean_channel)
         ]
 
         if not candidates:
             # Check if any account is in cooldown to give accurate error message
             cooldowns = [
-                f"{a.account_id} (wait {self.get_cooldown_remaining(a.account_id)}s)"
-                for a in accounts
+                a.account_id for a in accounts
                 if self.is_account_cooling_down(a.account_id)
             ]
             if cooldowns:
                 raise RuntimeError(
-                    f"All eligible Telegram accounts for channel {clean_channel} are cooling down: {', '.join(cooldowns)}"
+                    "All eligible Telegram accounts for this channel are cooling down."
                 )
             at_capacity = [
-                f"{a.account_id} ({self._active_leases.get(a.account_id, 0)} ops)"
-                for a in accounts
+                a.account_id for a in accounts
                 if self._max_leases_per_account is not None
                 and self._active_leases.get(a.account_id, 0) >= self._max_leases_per_account
             ]
             if at_capacity:
                 raise RuntimeError(
-                    f"All eligible Telegram accounts for channel {clean_channel} reached concurrency limit: {', '.join(at_capacity)}"
+                    "All eligible Telegram accounts for this channel reached concurrency limit."
                 )
             raise RuntimeError(
                 f"No eligible Telegram accounts available with access to channel {clean_channel}."
@@ -474,16 +590,34 @@ class TelegramAccountRouter:
                 "no authorized Telegram account is available."
             )
 
-        # Prioritize accounts with verified 'accessible' status
-        verified = [
-            a_id for a_id in candidates
-            if access_map.get(a_id) and access_map[a_id].access_status == "accessible"
-        ]
-        pool = verified if verified else candidates
+        async with self._select_lock:
+            now_mono = self._clock()
+            eligible = [
+                a_id for a_id in candidates
+                if self._pair_retry_allowed(a_id, clean_channel, now_mono)
+            ]
+            if not eligible:
+                raise RuntimeError(
+                    f"No eligible Telegram accounts available with access to channel {clean_channel}: "
+                    "recent failures are cooling down."
+                )
 
-        # Least-loaded selection (minimum active stream leases)
-        selected = min(pool, key=lambda a_id: self._active_leases.get(a_id, 0))
-        return selected
+            # Prefer the most reliable confirmed access tier; only within the
+            # best tier pick the least-loaded account.
+            tiers = {
+                a_id: self._account_access_tier(a_id, clean_channel, access_map)
+                for a_id in eligible
+            }
+            best_tier = min(tiers.values())
+            pool = [a_id for a_id in eligible if tiers[a_id] == best_tier]
+            selected = min(pool, key=lambda a_id: self._active_leases.get(a_id, 0))
+
+            key = self._pair_key(selected, clean_channel)
+            failure = self._channel_failures.get(key)
+            if failure is not None and now_mono >= failure[0]:
+                # Half-open retry: one request may probe the expired pair again.
+                self._channel_retry_inflight[key] = now_mono
+            return selected
 
     async def select_eligible_account_general(self) -> str:
         """Select least-loaded enabled account not in cooldown when no channel is specified."""
@@ -585,6 +719,8 @@ class TelegramAccountRouter:
         except Exception as exc:
             self.handle_request_exception(account_id, channel_id, exc)
             raise
+        else:
+            self.record_channel_success(account_id, channel_id)
         finally:
             release()
 
@@ -690,6 +826,10 @@ class TelegramAccountRouter:
         from common.managed_sources import canonical_channel_id
 
         canon_channel = canonical_channel_id(clean_channel) if clean_channel else ""
+        pair_key = self._pair_key(valid_id, canon_channel) if canon_channel else None
+        if pair_key is not None:
+            # A concrete exception settles any half-open retry attempt on this pair.
+            self._channel_retry_inflight.pop(pair_key, None)
         status, code, _channel_wide, safe_msg = classify_telegram_access_exception(exc)
 
         # Check FloodWait
@@ -737,6 +877,7 @@ class TelegramAccountRouter:
             )
             if canon_channel:
                 set_channel_access(valid_id, canon_channel, "no_access", safe_msg, reason_code=code)
+                self._record_pair_failure(valid_id, canon_channel, "no_access", self._clock())
             return
 
         if is_unknown_entity:
@@ -752,6 +893,9 @@ class TelegramAccountRouter:
                     valid_id, canon_channel, kept, safe_msg,
                     reason_code="entity_unresolved", recheck_required=True,
                 )
+                self._record_pair_failure(
+                    valid_id, canon_channel, "entity_unresolved", self._clock()
+                )
             return
 
         # Check Network / Transport / Session errors — preserve last confirmed 'accessible' state
@@ -766,6 +910,7 @@ class TelegramAccountRouter:
             prev_status = _previous_account_status(valid_id, canon_channel)
             kept = "accessible" if prev_status == "accessible" else "temporary_error"
             set_channel_access(valid_id, canon_channel, kept, safe_msg, reason_code=code, recheck_required=True)
+            self._record_pair_failure(valid_id, canon_channel, "transient", self._clock())
 
     async def verify_channel_access(self, account_id: str, channel_id: str) -> str:
         """Verify read access for an account against a channel using metadata only (no media download)."""
