@@ -9,6 +9,7 @@ from fastapi import APIRouter, Request
 from fastapi.responses import JSONResponse
 
 from common import db
+from common import face_cast_control
 from common.face_cast_auto import (
     normalize_source_key,
     revert_face_cast_batch,
@@ -288,42 +289,15 @@ def _update_settings(
     actor: str,
     reason: str | None,
 ) -> dict[str, Any]:
-    conn.execute("SELECT id FROM face_cast_settings WHERE id = 1 FOR UPDATE")
-    before = load_face_cast_settings(conn)
-    conn.execute(
-        """
-        INSERT INTO face_cast_settings
-            (id, schedule_analysis_enabled, auto_apply_enabled, auto_mode, updated_at, updated_by)
-        VALUES (1, %s, %s, %s, CURRENT_TIMESTAMP, %s)
-        ON CONFLICT (id) DO UPDATE SET
-            schedule_analysis_enabled = EXCLUDED.schedule_analysis_enabled,
-            auto_apply_enabled = EXCLUDED.auto_apply_enabled,
-            auto_mode = EXCLUDED.auto_mode,
-            updated_at = CURRENT_TIMESTAMP,
-            updated_by = EXCLUDED.updated_by
-        """,
-        (bool(schedule_analysis_enabled), bool(auto_apply_enabled), auto_mode, actor),
+    """Write the change through the shared module, so the CLI and the panel agree."""
+    return face_cast_control.apply_settings(
+        conn,
+        schedule_analysis_enabled=schedule_analysis_enabled,
+        auto_apply_enabled=auto_apply_enabled,
+        auto_mode=auto_mode,
+        actor=actor,
+        reason=reason,
     )
-    after = load_face_cast_settings(conn)
-    conn.execute(
-        "INSERT INTO face_cast_setting_events (actor, before_settings, after_settings, reason) "
-        "VALUES (%s, %s::jsonb, %s::jsonb, %s)",
-        (
-            actor,
-            json.dumps({
-                "schedule_analysis_enabled": before["schedule_analysis_wanted"],
-                "auto_apply_enabled": before["auto_apply_wanted"],
-                "auto_mode": before["auto_mode_wanted"],
-            }),
-            json.dumps({
-                "schedule_analysis_enabled": after["schedule_analysis_wanted"],
-                "auto_apply_enabled": after["auto_apply_wanted"],
-                "auto_mode": after["auto_mode_wanted"],
-            }),
-            str(reason or "")[:300] or None,
-        ),
-    )
-    return after
 
 
 def _handle_overview(admin, source: str, hours: int | None, since_days: int | None):
@@ -443,16 +417,22 @@ async def _handle_emergency_stop(admin, request: Request):
         return _err(400, "invalid_request", "Only optional reason is allowed.")
     conn = db.connect(admin.HUB_DB_URL)
     try:
-        updated = _update_settings(
+        result = face_cast_control.stop(
             conn,
-            schedule_analysis_enabled=False,
-            auto_apply_enabled=False,
-            auto_mode="off",
             actor=admin._actor(request),
             reason=str(body.get("reason") or "emergency_stop"),
         )
         conn.commit()
-        return {"stopped": True, "settings": updated}
+        # "Verified" is the effective state, not merely a written row: the same
+        # check the operator command line reports, so neither can claim a stop
+        # that did not take effect.
+        return {
+            "stopped": bool(result["stopped"]),
+            "verified": bool(result["verified"]),
+            "problems": result["problems"],
+            "settings": result["settings"],
+            "jobs": result["jobs"],
+        }
     finally:
         conn.close()
 
