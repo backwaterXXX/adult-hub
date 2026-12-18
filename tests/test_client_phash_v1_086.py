@@ -400,6 +400,27 @@ class DeferralFieldTests(unittest.TestCase):
                 )
                 self.assertEqual(fields, {"deferred": False})
 
+    def test_epoch_seconds_from_the_database_layer_are_understood(self):
+        """The hub db wrapper hands timestamptz back as Unix epoch seconds."""
+        now_epoch = int(self.NOW.timestamp())
+        fields = client_phash._deferral_fields(
+            {"state": "queued", "available_at": now_epoch + 2520}, self.NOW,
+        )
+        self.assertEqual(fields, {"deferred": True, "retry_after_seconds": 2520})
+
+    def test_epoch_milliseconds_are_not_mistaken_for_seconds(self):
+        now_ms = int(self.NOW.timestamp() * 1000)
+        fields = client_phash._deferral_fields(
+            {"state": "queued", "available_at": now_ms + 60_000}, self.NOW,
+        )
+        self.assertEqual(fields, {"deferred": True, "retry_after_seconds": 60})
+
+    def test_boolean_timestamp_is_not_a_timestamp(self):
+        fields = client_phash._deferral_fields(
+            {"state": "queued", "available_at": True}, self.NOW,
+        )
+        self.assertEqual(fields, {"deferred": False})
+
     def test_iso_timestamp_strings_are_understood(self):
         fields = client_phash._deferral_fields(
             {"state": "queued", "available_at": "2026-01-01T12:30:00Z"}, self.NOW,
@@ -493,18 +514,22 @@ class VisibilityGuardTests(unittest.TestCase):
                 patch.object(client_phash, "_get_table_columns", return_value={"id"}):
             self.assertFalse(client_phash._lookup_visible(connection, "usr_a", VIDEO_ID))
 
-    def test_job_of_another_account_is_not_readable(self):
+    def test_job_of_another_account_is_readable_when_its_video_is_visible(self):
+        """pHash jobs are de-duplicated per video and belong to the server."""
         admin = type("Admin", (), {"HUB_DB_URL": None, "JSONResponse": JSONResponse})()
         connection = _Connection(video_row=(1,), job_owner=OTHER_SESSION["user_id"])
-        with patch.object(phash_api, "_lookup_client_session", new=Mock(return_value=SESSION)), \
+        with patch.object(client_phash, "_get_existing_tables",
+                          return_value={"videos", "client_user_hidden_videos"}), \
+                patch.object(client_phash, "_get_table_columns", return_value={"id"}), \
                 patch("common.phash_jobs.read_job",
                       new=Mock(return_value={"id": "job-1", "video_id": VIDEO_ID,
                                              "state": "queued",
                                              "available_at": datetime.now(timezone.utc)})), \
                 patch.object(client_phash.db, "connect", return_value=connection):
-            self.assertIsNone(
-                client_phash._read_visible_job(admin, SESSION["user_id"], "job-1"),
-            )
+            job = client_phash._read_visible_job(admin, SESSION["user_id"], "job-1")
+        self.assertIsNotNone(job)
+        self.assertNotIn("submitted_by_user_id", job)
+        self.assertIs(job["deferred"], False)
 
     def test_own_job_disappears_when_its_video_is_no_longer_visible(self):
         admin = type("Admin", (), {"HUB_DB_URL": None, "JSONResponse": JSONResponse})()
@@ -528,7 +553,8 @@ class VisibilityGuardTests(unittest.TestCase):
                 patch.object(client_phash, "_get_table_columns", return_value={"id"}), \
                 patch.object(client_phash.db, "connect", return_value=connection), \
                 patch.object(phash_api, "_read_thumbnail") as read_thumbnail:
-            self.assertIsNone(client_phash._thumbnail_for(admin, "usr_a", VIDEO_ID))
+            with self.assertRaises(client_phash.VideoNotVisible):
+                client_phash._thumbnail_for(admin, "usr_a", VIDEO_ID)
         read_thumbnail.assert_not_called()
 
 

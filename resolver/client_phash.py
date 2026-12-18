@@ -141,6 +141,10 @@ def _video_state(admin, user_id: str, video_id: str, decoder_profile: str) -> tu
         conn.close()
 
 
+class VideoNotVisible(Exception):
+    """The account may not see this video, so the sprite does not exist for it."""
+
+
 def _thumbnail_for(admin, user_id: str, video_id: str) -> bytes | None:
     """Return the stored sprite for a video the account may currently see."""
     conn = db.connect(admin.HUB_DB_URL)
@@ -149,7 +153,7 @@ def _thumbnail_for(admin, user_id: str, video_id: str) -> bytes | None:
     finally:
         conn.close()
     if not visible:
-        return None
+        raise VideoNotVisible
     image = phash_api._read_thumbnail(admin, video_id)
     if image is not None:
         return image
@@ -166,21 +170,16 @@ def _thumbnail_for(admin, user_id: str, video_id: str) -> bytes | None:
     return None
 
 
-def _job_owner(conn, job_id: str) -> str | None:
-    try:
-        row = conn.execute(
-            "SELECT submitted_by_user_id FROM video_phash_jobs WHERE id=%s", (job_id,),
-        ).fetchone()
-    except Exception:
-        logger.debug("Could not read pHash job owner", exc_info=True)
-        return None
-    if not row or row[0] is None:
-        return None
-    return str(row[0])
-
-
 def _read_visible_job(admin, user_id: str, job_id: str) -> dict | None:
-    """Return a job only when the account owns it and may still see its video."""
+    """Return a job whose video the account may still see.
+
+    The task belongs to the server, not to the account that triggered it: pHash
+    jobs are de-duplicated per video, so a second account watching the same film
+    must be able to observe the very same job instead of being told it vanished.
+    The security boundary is the video, which is re-checked on every read; the
+    DTO carries no account identifier (``common.phash_jobs._public_job`` drops the
+    submitter), so nothing personal is disclosed.
+    """
     from common.phash_jobs import read_job
 
     job = read_job(admin.HUB_DB_URL, job_id)
@@ -188,9 +187,6 @@ def _read_visible_job(admin, user_id: str, job_id: str) -> dict | None:
         return None
     conn = db.connect(admin.HUB_DB_URL)
     try:
-        owner = _job_owner(conn, job_id)
-        if owner and owner != user_id:
-            return None
         if not _lookup_visible(conn, user_id, str(job.get("video_id") or "")):
             return None
     finally:
@@ -200,8 +196,21 @@ def _read_visible_job(admin, user_id: str, job_id: str) -> dict | None:
 
 
 def _as_datetime(value: object) -> datetime | None:
+    """Read a timestamp whatever the database layer hands back.
+
+    The hub's ``db`` wrapper returns ``timestamptz`` columns as Unix epoch seconds,
+    while other paths may give an aware ``datetime`` or an ISO string.
+    """
+    if isinstance(value, bool):
+        return None
     if isinstance(value, datetime):
         return value if value.tzinfo else value.replace(tzinfo=timezone.utc)
+    if isinstance(value, (int, float)):
+        seconds = value / 1000.0 if abs(value) > 1e11 else float(value)
+        try:
+            return datetime.fromtimestamp(seconds, tz=timezone.utc)
+        except (OverflowError, OSError, ValueError):
+            return None
     if isinstance(value, str):
         try:
             parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
@@ -309,6 +318,9 @@ def register_routes(router, admin, *, prefix: str, allow_emby_header: bool) -> N
             return admin.JSONResponse({"error": "Video not found."}, status_code=404)
         try:
             image = await asyncio.to_thread(_thumbnail_for, admin, str(user["user_id"]), video_id)
+        except VideoNotVisible:
+            # Match the catalog: a video the account cannot see does not exist.
+            return admin.JSONResponse({"error": "Video not found."}, status_code=404)
         except Exception:
             logger.warning("Request failed in get_phash_thumbnail", exc_info=True)
             return admin.JSONResponse({"error": "Thumbnail service unavailable."}, status_code=503)
