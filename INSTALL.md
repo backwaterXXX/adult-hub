@@ -31,6 +31,7 @@ For a fast three-command setup on a new system, see the [Quick Start in README.m
    - [Updating Prebuilt Standalone Deployments](#updating-prebuilt-standalone-deployments)
    - [Updating Repository Standalone Deployments (`make update`)](#updating-repository-standalone-deployments-make-update)
    - [Updating Production Deployments](#updating-production-deployments)
+   - [Upgrading to and Rolling Back 0.8.4 (Playback Priority)](#upgrading-to-and-rolling-back-084-playback-priority)
    - [Schema History, Rollback and Recovery](#schema-history-rollback-and-recovery)
 6. [Storage, Volumes, and Data Persistence](#6-storage-volumes-and-data-persistence)
 7. [Backup and Database Restoration](#7-backup-and-database-restoration)
@@ -454,6 +455,27 @@ For production deployments:
    ```sh
    curl http://127.0.0.1:8090/admin/health/ready
    ```
+
+### Upgrading to and Rolling Back 0.8.4 (Playback Priority)
+
+0.8.4 writes no schema: the database stays at 0051, the chain of `migrate_db.py` does not grow,
+and the migrator reports `UP TO DATE` before and after. Upgrading is therefore the ordinary
+release step — pull the tag, `python3 migrate_db.py apply` (a no-op here), `make deploy` — and
+rolling back is starting the 0.8.3 images again. Nothing has to be restored and no row is lost.
+
+1. Update `resolver` and `sync` from the same release, in that order. A new resolver with an
+   old sync is safe: the old sync simply never marks its reads as background. The reverse is
+   not: a new sync behind an old resolver sends background markers to code that cannot read
+   them and then defers to the playback lease its own requests create, so its work stalls until
+   the lease expires.
+2. If the pilot shows a problem, `PLAYBACK_PRIORITY_ENABLED=false` in `.env` and a restart of
+   both containers restore the 0.8.3 transfer behaviour without a migration and without a
+   downgrade. The lease file under `/data/cache/` is ignored while the flag is off and expires
+   within 90 s of the last stream, so it can stay in place.
+3. Rolling back the images to 0.8.3 is allowed because 0.8.4 adds no table, no column and no
+   row. The 0.8.3 migrator sees the same chain and changes nothing.
+4. A rollback of `resolver` while `sync` stays on 0.8.4 is the mistake to avoid; see step 1.
+   If it happens, set `PLAYBACK_PRIORITY_ENABLED=false` on the sync until both are in step.
 
 ### Schema History, Rollback and Recovery
 
