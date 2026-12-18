@@ -17,7 +17,7 @@ import urllib.error
 import urllib.request
 from types import SimpleNamespace
 
-from common import db, phash_jobs, phash_range_cache
+from common import db, phash_jobs, phash_range_cache, transfer_priority
 from common.app_version import __version__
 from common.logging_setup import configure_logging
 from common.worker_capabilities import publish_worker_capabilities
@@ -307,7 +307,10 @@ def _maintain_lease(job: dict, leader, heartbeat_stop: threading.Event,
 
 def _record_failed_result(job: dict, result: dict) -> None:
     error_code = result.get("error_code", "generation_failed")
-    if error_code == "daily_transfer_budget_exhausted":
+    if error_code == "playback_deferred":
+        if phash_jobs.defer_for_playback(DB_URL, job):
+            LOGGER.info("pHash job %s deferred for active playback", job["id"])
+    elif error_code == "daily_transfer_budget_exhausted":
         phash_jobs.defer_until_daily_reset(DB_URL, job)
     else:
         phash_jobs.finish_failure(
@@ -495,6 +498,11 @@ def _acquire_leader(last_recovery: float) -> tuple:
 
 def _run_cycle(leader, last_recovery: float) -> float:
     """Run one claim cycle as leader. Returns the updated recovery timestamp."""
+    if transfer_priority.priority_enabled() and transfer_priority.playback_active():
+        # No database probe or claim while a viewer is active: avoid wakeups
+        # and keep the queue untouched.  Resume automatically within one poll.
+        _stop.wait(max(POLL_SECONDS, transfer_priority.worker_poll_seconds()))
+        return last_recovery
     leader.execute("SELECT 1")
     if not _has_pending_jobs(leader):
         # Idle queue: one cheap probe replaces the per-cycle recovery

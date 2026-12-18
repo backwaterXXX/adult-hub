@@ -278,6 +278,10 @@ async def probe_single_account_channel_access(
             account_id, canon, "accessible", "",
             reason_code=reason, recheck_required=False,
         )
+        if router is not None:
+            record_success = getattr(router, "record_channel_success", None)
+            if callable(record_success):
+                record_success(account_id, canon)
         return {
             "account_id": account_id,
             "status": "no_media" if empty_media else "accessible",

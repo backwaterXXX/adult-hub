@@ -279,6 +279,34 @@ def record_stage_finish(conn, schedule_id: str, stage_id: str, *, success: bool,
         own.close()
 
 
+def record_stage_deferred(conn, schedule_id: str, stage_id: str, *, now=None) -> None:
+    """Put a stage back in the queued state after playback deferred its job."""
+    if stage_id not in _BY_ID:
+        return
+    instant = admin_schedules._utc(now)
+    try:
+        own = _connect(conn)
+    except db.Error:
+        LOGGER.warning("Could not open a connection to record the %s stage deferral.", stage_id)
+        return
+    if own is None:
+        return
+    try:
+        with own:
+            own.execute(
+                "UPDATE system_schedule_stages SET last_result='queued',"
+                " last_finished_at=NULL, last_error=NULL, updated_at=%s"
+                " WHERE schedule_id=%s AND id=%s",
+                (instant.timestamp(), schedule_id, stage_id),
+            )
+    except (db.UndefinedTable, db.ProgrammingError):
+        LOGGER.debug("System schedule stages are not available yet.")
+    except db.Error:
+        LOGGER.warning("Could not record the %s stage deferral.", stage_id)
+    finally:
+        own.close()
+
+
 def list_stage_runs(db_url) -> list[dict]:
     """Registry metadata merged with the recorded state of every stage."""
     rows = {}

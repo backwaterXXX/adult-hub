@@ -2090,6 +2090,9 @@ async def _proxy_telegram_stream(request: Request, stream_url: str, active_cache
         asyncio=asyncio,
         inspect=inspect,
         record_file_size=None,
+        # This handler has already authenticated a client playback request:
+        # its role comes from the trusted server route, never a client header.
+        transfer_role="playback",
     )
 
     response = await _proxy_telegram_response_impl(

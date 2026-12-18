@@ -10,9 +10,10 @@ import time
 import urllib.error
 import urllib.request
 
-from common import db, phash_range_cache
-from common.video_visual_jobs import (claim_next, finish_comparison, finish_failure,
-                                     finish_signature, heartbeat, recover_expired)
+from common import db, phash_range_cache, transfer_priority
+from common.transfer_priority import PlaybackDeferred
+from common.video_visual_jobs import (claim_next, defer_for_playback, finish_comparison,
+                                     finish_failure, finish_signature, heartbeat, recover_expired)
 from sync.video_visual import compare_pair
 from sync.video_fingerprints import telegram_phash
 
@@ -119,18 +120,27 @@ def _comparison(job: dict) -> None:
     finish_comparison(DB_URL, job, state=state, evidence=evidence, frame_sheet=sheet)
 
 
-def _process_claimed_job(job) -> None:
+def _process_claimed_job(job) -> bool:
     heartbeat_stop = threading.Event()
     heartbeat_thread = threading.Thread(target=_keep_lease, args=(job, heartbeat_stop), daemon=True)
     heartbeat_thread.start()
+    deferred = False
     try:
+        if (job["kind"] == "signature" and transfer_priority.priority_enabled()
+                and transfer_priority.playback_active()):
+            raise PlaybackDeferred("visual signature deferred for active playback")
         (_signature if job["kind"] == "signature" else _comparison)(job)
+    except PlaybackDeferred:
+        deferred = True
+        if defer_for_playback(DB_URL, job):
+            LOG.info("Visual job %s deferred for active playback", job["id"])
     except Exception as exc:
         LOG.exception("Visual job %s failed", job["id"])
         finish_failure(DB_URL, job, type(exc).__name__[:80], retryable=True)
     finally:
         heartbeat_stop.set()
         heartbeat_thread.join(timeout=2)
+    return deferred
 
 
 def _keep_lease(job, heartbeat_stop: threading.Event) -> None:
@@ -148,11 +158,17 @@ def _run_cycle() -> None:
     if not _resolver_ready():
         time.sleep(2)
         return
-    job = claim_next(DB_URL)
+    excluding = ()
+    if transfer_priority.priority_enabled() and transfer_priority.playback_active():
+        excluding = ("signature",)
+    job = claim_next(DB_URL, excluded_kinds=excluding)
     if not job:
         time.sleep(2)
         return
-    _process_claimed_job(job)
+    # Local-only comparisons (verify_pair) are never gated by a viewer; only
+    # network signatures yield, and they are returned to the queue untouched.
+    if _process_claimed_job(job):
+        time.sleep(IDLE_SECONDS)
 
 
 RANGE_CACHE_PURGE_SECONDS = 3600.0

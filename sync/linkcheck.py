@@ -16,11 +16,11 @@ or failure rate above --max-fail-rate.
 
 import argparse
 import os
-from common import db
+from common import db, transfer_priority
 import sys
 import time
 from pathlib import Path
-from typing import List, Tuple
+from typing import List, Optional, Tuple
 import logging
 from common.logging_setup import configure_logging
 
@@ -73,8 +73,8 @@ def sample_ids(conn: db.Connection, provider: str, n: int) -> List[str]:
     return [r[0] for r in cur.fetchall()]
 
 
-def check_one(client: "httpx.Client", video_id: str) -> Tuple[bool, str]:
-    """Returns (ok, detail)."""
+def check_one(client: "httpx.Client", video_id: str) -> Tuple[Optional[bool], str]:
+    """Returns (ok, detail); ``ok is None`` means deferred by active playback."""
     mode = stream_mode_for_provider(video_id)
     try:
         status_code, resp_headers, chunk = _sample_response(
@@ -83,6 +83,7 @@ def check_one(client: "httpx.Client", video_id: str) -> Tuple[bool, str]:
             follow_redirects=False,
             timeout=35.0,
             sample_size=_resolver_sample_size,
+            internal=True,
         )
     except Exception as e:
         logger.debug("Ignored exception in check_one", exc_info=True)
@@ -90,6 +91,9 @@ def check_one(client: "httpx.Client", video_id: str) -> Tuple[bool, str]:
 
     if status_code in (200, 206):
         return True, _describe_direct_stream(resp_headers, chunk)
+
+    if transfer_priority.is_deferred_response(status_code, resp_headers):
+        return None, "deferred while playback is active"
 
     if status_code == 302 and resp_headers.get("location"):
         playlist_url = resp_headers["location"]
@@ -115,10 +119,16 @@ def check_one(client: "httpx.Client", video_id: str) -> Tuple[bool, str]:
 
 
 def _sample_response(client: "httpx.Client", url: str, *, follow_redirects: bool,
-                     timeout: float, sample_size) -> Tuple[int, dict, bytes]:
-    """Request the first bytes of a URL; ``sample_size(status)`` picks how many to read."""
+                     timeout: float, sample_size, internal: bool = False) -> Tuple[int, dict, bytes]:
+    """Request the first bytes of a URL; ``sample_size(status)`` picks how many to read.
+
+    Internal headers belong only to the resolver origin; a playlist URL is a
+    foreign upstream and must never receive our service token or marker.
+    """
     headers = dict(BROWSER_HEADERS)
     headers["Range"] = "bytes=0-8192"
+    if internal:
+        headers.update(transfer_priority.background_request_headers("probe"))
     with client.stream(
         "GET",
         url,
@@ -167,7 +177,7 @@ def _describe_playlist(pr_headers: dict, pr_chunk: bytes) -> str:
     return f"stream OK ({len(pr_chunk)}B, {ctype or 'no ctype'})"
 
 
-def main() -> int:
+def main() -> int:  # noqa: C901 - CLI loop with deferred-sample bookkeeping
     ap = argparse.ArgumentParser(description="Adult-Hub link health check")
     ap.add_argument("--sample", type=int,
                     default=int(os.getenv("LINKCHECK_SAMPLE_PER_PROVIDER", "3")))
@@ -203,12 +213,20 @@ def main() -> int:
                 report(f"[{provider}] no videos in DB, skipping")
                 continue
             ok = 0
+            evaluated = 0
             for vid in ids:
                 good, detail = check_one(client, vid)
-                ok += good
-                report(f"[{provider}] {'OK  ' if good else 'FAIL'} {vid}: {detail}")
+                if good is None:
+                    report(f"[{provider}] SKIP {vid}: {detail}")
+                else:
+                    evaluated += 1
+                    ok += int(good)
+                    report(f"[{provider}] {'OK  ' if good else 'FAIL'} {vid}: {detail}")
                 time.sleep(1.0)
-            fail_rate = 1.0 - ok / len(ids)
+            if evaluated == 0:
+                report(f"[{provider}] no evaluated samples (deferred) -> skipped")
+                continue
+            fail_rate = 1.0 - ok / evaluated
             status = "HEALTHY" if fail_rate <= args.max_fail_rate and ok > 0 else "BROKEN"
             report(f"[{provider}] {ok}/{len(ids)} ok -> {status}")
             if status == "BROKEN":

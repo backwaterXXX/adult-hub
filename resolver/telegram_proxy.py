@@ -5,11 +5,14 @@ import logging
 import asyncio
 from dataclasses import dataclass
 from typing import Any, Callable, Optional
+import os
 
 from common.config import get_telegram_metadata_timeout
 from fastapi import HTTPException, Request
 from fastapi.responses import Response, StreamingResponse
+from starlette.background import BackgroundTask
 from common import telegram_playback_activity
+from common import transfer_priority
 from resolver.providers.telegram_errors import TelegramMessageNotFound
 
 _LOGGER = logging.getLogger(__name__)
@@ -25,6 +28,27 @@ class TelegramProxyServices:
     asyncio: Any
     inspect: Any
     record_file_size: Optional[Callable[[str, int], None]] = None
+    # Trusted server-side role: "playback", "background", "probe" or None.
+    # None keeps the legacy direct-proxy behaviour for old callers/tests.
+    transfer_role: Optional[str] = None
+
+
+def _heartbeat_interval_seconds() -> float:
+    raw = (os.getenv("TELEGRAM_PLAYBACK_HEARTBEAT_SECONDS") or "15").strip()
+    try:
+        value = float(raw)
+    except ValueError:
+        return 15.0
+    return max(0.05, min(60.0, value))
+
+
+async def _heartbeat_loop(services: TelegramProxyServices, handle: str) -> None:
+    while True:
+        await services.asyncio.sleep(_heartbeat_interval_seconds())
+        try:
+            await services.asyncio.to_thread(telegram_playback_activity.refresh_playback, handle)
+        except Exception:
+            _LOGGER.debug("Ignored exception refreshing playback lease", exc_info=True)
 
 
 def _resolve_provider(services: TelegramProxyServices, ref: str):
@@ -115,22 +139,32 @@ def _is_worker_request(request: Request) -> bool:
     )
 
 
-async def _start_playback(services: TelegramProxyServices, ref: str, total: Optional[int]):
-    if services.record_file_size is not None and total is not None:
-        async def _record_size(_sink=services.record_file_size, _ref=ref, _total=total):
-            try:
-                await services.asyncio.to_thread(_sink, _ref, _total)
-            except Exception as exc:
-                _LOGGER.debug("Playback file-size record failed for %s: %s", _ref, exc)
-
-        task = services.asyncio.create_task(_record_size())
-        _pending_size_records.add(task)
-        task.add_done_callback(_pending_size_records.discard)
+async def _begin_playback_lease(services: TelegramProxyServices):
     try:
         return await services.asyncio.to_thread(telegram_playback_activity.begin_playback)
     except Exception:
         # Playback must continue even if the optional activity ledger fails.
         return None
+
+
+def _schedule_size_record(services: TelegramProxyServices, ref: str, total: Optional[int]) -> None:
+    if services.record_file_size is None or total is None:
+        return
+
+    async def _record_size(_sink=services.record_file_size, _ref=ref, _total=total):
+        try:
+            await services.asyncio.to_thread(_sink, _ref, _total)
+        except Exception as exc:
+            _LOGGER.debug("Playback file-size record failed for %s: %s", _ref, exc)
+
+    task = services.asyncio.create_task(_record_size())
+    _pending_size_records.add(task)
+    task.add_done_callback(_pending_size_records.discard)
+
+
+async def _start_playback(services: TelegramProxyServices, ref: str, total: Optional[int]):
+    _schedule_size_record(services, ref, total)
+    return await _begin_playback_lease(services)
 
 
 async def _stop_heartbeat(services: TelegramProxyServices, heartbeat_task) -> None:
@@ -189,24 +223,18 @@ async def _open_first_chunk(services: TelegramProxyServices, stream, ref: str):
         raise HTTPException(status_code=502, detail=f"Telegram download failed: {error}") from error
 
 
-async def _tg_gen(services: TelegramProxyServices, iterator, ref: str, playback_handle, first_chunk: bytes = b""):
-    heartbeat_task = None
-
-    async def heartbeat():
-        while True:
-            await services.asyncio.sleep(15)
-            await services.asyncio.to_thread(
-                telegram_playback_activity.refresh_playback, playback_handle,
-            )
+async def _tg_gen(services: TelegramProxyServices, iterator, ref: str, playback_handle,
+                  first_chunk: bytes = b"", *, heartbeat_task=None, role: str = "playback"):
+    if playback_handle and heartbeat_task is None:
+        heartbeat_task = services.asyncio.create_task(_heartbeat_loop(services, playback_handle))
 
     try:
-        if playback_handle:
-            heartbeat_task = services.asyncio.create_task(heartbeat())
         if first_chunk:
             yield first_chunk
         while True:
             try:
-                chunk = await iterator.__anext__()
+                with transfer_priority.transfer_role(role):
+                    chunk = await iterator.__anext__()
             except StopAsyncIteration:
                 break
             yield chunk
@@ -233,7 +261,27 @@ async def _open_download(services: TelegramProxyServices, prov, ref: str, offset
         raise HTTPException(status_code=502, detail=f"Telegram download failed: {e}")
 
 
-async def proxy_telegram_response(
+def _request_role(request: Request, services: TelegramProxyServices, is_head: bool) -> str:
+    if is_head:
+        return "probe"
+    if services.transfer_role in {"playback", "background", "probe"}:
+        return services.transfer_role
+    return "background" if _is_worker_request(request) else "playback"
+
+
+async def _cancel_task(services: TelegramProxyServices, task) -> None:
+    if task is None:
+        return
+    task.cancel()
+    try:
+        await task
+    except services.asyncio.CancelledError:
+        pass
+    except Exception:
+        pass
+
+
+async def proxy_telegram_response(  # noqa: C901 - lease lifecycle and truthfulness branches
     request: Request, url: str, cache_key: Optional[str] = None,
     *, services: TelegramProxyServices,
 ):
@@ -248,52 +296,113 @@ async def proxy_telegram_response(
     if not ref:
         raise HTTPException(status_code=400, detail="Invalid telegram reference")
     prov = _resolve_provider(services, ref)
-    rng_raw = request.headers.get("range")
-    # File-size probe is only required when the client requests a range; normal playback streams safely without it.
-    # _probe_total_size bounds the lookup itself. Wrapping it again here would let this outer timer fire first
-    # and return 504 even for playback that never needed the size.
-    total = await _probe_total_size(services, prov, ref, required=bool(rng_raw))
-
-    rng = services.parse_range_request(rng_raw, total)
-    if total is None:
-        # Without a known file size no truthful 206 Content-Range exists. Ignore
-        # the range and serve the whole object as 200; a dishonest 206 would make
-        # players seek into a response whose extent they cannot validate.
-        offset, length = 0, None
-    else:
-        offset = rng[0] if rng else 0
-        length = rng[1] if rng else None
-
     is_head = (request.method or "GET").upper() == "HEAD"
-    partial_headers = None
-    if rng is not None and total is not None:
-        partial_headers = _range_headers(offset, length, total)
-        if is_head:
-            # Same truthful headers/status as GET without creating or
-            # consuming the download iterator.
-            return Response(content=b"", status_code=206, headers=partial_headers,
-                            media_type="application/octet-stream")
-    elif is_head:
-        return _head_response(total)
+    role = _request_role(request, services, is_head)
 
-    # download_range is an async generator, so opening it does not contact Telegram. Stalls are
-    # bounded per chunk in the download stream instead, so no timeout is applied here.
-    stream = await _open_download(services, prov, ref, offset, length)
-    # The first chunk decides whether the response can carry bytes at all: a message that no
-    # longer exists must answer 404 here, before the status line and headers are sent.
-    iterator, first_chunk = await _open_first_chunk(services, stream, ref)
+    # Trusted background reads yield before they compete for the first block or
+    # a metadata lookup.  The client gets an explicit deferred response, never a
+    # 502 after waiting, and never creates a playback lease.
+    explicit_background = services.transfer_role == "background"
+    if explicit_background and not is_head and transfer_priority.priority_enabled()             and transfer_priority.playback_active():
+        raise HTTPException(
+            status_code=425,
+            detail="Background transfer deferred while playback is active",
+            headers=transfer_priority.deferred_http_headers(),
+        )
 
     playback_handle = None
-    if not is_head and not _is_worker_request(request):
-        playback_handle = await _start_playback(services, ref, total)
+    heartbeat_task = None
+    lease_transferred = False
+    try:
+        if role == "playback" and not is_head and transfer_priority.priority_enabled():
+            # The lease starts before file_size/first block, so startup and a
+            # seek are protected before any transfer competes for a slot.
+            playback_handle = await _begin_playback_lease(services)
+            if playback_handle:
+                heartbeat_task = services.asyncio.create_task(
+                    _heartbeat_loop(services, playback_handle))
 
-    body = _tg_gen(services, iterator, ref, playback_handle, first_chunk)
-    if partial_headers is not None:
-        return StreamingResponse(body, status_code=206, headers=partial_headers, media_type="application/octet-stream")
-    tg_headers = {"Accept-Ranges": "bytes", "Content-Type": "application/octet-stream"}
-    if total is not None:
-        # A full response needs the same known byte length as a range response.
-        # Without it, clients such as FFmpeg can treat the response as an
-        # open-ended stream and report an ever-growing playback duration.
-        tg_headers["Content-Length"] = str(total)
-    return StreamingResponse(body, headers=tg_headers, media_type="application/octet-stream")
+        rng_raw = request.headers.get("range")
+        # File-size probe is only required when the client requests a range; normal playback streams safely without it.
+        # _probe_total_size bounds the lookup itself. Wrapping it again here would let this outer timer fire first
+        # and return 504 even for playback that never needed the size.
+        total = await _probe_total_size(services, prov, ref, required=bool(rng_raw))
+
+        rng = services.parse_range_request(rng_raw, total)
+        if total is None:
+            # Without a known file size no truthful 206 Content-Range exists. Ignore
+            # the range and serve the whole object as 200; a dishonest 206 would make
+            # players seek into a response whose extent they cannot validate.
+            offset, length = 0, None
+        else:
+            offset = rng[0] if rng else 0
+            length = rng[1] if rng else None
+
+        partial_headers = None
+        if rng is not None and total is not None:
+            partial_headers = _range_headers(offset, length, total)
+            if is_head:
+                # Same truthful headers/status as GET without creating or
+                # consuming the download iterator.
+                return Response(content=b"", status_code=206, headers=partial_headers,
+                                media_type="application/octet-stream")
+        elif is_head:
+            return _head_response(total)
+
+        # download_range is an async generator, so opening it does not contact Telegram. Stalls are
+        # bounded per chunk in the download stream instead, so no timeout is applied here.
+        with transfer_priority.transfer_role("background" if role in {"background", "probe"} else "playback"):
+            stream = await _open_download(services, prov, ref, offset, length)
+            # The first chunk decides whether the response can carry bytes at all: a message that no
+            # longer exists must answer 404 here, before the status line and headers are sent.
+            iterator, first_chunk = await _open_first_chunk(services, stream, ref)
+
+        if role == "playback" and transfer_priority.priority_enabled():
+            if playback_handle is not None:
+                _schedule_size_record(services, ref, total)
+            else:
+                playback_handle = await _start_playback(services, ref, total)
+                if playback_handle:
+                    heartbeat_task = services.asyncio.create_task(
+                        _heartbeat_loop(services, playback_handle))
+        elif role == "playback":
+            # Feature disabled: keep the old post-first-chunk lease behaviour.
+            playback_handle = await _start_playback(services, ref, total)
+
+        body = _tg_gen(
+            services, iterator, ref, playback_handle, first_chunk,
+            heartbeat_task=heartbeat_task, role=role,
+        )
+        if partial_headers is not None:
+            response = StreamingResponse(
+                body, status_code=206, headers=partial_headers,
+                media_type="application/octet-stream")
+        else:
+            tg_headers = {"Accept-Ranges": "bytes", "Content-Type": "application/octet-stream"}
+            if total is not None:
+                # A full response needs the same known byte length as a range response.
+                # Without it, clients such as FFmpeg can treat the response as an
+                # open-ended stream and report an ever-growing playback duration.
+                tg_headers["Content-Length"] = str(total)
+            response = StreamingResponse(body, headers=tg_headers, media_type="application/octet-stream")
+        if playback_handle:
+            async def _cleanup_lease(_handle=playback_handle, _task=heartbeat_task):
+                await _cancel_task(services, _task)
+                try:
+                    await services.asyncio.to_thread(
+                        telegram_playback_activity.end_playback, _handle)
+                except Exception:
+                    pass
+
+            response.background = BackgroundTask(_cleanup_lease)
+        lease_transferred = True
+        return response
+    except BaseException:
+        await _cancel_task(services, heartbeat_task)
+        if playback_handle and not lease_transferred:
+            try:
+                await services.asyncio.to_thread(
+                    telegram_playback_activity.end_playback, playback_handle)
+            except Exception:
+                pass
+        raise

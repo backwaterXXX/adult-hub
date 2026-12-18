@@ -135,17 +135,21 @@ def enqueue_pair(db_url: str | None, left_id: str, right_id: str, *, priority: i
         conn.close()
 
 
-def claim_next(db_url: str | None) -> dict | None:
+def claim_next(db_url: str | None, *, excluded_kinds: tuple[str, ...] = ()) -> dict | None:
     conn = db.connect(db_url)
     try:
         conn.row_factory = db.Record
         conn.execute("BEGIN")
-        row = conn.execute(
-            """SELECT * FROM video_visual_jobs WHERE state='queued'
-               AND available_at <= %s AND attempts < %s
-               ORDER BY priority,created_at,id LIMIT 1 FOR UPDATE SKIP LOCKED""",
-            (int(time.time()), MAX_ATTEMPTS),
-        ).fetchone()
+        query = ("""SELECT * FROM video_visual_jobs WHERE state='queued'
+               AND available_at <= %s""")
+        params = [int(time.time())]
+        if excluded_kinds:
+            query += " AND NOT kind = ANY(%s)"
+            params.append(list(excluded_kinds))
+        query += """ AND attempts < %s
+               ORDER BY priority,created_at,id LIMIT 1 FOR UPDATE SKIP LOCKED"""
+        params.append(MAX_ATTEMPTS)
+        row = conn.execute(query, tuple(params)).fetchone()
         if not row:
             conn.commit()
             return None
@@ -277,6 +281,32 @@ def finish_failure(db_url: str | None, job: dict, error_code: str, *, retryable:
                 (now, job["id"]),
             )
         conn.commit()
+    finally:
+        conn.close()
+
+
+def defer_for_playback(db_url: str | None, job: dict) -> bool:
+    """Requeue a claimed visual job when a viewer interrupted its transfer."""
+    conn = db.connect(db_url)
+    try:
+        now = int(time.time())
+        changed = conn.execute(
+            """UPDATE video_visual_jobs SET state='queued',attempts=GREATEST(attempts-1,0),
+               available_at=%s,lease_token=NULL,lease_until=NULL,error_code=NULL,error_detail='',
+               updated_at=%s WHERE id=%s AND state='processing' AND lease_token=%s""",
+            (now, now, job["id"], job["lease_token"]),
+        ).rowcount
+        if job.get("kind") == "verify_pair":
+            conn.execute(
+                """UPDATE video_visual_comparisons SET state='queued',updated_at=%s
+                   WHERE id=%s AND state='processing'""",
+                (now, job["id"]),
+            )
+        conn.commit()
+        return changed == 1
+    except Exception:
+        conn.rollback()
+        raise
     finally:
         conn.close()
 

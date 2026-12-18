@@ -7,7 +7,8 @@ import copy
 import math
 import logging
 from pathlib import Path
-from common import schedule_stages
+from common import schedule_stages, transfer_priority
+from common.transfer_priority import PlaybackDeferred
 
 logger = logging.getLogger(__name__)
 
@@ -45,6 +46,9 @@ def execute_external_operation(action, conn, job_id, payload, media_dir, service
     schedule_stages.record_stage_start(db_url, schedule_id, stage_id)
     try:
         result = _execute(action, conn, job_id, payload, media_dir, services)
+    except PlaybackDeferred:
+        schedule_stages.record_stage_deferred(db_url, schedule_id, stage_id)
+        raise
     except Exception as error:
         schedule_stages.record_stage_finish(db_url, schedule_id, stage_id,
                                             success=False, error=str(error))
@@ -354,6 +358,8 @@ def _action_telegram_fingerprint_scan(conn, job_id, payload, media_dir, services
     checked, enriched = services.telegram_fingerprint_scan(
         conn, media_dir, video_ids, report_scan_progress,
     )
+    if transfer_priority.action_deferred("telegram_fingerprint_scan"):
+        raise PlaybackDeferred("fingerprint scan paused for active playback")
     return {
         "videos_requested": len(video_ids),
         "videos_checked": int(checked or 0),
@@ -527,7 +533,9 @@ def _prewarm_artwork_derivatives(dest) -> None:
         logger.debug("artwork derivative prewarm failed for %s", dest, exc_info=True)
 
 
-def _action_artwork_generate(conn, job_id, payload, media_dir, services):
+def _action_artwork_generate(conn, job_id, payload, media_dir, services):  # noqa: C901 - deferral branches
+    if transfer_priority.action_deferred("artwork_generate"):
+        raise PlaybackDeferred("artwork generation deferred for active playback")
     from urllib.parse import quote
     from common.image_utils import (
         DEFAULT_ARTWORK_EXTRACTION_TIMEOUT,
@@ -544,10 +552,16 @@ def _action_artwork_generate(conn, job_id, payload, media_dir, services):
     variant = _artwork_variant(payload, api_base, video_id)
 
     stream_query = f"?variant={quote(str(variant), safe='')}" if variant else ""
-    stream_url = f"{api_base}/play/{quote(video_id, safe='')}/stream{stream_query}"
+    separator = "&" if stream_query else "?"
+    stream_url = (
+        f"{api_base}/play/{quote(video_id, safe='')}/stream{stream_query}"
+        f"{separator}usage=probe"
+    )
     success, error = _extract_artwork_frame(
         extract_video_frame, stream_url, dest, offset=offset, timeout=timeout,
     )
+    if not success and _is_deferred_artwork_error(error):
+        raise PlaybackDeferred("artwork generation deferred for active playback")
     if not success:
         preview = _artwork_thumbnail_fallback(conn, video_id, dest)
         if preview == "stored":
@@ -680,6 +694,11 @@ def _artwork_offset_ladder(conn, video_id: str, offset: int) -> list[int]:
     return sorted({candidate for candidate in candidates if candidate > offset})
 
 
+def _is_deferred_artwork_error(error) -> bool:
+    text = str(error or "").lower()
+    return "deferred" in text or " 425" in f" {text}" or "http 425" in text
+
+
 def _retry_beyond_the_intro(conn, video_id, dest, stream_url, extract, *, offset, timeout) -> None:
     """Extract deeper frames until one of them leaves the channel's start screen."""
     ladder = _artwork_offset_ladder(conn, video_id, offset)
@@ -689,6 +708,8 @@ def _retry_beyond_the_intro(conn, video_id, dest, stream_url, extract, *, offset
     for candidate in ladder:
         success, error = _extract_artwork_frame(extract, stream_url, dest,
                                                 offset=candidate, timeout=timeout)
+        if not success and _is_deferred_artwork_error(error):
+            raise PlaybackDeferred("artwork generation deferred for active playback")
         if not success:
             raise RuntimeError(f"Failed to generate artwork: {error or 'the frame could not be extracted'}")
         if not _artwork_repeats_start_screen(dest):
@@ -699,7 +720,7 @@ def _retry_beyond_the_intro(conn, video_id, dest, stream_url, extract, *, offset
     raise RuntimeError(f"Failed to generate artwork: the frames at {frames} are still a start screen")
 
 
-def _retry_better_exposure(conn, video_id, dest, stream_url, extract, *, offset, timeout) -> bool:
+def _retry_better_exposure(conn, video_id, dest, stream_url, extract, *, offset, timeout) -> bool:  # noqa: C901 - deferral branches
     """Re-extract at other offsets when the frame is too dark or washed out.
 
     A night scene at the scheduled offset is still a real frame, but as a card
@@ -724,6 +745,8 @@ def _retry_better_exposure(conn, video_id, dest, stream_url, extract, *, offset,
         success, _error = _extract_artwork_frame(extract, stream_url, dest,
                                                  offset=candidate, timeout=timeout)
         if not success:
+            if _is_deferred_artwork_error(_error):
+                raise PlaybackDeferred("artwork generation deferred for active playback")
             continue
         if _artwork_repeats_start_screen(dest):
             continue
@@ -880,6 +903,8 @@ def _action_scene_backfill(conn, job_id, payload, media_dir, services):
         limit = int(_core.os.getenv("SCENE_BACKFILL_PER_RUN", "500"))
     _core._record_job_progress(conn, job_id, "metadata_scenes", total=limit)
     matched, enriched = backfill_scenes(conn, media_dir, limit=limit)
+    if transfer_priority.action_deferred("scene_backfill"):
+        raise PlaybackDeferred("scene backfill paused for active playback")
     return {
         "scene_identified": matched,
         "metadata_enriched": enriched,
@@ -896,6 +921,8 @@ def _action_telegram_title_cleanup(conn, job_id, payload, media_dir, services):
 
 
 def _action_phash_generation(conn, job_id, payload, media_dir, services):
+    if transfer_priority.action_deferred("phash_generation"):
+        raise PlaybackDeferred("pHash generation deferred for active playback")
     try:
         from sync.scene_scrapers import generate_telegram_phashes
     except ImportError:
@@ -1144,4 +1171,6 @@ def _execute(action, conn, job_id, payload, media_dir, services):
     handler = _EXTERNAL_ACTION_HANDLERS.get(action)
     if handler is None:
         raise ValueError("Unsupported external job type.")
+    if transfer_priority.action_deferred(action):
+        raise PlaybackDeferred(f"{action} deferred for active playback")
     return handler(conn, job_id, payload, media_dir, services)

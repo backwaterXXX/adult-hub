@@ -249,3 +249,38 @@ objects.
 
 `INSTALL.md` now states what a database snapshot does not contain (roles, media, configuration
 and secrets) and which container runs migrations, backups and the restore test.
+
+0.8.4 adds no schema migration and no new table: the database stays where 0.8.3 left it (0051),
+so an upgrade is a version change and a rollback is the same in reverse. What it changes is the
+order in which Telegram transfers may compete, because a queue that answers "first come, first
+served" hands the link to whichever background job asked first:
+
+- the playback lease is taken before the file-size lookup and the first block, not after the
+  first chunk, so starting and seeking are protected from the first byte;
+- while a lease is active, background readers yield: worker loops sleep in two-second steps,
+  direct HTTP reads get an immediate `425` with `Retry-After` and `X-Adult-Hub-Deferred:
+  playback` instead of a slow `502`, and a deferred durable job returns to the queue without
+  spending an attempt;
+- inside the stream manager viewer demand precedes viewer prefetch, viewer work precedes
+  background work, a waiting demand block may preempt a running prefetch, and background
+  streaming is capped at `global_workers - 2` (never below one) so it cannot hold every slot;
+- the lease is the file `/data/cache/active-telegram-playbacks.json`: 90 s TTL renewed every
+  15 s, 5 s grace after the last stream, and a 30 s fail-closed window when the ledger cannot be
+  read, after which background resumes instead of stalling forever;
+- backup, restore and local maintenance actions are deliberately not deferred — a backup that
+  waits for a viewer is a backup that never runs;
+- every switch is a variable (`PLAYBACK_PRIORITY_ENABLED` and its companions, see
+  `CONFIGURATION.md`), and `PLAYBACK_PRIORITY_ENABLED=false` returns both containers to the
+  0.8.3 behaviour without a migration.
+
+Update `resolver` and `sync` together. A new resolver with an old sync works, but an old
+resolver with a new sync does not: the sync marks its reads as background and then defers to
+the lease it created for itself. See `INSTALL.md` for the deployment and rollback order.
+
+Measured on a synthetic trace (one 512 KiB block fetch at 0.7 MB/s per stream, 256 MiB cache),
+not on a real link and not on a TCL set: the read-ahead setting, not this release, decides how
+much traffic is prefetched. At 64 MiB a three-minute SD session fetched 98 MiB for 34 MiB
+actually watched and a single seek raised it to 162 MiB; at 16 MiB the same sessions fetched
+50 MiB and 66 MiB, and a 15 s source outage at 1 MB/s was still bridged without a stall. The
+priority path did not change viewer latency on that trace, so its value needs measuring on the
+real link during a pilot; treat it as a safety mechanism, not as a speed-up.

@@ -70,6 +70,12 @@ Configure these settings in `.env` or Compose only when tuning specific performa
 | `TELEGRAM_PHASH_ENABLED` | `true` | Match by cached visual pHash when OSHASH yields no duration match. |
 | `TELEGRAM_PHASH_BYTE_BUDGET` | `268435456` | Byte limit for remote sample extraction when computing pHash (256 MB). |
 | `TELEGRAM_PHASH_TIMEOUT_SECONDS` | `1200` | Timeout per pHash calculation task (20 minutes). |
+| `PLAYBACK_PRIORITY_ENABLED` | `true` | While a playback lease is active, yield background pHash/thumbnail/OSHASH/prewarm transfers and keep viewer demand ahead of prefetch; `false` disables the priority path without a migration. |
+| `PLAYBACK_PRIORITY_POLL_SECONDS` | `0.5` | Base polling interval for background clients waiting for the last viewer to finish (backs off to 2 s). |
+| `PLAYBACK_PRIORITY_WORKER_POLL_SECONDS` | `2` | Worker sleep while a viewer is active; the queue performs no DB probes during that wait. |
+| `TELEGRAM_PLAYBACK_LEASE_SECONDS` | `90` | Active playback lease TTL, renewed by heartbeat. |
+| `TELEGRAM_PLAYBACK_GRACE_SECONDS` | `5` | Short protection kept after a stream ends so a seek/next Range has no unprotected gap. |
+| `TELEGRAM_PLAYBACK_ERROR_GRACE_SECONDS` | `30` | Bounded fail-closed window when the shared lease file/lock is unreadable; afterwards background resumes. |
 | `PHASH_BLOCK_TIMEOUT_SECONDS` | `60` | How long one pHash range block may stall before it is retried (clamped to 10–300). A deep seek can queue behind the fingerprint limiter or a playback read. |
 | `PHASH_BLOCK_ATTEMPTS` | `3` | Attempts per range block before the job fails (clamped to 1–5). Only stalled or dropped connections are retried; a wrong range still fails at once. |
 | `PHASH_RANGE_WINDOW_BYTES` | unset | Optional fixed cap on the bytes one `206` response may carry when FFmpeg seeks for a pHash frame (clamped to 1–64 MiB). Leave it unset: each response is then sized to the media around its start (four seconds of the film's average bitrate, 2–24 MiB), and a frame FFmpeg cannot finish inside that window is read again with a wider one, up to a response that runs to EOF. Set it only to diagnose a misbehaving client, since a cap that is too small makes FFmpeg report "Stream ends prematurely" and never ask for the rest. |

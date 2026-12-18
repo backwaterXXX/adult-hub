@@ -10,7 +10,12 @@ import subprocess
 import tempfile
 from typing import Any, Optional
 from urllib.parse import quote
-from common.telegram_transfer_budget import reserve_telegram_fingerprint_bytes
+from common.telegram_transfer_budget import (
+    refund_telegram_fingerprint_bytes,
+    reserve_telegram_fingerprint_bytes,
+)
+from common import transfer_priority
+from common.transfer_priority import PlaybackDeferred
 
 try:
     from sync.scene_scraper_models import TelegramOshashResult
@@ -126,11 +131,23 @@ class _TelegramRangeReader:
         expected = end - start + 1
         if expected <= 0 or self.read + expected > self.budget:
             raise ValueError("Telegram fingerprint byte budget exceeded")
+        if transfer_priority.priority_enabled() and transfer_priority.playback_active():
+            raise PlaybackDeferred("OSHASH transfer deferred for active playback")
         reserve_telegram_fingerprint_bytes(expected)
+        headers = {"Range": f"bytes={start}-{end}"}
+        headers.update(transfer_priority.background_request_headers("oshash"))
         response_context = self.client.stream(
-            "GET", self.url, headers={"Range": f"bytes={start}-{end}"}, timeout=30.0,
+            "GET", self.url, headers=headers, timeout=30.0,
         )
         with response_context as response:
+            if transfer_priority.is_deferred_response(
+                    int(getattr(response, "status_code", 0) or 0),
+                    getattr(response, "headers", {}) or {}):
+                try:
+                    refund_telegram_fingerprint_bytes(expected)
+                except Exception:
+                    pass
+                raise PlaybackDeferred("OSHASH transfer deferred for active playback")
             if response.status_code != 206:
                 raise ValueError("Resolver did not honor the bounded byte range")
             content_range = str(response.headers.get("content-range") or "")

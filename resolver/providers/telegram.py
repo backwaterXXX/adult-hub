@@ -901,6 +901,7 @@ class TelegramProvider(BaseProvider):
                 first_chunk = False
                 ttff_ms = (time.monotonic() - t_start) * 1000.0
                 router.record_buffer_init_latency(chosen_account, ttff_ms)
+                router.record_channel_success(chosen_account, str(channel_ref))
             router.record_bytes(chosen_account, len(chunk))
             yield chunk
 
@@ -970,6 +971,12 @@ class TelegramProvider(BaseProvider):
 
             target_doc_id = getattr(target_doc, "id", None) or unique_id
             canonical_cache_key = f"tg:{channel_ref}:{message_id}:{target_doc_id}:{int(total)}"
+            from common import transfer_priority
+
+            background = (
+                transfer_priority.current_transfer_role() != "playback"
+                and transfer_priority.priority_enabled()
+            )
             async for chunk in manager.stream(
                 key=canonical_cache_key,
                 offset=offset or 0,
@@ -978,6 +985,7 @@ class TelegramProvider(BaseProvider):
                 fetch=_fetch,
                 job_key=_account_id,
                 account_id=_account_id,
+                background=background,
             ):
                 yield chunk
 

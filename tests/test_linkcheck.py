@@ -296,9 +296,39 @@ class TestOneCheck(LinkcheckHarness):
         self.assertEqual(client.url(),
                          "http://resolver:8080/admin/play/telegram:-100:42/stream?mode=proxy")
         request = client.request()
-        self.assertEqual(request["headers"], {**self.module.BROWSER_HEADERS, "Range": "bytes=0-8192"})
+        expected_headers = {**self.module.BROWSER_HEADERS, "Range": "bytes=0-8192",
+                            "X-Adult-Hub-Transfer": "probe"}
+        token = __import__("common.config", fromlist=["get_internal_api_token"]).get_internal_api_token()
+        if token:
+            expected_headers["X-Internal-Token"] = token
+        self.assertEqual(request["headers"], expected_headers)
         self.assertFalse(request["follow_redirects"])
         self.assertEqual(request["timeout"], 35.0)
+
+    def test_a_deferred_resolver_response_is_skipped_not_failed(self):
+        (ok, detail), _client = self.check(FakeStream(
+            425, {"x-adult-hub-deferred": "playback", "retry-after": "1"}, [b""]))
+
+        self.assertIsNone(ok)
+        self.assertIn("deferred", detail)
+
+    def test_a_plain_425_is_still_a_real_failure(self):
+        (ok, detail), _client = self.check(FakeStream(425, {}, []))
+        self.assertFalse(ok)
+        self.assertIn("resolve HTTP 425", detail)
+
+    def test_a_playlist_request_never_receives_internal_headers(self):
+        playlist = FakeStream(200, {"content-type": "application/vnd.apple.mpegurl"}, [b"#EXTM3U\n"])
+        with patch.dict(os.environ, {"INTERNAL_API_TOKEN": "secret-token"}):
+            (ok, _detail), client = self.check(
+                FakeStream(302, {"location": "https://cdn.example/one.m3u8"}), playlist)
+        self.assertTrue(ok)
+        resolver_headers = client.request(0)["headers"]
+        foreign_headers = client.request(1)["headers"]
+        self.assertEqual(resolver_headers.get("X-Internal-Token"), "secret-token")
+        self.assertEqual(resolver_headers.get("X-Adult-Hub-Transfer"), "probe")
+        self.assertNotIn("X-Internal-Token", foreign_headers)
+        self.assertNotIn("X-Adult-Hub-Transfer", foreign_headers)
 
     def test_a_foreign_provider_is_resolved_in_redirect_mode(self):
         _result, client = self.check(FakeStream(200, {}, [b"ftyp"]), video_id="youtube:abc")

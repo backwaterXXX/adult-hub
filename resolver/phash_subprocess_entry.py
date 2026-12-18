@@ -17,6 +17,7 @@ from common.telegram_transfer_budget import (
     DailyTelegramTransferBudgetUnavailable,
 )
 from common.telegram_playback_activity import has_active_playback
+from common.transfer_priority import PlaybackDeferred
 from resolver.face_shadow import make_shadow_callback
 from sync.video_fingerprints import (
     FingerprintBudgetExceeded,
@@ -121,6 +122,8 @@ def main() -> None:
         print(json.dumps({"ok": False, "error_code": "daily_transfer_budget_exhausted", "retryable": False}))
     except DailyTelegramTransferBudgetUnavailable:
         print(json.dumps({"ok": False, "error_code": "transfer_budget_unavailable", "retryable": False}))
+    except PlaybackDeferred:
+        print(json.dumps({"ok": False, "error_code": "playback_deferred", "retryable": False}))
     except FingerprintBudgetExceeded:
         print(json.dumps({"ok": False, "error_code": "byte_budget_exhausted", "retryable": False}))
     except TimeoutError:
