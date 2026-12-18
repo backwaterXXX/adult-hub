@@ -397,7 +397,8 @@ class AutomationRoundsTest(ReleaseCandidateCase):
         rounds = [self.run_round(limit=200) for _ in range(3)]
 
         self.assertEqual([report["considered"] for report in rounds], [200, 80, 0])
-        self.assertEqual(sum(report["review"] for report in rounds), 240)
+        self.assertEqual(sum(report["review"] for report in rounds), 0)
+        self.assertEqual(sum(report["archived"] for report in rounds), 240)
         self.assertEqual(sum(report["closed"] for report in rounds), 40)
         # The unambiguous claims really were closed, not just counted.
         states = self.conn.execute(
@@ -419,9 +420,9 @@ class AutomationRoundsTest(ReleaseCandidateCase):
         again = self.run_round(limit=200)
 
         self.assertEqual(again["considered"], 0)
-        # The ten unambiguous claims were closed, so only the thirty exceptions are
-        # still pending and held back.
-        self.assertEqual(again["held_back"], 30)
+        # Optional name suggestions are history; the ten unambiguous claims closed
+        # and the thirty exceptions are no longer an open manual queue.
+        self.assertEqual(again["held_back"], 0)
         after = self.conn.execute(
             "SELECT count(*), max(decision_id) FROM automation_decisions").fetchone()
         self.assertEqual(after, before)
@@ -490,8 +491,8 @@ class AutomationRoundsTest(ReleaseCandidateCase):
         with self.conn:
             for rule_id in review_rules:
                 automation.set_rule_enabled(self.conn, rule_id, True)
-        self.assertEqual(self.run_round(limit=200)["review"], 10)
-        self.assertEqual(self.run_round(limit=200)["review"], 0)
+        self.assertEqual(self.run_round(limit=200)["archived"], 10)
+        self.assertEqual(self.run_round(limit=200)["archived"], 0)
 
     def test_a_deferral_waits_longer_each_time_and_never_queues_work_for_a_person(self):
         with self.conn:
@@ -527,7 +528,8 @@ class AutomationRoundsTest(ReleaseCandidateCase):
                 " VALUES ('perf:nobody-known', 'test', 'nobody-known', 'Nobody Known')")
         learned = self.run_round(limit=10, now=time.time() + 4 * 3600)
         self.assertEqual(learned["considered"], 1)
-        self.assertEqual(learned["review"], 1)
+        self.assertEqual(learned["review"], 0)
+        self.assertEqual(learned["archived"], 1)
         self.assertEqual(self.conn.execute(
             "SELECT count(*) FROM automation_decisions WHERE decision = 'review'").fetchone()[0], 1)
 
@@ -542,7 +544,8 @@ class AutomationRoundsTest(ReleaseCandidateCase):
             " FROM automation_decisions WHERE at > CURRENT_TIMESTAMP - interval '24 hours'"
         ).fetchone()
         self.assertEqual(stats["changes"] + stats["closed_without_change"]
-                         + stats["queued_for_review"] + stats["deferred"], int(decisions[0]))
+                         + stats["policy_archived"] + stats["queued_for_review"]
+                         + stats["deferred"], int(decisions[0]))
         self.assertEqual(stats["changes"], int(decisions[1]))
         self.assertEqual(stats["cast_first"], int(decisions[2]))
         self.assertEqual(stats["cast_widened"], int(decisions[3]))
@@ -551,10 +554,12 @@ class AutomationRoundsTest(ReleaseCandidateCase):
         self.assertEqual(stats["cast_first"], 0)
         self.assertEqual(stats["changes"], 0)
         self.assertEqual(stats["closed_without_change"], 6)
+        self.assertEqual(stats["policy_archived"], 6)
         digest = automation.attention_digest(self.conn, hours=24)
         self.assertEqual(sum(item["decisions"] for item in digest["items"]),
                          stats["queued_for_review"])
-        records = automation.list_decisions(self.conn, decision="review", limit=100)
+        records = automation.list_decisions(
+            self.conn, decision="review", outcome="queued_for_review", limit=100)
         self.assertEqual(len(records), stats["queued_for_review"])
 
 
@@ -578,10 +583,11 @@ class BiometricBoundaryTest(ReleaseCandidateCase):
                 claim={"performer": "Face Name"})
             report = automation.run(self.conn)
         self.assertEqual(report["auto_applied"], 0)
-        self.assertEqual(report["review"], 1)
+        self.assertEqual(report["review"], 0)
+        self.assertEqual(report["archived"], 1)
         self.assertEqual(self.conn.execute(
             "SELECT status FROM video_proposals WHERE proposal_id = %s",
-            (created["proposal_id"],)).fetchone()[0], "pending")
+            (created["proposal_id"],)).fetchone()[0], "skipped")
         self.assertEqual(
             self.client.get(f"/api/v1/catalog/videos/{video_id}",
                             headers=self.member).json()["performers"], [])

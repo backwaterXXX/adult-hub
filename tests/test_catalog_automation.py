@@ -274,9 +274,12 @@ class ReviewTest(Fixture):
 
         report = self.run_automation()
 
-        self.assertEqual(report["review"], 1)
+        self.assertEqual(report["archived"], 1)
+        self.assertEqual(report["review"], 0)
         self.assertEqual(report["auto_applied"], 0)
-        self.assertEqual(self.status(proposal_id)["status"], "pending")
+        state = self.status(proposal_id)
+        self.assertEqual(state["status"], "skipped")
+        self.assertTrue(state["decided_by"].startswith("policy:"))
         self.assertEqual(self.decisions()[0]["rule_id"], "review.identity_assignment")
         cast_now = json.loads(self.conn.execute(
             "SELECT performers FROM videos WHERE id = 'test:v1'").fetchone()[0])
@@ -289,9 +292,10 @@ class ReviewTest(Fixture):
 
         report = self.run_automation()
 
-        self.assertEqual(report["review"], 1)
+        self.assertEqual(report["archived"], 1)
+        self.assertEqual(report["review"], 0)
         self.assertEqual(report["deferred"], 0)
-        self.assertEqual(self.status(proposal_id)["status"], "pending")
+        self.assertEqual(self.status(proposal_id)["status"], "skipped")
         self.assertEqual(self.decisions()[0]["rule_id"], "review.identity_assignment")
 
     def test_an_ambiguous_name_stays_for_a_person_with_its_candidates(self):
@@ -302,8 +306,9 @@ class ReviewTest(Fixture):
 
         report = self.run_automation()
 
-        self.assertEqual(report["review"], 1)
-        self.assertEqual(self.status(proposal_id)["status"], "pending")
+        self.assertEqual(report["archived"], 1)
+        self.assertEqual(report["review"], 0)
+        self.assertEqual(self.status(proposal_id)["status"], "skipped")
         row = self.conn.execute(
             "SELECT rule_id, details FROM automation_decisions WHERE proposal_id = %s",
             (proposal_id,)).fetchone()
@@ -377,8 +382,9 @@ class PublishedMetadataTest(Fixture):
         report = self.run_automation()
 
         self.assertEqual(report["auto_applied"], 0)
-        self.assertEqual(report["review"], 1)
-        self.assertEqual(self.status(proposal_id)["status"], "pending")
+        self.assertEqual(report["archived"], 1)
+        self.assertEqual(report["review"], 0)
+        self.assertEqual(self.status(proposal_id)["status"], "skipped")
 
     def test_a_claim_about_a_different_scene_is_not_published_metadata(self):
         self.video(scene_match_source="stashdb:title_exact", scene_match_external_id="abc")
@@ -390,8 +396,9 @@ class PublishedMetadataTest(Fixture):
         report = self.run_automation()
 
         self.assertEqual(report["auto_applied"], 0)
+        self.assertEqual(report["archived"], 1)
         self.assertEqual(self.decisions()[0]["rule_id"], "review.metadata_decision")
-        self.assertEqual(self.status(proposal_id)["status"], "pending")
+        self.assertEqual(self.status(proposal_id)["status"], "skipped")
 
 
 class PublishedMetadataByIdenticalCopyTest(Fixture):
@@ -426,7 +433,8 @@ class PublishedMetadataByIdenticalCopyTest(Fixture):
         report = self.run_automation()
 
         self.assertEqual(report["auto_applied"], 0)
-        self.assertEqual(self.status(proposal_id)["status"], "pending")
+        self.assertEqual(report["archived"], 1)
+        self.assertEqual(self.status(proposal_id)["status"], "skipped")
 
 
 class StaleAuditTest(Fixture):
@@ -474,7 +482,8 @@ class StaleAuditTest(Fixture):
         report = self.run_automation()
 
         self.assertEqual(report["deferred"], 0)
-        self.assertEqual(report["review"], 1)
+        self.assertEqual(report["archived"], 1)
+        self.assertEqual(report["review"], 0)
         self.assertEqual(self.decisions()[0]["rule_id"], "review.identity_assignment")
 
 
@@ -537,11 +546,12 @@ class SwitchTest(Fixture):
         report = self.run_automation()
 
         self.assertEqual(report["closed"], 0)
-        self.assertEqual(self.status(proposal_id)["status"], "pending")
-        # Without the rule the claim is not closed; it falls through to the rule
-        # that keeps an identity decision for a person, and the write never happens.
+        self.assertEqual(self.status(proposal_id)["status"], "skipped")
+        # Without the safe rule the claim is not closed; it falls through to an
+        # optional identity suggestion, which the policy archives as history.
         self.assertEqual(self.decisions()[0]["rule_id"], "review.identity_assignment")
-        self.assertEqual(report["review"], 1)
+        self.assertEqual(report["archived"], 1)
+        self.assertEqual(report["review"], 0)
 
     def test_an_unknown_rule_cannot_be_switched(self):
         with self.conn:
@@ -577,7 +587,7 @@ class IncrementalTest(Fixture):
         report = self.run_automation()
 
         self.assertEqual(report["unchanged"], 0)
-        self.assertEqual(report["review"], 1)
+        self.assertEqual(report["archived"], 1)
 
 
 class ConcurrencyTest(Fixture):
@@ -827,7 +837,7 @@ class WakeupAndLockTest(Fixture):
         self.conn.commit()
         second = self.run_automation()
         self.assertEqual(second["considered"], 1)
-        self.assertEqual(second["review"], 1)
+        self.assertEqual(second["archived"], 1)
         state1 = self.conn.execute(
             "SELECT rule_id FROM automation_proposal_state WHERE proposal_id = %s", (p1,)
         ).fetchone()[0]

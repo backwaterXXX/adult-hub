@@ -123,6 +123,11 @@ RULES: tuple[Rule, ...] = (
          "the same scene as this film, the field is empty, and the proposal was filed "
          "against the current revision. This is the published data of the material, "
          "not an inference about it."),
+    Rule("auto_apply.canonical_credit_spelling", DECISION_AUTO_APPLY,
+         "Canonical spelling of an existing credit",
+         "An existing cast entry names a performer through a confirmed alias and can "
+         "be rewritten to that performer's canonical spelling without adding a person "
+         "or changing the film's cast. The correction is journaled and reversible."),
     Rule("defer.name_unknown_in_catalog", DECISION_DEFER, "Name the catalog does not know",
          "The claimed name answers to no performer and no approved alias. Nobody can "
          "decide this yet; the claim waits for the catalog to learn the name."),
@@ -1162,13 +1167,80 @@ def _reflect(report: dict[str, Any], evaluation: Evaluation,
         report["rejected"] += 1
     elif evaluation.decision == DECISION_DEFER:
         report["deferred"] += 1
+    elif outcome and outcome.get("policy_archived"):
+        report["archived"] += 1
     else:
         report["review"] += 1
+
+
+def _should_archive_optional(conn, record: dict[str, Any],
+                             evaluation: Evaluation) -> bool:
+    """Whether an evaluated review outcome is ordinary optional history.
+
+    The optional/required table lives in :mod:`common.automation_attention`.  One
+    rule is conditional: a ``review.cast_conflict`` is optional only while the film
+    still has a cast; with no cast left, the withheld names are the only record and
+    the row must stay a required problem.
+    """
+    from common import automation_attention
+
+    if not automation_attention.archives_optional_suggestion(
+            evaluation.rule_id, evaluation.decision):
+        return False
+    if evaluation.rule_id == "review.cast_conflict":
+        movie = _movie(conn, str(record.get("video_id") or ""))
+        return bool(movie and _cast_names(movie.get("performers")))
+    return True
+
+
+def _archive_optional(conn, record: dict[str, Any], evaluation: Evaluation, *,
+                      actor: str, rule_version: int) -> dict[str, Any]:
+    from common import automation_attention
+    from common.proposals import archive_policy_proposal, policy_closure_token
+
+    token = policy_closure_token(
+        conn, kind=str(record.get("kind") or ""), video_id=record.get("video_id"),
+        performer_id=record.get("performer_id"), payload=record.get("payload") or {},
+        evidence=record.get("evidence") or {}, confidence=record.get("confidence"),
+        source=record.get("source"), source_ref=record.get("source_ref"))
+    archived = archive_policy_proposal(
+        conn, proposal_id=str(record["proposal_id"]), rule_id=evaluation.rule_id,
+        token=token, actor="policy")
+    details = {"policy_archived": True,
+               "policy_version": int(automation_attention.POLICY_VERSION),
+               "rule_id": evaluation.rule_id}
+    stamp = f"{actor}:{evaluation.rule_id}"
+    decision_id = _record_decision(
+        conn, record, evaluation, rule_version=rule_version, outcome=OUTCOME_CLOSED,
+        changed=False, actor=stamp, details=details,
+        reason=f"{evaluation.reason} (archived as optional history)")
+    _record_state(conn, record, evaluation, rule_version, defer_count=0,
+                  next_attempt_at=None, details=details)
+    return {"outcome": OUTCOME_CLOSED, "changed": False,
+            "policy_archived": bool(archived), "decision_id": decision_id}
+
+
+def _ensure_pending_for_decision(conn, record: dict[str, Any]) -> None:
+    """Make a policy-closed row pending before an ordinary decision writes to it."""
+    from common.proposals import reopen_policy_proposal
+
+    if str(record.get("status") or "pending") == "pending":
+        return
+    if not reopen_policy_proposal(
+            conn, str(record.get("proposal_id") or ""), actor="policy",
+            note="rule change reopened a policy archive for evaluation"):
+        raise RuntimeError("policy_row_not_reopenable")
+    record["status"] = "pending"
 
 
 def _handle(conn, record: dict[str, Any], evaluation: Evaluation, *,
             actor: str, rule_version: int, defer_count: int, names_now: str | None = None) -> dict[str, Any] | None:
     """Apply one evaluation, inside the caller's row savepoint."""
+    if evaluation.decision == DECISION_REVIEW and _should_archive_optional(
+            conn, record, evaluation):
+        return _archive_optional(conn, record, evaluation, actor=actor,
+                                 rule_version=rule_version)
+    _ensure_pending_for_decision(conn, record)
     if evaluation.decision == DECISION_AUTO_APPLY:
         return _apply_auto(conn, record, evaluation, actor=actor,
                            rule_version=rule_version)
@@ -1232,6 +1304,7 @@ def run_with_advisory_lock(
                 "unchanged": 0,
                 "auto_applied": 0,
                 "closed": 0,
+                "archived": 0,
                 "deferred": 0,
                 "review": 0,
                 "rejected": 0,
@@ -1247,6 +1320,11 @@ def run_with_advisory_lock(
             }
     report = run(conn, dry_run=dry_run, limit=limit, actor=actor, rule_ids=rule_ids, now=now)
     report["busy"] = False
+    from common.cast_corrections import DEFAULT_LIMIT, correct_confirmed_cast_spellings
+
+    report["cast_corrections"] = correct_confirmed_cast_spellings(
+        conn, dry_run=bool(dry_run), limit=min(max(1, int(limit)), DEFAULT_LIMIT),
+        actor=actor)
     return report
 
 
@@ -1270,6 +1348,8 @@ def run(conn, *, dry_run: bool = False, limit: int = DEFAULT_BATCH,
     # the pass always read the oldest ``batch`` pending rows, so a queue holding more
     # than one batch of review rows never reached the rows behind them: the same 200
     # were re-read on every pass while the rest of the queue waited forever.
+    from common.proposals import POLICY_ACTOR_PREFIX
+
     names_now = names_marker(conn)
     woken_defer_ids = _woken_defer_proposal_ids(conn, current)
     settled = (
@@ -1287,15 +1367,25 @@ def run(conn, *, dry_run: bool = False, limit: int = DEFAULT_BATCH,
         "                       THEN NOT (s.proposal_id = ANY(%s))"
         "                       ELSE s.details->>'names_version' = %s END)))"
     )
+    # Pending claims are the queue. A policy-archived suggestion is selected only
+    # when its stored fingerprint or rules epoch no longer describes today's world,
+    # so a rule change gets one fresh evaluation instead of being forgotten.
+    policy_status = (
+        " WHERE (p.status = 'pending' OR (p.status = 'skipped'"
+        "   AND p.decided_by LIKE %s"
+        "   AND s.proposal_id IS NOT NULL"
+        f"   AND (s.payload_hash IS DISTINCT FROM {payload_fingerprint('p')}"
+        f"        OR s.rules_epoch IS DISTINCT FROM {RULES_EPOCH_SQL})))"
+    )
     rows = conn.execute(
         "SELECT " + ", ".join("p." + column for column in PROPOSAL_COLUMNS)
         + ", v.performers FROM video_proposals p"
         " LEFT JOIN videos v ON v.id = p.video_id"
         " LEFT JOIN automation_proposal_state s ON s.proposal_id = p.proposal_id"
-        " WHERE p.status = 'pending'" + settled +
+        + policy_status + settled +
         " ORDER BY p.created_at, p.proposal_id LIMIT %s"
         + ("" if dry_run else " FOR UPDATE OF p SKIP LOCKED"),
-        (current, woken_defer_ids, names_now, batch),
+        (POLICY_ACTOR_PREFIX + "%", current, woken_defer_ids, names_now, batch),
     ).fetchall()
     pending_total = int(conn.execute(
         "SELECT count(*) FROM video_proposals WHERE status = 'pending'").fetchone()[0])
@@ -1316,10 +1406,10 @@ def run(conn, *, dry_run: bool = False, limit: int = DEFAULT_BATCH,
         return _name_answers(_conn, rec)
 
     report: dict[str, Any] = {"dry_run": bool(dry_run), "considered": 0, "unchanged": 0,
-                              "auto_applied": 0, "closed": 0, "deferred": 0,
-                              "review": 0, "rejected": 0, "failed": 0, "changes": 0,
-                              "cast_first": 0, "cast_widened": 0, "samples": [],
-                              "pending": pending_total,
+                              "auto_applied": 0, "closed": 0, "archived": 0,
+                              "deferred": 0, "review": 0, "rejected": 0, "failed": 0,
+                              "changes": 0, "cast_first": 0, "cast_widened": 0,
+                              "samples": [], "pending": pending_total,
                               "held_back": max(0, pending_total - len(rows)),
                               "rules": {}, "truncated": len(rows) >= batch}
     for record in records:
@@ -1339,7 +1429,7 @@ def run(conn, *, dry_run: bool = False, limit: int = DEFAULT_BATCH,
                 continue
             defer_count = _defer_count(conn, str(record["proposal_id"]))
             if dry_run:
-                _count_dry_run(report, evaluation)
+                _count_dry_run(report, conn, record, evaluation)
                 continue
             outcome = _with_row_savepoint(
                 conn, _handle, conn, record, evaluation, actor=actor,
@@ -1374,6 +1464,17 @@ def _record_failure(conn, record: dict[str, Any], evaluation: Any, exc: Exceptio
     proposal_id = str(record.get("proposal_id") or "")
     if not proposal_id:
         return
+    if str(record.get("status") or "pending") != "pending":
+        # A failed re-evaluation of a policy archive must not hide the failure
+        # behind a skipped row; put the claim back so attention can show it.
+        from common.proposals import reopen_policy_proposal
+
+        try:
+            if reopen_policy_proposal(conn, proposal_id, actor="policy",
+                                      note="evaluation failed; reopened for retry"):
+                record["status"] = "pending"
+        except Exception:
+            pass
     rule_id = getattr(evaluation, "rule_id", None)
     if not rule_id:
         row = conn.execute("SELECT rule_id FROM automation_proposal_state"
@@ -1442,13 +1543,16 @@ def _with_row_savepoint(conn, operation, *args, **kwargs):
     return result
 
 
-def _count_dry_run(report: dict[str, Any], evaluation: Evaluation) -> None:
+def _count_dry_run(report: dict[str, Any], conn, record: dict[str, Any],
+                   evaluation: Evaluation) -> None:
     if evaluation.decision == DECISION_AUTO_APPLY:
         report["auto_applied"] += 1
     elif evaluation.decision == DECISION_REJECT:
         report["rejected"] += 1
     elif evaluation.decision == DECISION_DEFER:
         report["deferred"] += 1
+    elif _should_archive_optional(conn, record, evaluation):
+        report["archived"] += 1
     else:
         report["review"] += 1
 
@@ -1557,7 +1661,7 @@ def automation_stats(conn, *, hours: int = 168) -> dict[str, Any]:
     window = max(1, min(int(hours), 8760))
     totals = conn.execute(
         "SELECT count(*) FILTER (WHERE outcome = 'applied'),"
-        "       count(*) FILTER (WHERE outcome = 'closed'),"
+        "       count(*) FILTER (WHERE outcome = 'closed' AND decision = 'auto_apply'),"
         "       count(*) FILTER (WHERE outcome = 'deferred'),"
         "       count(*) FILTER (WHERE outcome = 'queued_for_review'),"
         "       count(*) FILTER (WHERE outcome = 'rejected'),"
@@ -1584,9 +1688,18 @@ def automation_stats(conn, *, hours: int = 168) -> dict[str, Any]:
         "SELECT decision, count(*), count(*) FILTER (WHERE next_attempt_at IS NOT NULL"
         "       AND next_attempt_at > CURRENT_TIMESTAMP)"
         " FROM automation_proposal_state GROUP BY decision ORDER BY decision").fetchall()
+    archived_row = conn.execute(
+        "SELECT count(*) FROM automation_decisions"
+        " WHERE at > CURRENT_TIMESTAMP - make_interval(hours => %s)"
+        "   AND outcome = 'closed' AND decision = 'review'"
+        "   AND details->>'policy_archived' = 'true'",
+        (window,),
+    ).fetchone()
+    policy_archived = int(archived_row[0] or 0) if archived_row else 0
     return {
         "since_hours": window,
         "applied": int(totals[0]), "closed_without_change": int(totals[1]),
+        "policy_archived": policy_archived,
         "deferred": int(totals[2]), "queued_for_review": int(totals[3]),
         "rejected": int(totals[4]), "failed": int(totals[5]), "reverted": int(totals[6]),
         "changes": int(totals[7]), "cast_first": int(totals[8]),
@@ -1666,7 +1779,8 @@ def attention_digest(conn, *, hours: int = 24, limit: int = 20) -> dict[str, Any
         "       max(at), (array_agg(proposal_id ORDER BY at DESC))[1]"
         " FROM automation_decisions"
         " WHERE at > CURRENT_TIMESTAMP - make_interval(hours => %s)"
-        "   AND (decision = 'review' OR outcome = 'failed')"
+        "   AND ((decision = 'review' AND NOT (outcome = 'closed'"
+        "         AND details->>'policy_archived' = 'true')) OR outcome = 'failed')"
         "   AND reverted_at IS NULL"
         " GROUP BY rule_id, decision ORDER BY count(*) DESC LIMIT %s",
         (window, max(1, min(int(limit), 100))),

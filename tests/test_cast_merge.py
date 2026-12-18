@@ -160,7 +160,7 @@ class CastMergeDatabaseTest(_Fixture):
         self.assertTrue(again.get("suppressed"))
         self.assertEqual(again["proposal_id"], created["proposal_id"])
 
-    def test_the_rule_sends_the_exception_to_a_person_and_writes_nothing(self):
+    def test_a_safe_exception_is_archived_as_policy_history_and_writes_nothing(self):
         self.video("test:keeper", ["Jane Doe"])
         outcome = cast_merge.resolve_cast(
             keeper_cast=cast("Jane Doe"), loser_casts=[cast("Mia Park")])
@@ -171,8 +171,9 @@ class CastMergeDatabaseTest(_Fixture):
         status = self.conn.execute(
             "SELECT status FROM video_proposals WHERE proposal_id = %s",
             (created["proposal_id"],)).fetchone()
-        self.assertEqual(status[0], "pending")
-        self.assertEqual(report["review"], 1)
+        self.assertEqual(status[0], "skipped")
+        self.assertEqual(report["archived"], 1)
+        self.assertEqual(report["review"], 0)
         self.assertEqual(report["auto_applied"], 0)
         decision = self.conn.execute(
             "SELECT rule_id, decision, details FROM automation_decisions").fetchone()
