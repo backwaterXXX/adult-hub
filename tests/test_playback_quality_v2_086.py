@@ -60,50 +60,74 @@ class PlaybackQualityVersionTests(unittest.TestCase):
         self.assertIsNone(metrics["seek_resume_avg_ms"])
         self.assertIs(metrics["started"], False)
 
-    def test_v2_accepts_a_partial_report(self):
-        payload = {"session_id": self.V1_PAYLOAD["session_id"], "started": True,
-                   "metrics_version": 2, "first_frame_ms": 850, "seek_instant_count": 3}
-        _session_id, metrics = _validate_playback_quality_payload(payload)
-        self.assertEqual(metrics["first_frame_ms"], 850)
-        self.assertEqual(metrics["seek_instant_count"], 3)
-        self.assertIsNone(metrics["seek_resume_avg_ms"])
-        self.assertEqual(metrics["rebuffer_count"], 0)
+    def _v2(self, **overrides):
+        payload = {
+            "session_id": self.V1_PAYLOAD["session_id"],
+            "started": True,
+            "metrics_version": 2,
+            "rebuffer_count": 2,
+            "rebuffer_duration_ms": 900,
+            "seek_resume_count": 1,
+            "seek_instant_count": 4,
+            "dropped_frames": 0,
+            "retry_count": 1,
+        }
+        payload.update(overrides)
+        return payload
 
-    def test_v2_keeps_a_measured_zero_distinct_from_an_absent_latency(self):
-        payload = {"session_id": self.V1_PAYLOAD["session_id"], "started": True,
-                   "metrics_version": 2, "first_frame_ms": 0}
-        _session_id, metrics = _validate_playback_quality_payload(payload)
+    def test_v2_relaxes_only_the_two_latencies(self):
+        _session_id, metrics = _validate_playback_quality_payload(self._v2())
+        self.assertIsNone(metrics["first_frame_ms"])
+        self.assertIsNone(metrics["seek_resume_avg_ms"])
+        self.assertEqual(metrics["rebuffer_count"], 2)
+        self.assertEqual(metrics["seek_instant_count"], 4)
+
+    def test_v2_stores_a_measured_zero_distinctly_from_an_absent_latency(self):
+        _session_id, metrics = _validate_playback_quality_payload(
+            self._v2(first_frame_ms=0, seek_resume_avg_ms=None),
+        )
         self.assertEqual(metrics["first_frame_ms"], 0)
         self.assertIsNone(metrics["seek_resume_avg_ms"])
+        self.assertEqual(metrics["dropped_frames"], 0)
+
+    def test_v2_refuses_every_unmeasured_counter_by_name(self):
+        """A counter cannot be stored as "not measured" yet, so it must be sent."""
+        counters = ("rebuffer_count", "rebuffer_duration_ms", "seek_resume_count",
+                    "seek_instant_count", "dropped_frames", "retry_count")
+        for name in counters:
+            for payload in (self._v2(**{name: None}), self._v2_missing(name)):
+                with self.subTest(counter=name, payload=payload):
+                    with self.assertRaises(BoundedValidationError) as ctx:
+                        _validate_playback_quality_payload(payload)
+                    self.assertIn(name, str(ctx.exception))
+                    self.assertIn("metrics_version 2", str(ctx.exception))
+
+    def _v2_missing(self, name):
+        payload = self._v2()
+        payload.pop(name)
+        return payload
 
     def test_v2_still_requires_the_session_identifier(self):
         with self.assertRaises(BoundedValidationError):
             _validate_playback_quality_payload({"metrics_version": 2, "started": True})
         with self.assertRaises(BoundedValidationError):
-            _validate_playback_quality_payload({"metrics_version": 2, "session_id": "short"})
+            _validate_playback_quality_payload(self._v2(session_id="short"))
         with self.assertRaises(BoundedValidationError):
-            _validate_playback_quality_payload(
-                {"metrics_version": 2, "session_id": self.V1_PAYLOAD["session_id"],
-                 "started": "yes"},
-            )
+            _validate_playback_quality_payload(self._v2(started="yes"))
 
     def test_unknown_metrics_version_is_rejected(self):
         for version in (0, 3, "2", 2.0, True):
             with self.subTest(version=version):
                 with self.assertRaises(BoundedValidationError):
-                    _validate_playback_quality_payload(
-                        {"session_id": self.V1_PAYLOAD["session_id"], "metrics_version": version},
-                    )
+                    _validate_playback_quality_payload(self._v2(metrics_version=version))
 
-    def test_v2_rejects_null_counters_and_out_of_range_values(self):
-        base = {"session_id": self.V1_PAYLOAD["session_id"], "metrics_version": 2}
+    def test_v2_rejects_out_of_range_values(self):
         for payload in (
-            {**base, "rebuffer_count": None},
-            {**base, "dropped_frames": -1},
-            {**base, "retry_count": 1_001},
-            {**base, "first_frame_ms": 3_600_001},
-            {**base, "seek_resume_count": True},
-            {**base, "rebuffer_duration_ms": 43_200_001},
+            self._v2(dropped_frames=-1),
+            self._v2(retry_count=1_001),
+            self._v2(first_frame_ms=3_600_001),
+            self._v2(seek_resume_count=True),
+            self._v2(rebuffer_duration_ms=43_200_001),
         ):
             with self.subTest(payload=payload):
                 with self.assertRaises(BoundedValidationError):
@@ -111,7 +135,7 @@ class PlaybackQualityVersionTests(unittest.TestCase):
 
 
 class PlaybackQualityRouteTests(unittest.TestCase):
-    def test_route_stores_the_partial_v2_report_unchanged(self):
+    def test_route_stores_the_v2_report_without_inventing_latencies(self):
         endpoint = desktop_api.post_playback_quality
         records = []
 
@@ -129,7 +153,9 @@ class PlaybackQualityRouteTests(unittest.TestCase):
                               new=AsyncMock(return_value=(
                                   {"session_id": "0123456789abcdef-0123456789abcdef",
                                    "started": True, "metrics_version": 2,
-                                   "rebuffer_count": 5}, None))), \
+                                   "rebuffer_count": 5, "rebuffer_duration_ms": 0,
+                                   "seek_resume_count": 0, "seek_instant_count": 0,
+                                   "dropped_frames": 0, "retry_count": 0}, None))), \
                     patch.object(desktop_api, "_db_connection",
                                  new=Mock(return_value=_AdminConnection())), \
                     patch.object(desktop_api, "_verify_client_session",
