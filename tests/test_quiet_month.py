@@ -49,7 +49,8 @@ class MonthWithoutAnOwner(PgTestCase):
 
     def run_month(self, *, per_day: int = 3) -> dict[str, int]:
         """Thirty days of claims and passes, with nobody deciding anything."""
-        totals = {"passes": 0, "considered": 0, "failed": 0, "review": 0, "changes": 0}
+        totals = {"passes": 0, "considered": 0, "failed": 0, "review": 0, "archived": 0,
+                  "changes": 0}
         for day in range(30):
             for index in range(per_day):
                 video = f"month:{1 + (day * per_day + index) % 40}"
@@ -65,7 +66,7 @@ class MonthWithoutAnOwner(PgTestCase):
                 with self.conn:
                     report = automation.run(self.conn, now=now, limit=50)
                 totals["passes"] += 1
-                for key in ("considered", "failed", "review", "changes"):
+                for key in ("considered", "failed", "review", "archived", "changes"):
                     totals[key] += int(report[key])
         return totals
 
@@ -76,7 +77,9 @@ class MonthWithoutAnOwner(PgTestCase):
         self.assertEqual(report["required"]["total"], 0, report["required"]["groups"])
         self.assertFalse(report["required"]["needs_attention"])
         self.assertEqual(totals["failed"], 0)
-        self.assertGreater(report["optional"]["total"], 0, "the month produced nothing")
+        self.assertGreater(totals["archived"], 0, "optional name suggestions become history")
+        self.assertEqual(totals["review"], 0, "nothing was left as manual work")
+        self.assertEqual(report["optional"]["total"], 0, "archived history is not a queue")
         self.assertGreater(report["waiting"]["total"], 0, "no claim waited for a name")
 
     def test_the_backlog_grows_only_with_claims_nobody_can_decide(self):
@@ -85,9 +88,9 @@ class MonthWithoutAnOwner(PgTestCase):
         pending = int(self.conn.execute(
             "SELECT count(*) FROM video_proposals WHERE status = 'pending'").fetchone()[0])
 
-        # Every open claim is on one of the two lists that cost nobody anything.
-        self.assertEqual(pending,
-                         report["optional"]["total"] + report["waiting"]["total"])
+        # Every open claim waits for new data; optional suggestions are history.
+        self.assertEqual(pending, report["waiting"]["total"])
+        self.assertEqual(report["optional"]["total"], 0)
 
     def test_a_broken_write_is_required_work_with_its_film(self):
         # A claim the film already satisfies is one automation may close by itself,

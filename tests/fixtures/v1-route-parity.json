@@ -308,7 +308,7 @@
       "v2_routes": []
     },
     {
-      "area": "Performers",
+      "area": "People",
       "v1_modules": [
         "performers.js"
       ],
@@ -319,7 +319,7 @@
         "scan fuzzy variants",
         "preview and confirm merge"
       ],
-      "v2_replacement": "Performers proposals and paginated name-variant scan; operation preview/execute; Jobs result",
+      "v2_replacement": "People directory with manual name, alias and profile correction; operation preview/execute; Tasks result. The proposal and name-review queues were retired in 0.8.5.",
       "acceptance": "alias/catalogue effects, manual override conflict, refresh outcome, merge consent and worker result",
       "owner": "Performer catalog service, worker, and frontend",
       "dependencies": [
@@ -331,7 +331,7 @@
       "parity_tests": [
         "tests/test_performer_proposals_integration.py",
         "tests/test_admin_v2_performers.py",
-        "tests/admin_v2_performers_contract.cjs"
+        "tests/admin_v2_retired_screens.cjs"
       ],
       "v2_routes": []
     },
@@ -519,7 +519,7 @@
       ]
     },
     {
-      "area": "Performers",
+      "area": "People",
       "v1_routes": [
         "GET /api/performers/proposals",
         "GET /api/performers/catalog",
@@ -549,7 +549,7 @@
       "parity_tests": [
         "tests/test_performer_proposals_integration.py",
         "tests/test_admin_v2_performers.py",
-        "tests/admin_v2_performers_contract.cjs",
+        "tests/admin_v2_retired_screens.cjs",
         "tests/test_performer_proposals_service.py",
         "tests/test_http_api.py",
         "tests/admin_v2_operation_races.cjs",

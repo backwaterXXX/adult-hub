@@ -41,19 +41,88 @@ def make_mock_docker(
     build_ok=True,
     auth_check_ok=True,
     resolver_healthy=True,
+    schema_status="current",
+    sync_state=None,
+    sync_health="healthy",
+    sync_after_state=None,
+    sync_after_health=None,
+    resolver_state=None,
+    resolver_health=None,
+    resolver_after_state=None,
+    resolver_after_health=None,
+    ps_error_services=(),
+    status_rc=0,
+    status_stdout=None,
+    status_sequence=None,
+    db_schema_version="51",
+    database_health="healthy",
+    up_fail_service=None,
+    stop_fail_service=None,
+    migration_exit_code=1,
 ):
-    """Create a mock docker executable script for isolated update workflow testing."""
+    """Create a mock docker executable for the standalone update workflow.
+
+    Container state and health live in small files so the script's own
+    stop/up commands change what the next `ps`/`inspect` answers: a stopped
+    service really looks stopped, a crashed one really looks crashed.
+    """
     mock_bin = directory / filename
     prod_resp = "echo 'prod_container_id'" if active_prod_project else "exit 0"
     vol_resp = "exit 0" if volume_exists else "exit 1"
     version_resp = "echo 'Docker Compose version v2.29.2'" if compose_v2_ok else "exit 1"
-    sync_resp = "echo 'sync_running_id'" if sync_running else "exit 0"
-    resolver_ps_resp = "echo 'resolver_running_id'" if resolver_running else "exit 0"
-    resolver_json = '{"Health": "healthy", "State": "running"}' if resolver_healthy else '{"Health": "starting", "State": "running"}'
     build_resp = "exit 0" if build_ok else "echo 'Build failed' >&2; exit 1"
-    migration_resp = "exit 0" if migration_ok else "echo 'Migration failed' >&2; exit 1"
+    migration_resp = ("exit 0" if migration_ok
+                      else f"echo 'Migration failed' >&2; exit {migration_exit_code}")
     auth_resp = "exit 0" if auth_check_ok else "exit 1"
     daemon_resp = "exit 0" if daemon_ok else "echo 'Cannot connect to daemon' >&2; exit 1"
+    status_payloads = {
+        "current": "Current Version: 52\nStatus:          UP TO DATE",
+        "behind": "Current Version: 51\nStatus:          1 PENDING",
+        "fresh": "Current Version: 0\nStatus:          52 PENDING",
+        "newer": ("Current Version: 53\n"
+                  "Status:          NEWER SCHEMA - this release cannot upgrade it\n"
+                  "Unknown history: 53 (this release's chain ends at 53)"),
+        "unknown_history": ("Current Version: 51\n"
+                            "Status:          UP TO DATE\n"
+                            "Unknown history: 99 (this release's chain ends at 51)"),
+        "missing_status": "Current Version: 51\n",
+        "inconsistent": "Current Version: 52\nStatus:          3 PENDING",
+        "unreadable": "Traceback: could not connect to server",
+    }
+    schema_status_resp = status_stdout if status_stdout is not None else status_payloads[schema_status]
+    if status_sequence is None:
+        status_entries = [(status_rc, schema_status_resp)]
+    else:
+        status_entries = [
+            entry if isinstance(entry, tuple) else (0, str(entry))
+            for entry in status_sequence
+        ]
+    for index, (entry_rc, entry_text) in enumerate(status_entries, start=1):
+        (directory / f".status_{index}.out").write_text(entry_text)
+        (directory / f".status_{index}.rc").write_text(str(entry_rc))
+    (directory / ".status_counter").write_text("0")
+    status_count = len(status_entries)
+
+    sync_initial = sync_state or ("running" if sync_running else "exited")
+    resolver_initial = resolver_state or ("running" if resolver_running else "exited")
+    resolver_health_final = resolver_health or ("healthy" if resolver_healthy else "starting")
+
+    for name, state in (("sync", sync_initial), ("resolver", resolver_initial),
+                        ("database", "running")):
+        (directory / f".state_{name}").write_text(state)
+    (directory / ".health_database").write_text(database_health)
+    (directory / ".health_sync").write_text(sync_health)
+    (directory / ".health_resolver").write_text(resolver_health_final)
+    (directory / ".ps_error_services").write_text(" ".join(ps_error_services))
+    (directory / ".db_schema_version").write_text(str(db_schema_version))
+    # A service can look fine when the update starts it and be dead a moment
+    # later; only `up` applies these, so the state before the update is separate.
+    for name, state, health in (
+        ("sync", sync_after_state, sync_after_health),
+        ("resolver", resolver_after_state, resolver_after_health),
+    ):
+        (directory / f".after_state_{name}").write_text(state or "")
+        (directory / f".after_health_{name}").write_text(health or "")
 
     content = f"""#!/usr/bin/env bash
 cmd="$1"
@@ -61,6 +130,24 @@ shift || true
 
 # Log command calls for assertions
 echo "docker $cmd $@" >> "{directory / 'docker_calls.log'}"
+
+state_of() {{ cat "{directory}/.state_$1" 2>/dev/null || echo missing; }}
+health_of() {{ cat "{directory}/.health_$1" 2>/dev/null || echo none; }}
+set_state() {{ echo "$2" > "{directory}/.state_$1"; }}
+service_of() {{
+    local out=""
+    for candidate in sync resolver resolver-standby database migration; do
+        if [[ " $* " == *"$candidate"* ]]; then out="$candidate"; fi
+    done
+    printf '%s' "$out"
+}}
+apply_after_start() {{
+    local svc="$1" f="{directory}/.after_state_$1" hf="{directory}/.after_health_$1"
+    if [ -s "$f" ]; then
+        set_state "$svc" "$(cat "$f")"
+        if [ -s "$hf" ]; then echo "$(cat "$hf")" > "{directory}/.health_$svc"; fi
+    fi
+}}
 
 case "$cmd" in
     ps)
@@ -78,9 +165,20 @@ case "$cmd" in
         fi
         exit 0
         ;;
+    inspect)
+        # The template asks for state and health; answer in the same shape.
+        container="${{@: -1}}"
+        name="${{container#cid_}}"
+        if [ -z "$name" ] || [ ! -f "{directory}/.state_$name" ]; then
+            echo "Error: No such object: $container" >&2
+            exit 1
+        fi
+        echo "$(state_of "$name")|$(health_of "$name")"
+        exit 0
+        ;;
     compose)
         all_args="$*"
-        if [[ "$all_args" == *"version"* ]]; then
+        if [[ "$all_args" =~ (^|[[:space:]])version[[:space:]]*$ ]]; then
             {version_resp}
             exit 0
         fi
@@ -92,39 +190,99 @@ case "$cmd" in
             exit 0
         fi
         if [[ "$all_args" =~ (^|[[:space:]])ps([[:space:]]|$) ]]; then
-            if [[ "$all_args" =~ "sync" ]]; then
-                {sync_resp}
-                exit 0
-            fi
-            if [[ "$all_args" =~ "resolver" ]]; then
-                if [[ "$all_args" =~ "--format" ]]; then
-                    echo '{resolver_json}'
-                    exit 0
+            svc="$(service_of "$all_args")"
+            for broken in $(cat "{directory}/.ps_error_services"); do
+                if [ "$broken" = "$svc" ]; then
+                    echo "Cannot connect to the Docker daemon" >&2
+                    exit 1
                 fi
-                {resolver_ps_resp}
+            done
+            if [ -z "$svc" ]; then
+                echo '{{"Health": "healthy", "State": "running"}}'
                 exit 0
             fi
-            echo '{{"Health": "healthy", "State": "running"}}'
+            current="$(state_of "$svc")"
+            if [ "$current" = "missing" ]; then exit 0; fi
+            if [[ "$all_args" =~ "--format" ]]; then
+                printf '{{"Health": "%s", "State": "%s"}}\\n' "$(health_of "$svc")" "$current"
+                exit 0
+            fi
+            if [[ "$all_args" =~ "--status" ]] && [ "$current" != "running" ]; then
+                exit 0
+            fi
+            echo "cid_$svc"
             exit 0
         fi
         if [[ "$all_args" =~ (^|[[:space:]])stop([[:space:]]|$) ]]; then
+            svc="$(service_of "$all_args")"
+            if [ "{stop_fail_service or ''}" = "$svc" ]; then
+                echo "Failed to stop $svc" >&2
+                exit 1
+            fi
+            if [ -n "$svc" ]; then set_state "$svc" exited; fi
             exit 0
         fi
         if [[ "$all_args" =~ (^|[[:space:]])build([[:space:]]|$) ]]; then
             {build_resp}
         fi
         if [[ "$all_args" =~ (^|[[:space:]])up([[:space:]]|$) ]]; then
-            if [[ "$all_args" =~ "migration" ]]; then
+            svc="$(service_of "$all_args")"
+            if [ "$svc" = "migration" ]; then
                 {migration_resp}
+            fi
+            if [ "$svc" = "database" ]; then
+                set_state database running
+                exit 0
+            fi
+            wants_resolver=0
+            wants_sync=0
+            if [[ "$all_args" =~ (^|[[:space:]])resolver([[:space:]]|$) ]]; then wants_resolver=1; fi
+            if [[ "$all_args" =~ (^|[[:space:]])sync([[:space:]]|$) ]]; then wants_sync=1; fi
+            if [ "{up_fail_service or ''}" = "resolver" ] && [ "$wants_resolver" = "1" ]; then
+                set_state resolver exited
+                set_state sync exited
+                echo "Failed to start resolver" >&2
+                exit 1
+            fi
+            if [ "{up_fail_service or ''}" = "sync" ] && [ "$wants_sync" = "1" ]; then
+                if [ "$wants_resolver" = "1" ]; then
+                    set_state resolver running
+                    apply_after_start resolver
+                fi
+                set_state sync exited
+                echo "Failed to start sync" >&2
+                exit 1
+            fi
+            if [ "$wants_resolver" = "1" ]; then
+                set_state resolver running
+                apply_after_start resolver
+            fi
+            if [ "$wants_sync" = "1" ]; then
+                set_state sync running
+                apply_after_start sync
             fi
             exit 0
         fi
         if [[ "$all_args" =~ (^|[[:space:]])run([[:space:]]|$) ]]; then
+            if [[ "$all_args" =~ "migrate_db.py status" ]]; then
+                status_idx="$(cat "{directory}/.status_counter")"
+                status_idx=$((status_idx + 1))
+                echo "$status_idx" > "{directory}/.status_counter"
+                if [ "$status_idx" -gt {status_count} ]; then status_idx={status_count}; fi
+                cat "{directory}/.status_${{status_idx}}.out"
+                exit "$(cat "{directory}/.status_${{status_idx}}.rc")"
+            fi
             if [[ "$all_args" =~ "migration" ]]; then
                 {migration_resp}
             fi
             if [[ "$all_args" =~ "telegram_auth check" ]]; then
                 {auth_resp}
+            fi
+            exit 0
+        fi
+        if [[ "$all_args" =~ (^|[[:space:]])exec([[:space:]]|$) ]]; then
+            if [[ "$all_args" =~ "schema_migrations" ]]; then
+                cat "{directory}/.db_schema_version"
             fi
             exit 0
         fi
@@ -157,6 +315,12 @@ class TestMaintenanceUpdateWorkflow(unittest.TestCase):
     def run_update(self, args=None, *, env=None):
         cmd = [str(UPDATE_SCRIPT)] + (args or [])
         run_env = os.environ.copy()
+        # The invoking shell (or CI) may export the very variables these cases are
+        # about, which would silently change what each test proves. Every test that
+        # cares sets them explicitly through `env`, so start from a clean slate.
+        for inherited in ("APP_VERSION", "CONFIRM_SCHEMA_UPGRADE", "UPDATE_MIN_FREE_DISK_MB",
+                          "UPDATE_READY_TIMEOUT_SECONDS"):
+            run_env.pop(inherited, None)
         if env:
             run_env.update(env)
         return subprocess.run(
@@ -278,17 +442,25 @@ class TestMaintenanceUpdateWorkflow(unittest.TestCase):
 
     def test_update_runs_database_migrations_and_readiness(self):
         """Update runs schema migration and verifies resolver readiness."""
-        mock_docker = make_mock_docker(self.isolated_root, auth_check_ok=True, resolver_healthy=True)
+        mock_docker = make_mock_docker(
+            self.isolated_root, auth_check_ok=True, resolver_healthy=True,
+            schema_status="behind",
+            status_sequence=[(0, "Current Version: 51\nStatus:          1 PENDING"),
+                             (0, "Current Version: 52\nStatus:          UP TO DATE")])
         self.init_standalone_env(mock_docker)
 
         (self.isolated_root / "docker_calls.log").write_text("")
 
-        res = self.run_update(["--docker-bin", mock_docker, "--root-dir", str(self.isolated_root)])
+        res = self.run_update(
+            ["--docker-bin", mock_docker, "--root-dir", str(self.isolated_root)],
+            env={"CONFIRM_SCHEMA_UPGRADE": "1"},
+        )
         self.assertEqual(res.returncode, 0, f"Update failed:\n{res.stderr}")
         self.assertIn("Running database schema migrations...", res.stdout)
         self.assertIn("Database migration completed successfully", res.stdout)
-        self.assertIn("Verifying resolver readiness...", res.stdout)
-        self.assertIn("Resolver readiness verified", res.stdout)
+        self.assertIn("Verifying service readiness...", res.stdout)
+        self.assertIn("resolver is healthy", res.stdout)
+        self.assertIn("sync is healthy", res.stdout)
 
         calls = (self.isolated_root / "docker_calls.log").read_text()
         self.assertIn("run --rm --no-deps migration", calls)
@@ -296,21 +468,31 @@ class TestMaintenanceUpdateWorkflow(unittest.TestCase):
 
     def test_update_migration_failure_aborts_without_replacing_services(self):
         """If database migration fails, update aborts and does NOT replace running services."""
-        mock_docker = make_mock_docker(self.isolated_root, migration_ok=False)
+        mock_docker = make_mock_docker(
+            self.isolated_root, migration_ok=False, schema_status="behind",
+            status_sequence=[(0, "Current Version: 51\nStatus:          1 PENDING")])
         self.init_standalone_env(mock_docker)
 
         (self.isolated_root / "docker_calls.log").write_text("")
 
-        res = self.run_update(["--docker-bin", mock_docker, "--root-dir", str(self.isolated_root)])
+        res = self.run_update(
+            ["--docker-bin", mock_docker, "--root-dir", str(self.isolated_root)],
+            env={"CONFIRM_SCHEMA_UPGRADE": "1"},
+        )
         self.assertEqual(res.returncode, 1)
         self.assertIn("Database schema migration failed during update", res.stderr)
         self.assertIn("Application services have NOT been replaced", res.stderr)
+        self.assertIn("independent status read", res.stderr)
+        self.assertIn("schema 51", res.stderr)
 
         calls = (self.isolated_root / "docker_calls.log").read_text()
         self.assertIn("run --rm --no-deps migration", calls)
         # Resolver, sync must NOT have been started after migration failed
         self.assertNotIn("up -d --no-build resolver sync", calls)
         self.assertNotIn("up -d --no-build sync", calls)
+        self.assertNotIn("up -d --no-build resolver", calls)
+        self.assertEqual((self.isolated_root / ".state_resolver").read_text().strip(), "exited")
+        self.assertEqual((self.isolated_root / ".state_sync").read_text().strip(), "exited")
 
     def test_update_reports_failure_when_resolver_stays_unhealthy(self):
         mock_docker = make_mock_docker(self.isolated_root, resolver_healthy=False)
@@ -320,10 +502,11 @@ class TestMaintenanceUpdateWorkflow(unittest.TestCase):
         sleep.chmod(0o755)
         res = self.run_update(
             ["--docker-bin", mock_docker, "--root-dir", str(self.isolated_root)],
-            env={"PATH": f"{self.isolated_root}:{os.environ['PATH']}"},
+            env={"PATH": f"{self.isolated_root}:{os.environ['PATH']}",
+                 "UPDATE_READY_TIMEOUT_SECONDS": "3"},
         )
         self.assertNotEqual(res.returncode, 0)
-        self.assertIn("Resolver did not reach healthy state", res.stderr)
+        self.assertIn("resolver did not become healthy within", res.stderr)
         self.assertNotIn("Update Succeeded", res.stdout)
 
     def test_update_build_failure_restores_sync_if_was_running(self):
@@ -357,24 +540,68 @@ class TestMaintenanceUpdateWorkflow(unittest.TestCase):
         calls = (self.isolated_root / "docker_calls.log").read_text()
         self.assertNotIn("up -d --no-build sync", calls)
 
-    def test_update_stops_running_resolver_before_telegram_auth_check(self):
-        """Running resolver must be gracefully stopped before checking Telegram auth with one-off container."""
-        mock_docker = make_mock_docker(self.isolated_root, resolver_running=True)
+    def test_update_stops_running_resolver_before_the_schema_is_read(self):
+        """An old resolver has no schema gate, so it stops before the schema is read or changed."""
+        mock_docker = make_mock_docker(
+            self.isolated_root, resolver_running=True, schema_status="behind",
+            status_sequence=[(0, "Current Version: 51\nStatus:          1 PENDING"),
+                             (0, "Current Version: 52\nStatus:          UP TO DATE")])
+        self.init_standalone_env(mock_docker)
+
+        (self.isolated_root / "docker_calls.log").write_text("")
+
+        res = self.run_update(
+            ["--docker-bin", mock_docker, "--root-dir", str(self.isolated_root)],
+            env={"CONFIRM_SCHEMA_UPGRADE": "1"},
+        )
+        self.assertEqual(res.returncode, 0, f"Update failed:\n{res.stderr}")
+        self.assertIn("Gracefully stopping the resolver before the schema changes...", res.stdout)
+        self.assertIn("No old writer is running.", res.stdout)
+
+        calls = (self.isolated_root / "docker_calls.log").read_text()
+        stop_idx = calls.find("stop -t 30 resolver")
+        status_idx = calls.find("migrate_db.py status")
+        migrate_idx = calls.find("run --rm --no-deps migration")
+        start_idx = calls.find("up -d --no-build resolver sync")
+        auth_idx = calls.find("telegram_auth check")
+        for name, index in (("stop", stop_idx), ("schema read", status_idx),
+                            ("migration", migrate_idx), ("services", start_idx),
+                            ("telegram auth", auth_idx)):
+            self.assertNotEqual(index, -1, f"{name} must happen")
+        self.assertLess(stop_idx, status_idx, "the resolver must stop before anything reads the schema")
+        self.assertLess(status_idx, migrate_idx, "the schema is read before it is changed")
+        self.assertLess(migrate_idx, start_idx, "services start only after the migration")
+        self.assertLess(stop_idx, auth_idx, "the resolver must be down before the session check")
+
+    def test_update_refuses_a_newer_schema_and_starts_nothing(self):
+        """A database written by a later release is refused with instructions, not migrated."""
+        mock_docker = make_mock_docker(self.isolated_root, schema_status="newer")
         self.init_standalone_env(mock_docker)
 
         (self.isolated_root / "docker_calls.log").write_text("")
 
         res = self.run_update(["--docker-bin", mock_docker, "--root-dir", str(self.isolated_root)])
-        self.assertEqual(res.returncode, 0, f"Update failed:\n{res.stderr}")
-        self.assertIn("Gracefully stopping running resolver before Telegram authorization check...", res.stdout)
+        self.assertEqual(res.returncode, 2, f"expected a refusal, got:\n{res.stdout}\n{res.stderr}")
+        self.assertIn("written by a newer release", res.stderr)
+        self.assertNotIn("Running database schema migrations", res.stdout)
 
         calls = (self.isolated_root / "docker_calls.log").read_text()
-        self.assertIn("stop -t 30 resolver", calls)
-        stop_idx = calls.find("stop -t 30 resolver")
-        auth_idx = calls.find("telegram_auth check")
-        self.assertNotEqual(stop_idx, -1)
-        self.assertNotEqual(auth_idx, -1)
-        self.assertLess(stop_idx, auth_idx, "Resolver stop must precede telegram_auth check")
+        self.assertNotIn("run --rm --no-deps migration", calls)
+        self.assertNotIn("up -d --no-build resolver sync", calls)
+        self.assertNotIn("up -d --no-build resolver", calls)
+
+    def test_update_refuses_an_unreadable_schema(self):
+        """No readable status means no migration: the update stops instead of guessing."""
+        mock_docker = make_mock_docker(self.isolated_root, schema_status="unreadable")
+        self.init_standalone_env(mock_docker)
+
+        (self.isolated_root / "docker_calls.log").write_text("")
+
+        res = self.run_update(["--docker-bin", mock_docker, "--root-dir", str(self.isolated_root)])
+        self.assertEqual(res.returncode, 2)
+        calls = (self.isolated_root / "docker_calls.log").read_text()
+        self.assertNotIn("run --rm --no-deps migration", calls)
+        self.assertNotIn("up -d --no-build resolver sync", calls)
 
     def test_update_withholds_sync_when_telegram_not_authorized(self):
         """When Telegram is not authorized, update starts resolver but withholds sync."""
@@ -390,6 +617,153 @@ class TestMaintenanceUpdateWorkflow(unittest.TestCase):
         calls = (self.isolated_root / "docker_calls.log").read_text()
         self.assertIn("up -d --no-build resolver", calls)
         self.assertNotIn("up -d --no-build resolver sync", calls)
+
+    def test_update_refuses_to_report_success_when_sync_died_after_start(self):
+        """A resolver that is healthy is not enough: the sync has to be alive too."""
+        mock_docker = make_mock_docker(self.isolated_root, sync_after_state="exited")
+        self.init_standalone_env(mock_docker)
+
+        (self.isolated_root / "docker_calls.log").write_text("")
+
+        res = self.run_update(["--docker-bin", mock_docker, "--root-dir", str(self.isolated_root)])
+        self.assertNotEqual(res.returncode, 0, "a dead sync must not be reported as success")
+        self.assertNotIn("Update Succeeded", res.stdout)
+        self.assertIn("sync", res.stderr.lower())
+
+    def test_update_refuses_to_report_success_when_sync_is_unhealthy(self):
+        mock_docker = make_mock_docker(self.isolated_root, sync_health="unhealthy")
+        self.init_standalone_env(mock_docker)
+
+        res = self.run_update(["--docker-bin", mock_docker, "--root-dir", str(self.isolated_root)])
+        self.assertNotEqual(res.returncode, 0)
+        self.assertNotIn("Update Succeeded", res.stdout)
+        self.assertIn("unhealthy", res.stderr.lower())
+
+    def test_update_reports_a_crashing_sync_distinctly(self):
+        mock_docker = make_mock_docker(self.isolated_root, sync_after_state="restarting")
+        self.init_standalone_env(mock_docker)
+
+        res = self.run_update(["--docker-bin", mock_docker, "--root-dir", str(self.isolated_root)])
+        self.assertNotEqual(res.returncode, 0)
+        self.assertIn("restart", res.stderr.lower())
+
+    def test_update_reports_a_missing_sync_container_distinctly(self):
+        mock_docker = make_mock_docker(self.isolated_root, sync_after_state="missing")
+        self.init_standalone_env(mock_docker)
+
+        res = self.run_update(["--docker-bin", mock_docker, "--root-dir", str(self.isolated_root)])
+        self.assertNotEqual(res.returncode, 0)
+        self.assertIn("missing", res.stderr.lower())
+
+    def test_update_does_not_accept_unhealthy_as_healthy(self):
+        """The old check grepped for "healthy", which "unhealthy" also contains."""
+        mock_docker = make_mock_docker(self.isolated_root, resolver_health="unhealthy")
+        self.init_standalone_env(mock_docker)
+
+        res = self.run_update(["--docker-bin", mock_docker, "--root-dir", str(self.isolated_root)])
+        self.assertNotEqual(res.returncode, 0)
+        self.assertNotIn("Update Succeeded", res.stdout)
+        self.assertIn("unhealthy", res.stderr.lower())
+
+    def test_update_succeeds_when_both_services_report_healthy(self):
+        mock_docker = make_mock_docker(
+            self.isolated_root, resolver_health="healthy", sync_health="healthy")
+        self.init_standalone_env(mock_docker)
+
+        (self.isolated_root / "docker_calls.log").write_text("")
+
+        res = self.run_update(["--docker-bin", mock_docker, "--root-dir", str(self.isolated_root)])
+        self.assertEqual(res.returncode, 0, f"Update failed:\n{res.stderr}")
+        self.assertIn("Update Succeeded", res.stdout)
+        self.assertIn("Services:           resolver healthy, sync healthy, database running",
+                      res.stdout)
+        calls = (self.isolated_root / "docker_calls.log").read_text()
+        self.assertIn("ps -q resolver", calls)
+        self.assertIn("ps -q sync", calls)
+
+    def test_update_stops_what_it_started_when_a_service_stays_unhealthy(self):
+        mock_docker = make_mock_docker(self.isolated_root, sync_health="unhealthy")
+        self.init_standalone_env(mock_docker)
+
+        (self.isolated_root / "docker_calls.log").write_text("")
+
+        res = self.run_update(["--docker-bin", mock_docker, "--root-dir", str(self.isolated_root)])
+        self.assertNotEqual(res.returncode, 0)
+        calls = (self.isolated_root / "docker_calls.log").read_text()
+        # The services it started are stopped again instead of being left half-up.
+        self.assertIn("stop -t 30 resolver", calls)
+        self.assertIn("stop -t 30 sync", calls)
+
+    def test_update_withholds_sync_and_does_not_require_its_health_when_unauthorized(self):
+        mock_docker = make_mock_docker(
+            self.isolated_root, auth_check_ok=False, sync_state="missing", sync_health="unhealthy")
+        self.init_standalone_env(mock_docker)
+
+        res = self.run_update(["--docker-bin", mock_docker, "--root-dir", str(self.isolated_root)])
+        self.assertEqual(res.returncode, 0, f"Update failed:\n{res.stderr}")
+        self.assertIn("sync withheld", res.stdout)
+
+    def test_update_does_not_migrate_when_container_state_cannot_be_read(self):
+        """An unreadable `ps` means the old writers cannot be ruled out."""
+        mock_docker = make_mock_docker(self.isolated_root, ps_error_services=("sync",))
+        self.init_standalone_env(mock_docker)
+
+        (self.isolated_root / "docker_calls.log").write_text("")
+
+        res = self.run_update(["--docker-bin", mock_docker, "--root-dir", str(self.isolated_root)])
+        self.assertNotEqual(res.returncode, 0)
+        calls = (self.isolated_root / "docker_calls.log").read_text()
+        self.assertNotIn("run --rm --no-deps migration", calls)
+        self.assertNotIn("up -d --no-build resolver sync", calls)
+
+    def test_update_does_not_migrate_when_the_status_read_failed_but_printed_a_version(self):
+        """Partial stdout from a failed status read is not evidence of schema 51."""
+        mock_docker = make_mock_docker(
+            self.isolated_root, status_rc=1,
+            status_stdout="Current Version: 51\nStatus:          1 PENDING")
+        self.init_standalone_env(mock_docker)
+
+        (self.isolated_root / "docker_calls.log").write_text("")
+
+        res = self.run_update(["--docker-bin", mock_docker, "--root-dir", str(self.isolated_root)])
+        self.assertEqual(res.returncode, 2, f"expected a refusal:\n{res.stdout}\n{res.stderr}")
+        calls = (self.isolated_root / "docker_calls.log").read_text()
+        self.assertNotIn("run --rm --no-deps migration", calls)
+
+    def test_update_does_not_restart_the_old_sync_when_the_schema_moved_on(self):
+        """After a failed build on a 52 database, an old sync must not come back."""
+        mock_docker = make_mock_docker(
+            self.isolated_root, build_ok=False, sync_running=True, db_schema_version="52")
+        self.init_standalone_env(mock_docker)
+
+        (self.isolated_root / "docker_calls.log").write_text("")
+
+        res = self.run_update(["--docker-bin", mock_docker, "--root-dir", str(self.isolated_root)])
+        self.assertEqual(res.returncode, 1)
+        calls = (self.isolated_root / "docker_calls.log").read_text()
+        self.assertNotIn("up -d --no-build sync", calls)
+        self.assertIn("not restart", (res.stdout + res.stderr).lower())
+
+    def test_update_restores_the_old_sync_after_a_failed_build_on_the_old_schema(self):
+        mock_docker = make_mock_docker(
+            self.isolated_root, build_ok=False, sync_running=True, db_schema_version="51")
+        self.init_standalone_env(mock_docker)
+
+        (self.isolated_root / "docker_calls.log").write_text("")
+
+        res = self.run_update(["--docker-bin", mock_docker, "--root-dir", str(self.isolated_root)])
+        self.assertEqual(res.returncode, 1)
+        calls = (self.isolated_root / "docker_calls.log").read_text()
+        self.assertIn("up -d --no-build sync", calls)
+
+    def test_update_deploy_paths_stay_separate(self):
+        """The standalone script polls explicitly; the production deploy uses compose --wait."""
+        standalone = UPDATE_SCRIPT.read_text()
+        self.assertNotIn("--wait", standalone,
+                         "the standalone script must not depend on compose --wait")
+        production = (ROOT / "common" / "deploy_upgrade.py").read_text()
+        self.assertIn("--wait", production,
+                      "the production deploy owns readiness through compose --wait")
 
     def test_update_preserves_env_config_media_backups_and_volumes(self):
         """Update must never alter configuration, secrets, media, backups, or named volumes."""
@@ -432,6 +806,263 @@ class TestMaintenanceUpdateWorkflow(unittest.TestCase):
         self.assertNotIn(" compose rm", calls)
         self.assertNotIn("volume rm", calls)
         self.assertNotIn("git", calls)
+
+    # --- AUT20: standalone B1-B6 regressions -------------------------------
+    def test_update_refuses_invalid_target_version_before_any_docker_call(self):
+        """Version validation happens before Docker/state changes and rejects ambiguous tags."""
+        mock_docker = make_mock_docker(self.isolated_root)
+        self.init_standalone_env(mock_docker)
+        calls_log = self.isolated_root / "docker_calls.log"
+        for value in ("", "dev\n", "latest\n", "main\n", "0.8\n", "0.8. 5\n", "v0.8.5\n"):
+            with self.subTest(version=value):
+                if value:
+                    (self.isolated_root / "VERSION").write_text(value)
+                else:
+                    (self.isolated_root / "VERSION").unlink()
+                calls_log.write_text("")
+                res = self.run_update(
+                    ["--docker-bin", mock_docker, "--root-dir", str(self.isolated_root)],
+                    env={"APP_VERSION": ""},
+                )
+                self.assertNotEqual(res.returncode, 0)
+                self.assertIn("Refusing to update", res.stderr)
+                self.assertEqual(calls_log.read_text(), "", "no docker command may run for an invalid version")
+
+        (self.isolated_root / "VERSION").write_text("0.8.5\n")
+        calls_log.write_text("")
+        res = self.run_update(
+            ["--docker-bin", mock_docker, "--root-dir", str(self.isolated_root)],
+            env={"APP_VERSION": "0.8.4"},
+        )
+        self.assertEqual(res.returncode, 2)
+        self.assertIn("disagrees with the VERSION file", res.stderr)
+        self.assertEqual(calls_log.read_text(), "")
+
+    def test_update_requires_fresh_backup_confirmation_for_schema_upgrade(self):
+        """51 -> 52 requires CONFIRM_SCHEMA_UPGRADE=1, without pretending to verify the backup."""
+        mock_docker = make_mock_docker(
+            self.isolated_root, sync_running=True, resolver_running=True,
+            schema_status="behind",
+            status_sequence=[(0, "Current Version: 51\nStatus:          1 PENDING")])
+        self.init_standalone_env(mock_docker)
+        calls_log = self.isolated_root / "docker_calls.log"
+        calls_log.write_text("")
+
+        res = self.run_update(["--docker-bin", mock_docker, "--root-dir", str(self.isolated_root)])
+        self.assertEqual(res.returncode, 2)
+        self.assertIn("CONFIRM_SCHEMA_UPGRADE=1", res.stderr)
+        self.assertIn("fresh", res.stderr.lower())
+        self.assertIn("does not inspect or verify the backup itself", res.stderr)
+        calls = calls_log.read_text()
+        self.assertNotIn("run --rm --no-deps migration", calls)
+        self.assertNotIn("up -d --no-build resolver", calls)
+        self.assertNotIn("up -d --no-build resolver sync", calls)
+        self.assertEqual((self.isolated_root / ".state_resolver").read_text().strip(), "exited")
+        self.assertEqual((self.isolated_root / ".state_sync").read_text().strip(), "exited")
+
+    def test_update_noninteractive_upgrade_with_confirmation_succeeds(self):
+        """CONFIRM_SCHEMA_UPGRADE=1 works without an interactive terminal."""
+        mock_docker = make_mock_docker(
+            self.isolated_root, schema_status="behind",
+            status_sequence=[(0, "Current Version: 51\nStatus:          1 PENDING"),
+                             (0, "Current Version: 52\nStatus:          UP TO DATE")])
+        self.init_standalone_env(mock_docker)
+        calls_log = self.isolated_root / "docker_calls.log"
+        calls_log.write_text("")
+
+        res = self.run_update(
+            ["--docker-bin", mock_docker, "--root-dir", str(self.isolated_root)],
+            env={"CONFIRM_SCHEMA_UPGRADE": "1"},
+        )
+        self.assertEqual(res.returncode, 0, f"Update failed:\n{res.stderr}")
+        self.assertIn("Update Succeeded", res.stdout)
+        calls = calls_log.read_text()
+        self.assertIn("run --rm --no-deps migration", calls)
+        self.assertIn("up -d --no-build resolver sync", calls)
+
+    def test_update_restarts_current_schema_without_backup_confirmation_or_migration(self):
+        """An already-current schema is an ordinary restart: no flag, no migration service."""
+        mock_docker = make_mock_docker(self.isolated_root, schema_status="current")
+        self.init_standalone_env(mock_docker)
+        calls_log = self.isolated_root / "docker_calls.log"
+        calls_log.write_text("")
+
+        res = self.run_update(["--docker-bin", mock_docker, "--root-dir", str(self.isolated_root)])
+        self.assertEqual(res.returncode, 0, f"Update failed:\n{res.stderr}")
+        self.assertIn("Update Succeeded", res.stdout)
+        self.assertIn("skipping migration", res.stdout)
+        self.assertNotIn("CONFIRM_SCHEMA_UPGRADE", res.stdout + res.stderr)
+        calls = calls_log.read_text()
+        self.assertNotIn("run --rm --no-deps migration", calls)
+        self.assertIn("up -d --no-build resolver sync", calls)
+
+    def test_update_fresh_schema_migrates_without_backup_confirmation(self):
+        """A fresh schema is not the 51 -> 52 upgrade gate."""
+        mock_docker = make_mock_docker(
+            self.isolated_root, schema_status="fresh",
+            status_sequence=[(0, "Current Version: 0\nStatus:          52 PENDING"),
+                             (0, "Current Version: 52\nStatus:          UP TO DATE")])
+        self.init_standalone_env(mock_docker)
+        calls_log = self.isolated_root / "docker_calls.log"
+        calls_log.write_text("")
+
+        res = self.run_update(["--docker-bin", mock_docker, "--root-dir", str(self.isolated_root)])
+        self.assertEqual(res.returncode, 0, f"Update failed:\n{res.stderr}")
+        calls = calls_log.read_text()
+        self.assertIn("run --rm --no-deps migration", calls)
+        self.assertIn("up -d --no-build resolver sync", calls)
+
+    def test_update_preflights_free_disk_space_before_state_changes(self):
+        """Low or invalid disk-space budget stops before stop/build/up/migration."""
+        mock_docker = make_mock_docker(self.isolated_root, schema_status="current")
+        self.init_standalone_env(mock_docker)
+        calls_log = self.isolated_root / "docker_calls.log"
+        for env_value, expected in (("999999999", "Not enough free disk space"), ("abc", "whole number")):
+            with self.subTest(value=env_value):
+                calls_log.write_text("")
+                res = self.run_update(
+                    ["--docker-bin", mock_docker, "--root-dir", str(self.isolated_root)],
+                    env={"UPDATE_MIN_FREE_DISK_MB": env_value},
+                )
+                self.assertNotEqual(res.returncode, 0)
+                self.assertIn(expected, res.stderr)
+                calls = calls_log.read_text()
+                for forbidden in ("stop ", "build ", "up ", "migration"):
+                    self.assertNotIn(forbidden, calls)
+
+    def test_update_refuses_unhealthy_database_before_schema_read_or_migration(self):
+        mock_docker = make_mock_docker(
+            self.isolated_root, database_health="unhealthy", schema_status="behind")
+        self.init_standalone_env(mock_docker)
+        calls_log = self.isolated_root / "docker_calls.log"
+        calls_log.write_text("")
+
+        res = self.run_update(
+            ["--docker-bin", mock_docker, "--root-dir", str(self.isolated_root)],
+            env={"CONFIRM_SCHEMA_UPGRADE": "1"},
+        )
+        self.assertNotEqual(res.returncode, 0)
+        self.assertIn("not healthy", res.stderr)
+        calls = calls_log.read_text()
+        self.assertNotIn("migrate_db.py status", calls)
+        self.assertNotIn("run --rm --no-deps migration", calls)
+        self.assertNotIn("up -d --no-build resolver", calls)
+
+    def test_update_refuses_missing_inconsistent_or_unknown_status_before_migration(self):
+        mock_docker = make_mock_docker(self.isolated_root, schema_status="current")
+        self.init_standalone_env(mock_docker)
+        calls_log = self.isolated_root / "docker_calls.log"
+        bad_statuses = {
+            "missing Status line": "Current Version: 51\n",
+            "inconsistent 52 with pending": "Current Version: 52\nStatus:          3 PENDING",
+            "unknown history": ("Current Version: 51\nStatus:          UP TO DATE\n"
+                                "Unknown history: 99 (this release's chain ends at 51)"),
+        }
+        for label, status_text in bad_statuses.items():
+            with self.subTest(case=label):
+                docker = make_mock_docker(self.isolated_root, schema_status="current",
+                                          status_sequence=[(0, status_text)])
+                calls_log.write_text("")
+                res = self.run_update(
+                    ["--docker-bin", docker, "--root-dir", str(self.isolated_root)],
+                    env={"CONFIRM_SCHEMA_UPGRADE": "1"},
+                )
+                self.assertEqual(res.returncode, 2, f"expected refusal:\n{res.stdout}\n{res.stderr}")
+                calls = calls_log.read_text()
+                self.assertNotIn("run --rm --no-deps migration", calls)
+                self.assertNotIn("up -d --no-build resolver", calls)
+
+    def test_update_after_failed_or_timed_out_migration_probes_new_image_schema(self):
+        behind = "Current Version: 51\nStatus:          1 PENDING"
+        current = "Current Version: 52\nStatus:          UP TO DATE"
+        for label, exit_code, probe, expected in (
+            ("failed after commit", 1, current, "schema 52"),
+            ("timeout after commit", 124, current, "schema 52"),
+            ("probe unreadable", 1, "Traceback: connection refused", "schema is unknown"),
+        ):
+            with self.subTest(case=label):
+                docker = make_mock_docker(
+                    self.isolated_root, schema_status="behind", migration_ok=False,
+                    migration_exit_code=exit_code,
+                    status_sequence=[(0, behind), (0, probe)])
+                self.init_standalone_env(docker)
+                calls_log = self.isolated_root / "docker_calls.log"
+                calls_log.write_text("")
+                res = self.run_update(
+                    ["--docker-bin", docker, "--root-dir", str(self.isolated_root)],
+                    env={"CONFIRM_SCHEMA_UPGRADE": "1"},
+                )
+                self.assertEqual(res.returncode, 1)
+                self.assertIn("independent status read", res.stderr)
+                self.assertIn(expected, res.stderr)
+                self.assertIn("not restarted automatically", res.stderr)
+                calls = calls_log.read_text()
+                self.assertGreaterEqual(calls.count("migrate_db.py status"), 2)
+                self.assertNotIn("up -d --no-build resolver", calls)
+                self.assertNotIn("up -d --no-build sync", calls)
+                self.assertNotIn("Restoring sync worker", res.stdout)
+                self.assertEqual((self.isolated_root / ".state_resolver").read_text().strip(), "exited")
+                self.assertEqual((self.isolated_root / ".state_sync").read_text().strip(), "exited")
+
+    def test_update_cleans_up_only_services_it_started_on_partial_start(self):
+        """A partial resolver+sync start stops only the resolver this attempt started."""
+        mock_docker = make_mock_docker(
+            self.isolated_root, schema_status="current", up_fail_service="sync")
+        self.init_standalone_env(mock_docker)
+        calls_log = self.isolated_root / "docker_calls.log"
+        calls_log.write_text("")
+
+        res = self.run_update(["--docker-bin", mock_docker, "--root-dir", str(self.isolated_root)])
+        self.assertNotEqual(res.returncode, 0)
+        self.assertIn("Failed to start updated application services", res.stderr)
+        calls = calls_log.read_text()
+        self.assertIn("stop -t 30 resolver", calls)
+        self.assertNotIn("stop -t 30 sync", calls)
+        self.assertNotIn("stop -t 30 database", calls)
+        self.assertEqual((self.isolated_root / ".state_resolver").read_text().strip(), "exited")
+        self.assertEqual((self.isolated_root / ".state_sync").read_text().strip(), "exited")
+        self.assertEqual((self.isolated_root / ".state_database").read_text().strip(), "running")
+
+    def test_update_keeps_sync_withheld_and_cleans_only_resolver_when_unauthorized(self):
+        mock_docker = make_mock_docker(
+            self.isolated_root, schema_status="current", auth_check_ok=False,
+            resolver_health="unhealthy")
+        self.init_standalone_env(mock_docker)
+        calls_log = self.isolated_root / "docker_calls.log"
+        calls_log.write_text("")
+
+        res = self.run_update(["--docker-bin", mock_docker, "--root-dir", str(self.isolated_root)])
+        self.assertNotEqual(res.returncode, 0)
+        calls = calls_log.read_text()
+        self.assertIn("stop -t 30 resolver", calls)
+        self.assertNotIn("stop -t 30 sync", calls)
+        self.assertNotIn("up -d --no-build resolver sync", calls)
+        self.assertEqual((self.isolated_root / ".state_resolver").read_text().strip(), "exited")
+        self.assertEqual((self.isolated_root / ".state_sync").read_text().strip(), "exited")
+        self.assertEqual((self.isolated_root / ".state_database").read_text().strip(), "running")
+
+    def test_make_update_forwards_version_and_backup_confirmation_noninteractively(self):
+        """The existing make update call site still works with APP_VERSION and the new flag."""
+        mock_docker = make_mock_docker(
+            self.isolated_root, schema_status="behind",
+            status_sequence=[(0, "Current Version: 51\nStatus:          1 PENDING"),
+                             (0, "Current Version: 52\nStatus:          UP TO DATE")])
+        self.init_standalone_env(mock_docker)
+        env = os.environ.copy()
+        env.update({
+            "UPDATE_ROOT_DIR": str(self.isolated_root),
+            "DOCKER_BIN": mock_docker,
+            "CONFIRM_SCHEMA_UPGRADE": "1",
+        })
+        res = subprocess.run(
+            ["make", "-C", str(ROOT), "--no-print-directory", "update"],
+            env=env, capture_output=True, text=True, timeout=30,
+        )
+        self.assertEqual(res.returncode, 0, f"make update failed:\n{res.stdout}\n{res.stderr}")
+        self.assertIn("Update Succeeded", res.stdout)
+        self.assertIn("Updating Adult Hub Standalone to version 0.8.5", res.stdout)
+        calls = (self.isolated_root / "docker_calls.log").read_text()
+        self.assertIn("run --rm --no-deps migration", calls)
 
 
 if __name__ == "__main__":

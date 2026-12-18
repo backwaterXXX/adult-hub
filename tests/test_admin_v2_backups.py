@@ -58,15 +58,20 @@ def make_admin(directory, *, denied=None):
     return admin
 
 
+def stamp(age_seconds=0):
+    """A timestamp relative to now, so a 24-hour verification window cannot age the fixture."""
+    return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(time.time() - age_seconds))
+
+
 def valid_history(name, token, *, verified_ok=True, failure_code=None,
-                  checksum_status="valid", archive_status="valid"):
+                  checksum_status="valid", archive_status="valid", verified_ago=60):
     return {
         "available": True,
         "latest_verifications": {name: {
             "filename": name, "version_token": token,
             "checksum_status": checksum_status, "archive_status": archive_status,
             "verified_ok": verified_ok, "failure_code": failure_code,
-            "verified_at": "2026-12-17T10:00:00Z",
+            "verified_at": stamp(verified_ago),
         }},
         "latest_restore_tests": {},
         "verifications": [],
@@ -147,12 +152,17 @@ class TestAdminV2Backups(unittest.IsolatedAsyncioTestCase):
             version = backup_state.archive_version(backup)
             admin = make_admin(root)
             history = valid_history(backup.name, version["version_token"])
+            self.assertTrue(backup_state.verification_is_valid(
+                history["latest_verifications"][backup.name], version["version_token"],
+                now=int(time.time()),
+                max_age_seconds=backup_state.max_verification_age_seconds()),
+                "the fixture verification must be inside the allowed age")
             history["latest_restore_tests"] = {backup.name: {
                 "id": 1, "job_id": "job-1", "filename": backup.name,
                 "version_token": version["version_token"], "outcome": "passed",
                 "cleanup_failed": False, "duration_ms": 123, "catalog_rows": 3,
-                "schema_version": 48, "verified_at": "2026-12-17T10:01:00Z",
-                "finished_at": "2026-12-17T10:01:00Z",
+                "schema_version": 48, "verified_at": stamp(50),
+                "finished_at": stamp(50),
             }}
             admin._backup_status = lambda: {
                 "available": True, "inventory_available": True, "count": 1, "total_bytes": 7,
@@ -376,6 +386,118 @@ class TestAdminV2Backups(unittest.IsolatedAsyncioTestCase):
                                                {"filename": old_snapshot.name}, method="POST"))
             self.assertEqual(legacy.status_code, 404)
             target.assert_not_called()
+
+    async def test_restore_test_names_an_expired_verification_instead_of_a_broken_backup(self):
+        """An old record is not a bad copy: the operator only has to verify again."""
+        with tempfile.TemporaryDirectory() as directory:
+            backup = Path(directory) / "adulthub-nightly.dump.gz"
+            backup.write_bytes(b"archive bytes")
+            admin = make_admin(directory)
+            restore = next(route.endpoint for route in admin_v2_backups.build_router(admin).routes
+                           if route.path == "/api/v2/backups/restore-test")
+            token = backup_state.archive_version(backup)["version_token"]
+            age = backup_state.max_verification_age_seconds() + 3600
+            expired = valid_history(backup.name, token, verified_ago=age)
+            with patch("resolver.admin_v2_backups.db.restore_test_target_available", return_value=True), \
+                 patch.object(backup_state, "load_backup_state", return_value=expired), \
+                 patch.object(admin_v2_backups, "_verify") as verify, \
+                 patch("common.job_queue.enqueue_job") as enqueue:
+                response = await restore(request("/admin/api/v2/backups/restore-test",
+                                                 {"filename": backup.name}, method="POST"))
+
+            body = json.loads(response.body)
+            self.assertEqual(response.status_code, 409)
+            self.assertEqual(body["code"], "verification_expired")
+            self.assertEqual(body["verification"], "expired")
+            self.assertIn("older than the allowed age", body["error"])
+            enqueue.assert_not_called()
+            verify.assert_not_called()
+
+    async def test_restore_test_separates_missing_failed_and_unusable_records(self):
+        with tempfile.TemporaryDirectory() as directory:
+            backup = Path(directory) / "adulthub-nightly.dump.gz"
+            backup.write_bytes(b"archive bytes")
+            admin = make_admin(directory)
+            restore = next(route.endpoint for route in admin_v2_backups.build_router(admin).routes
+                           if route.path == "/api/v2/backups/restore-test")
+            token = backup_state.archive_version(backup)["version_token"]
+            cases = [
+                (valid_history(backup.name, "v9:other-version"), "verification_required", "missing"),
+                (valid_history(backup.name, token, verified_ok=False,
+                               checksum_status="mismatch", failure_code="checksum_mismatch"),
+                 "checksum_mismatch", "failed"),
+                (valid_history(backup.name, token, archive_status="invalid",
+                               failure_code="archive_invalid"), "archive_invalid", "failed"),
+                (valid_history(backup.name, token, verified_ago=999999), "verification_expired", "expired"),
+            ]
+            for history, expected_code, expected_state in cases:
+                with self.subTest(code=expected_code, state=expected_state), \
+                        patch("resolver.admin_v2_backups.db.restore_test_target_available", return_value=True), \
+                        patch.object(backup_state, "load_backup_state", return_value=history), \
+                        patch("common.job_queue.enqueue_job") as enqueue:
+                    response = await restore(request("/admin/api/v2/backups/restore-test",
+                                                     {"filename": backup.name}, method="POST"))
+                body = json.loads(response.body)
+                self.assertEqual(response.status_code, 409)
+                self.assertEqual(body["code"], expected_code)
+                self.assertEqual(body["verification"], expected_state)
+                enqueue.assert_not_called()
+
+    async def test_inventory_marks_an_aged_verification_expired_not_failed(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            backup = root / "adulthub-nightly.dump.gz"
+            backup.write_bytes(b"archive")
+            (root / "adulthub-nightly.dump.gz.sha256").write_text("0" * 64 + "  " + backup.name + "\n")
+            version = backup_state.archive_version(backup)
+            admin = make_admin(root)
+            admin._backup_status = lambda: {
+                "available": True, "inventory_available": True, "count": 1, "total_bytes": 7,
+                "latest": {"name": backup.name, "size_bytes": 7, "modified_at": time.time(),
+                           "backup_type": "postgres_custom_dump", "checksum_status": "recorded"},
+                "files": [{"name": backup.name, "size_bytes": 7, "modified_at": time.time(),
+                           "backup_type": "postgres_custom_dump", "checksum_status": "recorded"}],
+            }
+            aged = valid_history(backup.name, version["version_token"], verified_ago=999999)
+            inventory = next(route.endpoint for route in admin_v2_backups.build_router(admin).routes
+                             if route.path == "/api/v2/backups")
+            with patch.object(backup_state, "load_backup_state", return_value=aged), \
+                 patch("resolver.admin_v2_backups.db.restore_test_target_available", return_value=True):
+                result = await inventory(request("/admin/api/v2/backups"))
+            item = result["items"][0]
+            self.assertEqual(item["state"], "verification_expired")
+            self.assertTrue(item["checksum_valid"], "the recorded sum is still valid; only time passed")
+            self.assertFalse(item["verification_valid"])
+            self.assertFalse(item["restore_passed"])
+
+
+class TestVerificationClassification(unittest.TestCase):
+    def test_states_are_distinct_and_never_promote_a_stale_record(self):
+        token = "v1:abc"
+        now = 1_800_000_000
+        base = {"version_token": token, "verified_ok": True, "checksum_status": "valid",
+                "archive_status": "valid",
+                "verified_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(now - 60))}
+        cases = [
+            (None, "missing"),
+            ({**base, "version_token": "v1:other"}, "missing"),
+            ({**base, "verified_ok": False}, "failed"),
+            ({**base, "checksum_status": "mismatch"}, "failed"),
+            ({**base, "archive_status": "invalid"}, "failed"),
+            ({**base, "verified_at": None}, "unusable"),
+            ({**base, "verified_at": "not-a-date"}, "unusable"),
+            ({**base, "verified_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(now - 7200))},
+             "expired"),
+            (base, "valid"),
+        ]
+        for record, expected in cases:
+            with self.subTest(expected=expected):
+                self.assertEqual(
+                    backup_state.verification_state(record, token, now=now, max_age_seconds=3600),
+                    expected)
+                self.assertEqual(
+                    backup_state.verification_is_valid(record, token, now=now, max_age_seconds=3600),
+                    expected == "valid")
 
 
 if __name__ == "__main__":

@@ -12,17 +12,13 @@
   <script defer src="/admin/assets-v2/admin-v2-library.js"></script>
   <script defer src="/admin/assets-v2/admin-v2-detail.js"></script>
   <script defer src="/admin/assets-v2/admin-v2-duplicates.js"></script>
-  <script defer src="/admin/assets-v2/admin-v2-people.js"></script>
   <script defer src="/admin/assets-v2/admin-v2-review.js"></script>
-  <script defer src="/admin/assets-v2/matching.js"></script>
-  <script defer src="/admin/assets-v2/proposals.js"></script>
+  <script defer src="/admin/assets-v2/admin-v2-video-reads.js"></script>
+  <script defer src="/admin/assets-v2/admin-v2-people.js"></script>
   <script defer src="/admin/assets-v2/devices.js"></script>
-  <script defer src="/admin/assets-v2/automation.js"></script>
-  <script defer src="/admin/assets-v2/phash-cast.js"></script>
   <script defer src="/admin/assets-v2/admin-v2-main.js"></script>
   <script defer src="/admin/assets-v2/section-tabs.js"></script>
   <script defer src="/admin/assets-v2/jobs.js"></script>
-  <script defer src="/admin/assets-v2/performers.js"></script>
   <script defer src="/admin/assets-v2/sources-core.js"></script>
   <script defer src="/admin/assets-v2/sources-details.js"></script>
   <script defer src="/admin/assets-v2/sources-editor.js"></script>
@@ -30,12 +26,10 @@
   <script defer src="/admin/assets-v2/sources-telegram.js"></script>
   <script defer src="/admin/assets-v2/sources-main.js"></script>
   <script defer src="/admin/assets-v2/backups.js"></script>
-  <script defer src="/admin/assets-v2/quality.js"></script>
   <script defer src="/admin/assets-v2/diagnostics.js"></script>
   <script defer src="/admin/assets-v2/maintenance.js"></script>
   <script defer src="/admin/assets-v2/quarantine.js"></script>
   <script defer src="/admin/assets-v2/schedules.js"></script>
-  <script defer src="/admin/assets-v2/admin-v2-usage.js"></script>
 </head>
 <body>
   <a class="skip-link" href="#main-content">Skip to main content</a>
@@ -49,13 +43,9 @@
       <nav class="primary-nav" aria-label="Sections">
         <a href="#start" data-route="start"><span class="nav-icon" aria-hidden="true">⌂</span>Overview</a>
         <a href="#library" data-route="library"><span class="nav-icon" aria-hidden="true">▤</span>Library</a>
-        <a href="#performers" data-route="performers"><span class="nav-icon" aria-hidden="true">♙</span>Performers</a>
+        <a href="#performers" data-route="performers"><span class="nav-icon" aria-hidden="true">♙</span>People</a>
         <a href="#sources" data-route="sources"><span class="nav-icon" aria-hidden="true">◉</span>Sources</a>
-        <a href="#jobs" data-route="jobs"><span class="nav-icon" aria-hidden="true">◷</span>Tasks</a>
-        <a href="#schedules" data-route="schedules"><span class="nav-icon" aria-hidden="true">◷</span>Schedules</a>
-        <a href="#usage" data-route="usage"><span class="nav-icon" aria-hidden="true">▮</span>Usage</a>
-        <a href="#automation" data-route="automation"><span class="nav-icon" aria-hidden="true">◎</span>Automation</a>
-        <a href="#system" data-route="system"><span class="nav-icon" aria-hidden="true">⚙</span>System</a>
+        <a href="#maintenance" data-route="maintenance"><span class="nav-icon" aria-hidden="true">⚙</span>Maintenance</a>
       </nav>
       <div class="sidebar-bottom">
         <div class="sidebar-note"><span class="live-dot" aria-hidden="true"></span><span><strong>Admin</strong><small>v__APP_VERSION__</small></span></div>
@@ -67,8 +57,8 @@
         <button class="mobile-menu" id="menuButton" type="button" aria-label="Open navigation" aria-expanded="false">☰</button>
         <div class="breadcrumbs"><span>ADMIN</span><span aria-hidden="true">/</span><strong id="crumbCurrent">Overview</strong></div>
         <div class="topbar-actions">
-          <a class="service-status" id="serviceStatus" href="#system" data-state="checking" aria-live="polite" aria-atomic="true" aria-label="Service status. Open System."><span class="state-dot" aria-hidden="true"></span><span>Checking services…</span></a>
-          <a class="service-status active-tasks" id="activeTasks" href="#jobs?tab=tasks" data-state="checking" aria-label="Checking tasks. Open Tasks."><span class="state-dot" aria-hidden="true"></span><span>Checking tasks…</span></a>
+          <a class="service-status" id="serviceStatus" href="#maintenance?tab=status" data-state="checking" aria-live="polite" aria-atomic="true" aria-label="Service status. Open Maintenance, service status."><span class="state-dot" aria-hidden="true"></span><span>Checking services…</span></a>
+          <a class="service-status active-tasks" id="activeTasks" href="#maintenance" data-state="checking" aria-label="Checking tasks. Open Tasks."><span class="state-dot" aria-hidden="true"></span><span>Checking tasks…</span></a>
           <button class="theme-toggle" id="themeToggle" type="button" aria-label="Change theme" title="Change theme"><span aria-hidden="true">◐</span></button>
         </div>
       </header>
@@ -78,13 +68,20 @@
         <div id="taskReceipt" class="state-banner" role="status" hidden></div>
         <div id="legacyScreenNotice" class="state-banner" role="status" hidden></div>
         <section class="view" data-view="start" aria-labelledby="pageTitle">
-          <h1 class="sr-only" id="pageTitle">Overview</h1>
-          <div class="jobs-filter-actions"><button class="button button-quiet" type="button" data-action="refresh-status">Refresh status</button></div>
+          <div class="page-heading">
+            <div>
+              <p class="eyebrow">OVERVIEW</p>
+              <h1 id="pageTitle">Overview</h1>
+              <p class="page-intro">Library size, the last synchronization and the newest backup. Only problems that need a person appear here; every technical count is in Maintenance.</p>
+            </div>
+            <div class="jobs-filter-actions"><button class="button button-quiet" type="button" data-action="refresh-status">Refresh</button></div>
+          </div>
           <div id="statusState" class="state-banner state-loading" role="status"><span class="spinner" aria-hidden="true"></span><span>Checking system status…</span></div>
           <div id="statusContent" hidden>
             <div class="status-grid" id="statusCards"></div>
             <section class="panel problems-panel" aria-labelledby="problemsTitle">
-              <div class="panel-heading"><div><p class="eyebrow">PROBLEMS</p><h2 id="problemsTitle">What needs attention</h2><p class="page-intro">Grouped by problem type and the operation that reported it.</p></div><span class="panel-icon" aria-hidden="true">↗</span></div>
+              <div class="panel-heading"><div><p class="eyebrow">PROBLEMS</p><h2 id="problemsTitle">What needs attention</h2><p class="page-intro">Each problem has one next step. Normal work, running tasks and scanner traffic never appear here.</p></div><span class="panel-icon" aria-hidden="true">↗</span></div>
+              <p id="overviewProblemsLine" class="panel-footnote" role="status">Loading problems…</p>
               <p id="problemCompleteness" class="panel-footnote" hidden></p>
               <div id="problemGroups" class="problem-groups"></div>
               <details class="all-problems" id="allProblems">
@@ -105,10 +102,7 @@
           <nav class="section-tabs library-section-tabs" id="libraryTabList" role="tablist" aria-label="Library">
             <a href="#library" id="libraryVideosTab" role="tab" aria-selected="true" aria-controls="libraryVideosPane">Videos</a>
             <a href="#library?tab=duplicates" id="libraryDuplicatesTab" role="tab" aria-selected="false" aria-controls="libraryDuplicatesPane">Duplicates</a>
-            <a href="#library?tab=suggestions" id="librarySuggestionsTab" role="tab" aria-selected="false" aria-controls="librarySuggestionsPane">Metadata suggestions</a>
-            <a href="#library?tab=quarantine" id="libraryQuarantineTab" role="tab" aria-selected="false" aria-controls="libraryQuarantinePane">Quarantine</a>
-            <a href="#library?tab=matching" id="libraryMatchingTab" role="tab" aria-selected="false" aria-controls="libraryMatchingPane">Catalog matching</a>
-            <a href="#library?tab=proposals" id="libraryProposalsTab" role="tab" aria-selected="false" aria-controls="libraryProposalsPane">Cast proposals</a>
+            <a href="#library?tab=quarantine" id="libraryQuarantineTab" role="tab" aria-selected="false" aria-controls="libraryQuarantinePane">Hidden and quarantine</a>
           </nav>
           <div class="library-pane" id="libraryVideosPane" role="tabpanel" aria-labelledby="libraryVideosTab">
           <section class="panel library-panel">
@@ -160,14 +154,6 @@
               </section>
             </section>
           </div>
-          <div class="library-pane" id="librarySuggestionsPane" role="tabpanel" aria-labelledby="librarySuggestionsTab" hidden>
-            <section class="panel metadata-proposals" aria-labelledby="metadataProposalsTitle">
-              <div class="panel-heading"><div><h2 class="sr-only" id="metadataProposalsTitle" tabindex="-1">Metadata suggestions</h2><p class="page-intro">External matches that differ from existing catalog values. Compare Current with the suggested value, edit it if needed, preview the whole set, then queue the update or reject the suggestion.</p></div><div class="jobs-filter-actions"><button class="button button-quiet" type="button" id="metadataProposalsRefresh">Refresh suggestions</button></div></div>
-              <div id="metadataProposalsFeedback" class="catalog-feedback" role="status" aria-live="polite">Loading metadata suggestions…</div>
-              <div id="metadataProposalsRows" class="operation-history-list" aria-live="polite"></div>
-              <nav id="metadataProposalsPagination" class="pagination" aria-label="Metadata suggestion pages" hidden></nav>
-            </section>
-          </div>
           <div class="library-pane" id="libraryQuarantinePane" role="tabpanel" aria-labelledby="libraryQuarantineTab" hidden>
             <section class="panel organize-panel" aria-labelledby="libraryQuarantineTitle">
               <div class="panel-heading"><div><p class="eyebrow">REVERSIBLE DECISIONS</p><h2 id="libraryQuarantineTitle">Hidden and quarantined items</h2><p class="page-intro">Review active decisions and restore an item when needed.</p></div><div class="jobs-filter-actions"><button class="button button-quiet" id="quarantineExport" type="button">Export report</button></div></div>
@@ -180,556 +166,230 @@
               <div id="orphanQuarantineRows" class="quarantine-review-list"></div>
             </section>
           </div>
-          <div class="library-pane" id="libraryMatchingPane" role="tabpanel" aria-labelledby="libraryMatchingTab" hidden>
-            <section class="panel organize-panel" aria-labelledby="libraryMatchingTitle">
-              <div class="panel-heading"><div><p class="eyebrow">IDENTIFICATION FUNNEL</p><h2 id="libraryMatchingTitle">Catalog matching</h2><p class="page-intro">Where the unidentified films are and how each strategy performs. Read-only overview; no matching runs from this screen.</p></div><div class="jobs-filter-actions"><button class="button button-quiet" id="matchingRefresh" type="button">Refresh</button></div></div>
-              <div id="matchingFeedback" class="catalog-feedback" role="status">Ready to load the matching funnel.</div>
-              <div id="matchingSummary" class="status-grid"></div>
-              <div class="panel-heading"><div><p class="eyebrow">BY STRATEGY</p><h3>Films matched per strategy</h3><p class="page-intro">The strategy recorded as the source of each accepted scene match.</p></div></div>
-              <div id="matchingMatchedRows"></div>
-              <div class="panel-heading"><div><p class="eyebrow">ATTEMPTS</p><h3>Lookup efficiency</h3><p class="page-intro">Hit rate counts found against found plus no-match, so retried errors do not flatter it.</p></div></div>
-              <div id="matchingAttemptRows"></div>
-              <div class="panel-heading"><div><p class="eyebrow">BY CHANNEL</p><h3>Largest backlogs</h3><p class="page-intro">Unmatched films per channel with the material available to identify them.</p></div></div>
-              <div id="matchingChannelRows"></div>
-            </section>
-          </div>
-          <div class="library-pane" id="libraryProposalsPane" role="tabpanel" aria-labelledby="libraryProposalsTab" hidden>
-            <section class="panel organize-panel" aria-labelledby="libraryProposalsTitle">
-              <div class="panel-heading"><div><p class="eyebrow">CAST PROPOSALS</p><h2 id="libraryProposalsTitle">Review queue</h2><p class="page-intro">Every source that believes a performer belongs to a film writes one proposal here. Approving records the decision; it never writes cast entries.</p></div><div class="jobs-filter-actions"><button class="button button-quiet" type="button" data-proposal-filter="pending">Waiting</button><button class="button button-quiet" type="button" data-proposal-filter="approved">Approved</button><button class="button button-quiet" type="button" data-proposal-filter="rejected">Rejected</button><button class="button button-quiet" type="button" data-proposal-filter="skipped">Not sure</button><button class="button button-quiet" id="proposalRefresh" type="button">Refresh</button></div></div>
-              <div id="proposalFeedback" class="catalog-feedback" role="status">Ready to load the proposal queue.</div>
-              <div id="proposalSummary" class="status-grid"></div>
-              <div class="panel-heading"><div><p class="eyebrow">QUEUE</p><h3>Proposals</h3><p class="page-intro">Confidence and evidence come from the source; the decision belongs to a person.</p></div><div class="jobs-filter-actions" role="group" aria-label="Proposal queue"><button class="button button-quiet" type="button" data-proposal-kind="cast" aria-pressed="true">Cast</button><button class="button button-quiet" type="button" data-proposal-kind="performer_name" aria-pressed="false">Names</button><button class="button button-quiet" type="button" data-proposal-kind="metadata" aria-pressed="false">Metadata</button><button class="button button-quiet" type="button" id="proposalGroupToggle" aria-pressed="false">Group by claim</button><label class="jobs-filter-label" for="proposalSourceFilter">Source <select id="proposalSourceFilter"><option value="">any</option><option value="caption">caption</option><option value="filename">filename</option><option value="title">title</option><option value="stashdb">StashDB</option><option value="ocr">OCR</option><option value="phash">pHash</option></select></label></div></div>
-              <div id="proposalRows"></div>
-              <div id="proposalQueueRows" hidden></div>
-              <div class="panel-heading"><div><p class="eyebrow">BY SOURCE</p><h3>Where the proposals come from</h3><p class="page-intro">Last seven days.</p></div></div>
-              <div id="proposalSourceRows"></div>
-              <div class="panel-heading"><div><p class="eyebrow">HISTORY</p><h3>Decisions recorded</h3><p class="page-intro">Every approval, rejection and revert is appended, so a decision can be explained and undone.</p></div></div>
-              <div id="proposalHistoryRows"></div>
-            </section>
-          </div>
           <dialog class="operation-dialog" id="metadataDialog" aria-labelledby="metadataDialogTitle"><section class="operation-dialog-panel"><button class="drawer-close" type="button" aria-label="Close metadata editor" data-close-dialog="metadataDialog">×</button><div id="metadataDialogContent"></div><div class="operation-dialog-actions" id="metadataDialogActions"></div></section></dialog>
         </section>
 
-        <section class="view" data-view="performers" aria-labelledby="performersTitle" hidden>
-          <h1 class="sr-only" id="performersTitle">Performers</h1>
-          <nav class="section-tabs performer-section-tabs" id="performersTabList" role="tablist" aria-label="Performers">
-            <a href="#performers?tab=directory" id="performerDirectoryTab" role="tab" aria-selected="false" aria-controls="performerDirectoryPane">Directory</a>
-            <a href="#performers?tab=review" id="performerReviewTab" role="tab" aria-selected="true" aria-controls="performerReviewPane">Review matches</a>
-            <a href="#performers?tab=name-variants" id="performerNameVariantsTab" role="tab" aria-selected="false" aria-controls="performerNameVariantsPane">Name variants</a>
-          </nav>
-          <div class="library-pane" id="performerDirectoryPane" role="tabpanel" aria-labelledby="performerDirectoryTab" hidden>
+        <section class="view" data-view="performers" hidden aria-labelledby="peopleTitle">
+          <div class="page-heading"><div><p class="eyebrow">PEOPLE</p><h1 id="peopleTitle">People</h1><p class="page-intro">Search the catalog and correct a name, its aliases or its profile on the person itself. An uncertain name is not a task and is not queued for approval.</p></div></div>
+          <div class="library-pane" id="performerDirectoryPane" role="region" aria-labelledby="performerDirectoryTitle">
             <section class="panel organize-panel" aria-labelledby="performerDirectoryTitle">
-              <div class="panel-heading"><div><h2 class="sr-only" id="performerDirectoryTitle">Directory</h2><p class="page-intro">Search the canonical performer catalog, review aliases, and open a filmography.</p></div></div>
+              <div class="panel-heading"><div><h2 class="sr-only" id="performerDirectoryTitle">Directory</h2><p class="page-intro">Search by name or alias, then open one person to correct the name, the aliases or the profile.</p></div></div>
               <form id="peopleFilters" class="filter-bar"><div class="filter-search"><label for="peopleQuery">Search people</label><div class="input-with-icon"><span aria-hidden="true">⌕</span><input id="peopleQuery" type="search" maxlength="200" placeholder="Performer name or alias"></div></div></form>
               <div id="peopleFeedback" class="catalog-feedback" role="status"></div>
               <div id="peopleState" class="catalog-state" hidden role="status"></div>
               <div id="peopleTableWrap" class="table-wrap" hidden><table class="video-table"><thead><tr><th>Person</th><th>Aliases</th><th>Videos</th><th>Bio</th><th>Photo</th><th><span class="sr-only">Details</span></th></tr></thead><tbody id="peopleRows"></tbody></table></div>
               <div id="peoplePagination" class="pagination" hidden><button class="button button-quiet" type="button" id="peoplePrev">← Previous</button><span id="peoplePageInfo">Page 1</span><button class="button button-quiet" type="button" id="peopleNext">Next →</button></div>
             </section>
+          </div>
             <dialog id="personDetailDialog" class="source-detail performer-detail-drawer" aria-labelledby="personDetailTitle"><article class="source-detail-panel detail-drawer" tabindex="-1"><button class="drawer-close" type="button" aria-label="Close person details" data-close-dialog="personDetailDialog">×</button><div id="personDetailContent"></div></article></dialog>
-          </div>
-          <div class="library-pane" id="performerReviewPane" role="tabpanel" aria-labelledby="performerReviewTab">
-          <section id="performerCollisionPane" class="panel" aria-labelledby="performerCollisionTitle">
-            <div class="panel-heading"><div><p class="eyebrow">COLLISIONS</p><h2 id="performerCollisionTitle">Ambiguous aliases by identity collision</h2><p class="page-intro">Aliases that match more than one catalogue performer. Reject the whole collision or assign every alias to one performer.</p></div><div class="jobs-filter-actions"><button class="button button-quiet" id="performerCollisionRefresh" type="button">Refresh collisions</button></div></div>
-            <div id="performerCollisionFeedback" class="catalog-feedback" role="status">Ready to load collisions.</div>
-            <div id="performerCollisionRows" class="performer-proposal-list" aria-live="polite"></div>
-          </section>
-          <section id="performerProposalsPane" class="panel" aria-labelledby="performerProposalsTitle">
-            <div class="panel-heading"><div><p class="eyebrow">RECOGNITION PROPOSALS</p><h2 id="performerProposalsTitle" tabindex="-1">Names detected in titles</h2><p class="page-intro">Repeated names that are not yet matched to a catalogued performer. Resolve clear matches automatically; ambiguous identities stay queued without guessing.</p></div><div class="jobs-filter-actions"><button class="button button-quiet" id="performersRefresh" type="button">Refresh</button><button class="button button-primary" id="performersReconcile" type="button">Resolve clear matches</button></div></div>
-            <div class="catalog-toolbar"><div id="performersFeedback" class="catalog-feedback" role="status">Ready to load repeated names.</div><span id="performersCount" class="catalog-feedback"></span></div>
-            <div id="performersState" class="catalog-state" hidden role="status"></div>
-            <div id="performerProposalRows" class="performer-proposal-list" aria-live="polite"></div>
-            <nav id="performerProposalPagination" class="catalog-toolbar" aria-label="Performer proposal pages" hidden></nav>
-          </section>
-          </div>
-          <div class="library-pane" id="performerNameVariantsPane" role="tabpanel" aria-labelledby="performerNameVariantsTab" hidden>
-          <section id="performerNameMatchingPane" class="panel operation-history-panel" aria-labelledby="fuzzyTitle">
-            <div class="panel-heading"><div><p class="eyebrow">NAME VARIANTS</p><h2 id="fuzzyTitle" tabindex="-1">Name variants</h2><p class="page-intro">Scan for likely spelling variants. Review suggestions and merge variant names into canonical performers.</p></div></div>
-            <div class="filter-bar">
-              <div class="filter-field"><label for="fuzzyThreshold">Similarity threshold</label><input id="fuzzyThreshold" type="number" min="0.80" max="0.99" step="0.01" value="0.88"></div>
-              <div class="filter-field"><label for="fuzzyCategory">Category</label><select id="fuzzyCategory"><option value="">All categories</option><option value="diacritics">Diacritics</option><option value="spacing_case_punct">Case / spacing</option><option value="suffix_nickname">Suffix / nickname</option><option value="similarity">Similarity / typo</option></select></div>
-              <div class="jobs-filter-actions"><button class="button button-primary" type="button" id="fuzzyScan">Scan database</button><button class="button button-quiet" type="button" id="fuzzyReviewSelected" disabled>Merge selected (0)</button></div>
-            </div>
-            <div id="fuzzyFeedback" class="catalog-feedback" role="status" aria-live="polite">Run a scan to review possible name variants.</div>
-            <div id="fuzzyRows" class="operation-history-list" aria-live="polite"></div>
-            <div id="fuzzyPagination" class="pagination" hidden><button class="button button-quiet" type="button" id="fuzzyPrev">← Previous</button><span id="fuzzyPageInfo">Page 1</span><button class="button button-quiet" type="button" id="fuzzyNext">Next →</button></div>
-          </section>
-          </div>
         </section>
 
-        <section class="view" data-view="operational" hidden aria-labelledby="operationalTitle">
-          <div class="page-heading sr-only"><div><p class="eyebrow" id="operationalEyebrow">OPERATIONS</p><h1 id="operationalTitle">Sources</h1><p class="page-intro" id="operationalIntro"></p></div></div>
-          <nav class="section-tabs" id="systemSectionTabs" aria-label="System" hidden>
-            <a href="#system" data-system-tab="status">Status</a>
-            <a href="#system?tab=backups" data-system-tab="backups">Backups</a>
-            <a href="#system?tab=maintenance" data-system-tab="maintenance">Maintenance</a>
-            <a href="#system?tab=devices" data-system-tab="devices">Devices</a>
+        <section class="view" data-view="sources" hidden aria-labelledby="sourcesPageTitle">
+          <h1 class="sr-only" id="sourcesPageTitle">Sources</h1>
+          <div class="page-heading"><div><p class="eyebrow" id="operationalEyebrow">SOURCES</p><p class="page-intro" id="operationalIntro"></p></div></div>
+        <div id="sourcesView">
+          <nav class="section-tabs" aria-label="Sources"><a href="#sources" data-sources-tab="channels">Channels</a><a href="#sources?tab=history" data-sources-tab="history">Sync history</a></nav>
+          <div id="sourcesNotice" class="state-banner sources-notice" hidden role="status"></div>
+          <section class="panel telegram-account-panel" id="telegramAccountCard" aria-labelledby="telegramAccountHeading">
+            <div class="panel-heading">
+              <div>
+                <p class="eyebrow">TELEGRAM PROVIDER</p>
+                <h2 id="telegramAccountHeading">Telegram Accounts</h2>
+                <p class="page-intro" id="telegramAccountIntro">Manage connected MTProto user accounts and channel access routing.</p>
+              </div>
+              <div class="account-actions">
+                <button class="button button-quiet" type="button" id="telegramAccountsRefreshBtn">Refresh</button>
+                <button class="button button-primary" type="button" id="telegramLoginButton">Add Telegram account</button>
+              </div>
+            </div>
+            <div id="telegramAccountBanner" class="state-banner" role="status" hidden></div>
+            <div id="telegramAccountsContainer" class="telegram-accounts-wrap"></div>
+          </section>
+          <section class="panel sources-panel" id="sourceChannelsPane">
+            <form id="sourcesFilters" class="filter-bar sources-filter-bar">
+              <div class="filter-search"><label for="sourcesQuery">Search</label><div class="input-with-icon"><span aria-hidden="true">⌕</span><input id="sourcesQuery" type="search" name="q" placeholder="Channel, studio, or provider" autocomplete="off"></div></div>
+              <div class="filter-field"><label for="sourcesStatusFilter">Status</label><select id="sourcesStatusFilter" name="status"><option value="">All statuses</option><option value="enabled">Enabled</option><option value="disabled">Disabled</option><option value="succeeded">Latest run succeeded</option><option value="failed">Latest run failed</option><option value="never">Never synced</option></select></div>
+              <div class="jobs-filter-actions"><button class="button button-quiet" type="button" id="sourcesRefresh">Refresh</button><button class="button button-primary" type="button" id="sourcesAddChannel">Add Telegram channel</button><button class="button button-quiet" type="button" id="sourcesClearFilters">Clear filters</button></div>
+            </form>
+            <div class="catalog-toolbar"><div id="sourcesFeedback" class="catalog-feedback" role="status">Ready to load sources.</div></div>
+            <div id="sourcesState" class="catalog-state" role="status"></div>
+            <div id="sourcesTableWrap" class="table-wrap" hidden>
+              <table class="video-table sources-table">
+                <thead><tr>
+                  <th aria-sort="ascending"><button class="table-sort-button" type="button" data-source-sort="channel">Channel <span class="table-sort-indicator" aria-hidden="true">↑</span></button></th>
+                  <th aria-sort="none"><button class="table-sort-button" type="button" data-source-sort="status">Status <span class="table-sort-indicator" aria-hidden="true">↕</span></button></th>
+                  <th aria-sort="none"><button class="table-sort-button" type="button" data-source-sort="videos">Videos <span class="table-sort-indicator" aria-hidden="true">↕</span></button></th>
+                  <th aria-sort="none"><button class="table-sort-button" type="button" data-source-sort="latest">Latest result <span class="table-sort-indicator" aria-hidden="true">↕</span></button></th>
+                  <th aria-sort="none"><button class="table-sort-button" type="button" data-source-sort="last-sync">Last sync <span class="table-sort-indicator" aria-hidden="true">↕</span></button></th>
+                  <th><span class="sr-only">Actions</span></th>
+                </tr></thead>
+                <tbody id="sourcesRows"></tbody>
+              </table>
+            </div>
+            <nav id="sourcesPagination" class="pagination" aria-label="Source pages" hidden></nav>
+          </section>
+          <section class="panel source-run-history-panel" id="sourceHistoryPane" hidden aria-labelledby="sourceRunHistoryTitle">
+            <div class="panel-heading"><div><p class="eyebrow">SYNCHRONIZATION</p><h2 id="sourceRunHistoryTitle">Recent sync runs</h2><p class="page-intro">Review recent outcomes, timing, source failures, and HTTP retry counts.</p></div></div>
+            <div id="sourcesHistoryFeedback" class="catalog-feedback" role="status" aria-live="polite">Loading sync history…</div>
+            <div id="sourcesHistoryRows" class="operation-history-list" aria-live="polite"></div>
+            <nav id="sourcesHistoryPagination" class="pagination" aria-label="Sync history pages" hidden></nav>
+          </section>
+          <dialog class="source-detail" id="sourceDetailDialog" aria-labelledby="sourceDetailTitle">
+            <article class="source-detail-panel" tabindex="-1">
+              <button type="button" class="drawer-close" data-source-detail-close aria-label="Close channel details">×</button>
+              <div id="sourceDetailContent"></div>
+            </article>
+          </dialog>
+          <dialog class="operation-dialog telegram-auth-dialog" id="telegramAuthDialog" aria-labelledby="telegramAuthTitle">
+            <section class="operation-dialog-panel">
+              <button type="button" class="drawer-close" id="telegramAuthClose" aria-label="Close Telegram login wizard">×</button>
+              <div class="panel-heading">
+                <div>
+                  <p class="eyebrow">TELEGRAM AUTHORIZATION</p>
+                  <h2 id="telegramAuthTitle">Telegram Login Wizard</h2>
+                </div>
+              </div>
+              <div id="telegramAuthBanner" class="state-banner" role="status" hidden></div>
+              <div id="telegramAuthBody"></div>
+            </section>
+          </dialog>
+          <dialog class="operation-dialog" id="telegramAccountActionDialog" aria-labelledby="telegramAccountActionTitle">
+            <section class="operation-dialog-panel">
+              <button type="button" class="drawer-close" id="telegramAccountActionClose" aria-label="Close dialog">×</button>
+              <div class="panel-heading">
+                <div>
+                  <p class="eyebrow">ACCOUNT MANAGEMENT</p>
+                  <h2 id="telegramAccountActionTitle">Telegram Account Action</h2>
+                </div>
+              </div>
+              <div id="telegramAccountActionBanner" class="state-banner" role="status" hidden></div>
+              <div id="telegramAccountActionBody"></div>
+            </section>
+          </dialog>
+        </div>
+        </section>
+
+        <section class="view" data-view="maintenance" hidden aria-labelledby="maintenancePageTitle">
+          <div class="page-heading"><div><p class="eyebrow">MAINTENANCE</p><h1 id="maintenancePageTitle">Maintenance</h1><p class="page-intro">Running work, schedules, backups, service state and devices. Technical detail lives here, not on the overview.</p></div></div>
+          <nav class="section-tabs" id="maintenanceTabList" role="tablist" aria-label="Maintenance">
+            <a href="#maintenance" id="maintenanceTasksTab" data-maintenance-tab="tasks" role="tab" aria-selected="true" aria-controls="mTasksPane">Tasks</a>
+            <a href="#maintenance?tab=schedules" id="maintenanceSchedulesTab" data-maintenance-tab="schedules" role="tab" aria-selected="false" aria-controls="mSchedulesPane">Schedules</a>
+            <a href="#maintenance?tab=backups" id="maintenanceBackupsTab" data-maintenance-tab="backups" role="tab" aria-selected="false" aria-controls="mBackupsPane">Backups</a>
+            <a href="#maintenance?tab=status" id="maintenanceStatusTab" data-maintenance-tab="status" role="tab" aria-selected="false" aria-controls="mStatusPane">Service status</a>
+            <a href="#maintenance?tab=actions" id="maintenanceActionsTab" data-maintenance-tab="actions" role="tab" aria-selected="false" aria-controls="mActionsPane">Actions</a>
+            <a href="#maintenance?tab=devices" id="maintenanceDevicesTab" data-maintenance-tab="devices" role="tab" aria-selected="false" aria-controls="mDevicesPane">Devices</a>
           </nav>
-          <section id="automationView" class="panel operation-history-panel" hidden aria-labelledby="automationTitle">
-            <nav class="section-tabs" id="automationTabList" role="tablist" aria-label="Automation">
-              <a href="#automation" id="automationCatalogTab" role="tab" aria-selected="true" aria-controls="automationCatalogPane">Catalog rules</a>
-              <a href="#automation?tab=phash-cast" id="automationPhashCastTab" role="tab" aria-selected="false" aria-controls="automationPhashCastPane">pHash &amp; face cast</a>
-            </nav>
-            <div id="automationCatalogPane" role="tabpanel" aria-labelledby="automationCatalogTab">
-            <div class="panel-heading"><div><p class="eyebrow">CATALOG AUTOMATION</p><h2 id="automationTitle">What the rules did, and what needs you</h2><p class="page-intro">Applied, approved and changed are three different numbers: a claim that was already true is closed without writing anything. Waiting claims are counted, not listed, because they need nobody.</p></div><div class="jobs-filter-actions"><button class="button button-quiet" type="button" id="automationRefresh">Refresh</button></div></div>
-            <div id="automationFeedback" class="catalog-feedback" role="status" aria-live="polite">Loading the automation summary…</div>
-            <dl class="automation-summary" id="automationNumbers"></dl>
-            <p id="automationStatus" class="panel-footnote" aria-live="polite"></p>
-            <section class="automation-attention" aria-labelledby="automationAttentionTitle">
-              <div class="panel-heading"><div><h3 id="automationAttentionTitle">Needs attention</h3><p class="page-intro">Only what is actually stuck: a failed pass, a write a hand-written value is blocking, a conflict between sources, an undo that did not finish. One row per problem, with the number of films behind it, and no limit on how many of these are shown.</p></div></div>
-              <div id="automationAttentionRows" class="operation-history-list" aria-live="polite"></div>
-            </section>
-            <section class="automation-optional" aria-labelledby="automationOptionalTitle">
-              <div class="panel-heading"><div><h3 id="automationOptionalTitle">Optional suggestions</h3><p class="page-intro">Names and metadata somebody could read whenever they like. Skipping them costs nothing: every film stays available, the automation keeps writing what it may write, and nothing here is a daily task.</p></div></div>
-              <p id="automationOptionalSummary" class="panel-footnote" aria-live="polite"></p>
-              <div id="automationOptionalRows" class="operation-history-list" aria-live="polite"></div>
-            </section>
-            <section class="automation-rules" aria-labelledby="automationRulesTitle">
-              <div class="panel-heading"><div><h3 id="automationRulesTitle">Rules</h3><p class="page-intro">Every rule has a stable id, the reason it exists and a switch. Switching one off takes effect on the next pass and is recorded in the rule row.</p></div></div>
-              <div class="table-wrap">
-                <table class="video-table automation-rules-table">
-                  <thead><tr><th>Rule</th><th>Decides</th><th>Decisions</th><th>Changes</th><th>Enabled</th></tr></thead>
-                  <tbody id="automationRuleRows"></tbody>
-                </table>
-              </div>
-            </section>
-            <section class="automation-history" aria-labelledby="automationHistoryTitle">
-              <div class="panel-heading"><div><h3 id="automationHistoryTitle">History</h3><p class="page-intro">Exceptions only by default. A revert is prepared first and written only when it is confirmed; a conflict means somebody edited the film after the automation did.</p></div></div>
-              <div class="filter-bar">
-                <div class="filter-field"><label for="automationDecisionFilter">Decision</label><select id="automationDecisionFilter"><option value="review" selected>Exceptions (review)</option><option value="">Every decision</option><option value="auto_apply">Applied automatically</option><option value="defer">Waiting</option><option value="reject">Rejected</option></select></div>
-                <div class="filter-field"><label for="automationOutcomeFilter">Outcome</label><select id="automationOutcomeFilter"><option value="" selected>Any outcome</option><option value="applied">Data changed</option><option value="closed">Already true</option><option value="queued_for_review">Queued for review</option><option value="failed">Failed</option><option value="reverted">Reverted</option></select></div>
-                <div class="filter-field automation-check"><input type="checkbox" id="automationChangedOnly"><label for="automationChangedOnly">Only rows that changed data</label></div>
-                <div class="filter-field automation-check"><input type="checkbox" id="automationConflictsOnly"><label for="automationConflictsOnly">Only source conflicts</label></div>
-                <button class="button button-quiet" type="button" id="automationAdvancedToggle" aria-expanded="false" aria-controls="automationHistoryWrap">Show the full queue</button>
-              </div>
-              <div class="table-wrap" id="automationHistoryWrap">
-                <table class="video-table automation-history-table">
-                  <thead><tr><th>When</th><th>Rule</th><th>Film</th><th>Decision</th><th>Outcome</th><th>Change</th><th><span class="sr-only">Actions</span></th></tr></thead>
-                  <tbody id="automationHistoryRows"></tbody>
-                </table>
-              </div>
-              <div class="pagination" id="automationHistoryPagination" hidden><button class="button button-quiet" type="button" id="automationHistoryPrev">← Previous</button><span id="automationHistoryPageInfo">Page 1</span><button class="button button-quiet" type="button" id="automationHistoryNext">Next →</button></div>
-            </section>
-            </div>
-            <div id="automationPhashCastPane" role="tabpanel" aria-labelledby="automationPhashCastTab" hidden>
-              <div class="panel-heading">
-                <div>
-                  <p class="eyebrow">SCHEDULED PHASH &amp; FACE CAST</p>
-                  <h2 id="phashCastTitle">Face analysis and reversible cast automation</h2>
-                  <p class="page-intro">Scheduled pHash frame analysis and automatic cast writes are governed separately, default to OFF, and never overwrite manual cast edits or expose raw biometric vectors.</p>
-                </div>
-                <div class="jobs-filter-actions">
-                  <button class="button button-quiet" type="button" id="phashCastRefresh">Refresh</button>
-                  <button class="button button-danger" type="button" id="phashCastEmergencyStop">Emergency stop (ALL OFF)</button>
-                </div>
-              </div>
-              <div id="phashCastReadOnlyBanner" class="state-banner" role="status" hidden></div>
-              <div id="phashCastFeedback" class="catalog-feedback" role="status" aria-live="polite">Loading pHash &amp; face-cast status…</div>
-
-              <section class="phash-cast-services" aria-labelledby="phashCastServicesTitle">
-                <h3 id="phashCastServicesTitle">Service states (sync vs resolver)</h3>
-                <p class="panel-footnote">Sync status is read only from sync’s own heartbeat; without a fresh heartbeat it is marked unknown rather than guessed from resolver.</p>
-                <div id="phashCastServiceCards" class="phash-cast-service-grid"></div>
-              </section>
-
-              <section class="phash-cast-filters-section" aria-labelledby="phashCastMetricsTitle">
-                <div class="panel-heading">
-                  <div>
-                    <h3 id="phashCastMetricsTitle">Pipeline films vs decisions</h3>
-                    <p class="panel-footnote" id="phashCastNoResultNote">No-result runs (no usable face or zero frames) do not open mandatory admin tasks.</p>
-                  </div>
-                </div>
-                <div class="filter-bar">
-                  <div class="filter-field"><label for="phashCastSourceFilter">Source</label><select id="phashCastSourceFilter"><option value="all">All sources</option><option value="phash-generation">Scheduled pHash-generation</option><option value="queue">Resolver queue</option></select></div>
-                  <div class="filter-field"><label for="phashCastWindowFilter">Window</label><select id="phashCastWindowFilter"><option value="24">Last 24 hours</option><option value="168" selected>Last 7 days</option><option value="720">Last 30 days</option><option value="">All time</option></select></div>
-                </div>
-                <h4 class="phash-cast-subhead">Films</h4>
-                <dl class="automation-summary" id="phashCastFilmMetrics"></dl>
-                <h4 class="phash-cast-subhead">Decisions &amp; outcomes</h4>
-                <dl class="automation-summary" id="phashCastDecisionMetrics"></dl>
-                <div id="phashCastBlockReasonsWrap" class="phash-cast-block-reasons" hidden>
-                  <h4 class="phash-cast-subhead">Block reasons &amp; SHADOW outcomes</h4>
-                  <ul id="phashCastBlockReasons" class="phash-cast-reason-list"></ul>
-                </div>
-              </section>
-
-              <section class="phash-cast-controls" aria-labelledby="phashCastControlsTitle">
-                <h3 id="phashCastControlsTitle">Switches &amp; mode control</h3>
-                <div class="phash-cast-form-grid">
-                  <div class="filter-field automation-check">
-                    <input type="checkbox" id="phashCastScheduleToggle">
-                    <label for="phashCastScheduleToggle">Enable scheduled pHash-generation face frame analysis</label>
-                  </div>
-                  <div class="filter-field">
-                    <label for="phashCastAutoMode">Auto-cast mode</label>
-                    <select id="phashCastAutoMode">
-                      <option value="off">OFF (legacy human-only)</option>
-                      <option value="shadow">SHADOW (simulate only, no cast writes)</option>
-                      <option value="auto">AUTO (opt-in verified cast writes)</option>
-                    </select>
-                  </div>
-                  <div class="filter-field automation-check">
-                    <input type="checkbox" id="phashCastAutoApplyToggle">
-                    <label for="phashCastAutoApplyToggle">Allow automatic cast writes when mode is AUTO (DB toggle)</label>
-                  </div>
-                  <div class="filter-field">
-                    <label for="phashCastSettingsReason">Audit note</label>
-                    <input type="text" id="phashCastSettingsReason" maxlength="300" placeholder="Optional reason for settings change">
-                  </div>
-                </div>
-                <div class="jobs-filter-actions">
-                  <button class="button button-primary" type="button" id="phashCastSaveSettings">Save settings</button>
-                </div>
-                <div id="phashCastSettingEventsWrap" class="table-wrap" hidden>
-                  <table class="video-table">
-                    <thead><tr><th>When</th><th>Actor</th><th>Change</th><th>Reason</th></tr></thead>
-                    <tbody id="phashCastSettingEventsRows"></tbody>
-                  </table>
-                </div>
-              </section>
-
-              <section class="phash-cast-eligibility" aria-labelledby="phashCastEligibilityTitle">
-                <h3 id="phashCastEligibilityTitle">Explicit opt-in eligibility (default-deny)</h3>
-                <p class="panel-footnote">Auto-cast requires verified adult opt-in on both the performer and the specific video material (plus channel if set).</p>
-                <div class="phash-cast-two-col">
-                  <form id="phashCastPerformerForm" class="phash-cast-card-form">
-                    <h4>Performer eligibility</h4>
-                    <div class="filter-field"><label for="phashCastPerformerId">Performer ID</label><input type="text" id="phashCastPerformerId" placeholder="stashdb:..."></div>
-                    <div class="filter-field automation-check"><input type="checkbox" id="phashCastPerformerAdult"><label for="phashCastPerformerAdult">Adult 18+ verified</label></div>
-                    <div class="filter-field automation-check"><input type="checkbox" id="phashCastPerformerOptIn"><label for="phashCastPerformerOptIn">Opt-in enabled</label></div>
-                    <div class="filter-field"><label for="phashCastPerformerNote">Verification note</label><input type="text" id="phashCastPerformerNote" maxlength="300" placeholder="Verification reference"></div>
-                    <button class="button button-quiet" type="submit" id="phashCastPerformerSubmit">Save performer eligibility</button>
-                  </form>
-                  <form id="phashCastSourceForm" class="phash-cast-card-form">
-                    <h4>Material / channel eligibility</h4>
-                    <div class="filter-field"><label for="phashCastSourceKind">Kind</label><select id="phashCastSourceKind"><option value="video">Video material ID</option><option value="channel">Channel</option></select></div>
-                    <div class="filter-field"><label for="phashCastSourceValue">Material or channel identifier</label><input type="text" id="phashCastSourceValue" placeholder="telegram:-100:... or channel name"></div>
-                    <div class="filter-field automation-check"><input type="checkbox" id="phashCastSourceAdult"><label for="phashCastSourceAdult">Adult content verified</label></div>
-                    <div class="filter-field automation-check"><input type="checkbox" id="phashCastSourceOptIn"><label for="phashCastSourceOptIn">Opt-in enabled</label></div>
-                    <div class="filter-field automation-check"><input type="checkbox" id="phashCastSourceAllowEmpty" checked><label for="phashCastSourceAllowEmpty">Allow first cast (when film has no cast yet)</label></div>
-                    <div class="filter-field"><label for="phashCastSourceNote">Verification note</label><input type="text" id="phashCastSourceNote" maxlength="300" placeholder="Verification reference"></div>
-                    <button class="button button-quiet" type="submit" id="phashCastSourceSubmit">Save source eligibility</button>
-                  </form>
-                </div>
-                <div class="phash-cast-two-col">
-                  <div class="table-wrap"><table class="video-table"><thead><tr><th>Performer</th><th>Verified</th><th>Opt-in</th><th>Note</th></tr></thead><tbody id="phashCastEligiblePerformersRows"></tbody></table></div>
-                  <div class="table-wrap"><table class="video-table"><thead><tr><th>Source</th><th>Verified</th><th>Opt-in</th><th>Empty cast</th></tr></thead><tbody id="phashCastEligibleSourcesRows"></tbody></table></div>
-                </div>
-              </section>
-
-              <section class="phash-cast-history" aria-labelledby="phashCastHistoryTitle">
-                <h3 id="phashCastHistoryTitle">Decisions history &amp; safe undo</h3>
-                <p class="panel-footnote">All reverts default to dry-run preview before writing; manual edits since auto-apply raise an explicit conflict instead of overwriting human changes.</p>
-                <div class="filter-bar">
-                  <div class="filter-field"><label for="phashCastModeFilter">Mode</label><select id="phashCastModeFilter"><option value="">All modes</option><option value="shadow">shadow</option><option value="auto">auto</option><option value="off">off</option></select></div>
-                  <div class="filter-field"><label for="phashCastOutcomeFilter">Outcome</label><select id="phashCastOutcomeFilter"><option value="">All outcomes</option><option value="applied">applied</option><option value="shadow_would_apply">shadow_would_apply</option><option value="blocked">blocked</option><option value="already_in_cast">already_in_cast</option><option value="reverted">reverted</option><option value="revert_conflict">revert_conflict</option><option value="failed">failed</option></select></div>
-                  <div class="filter-field"><label for="phashCastBatchRevertInput">Batch ID for undo</label><input type="text" id="phashCastBatchRevertInput" placeholder="run-..."></div>
-                  <div class="jobs-filter-actions">
-                    <button class="button button-quiet" type="button" id="phashCastBatchRevertBtn">Preview batch revert</button>
-                  </div>
-                </div>
-                <div class="table-wrap">
-                  <table class="video-table">
-                    <thead><tr><th>When</th><th>Batch</th><th>Film</th><th>Performer</th><th>Mode</th><th>Outcome</th><th>Details</th><th><span class="sr-only">Revert</span></th></tr></thead>
-                    <tbody id="phashCastDecisionRows"></tbody>
-                  </table>
-                </div>
-              </section>
-            </div>
-          </section>
-          <section id="systemStatusView" class="panel operation-history-panel" hidden aria-labelledby="systemStatusTitle">
-            <div class="panel-heading"><div><h2 id="systemStatusTitle">Service status</h2><p class="page-intro">Current checks for the database, the resolver and the workers.</p></div></div>
-            <div id="writeAccessNotice" class="state-banner" hidden role="status"></div>
-            <p id="systemStatusChecked" class="panel-footnote">Last checked: Unavailable</p>
-            <div id="systemProbeRows" class="operation-history-list" aria-live="polite"></div>
-            <section class="system-failures" aria-labelledby="systemFailuresTitle"><div class="panel-heading"><div><p class="eyebrow">RECENT TASK ERRORS</p><h3 id="systemFailuresTitle">Unresolved failures</h3><p class="page-intro">The ten latest failed tasks, when available.</p></div></div><div id="systemRecentFailures" class="operation-history-list" aria-live="polite"></div></section>
-          </section>
-          <section id="systemBackupView" class="panel operation-history-panel" hidden aria-labelledby="backupTitle">
-            <div class="panel-heading"><div><h2 class="sr-only" id="backupTitle">Backups</h2><p class="page-intro">Database snapshots do not include the media library, artwork, or application configuration.</p></div><div><button class="button button-primary" type="button" id="backupCreate">Create database backup</button></div></div>
-            <div id="backupFeedback" class="catalog-feedback" role="status">Loading backup inventory…</div>
-            <div id="backupRows" class="operation-history-list" aria-live="polite"></div>
-            <section class="operation-history-panel" aria-labelledby="backupHistoryTitle">
-              <div class="panel-heading"><div><h3 id="backupHistoryTitle">Recent backup activity</h3><p class="page-intro">Verification results are tied to the exact archive version; a replaced file does not inherit an earlier success.</p></div></div>
-              <div id="backupHistory" class="operation-history-list" aria-live="polite"></div>
-            </section>
-          </section>
-          <section id="systemMaintenanceView" class="panel operation-history-panel" hidden aria-labelledby="maintenanceTitle">
-            <div class="panel-heading"><div><h2 class="sr-only" id="maintenanceTitle">Maintenance</h2><p class="page-intro">These actions queue durable jobs and report their outcome.</p></div></div>
-            <div class="diagnostics-actions">
-              <button class="button button-primary" type="button" id="triggerFullSync">Run full sync</button>
-              <button class="button button-quiet" type="button" id="clearResolverCache">Clear resolver cache</button>
-            </div>
-            <div id="maintenanceFeedback" class="catalog-feedback" role="status" aria-live="polite">Choose an action to continue.</div>
-          </section>
-          <section id="systemDevicesView" class="panel operation-history-panel" hidden aria-labelledby="devicesTitle">
-            <div class="panel-heading"><div><h2 class="sr-only" id="devicesTitle">Devices</h2><p class="page-intro">A television or phone shows a pairing code; approving it here gives that device a session. Revoking a device cuts it off immediately.</p></div><div><button class="button button-quiet" type="button" id="devicesRefresh">Refresh</button></div></div>
-            <div id="devicesFeedback" class="catalog-feedback" role="status" aria-live="polite">Loading devices…</div>
-            <div id="devicesPendingWrap" class="table-wrap">
-              <table class="video-table devices-table">
-                <thead><tr><th>Code</th><th>Device</th><th>Address</th><th>Expires</th><th><span class="sr-only">Actions</span></th></tr></thead>
-                <tbody id="devicesPendingRows"></tbody>
+          <div class="library-pane" id="mTasksPane" role="tabpanel" aria-labelledby="maintenanceTasksTab">
+          <div id="jobsNotice" class="state-banner jobs-notice" hidden role="status"></div>
+          <nav class="section-tabs" aria-label="Tasks">
+            <a href="#maintenance?tab=tasks" data-jobs-tab="tasks">Active</a>
+            <a href="#maintenance?tab=tasks&amp;view=history" data-jobs-tab="history">History</a>
+            <a href="#maintenance?tab=tasks&amp;view=bulk" data-jobs-tab="bulk">Bulk operations</a>
+          </nav>
+          <div data-jobs-pane="tasks">
+          <section class="panel jobs-panel">
+            <form id="jobsFilters" class="filter-bar jobs-filter-bar">
+              <div class="filter-field"><label for="jobQueueFilter">Queue</label><select id="jobQueueFilter" name="queue"><option value="all">All task queues</option><option value="jobs">Admin tasks</option><option value="phash">pHash and thumbnails</option><option value="visual">Visual comparisons</option></select></div>
+              <div class="filter-field"><label for="jobStateFilter">State</label><select id="jobStateFilter" name="state"><option value="active">All active</option><option value="history">All history</option><option value="queued">Queued</option><option value="processing">Running</option><option value="done">Succeeded</option><option value="failed">Failed</option><option value="cancelled">Cancelled</option></select></div>
+              <div class="filter-field"><label for="jobActionFilter">Action</label><select id="jobActionFilter" name="action"><option value="">All actions</option><option value="phash_generation">Generate pHash</option><option value="thumbnail_generation">Generate thumbnail</option><option value="phash_thumbnail_legacy">pHash and thumbnail (legacy)</option><option value="duplicate_reconcile">Duplicate reconciliation</option><option value="hide">Hide duplicates</option><option value="dismiss">Dismiss pair</option><option value="undo">Undo hide</option><option value="undismiss">Undo dismissal</option><option value="performer_merge">Merge performers</option><option value="metadata_backfill">External metadata scan</option><option value="telegram_fingerprint_scan">Scene fingerprint scan</option><option value="artwork_download">Download artwork</option><option value="artwork_generate">Generate artwork</option><option value="quarantine">Quarantine</option><option value="orphan_file_operation">Orphan file quarantine or restore</option><option value="metadata_update">Update metadata</option><option value="availability_check">Check availability</option><option value="availability_sweep">Sweep availability</option><option value="catalog_full_audit">Full catalog audit</option><option value="consistency_audit">Consistency audit</option><option value="metadata_quality_audit">Metadata quality audit</option><option value="audit_repair_files">Repair audit files</option><option value="backup_create">Create backup</option><option value="backup_restore_test">Test backup restore</option><option value="history_cleanup">Backup history cleanup</option><option value="performer_catalog">StashDB performer catalog</option><option value="fansdb_performer_catalog">FansDB performer catalog</option><option value="scene_backfill">Scene identification</option><option value="telegram_title_cleanup">Telegram title cleanup</option><option value="source_remove">Remove Telegram channel</option><option value="source_readd">Re-add/rename Telegram channel</option><option value="filesize_backfill">Backfill file sizes</option><option value="dead_stream_quarantine">Dead stream quarantine</option><option value="visual_compare">Compare video frames</option><option value="visual_signature">Build frame signatures</option><option value="sync">Sync</option></select></div>
+              <div class="jobs-filter-actions"><button class="button button-quiet" type="button" id="jobsRefresh">Refresh</button><button class="button button-quiet" type="button" id="jobsClearFilters">Clear filters</button></div>
+            </form>
+            <div class="catalog-toolbar"><div id="jobsFeedback" class="catalog-feedback" role="status">Ready to load jobs.</div></div>
+            <div id="jobsState" class="catalog-state" role="status"></div>
+            <div id="jobsTableWrap" class="table-wrap" hidden>
+              <table class="video-table jobs-table">
+                <thead><tr><th>Job</th><th>State</th><th>Created</th><th>Updated</th><th>Result</th><th><span class="sr-only">Actions</span></th></tr></thead>
+                <tbody id="jobsRows"></tbody>
               </table>
             </div>
-            <div id="devicesSessionWrap" class="table-wrap">
-              <table class="video-table devices-table">
-                <thead><tr><th>Device</th><th>Paired</th><th>Refresh expires</th><th>State</th><th><span class="sr-only">Actions</span></th></tr></thead>
-                <tbody id="devicesSessionRows"></tbody>
-              </table>
-            </div>
+            <div id="jobsPagination" class="pagination" hidden><button class="button button-quiet" type="button" id="jobsPrev">← Previous</button><span id="jobsPageInfo">Page 1</span><button class="button button-quiet" type="button" id="jobsNext">Next →</button></div>
           </section>
-          <div id="jobsView" hidden>
-            <div id="jobsNotice" class="state-banner jobs-notice" hidden role="status"></div>
-            <nav class="section-tabs" aria-label="Tasks">
-              <a href="#jobs?tab=tasks" data-jobs-tab="tasks">Active</a>
-              <a href="#jobs?tab=history" data-jobs-tab="history">History</a>
-              <a href="#jobs?tab=bulk" data-jobs-tab="bulk">Bulk Operations</a>
-            </nav>
-            <div data-jobs-pane="tasks">
-            <section class="panel jobs-panel">
-              <form id="jobsFilters" class="filter-bar jobs-filter-bar">
-                <div class="filter-field"><label for="jobQueueFilter">Queue</label><select id="jobQueueFilter" name="queue"><option value="all">All task queues</option><option value="jobs">Admin tasks</option><option value="phash">pHash and thumbnails</option><option value="visual">Visual comparisons</option></select></div>
-                <div class="filter-field"><label for="jobStateFilter">State</label><select id="jobStateFilter" name="state"><option value="active">All active</option><option value="history">All history</option><option value="queued">Queued</option><option value="processing">Running</option><option value="done">Succeeded</option><option value="failed">Failed</option><option value="cancelled">Cancelled</option></select></div>
-                <div class="filter-field"><label for="jobActionFilter">Action</label><select id="jobActionFilter" name="action"><option value="">All actions</option><option value="phash_generation">Generate pHash</option><option value="thumbnail_generation">Generate thumbnail</option><option value="phash_thumbnail_legacy">pHash and thumbnail (legacy)</option><option value="duplicate_reconcile">Duplicate reconciliation</option><option value="hide">Hide duplicates</option><option value="dismiss">Dismiss pair</option><option value="undo">Undo hide</option><option value="undismiss">Undo dismissal</option><option value="performer_merge">Merge performers</option><option value="metadata_backfill">External metadata scan</option><option value="telegram_fingerprint_scan">Scene fingerprint scan</option><option value="artwork_download">Download artwork</option><option value="artwork_generate">Generate artwork</option><option value="quarantine">Quarantine</option><option value="orphan_file_operation">Orphan file quarantine or restore</option><option value="metadata_update">Update metadata</option><option value="availability_check">Check availability</option><option value="availability_sweep">Sweep availability</option><option value="catalog_full_audit">Full catalog audit</option><option value="consistency_audit">Consistency audit</option><option value="metadata_quality_audit">Metadata quality audit</option><option value="audit_repair_files">Repair audit files</option><option value="backup_create">Create backup</option><option value="backup_restore_test">Test backup restore</option><option value="history_cleanup">Backup history cleanup</option><option value="performer_catalog">StashDB performer catalog</option><option value="fansdb_performer_catalog">FansDB performer catalog</option><option value="scene_backfill">Scene identification</option><option value="telegram_title_cleanup">Telegram title cleanup</option><option value="source_remove">Remove Telegram channel</option><option value="source_readd">Re-add/rename Telegram channel</option><option value="filesize_backfill">Backfill file sizes</option><option value="dead_stream_quarantine">Dead stream quarantine</option><option value="visual_compare">Compare video frames</option><option value="visual_signature">Build frame signatures</option><option value="sync">Sync</option></select></div>
-                <div class="jobs-filter-actions"><button class="button button-quiet" type="button" id="jobsRefresh">Refresh</button><button class="button button-quiet" type="button" id="jobsClearFilters">Clear filters</button></div>
-              </form>
-              <div class="catalog-toolbar"><div id="jobsFeedback" class="catalog-feedback" role="status">Ready to load jobs.</div></div>
-              <div id="jobsState" class="catalog-state" role="status"></div>
-              <div id="jobsTableWrap" class="table-wrap" hidden>
-                <table class="video-table jobs-table">
-                  <thead><tr><th>Job</th><th>State</th><th>Created</th><th>Updated</th><th>Result</th><th><span class="sr-only">Actions</span></th></tr></thead>
-                  <tbody id="jobsRows"></tbody>
-                </table>
-              </div>
-              <div id="jobsPagination" class="pagination" hidden><button class="button button-quiet" type="button" id="jobsPrev">← Previous</button><span id="jobsPageInfo">Page 1</span><button class="button button-quiet" type="button" id="jobsNext">Next →</button></div>
-            </section>
-            </div>
-            <section class="panel operation-history-panel" data-jobs-pane="bulk" hidden aria-labelledby="operationHistoryTitle">
-              <div class="panel-heading"><div><p class="eyebrow">BULK OPERATIONS</p><h2 id="operationHistoryTitle">Operation history</h2><p class="page-intro">Saved previews and the independent result of each queued item.</p></div><div class="jobs-filter-actions"><button class="button button-quiet" type="button" id="operationHistoryRefresh">Refresh</button></div></div>
-              <div id="operationHistoryFeedback" class="catalog-feedback" role="status">Ready to load operation history.</div>
-              <div id="operationHistoryState" class="catalog-state" role="status" hidden></div>
-              <div id="operationHistoryTableWrap" class="table-wrap" hidden><table class="video-table operation-history-table"><thead><tr><th>Operation</th><th>Created</th><th>Items</th><th>State</th><th><span class="sr-only">Details</span></th></tr></thead><tbody id="operationHistoryRows"></tbody></table></div>
-              <div id="operationHistoryPagination" class="pagination" hidden><button class="button button-quiet" type="button" id="operationHistoryPrev">← Previous</button><span id="operationHistoryPageInfo">Page 1</span><button class="button button-quiet" type="button" id="operationHistoryNext">Next →</button></div>
-            </section>
           </div>
-            <section id="systemSchedulesView" class="panel operation-history-panel" hidden aria-labelledby="schedulesTitle">
-              <h2 class="sr-only" id="schedulesTitle">Schedules</h2>
-              <div class="jobs-filter-actions"><button class="button button-quiet" type="button" id="schedulesRefresh">Refresh schedules</button></div>
-              <details class="schedule-create-panel" id="scheduleCreatePanel">
-                <summary class="button button-primary">Add schedule</summary>
-                <form id="scheduleCreateForm" class="schedule-create-form">
-                  <div class="filter-field"><label for="scheduleName">Name</label><input id="scheduleName" name="name" required minlength="3" maxlength="100" placeholder="Weekly audit"></div>
-                  <div class="filter-field"><label for="scheduleAction">Task</label><select id="scheduleAction" name="action"><option value="availability_check">Check availability</option><option value="availability_sweep">Sweep availability</option><option value="consistency_audit">Consistency audit</option><option value="metadata_quality_audit">Metadata quality audit</option><option value="catalog_full_audit">Full catalog audit</option><option value="duplicate_reconcile">Duplicate reconciliation</option><option value="backup_create">Create backup</option></select></div>
-                  <div class="filter-field schedule-create-cron"><label for="scheduleCron">Cron expression · Europe/Warsaw</label><input id="scheduleCron" name="cron_expression" required maxlength="100" value="0 3 * * *" placeholder="minute hour day month weekday" spellcheck="false"></div>
-                  <div class="filter-field" id="scheduleVideosField" hidden><label for="scheduleVideoIds">Video IDs (one per line, up to 20)</label><textarea id="scheduleVideoIds" name="video_ids" rows="2"></textarea></div>
-                  <div class="schedule-create-footer"><span id="scheduleCreatePreview" class="schedule-preview" role="status">Upcoming runs appear after checking the expression.</span><button class="button button-primary" type="submit" id="scheduleCreate">Create schedule</button></div>
-                </form>
-              </details>
-              <div id="schedulesFeedback" class="catalog-feedback" role="status">Loading schedules…</div>
-              <div id="schedulesRows" class="schedule-list"></div>
-            </section>
-
-            <section id="usageView" class="panel operation-history-panel usage-panel" hidden aria-label="Usage">
-              <div class="panel-heading usage-heading">
-                <div class="usage-controls">
-                  <div class="usage-control-row">
-                    <span class="usage-updated" id="usageUpdated"></span>
-                    <label class="usage-range" for="usageDays">Range<select id="usageDays"><option value="7">7 days</option><option value="14">14 days</option><option value="30">30 days</option><option value="90">90 days</option><option value="365">1 year</option><option value="3650">10 years</option></select></label>
-                    <label class="usage-filter" for="usageUser">User<select id="usageUser"><option value="">All users</option></select></label>
-                    <label class="usage-filter" for="usagePlatform">Player<select id="usagePlatform"><option value="">All players</option><option value="tv">TV</option><option value="mobile">Mobile</option><option value="web">Web player</option><option value="desktop">Desktop</option><option value="other">Other</option></select></label>
-                    <label class="usage-filter" for="usageChannel">Channel<select id="usageChannel"><option value="">All channels</option></select></label>
-                    <label class="usage-filter" for="usageMetric">Metric<select id="usageMetric"><option value="bytes">Transfer</option><option value="requests">Requests</option></select></label>
-                    <button class="button button-quiet" type="button" id="usageInternalToggle" aria-pressed="false">Show system scans</button>
-                    <button class="button button-quiet" type="button" id="usageRefresh">Refresh</button>
-                  </div>
-                  <small class="usage-retention">Detailed events are kept for 14 days; daily totals are retained.</small>
-                </div>
-              </div>
-              <p class="usage-feedback" id="usageFeedback" role="status" aria-live="polite">Loading usage…</p>
-              <div id="usageCards" class="usage-cards"></div>
-              <div id="usageKinds" class="usage-kind-strip"></div>
-              <div class="usage-legend" data-usage-legend></div>
-              <div class="usage-charts">
-                <section class="usage-chart-block usage-chart-daily" aria-labelledby="usageDailyTitle">
-                  <h3 class="usage-chart-title" id="usageDailyTitle">Daily traffic<span class="usage-chart-note">Bytes over the selected range.</span></h3>
-                  <svg id="usageChart" class="usage-chart" role="img" aria-label="Daily traffic by kind"></svg>
-                </section>
-                <div class="usage-chart-pair">
-                  <section class="usage-chart-block" aria-labelledby="usageHourlyTitle">
-                    <h3 class="usage-chart-title" id="usageHourlyTitle">Last 48 hours<span class="usage-chart-note">Fixed rolling window in hourly steps, independent of the range.</span></h3>
-                    <svg id="usageHourlyChart" class="usage-chart" role="img" aria-label="Hourly traffic by kind"></svg>
-                  </section>
-                  <section class="usage-chart-block" aria-labelledby="usageHourOfDayTitle">
-                    <h3 class="usage-chart-title" id="usageHourOfDayTitle">Hour of day<span class="usage-chart-note">Events from the last 14 days in the selected range, by hour of day, UTC.</span></h3>
-                    <svg id="usageHourOfDayChart" class="usage-chart" role="img" aria-label="Traffic by hour of day"></svg>
-                  </section>
-                </div>
-                <section class="usage-chart-block usage-heatmap-block" aria-labelledby="usageHeatmapTitle">
-                  <h3 class="usage-chart-title" id="usageHeatmapTitle">Activity by weekday and hour<span class="usage-chart-note" id="usageHeatmapNote">Recent activity by hour of day, UTC.</span></h3>
-                  <div class="usage-heatmap-scroll"><div id="usageHeatmap" class="usage-heatmap" role="grid" aria-label="Activity heatmap by weekday and UTC hour"></div></div>
-                  <div class="usage-heatmap-key" aria-hidden="true"><span>Less</span><i class="usage-heat-cell usage-heat-cell-key" style="--heat-level: 0%"></i><i class="usage-heat-cell usage-heat-cell-key" style="--heat-level: 35%"></i><i class="usage-heat-cell usage-heat-cell-key" style="--heat-level: 100%"></i><span>More</span></div>
-                </section>
-              </div>
-              <section class="usage-table-block" aria-labelledby="usageQualityTitle">
-                <h3 class="usage-section-title" id="usageQualityTitle">Playback quality</h3>
-                <p class="usage-chart-note">Player reports from authenticated Android clients, limited to the last 14 days.</p>
-                <div id="usageQualityWrap" class="table-wrap" hidden>
-                  <table class="video-table usage-quality-table">
-                    <thead><tr>
-                      <th><button class="table-sort-button" type="button" data-usage-sort="quality:device">Device <span class="table-sort-indicator" aria-hidden="true">↕</span></button></th>
-                      <th class="numeric" aria-sort="descending"><button class="table-sort-button" type="button" data-usage-sort="quality:sessions">Sessions <span class="table-sort-indicator" aria-hidden="true">↓</span></button></th>
-                      <th class="numeric"><button class="table-sort-button" type="button" data-usage-sort="quality:firstFrame">First frame p50 / p95 <span class="table-sort-indicator" aria-hidden="true">↕</span></button></th>
-                      <th class="numeric"><button class="table-sort-button" type="button" data-usage-sort="quality:rebuffer">Rebuffers · time <span class="table-sort-indicator" aria-hidden="true">↕</span></button></th>
-                      <th class="numeric"><button class="table-sort-button" type="button" data-usage-sort="quality:seek">Seek resumes · avg <span class="table-sort-indicator" aria-hidden="true">↕</span></button></th>
-                      <th class="numeric"><button class="table-sort-button" type="button" data-usage-sort="quality:instant">Instant seeks <span class="table-sort-indicator" aria-hidden="true">↕</span></button></th>
-                      <th class="numeric"><button class="table-sort-button" type="button" data-usage-sort="quality:dropped">Dropped frames <span class="table-sort-indicator" aria-hidden="true">↕</span></button></th>
-                    </tr></thead>
-                    <tbody id="usageQuality"></tbody>
-                  </table>
-                </div>
-                <p class="usage-empty" id="usageQualityEmpty" hidden>No playback quality reports in the last 14 days.</p>
-              </section>
-              <section class="usage-table-block" aria-labelledby="usageClientsTitle">
-                <h3 class="usage-section-title" id="usageClientsTitle">Clients</h3>
-                <div id="usageClientsWrap" class="table-wrap" hidden>
-                  <table class="video-table usage-clients-table">
-                    <thead><tr>
-                      <th id="usageClientNameCol"><button class="table-sort-button" type="button" data-usage-sort="clients:client">Client <span class="table-sort-indicator" aria-hidden="true">↕</span></button></th>
-                      <th class="numeric"><button class="table-sort-button" type="button" data-usage-sort="clients:playback">Playback · traffic <span class="table-sort-indicator" aria-hidden="true">↕</span></button></th>
-                      <th class="numeric"><button class="table-sort-button" type="button" data-usage-sort="clients:prewarm">Prewarm · requests <span class="table-sort-indicator" aria-hidden="true">↕</span></button></th>
-                      <th class="numeric" aria-sort="descending"><button class="table-sort-button" type="button" data-usage-sort="clients:total">Total · traffic <span class="table-sort-indicator" aria-hidden="true">↓</span></button></th>
-                      <th><button class="table-sort-button" type="button" data-usage-sort="clients:lastSeen">Last seen <span class="table-sort-indicator" aria-hidden="true">↕</span></button></th>
-                    </tr></thead>
-                    <tbody id="usageClients"></tbody>
-                  </table>
-                </div>
-                <p class="usage-empty" id="usageClientsEmpty" hidden>No traffic from any client in this range.</p>
-              </section>
-              <section class="usage-table-block" aria-labelledby="usageVideosTitle">
-                <h3 class="usage-section-title" id="usageVideosTitle">Playback traffic</h3>
-                <div id="usageVideosWrap" class="table-wrap" hidden>
-                  <table class="video-table usage-videos-table">
-                    <thead><tr>
-                      <th><button class="table-sort-button" type="button" data-usage-sort="videos:video">Video <span class="table-sort-indicator" aria-hidden="true">↕</span></button></th>
-                      <th class="numeric"><button class="table-sort-button" type="button" data-usage-sort="videos:requests">Requests <span class="table-sort-indicator" aria-hidden="true">↕</span></button></th>
-                      <th class="numeric" aria-sort="descending"><button class="table-sort-button" type="button" data-usage-sort="videos:bytes">Traffic <span class="table-sort-indicator" aria-hidden="true">↓</span></button></th>
-                      <th><button class="table-sort-button" type="button" data-usage-sort="videos:lastSeen">Last played <span class="table-sort-indicator" aria-hidden="true">↕</span></button></th>
-                    </tr></thead>
-                    <tbody id="usageVideos"></tbody>
-                  </table>
-                </div>
-                <p class="usage-empty" id="usageVideosEmpty" hidden>No playback traffic in this range.</p>
-              </section>
-              <section class="usage-table-block" aria-labelledby="usageChannelsTitle">
-                <h3 class="usage-section-title" id="usageChannelsTitle">Top channels</h3>
-                <div id="usageChannelsWrap" class="table-wrap" hidden>
-                  <table class="video-table usage-channels-table">
-                    <thead><tr>
-                      <th><button class="table-sort-button" type="button" data-usage-sort="channels:channel">Channel <span class="table-sort-indicator" aria-hidden="true">↕</span></button></th>
-                      <th class="numeric"><button class="table-sort-button" type="button" data-usage-sort="channels:requests">Requests <span class="table-sort-indicator" aria-hidden="true">↕</span></button></th>
-                      <th class="numeric" aria-sort="descending"><button class="table-sort-button" type="button" data-usage-sort="channels:bytes">Traffic <span class="table-sort-indicator" aria-hidden="true">↓</span></button></th>
-                    </tr></thead>
-                    <tbody id="usageChannels"></tbody>
-                  </table>
-                </div>
-                <p class="usage-empty" id="usageChannelsEmpty" hidden>No playback traffic in this range.</p>
-              </section>
-              <section class="usage-table-block" aria-labelledby="usageErrorsTitle">
-                <h3 class="usage-section-title" id="usageErrorsTitle">Failed requests</h3>
-                <div id="usageErrorsWrap" class="table-wrap" hidden>
-                  <table class="video-table usage-errors-table">
-                    <thead><tr>
-                      <th><button class="table-sort-button" type="button" data-usage-sort="errors:status">Status <span class="table-sort-indicator" aria-hidden="true">↕</span></button></th>
-                      <th><button class="table-sort-button" type="button" data-usage-sort="errors:kind">Kind <span class="table-sort-indicator" aria-hidden="true">↕</span></button></th>
-                      <th><button class="table-sort-button" type="button" data-usage-sort="errors:reason">Reason <span class="table-sort-indicator" aria-hidden="true">↕</span></button></th>
-                      <th class="numeric" aria-sort="descending"><button class="table-sort-button" type="button" data-usage-sort="errors:requests">Requests <span class="table-sort-indicator" aria-hidden="true">↓</span></button></th>
-                    </tr></thead>
-                    <tbody id="usageErrors"></tbody>
-                  </table>
-                </div>
-                <p class="usage-empty" id="usageErrorsEmpty" hidden>No failed requests in this range.</p>
-              </section>
-            </section>
-
-          <div id="sourcesView" hidden>
-            <nav class="section-tabs" aria-label="Sources"><a href="#sources" data-sources-tab="channels">Channels</a><a href="#sources?tab=history" data-sources-tab="history">Sync history</a></nav>
-            <div id="sourcesNotice" class="state-banner sources-notice" hidden role="status"></div>
-            <section class="panel telegram-account-panel" id="telegramAccountCard" aria-labelledby="telegramAccountHeading">
-              <div class="panel-heading">
-                <div>
-                  <p class="eyebrow">TELEGRAM PROVIDER</p>
-                  <h2 id="telegramAccountHeading">Telegram Accounts</h2>
-                  <p class="page-intro" id="telegramAccountIntro">Manage connected MTProto user accounts and channel access routing.</p>
-                </div>
-                <div class="account-actions">
-                  <button class="button button-quiet" type="button" id="telegramAccountsRefreshBtn">Refresh</button>
-                  <button class="button button-primary" type="button" id="telegramLoginButton">Add Telegram account</button>
-                </div>
-              </div>
-              <div id="telegramAccountBanner" class="state-banner" role="status" hidden></div>
-              <div id="telegramAccountsContainer" class="telegram-accounts-wrap"></div>
-            </section>
-            <section class="panel sources-panel" id="sourceChannelsPane">
-              <form id="sourcesFilters" class="filter-bar sources-filter-bar">
-                <div class="filter-search"><label for="sourcesQuery">Search</label><div class="input-with-icon"><span aria-hidden="true">⌕</span><input id="sourcesQuery" type="search" name="q" placeholder="Channel, studio, or provider" autocomplete="off"></div></div>
-                <div class="filter-field"><label for="sourcesStatusFilter">Status</label><select id="sourcesStatusFilter" name="status"><option value="">All statuses</option><option value="enabled">Enabled</option><option value="disabled">Disabled</option><option value="succeeded">Latest run succeeded</option><option value="failed">Latest run failed</option><option value="never">Never synced</option></select></div>
-                <div class="jobs-filter-actions"><button class="button button-quiet" type="button" id="sourcesRefresh">Refresh</button><button class="button button-primary" type="button" id="sourcesAddChannel">Add Telegram channel</button><button class="button button-quiet" type="button" id="sourcesClearFilters">Clear filters</button></div>
-              </form>
-              <div class="catalog-toolbar"><div id="sourcesFeedback" class="catalog-feedback" role="status">Ready to load sources.</div></div>
-              <div id="sourcesState" class="catalog-state" role="status"></div>
-              <div id="sourcesTableWrap" class="table-wrap" hidden>
-                <table class="video-table sources-table">
-                  <thead><tr>
-                    <th aria-sort="ascending"><button class="table-sort-button" type="button" data-source-sort="channel">Channel <span class="table-sort-indicator" aria-hidden="true">↑</span></button></th>
-                    <th aria-sort="none"><button class="table-sort-button" type="button" data-source-sort="status">Status <span class="table-sort-indicator" aria-hidden="true">↕</span></button></th>
-                    <th aria-sort="none"><button class="table-sort-button" type="button" data-source-sort="videos">Videos <span class="table-sort-indicator" aria-hidden="true">↕</span></button></th>
-                    <th aria-sort="none"><button class="table-sort-button" type="button" data-source-sort="latest">Latest result <span class="table-sort-indicator" aria-hidden="true">↕</span></button></th>
-                    <th aria-sort="none"><button class="table-sort-button" type="button" data-source-sort="last-sync">Last sync <span class="table-sort-indicator" aria-hidden="true">↕</span></button></th>
-                    <th><span class="sr-only">Actions</span></th>
-                  </tr></thead>
-                  <tbody id="sourcesRows"></tbody>
-                </table>
-              </div>
-              <nav id="sourcesPagination" class="pagination" aria-label="Source pages" hidden></nav>
-            </section>
-            <section class="panel source-run-history-panel" id="sourceHistoryPane" hidden aria-labelledby="sourceRunHistoryTitle">
-              <div class="panel-heading"><div><p class="eyebrow">SYNCHRONIZATION</p><h2 id="sourceRunHistoryTitle">Recent sync runs</h2><p class="page-intro">Review recent outcomes, timing, source failures, and HTTP retry counts.</p></div></div>
-              <div id="sourcesHistoryFeedback" class="catalog-feedback" role="status" aria-live="polite">Loading sync history…</div>
-              <div id="sourcesHistoryRows" class="operation-history-list" aria-live="polite"></div>
-              <nav id="sourcesHistoryPagination" class="pagination" aria-label="Sync history pages" hidden></nav>
-            </section>
-            <dialog class="source-detail" id="sourceDetailDialog" aria-labelledby="sourceDetailTitle">
-              <article class="source-detail-panel" tabindex="-1">
-                <button type="button" class="drawer-close" data-source-detail-close aria-label="Close channel details">×</button>
-                <div id="sourceDetailContent"></div>
-              </article>
-            </dialog>
-            <dialog class="operation-dialog telegram-auth-dialog" id="telegramAuthDialog" aria-labelledby="telegramAuthTitle">
-              <section class="operation-dialog-panel">
-                <button type="button" class="drawer-close" id="telegramAuthClose" aria-label="Close Telegram login wizard">×</button>
-                <div class="panel-heading">
-                  <div>
-                    <p class="eyebrow">TELEGRAM AUTHORIZATION</p>
-                    <h2 id="telegramAuthTitle">Telegram Login Wizard</h2>
-                  </div>
-                </div>
-                <div id="telegramAuthBanner" class="state-banner" role="status" hidden></div>
-                <div id="telegramAuthBody"></div>
-              </section>
-            </dialog>
-            <dialog class="operation-dialog" id="telegramAccountActionDialog" aria-labelledby="telegramAccountActionTitle">
-              <section class="operation-dialog-panel">
-                <button type="button" class="drawer-close" id="telegramAccountActionClose" aria-label="Close dialog">×</button>
-                <div class="panel-heading">
-                  <div>
-                    <p class="eyebrow">ACCOUNT MANAGEMENT</p>
-                    <h2 id="telegramAccountActionTitle">Telegram Account Action</h2>
-                  </div>
-                </div>
-                <div id="telegramAccountActionBanner" class="state-banner" role="status" hidden></div>
-                <div id="telegramAccountActionBody"></div>
-              </section>
-            </dialog>
+          <section class="panel operation-history-panel" data-jobs-pane="bulk" hidden aria-labelledby="operationHistoryTitle">
+            <div class="panel-heading"><div><p class="eyebrow">BULK OPERATIONS</p><h2 id="operationHistoryTitle">Operation history</h2><p class="page-intro">Saved previews and the independent result of each queued item.</p></div><div class="jobs-filter-actions"><button class="button button-quiet" type="button" id="operationHistoryRefresh">Refresh</button></div></div>
+            <div id="operationHistoryFeedback" class="catalog-feedback" role="status">Ready to load operation history.</div>
+            <div id="operationHistoryState" class="catalog-state" role="status" hidden></div>
+            <div id="operationHistoryTableWrap" class="table-wrap" hidden><table class="video-table operation-history-table"><thead><tr><th>Operation</th><th>Created</th><th>Items</th><th>State</th><th><span class="sr-only">Details</span></th></tr></thead><tbody id="operationHistoryRows"></tbody></table></div>
+            <div id="operationHistoryPagination" class="pagination" hidden><button class="button button-quiet" type="button" id="operationHistoryPrev">← Previous</button><span id="operationHistoryPageInfo">Page 1</span><button class="button button-quiet" type="button" id="operationHistoryNext">Next →</button></div>
+          </section>
+        
           </div>
+
+          <div class="library-pane" id="mSchedulesPane" hidden role="tabpanel" aria-labelledby="maintenanceSchedulesTab">
+          <section id="systemSchedulesView" class="panel operation-history-panel" aria-labelledby="schedulesTitle">
+            <h2 class="sr-only" id="schedulesTitle">Schedules</h2>
+            <div class="jobs-filter-actions"><button class="button button-quiet" type="button" id="schedulesRefresh">Refresh schedules</button></div>
+            <details class="schedule-create-panel" id="scheduleCreatePanel">
+              <summary class="button button-primary">Add schedule</summary>
+              <form id="scheduleCreateForm" class="schedule-create-form">
+                <div class="filter-field"><label for="scheduleName">Name</label><input id="scheduleName" name="name" required minlength="3" maxlength="100" placeholder="Weekly audit"></div>
+                <div class="filter-field"><label for="scheduleAction">Task</label><select id="scheduleAction" name="action"><option value="availability_check">Check availability</option><option value="availability_sweep">Sweep availability</option><option value="consistency_audit">Consistency audit</option><option value="metadata_quality_audit">Metadata quality audit</option><option value="catalog_full_audit">Full catalog audit</option><option value="duplicate_reconcile">Duplicate reconciliation</option><option value="backup_create">Create backup</option></select></div>
+                <div class="filter-field schedule-create-cron"><label for="scheduleCron">Cron expression · Europe/Warsaw</label><input id="scheduleCron" name="cron_expression" required maxlength="100" value="0 3 * * *" placeholder="minute hour day month weekday" spellcheck="false"></div>
+                <div class="filter-field" id="scheduleVideosField" hidden><label for="scheduleVideoIds">Video IDs (one per line, up to 20)</label><textarea id="scheduleVideoIds" name="video_ids" rows="2"></textarea></div>
+                <div class="schedule-create-footer"><span id="scheduleCreatePreview" class="schedule-preview" role="status">Upcoming runs appear after checking the expression.</span><button class="button button-primary" type="submit" id="scheduleCreate">Create schedule</button></div>
+              </form>
+            </details>
+            <div id="schedulesFeedback" class="catalog-feedback" role="status">Loading schedules…</div>
+            <div id="schedulesRows" class="schedule-list"></div>
+          </section>
+
+          </div>
+
+          <div class="library-pane" id="mBackupsPane" hidden role="tabpanel" aria-labelledby="maintenanceBackupsTab">
+        <section id="systemBackupView" class="panel operation-history-panel" aria-labelledby="backupTitle">
+          <div class="panel-heading"><div><h2 class="sr-only" id="backupTitle">Backups</h2><p class="page-intro">Database snapshots do not include the media library, artwork, or application configuration.</p></div><div><button class="button button-primary" type="button" id="backupCreate">Create database backup</button></div></div>
+          <div id="backupFeedback" class="catalog-feedback" role="status">Loading backup inventory…</div>
+          <div id="backupRows" class="operation-history-list" aria-live="polite"></div>
+          <section class="operation-history-panel" aria-labelledby="backupHistoryTitle">
+            <div class="panel-heading"><div><h3 id="backupHistoryTitle">Recent backup activity</h3><p class="page-intro">Verification results are tied to the exact archive version; a replaced file does not inherit an earlier success.</p></div></div>
+            <div id="backupHistory" class="operation-history-list" aria-live="polite"></div>
+          </section>
+        </section>
+          </div>
+
+          <div class="library-pane" id="mStatusPane" hidden role="tabpanel" aria-labelledby="maintenanceStatusTab">
+        <section id="systemStatusView" class="panel operation-history-panel" aria-labelledby="systemStatusTitle">
+          <div class="panel-heading"><div><h2 id="systemStatusTitle">Service status</h2><p class="page-intro">Current checks for the database, the resolver and the workers.</p></div></div>
+          <div id="writeAccessNotice" class="state-banner" hidden role="status"></div>
+          <p id="systemStatusChecked" class="panel-footnote">Last checked: Unavailable</p>
+          <div id="systemProbeRows" class="operation-history-list" aria-live="polite"></div>
+          <h3 class="diagnostics-subheading">Catalog coverage</h3>
+          <p class="page-intro">How much of the catalog has the extra data. Missing data and a zero are different things: “no data” means the count could not be read.</p>
+          <div class="status-grid" id="systemCoverage"></div>
+          <section class="system-failures" aria-labelledby="systemFailuresTitle"><div class="panel-heading"><div><p class="eyebrow">RECENT TASK ERRORS</p><h3 id="systemFailuresTitle">Unresolved failures</h3><p class="page-intro">The ten latest failed tasks, when available.</p></div></div><div id="systemRecentFailures" class="operation-history-list" aria-live="polite"></div></section>
+        </section>
+          </div>
+
+          <div class="library-pane" id="mActionsPane" hidden role="tabpanel" aria-labelledby="maintenanceActionsTab">
+        <section id="systemMaintenanceView" class="panel operation-history-panel" aria-labelledby="maintenanceTitle">
+          <div class="panel-heading"><div><h2 class="sr-only" id="maintenanceTitle">Maintenance</h2><p class="page-intro">These actions queue durable jobs and report their outcome.</p></div></div>
+          <div class="diagnostics-actions">
+            <button class="button button-primary" type="button" id="triggerFullSync">Run full sync</button>
+            <button class="button button-quiet" type="button" id="clearResolverCache">Clear resolver cache</button>
+          </div>
+          <div id="maintenanceFeedback" class="catalog-feedback" role="status" aria-live="polite">Choose an action to continue.</div>
+        </section>
+          </div>
+
+          <div class="library-pane" id="mDevicesPane" hidden role="tabpanel" aria-labelledby="maintenanceDevicesTab">
+        <section id="systemDevicesView" class="panel operation-history-panel" aria-labelledby="devicesTitle">
+          <div class="panel-heading"><div><h2 class="sr-only" id="devicesTitle">Devices</h2><p class="page-intro">A television or phone shows a pairing code; approving it here gives that device a session. Revoking a device cuts it off immediately.</p></div><div><button class="button button-quiet" type="button" id="devicesRefresh">Refresh</button></div></div>
+          <div id="devicesFeedback" class="catalog-feedback" role="status" aria-live="polite">Loading devices…</div>
+          <div id="devicesPendingWrap" class="table-wrap">
+            <table class="video-table devices-table">
+              <thead><tr><th>Code</th><th>Device</th><th>Address</th><th>Expires</th><th><span class="sr-only">Actions</span></th></tr></thead>
+              <tbody id="devicesPendingRows"></tbody>
+            </table>
+          </div>
+          <div id="devicesSessionWrap" class="table-wrap">
+            <table class="video-table devices-table">
+              <thead><tr><th>Device</th><th>Paired</th><th>Refresh expires</th><th>State</th><th><span class="sr-only">Actions</span></th></tr></thead>
+              <tbody id="devicesSessionRows"></tbody>
+            </table>
+          </div>
+        </section>
+          </div>
+
         </section>
 
         <footer class="app-footer"><span>Adult Hub <span aria-hidden="true">·</span> Admin</span></footer>

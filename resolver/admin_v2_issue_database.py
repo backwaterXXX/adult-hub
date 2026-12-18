@@ -40,10 +40,10 @@ def _stalled_job_issues(processing_jobs, now) -> list:
                     "restart the sync container to recover the queue.",
                     "task", job_id,
                     now, now, "Open task details",
-                    f"/admin/v2/?job_id={quote(job_id, safe='')}#jobs" if job_id else "/admin/v2/#jobs",
+                    f"/admin/v2/?job_id={quote(job_id, safe='')}#maintenance" if job_id else "/admin/v2/#maintenance",
                     operation_id=action,
                     operation_label=action,
-                    list_route=f"/admin/v2/?job_state=processing&job_action={quote(action, safe='')}#jobs",
+                    list_route=f"/admin/v2/?job_state=processing&job_action={quote(action, safe='')}#maintenance",
                 ))
             continue
         job_id = str(job.get("id") or "")[:120]
@@ -55,10 +55,10 @@ def _stalled_job_issues(processing_jobs, now) -> list:
             "task", job_id,
             updated_at + PROCESSING_STALE_WARNING_SECONDS, now,
             "Open task details",
-            f"/admin/v2/?job_id={quote(job_id, safe='')}#jobs" if job_id else "/admin/v2/#jobs",
+            f"/admin/v2/?job_id={quote(job_id, safe='')}#maintenance" if job_id else "/admin/v2/#maintenance",
             operation_id=action,
             operation_label=action,
-            list_route=f"/admin/v2/?job_state=processing&job_action={quote(action, safe='')}#jobs",
+            list_route=f"/admin/v2/?job_state=processing&job_action={quote(action, safe='')}#maintenance",
         ))
     return issues
 
@@ -79,10 +79,10 @@ def _failed_job_issues(failed_jobs, now) -> list:
             "job_failure", "high", "Task failed",
             message,
             "task", job_id, failed_at, failed_at, "Open task details",
-            f"/admin/v2/?job_id={quote(job_id, safe='')}#jobs" if job_id else "/admin/v2/#jobs",
+            f"/admin/v2/?job_id={quote(job_id, safe='')}#maintenance" if job_id else "/admin/v2/#maintenance",
             operation_id=action,
             operation_label=action,
-            list_route=f"/admin/v2/?job_state=failed&job_action={quote(action, safe='')}#jobs",
+            list_route=f"/admin/v2/?job_state=failed&job_action={quote(action, safe='')}#maintenance",
         ))
         if attempts > 1:
             issues[-1]["count"] = attempts
@@ -107,9 +107,9 @@ def collect_database_issues(admin, now, health, issues):
                 "Synchronization queue is backed up",
                 f"{count} synchronization tasks are waiting. The oldest has been queued for {int(age) // 60} minutes. High severity starts after {threshold_minutes} minutes.",
                 "task", "sync-backlog", oldest, now, "Open tasks",
-                "/admin/v2/?job_state=queued&job_action=sync#jobs",
+                "/admin/v2/?job_state=queued&job_action=sync#maintenance",
                 operation_id="sync",
-                list_route="/admin/v2/?job_state=queued&job_action=sync#jobs",
+                list_route="/admin/v2/?job_state=queued&job_action=sync#maintenance",
             ))
 
         if db_available:

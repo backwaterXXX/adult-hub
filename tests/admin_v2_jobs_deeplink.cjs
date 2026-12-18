@@ -35,12 +35,16 @@ function walk(root, output = []) {
 
 (async () => {
   const template = fs.readFileSync('resolver/templates/admin_v2.html', 'utf8');
+  for (const [tab, href] of [['tasks', '#maintenance\\?tab=tasks'], ['history', '#maintenance\\?tab=tasks&amp;view=history'],
+    ['bulk', '#maintenance\\?tab=tasks&amp;view=bulk']]) {
+    assert.match(template, new RegExp(`href="${href}" data-jobs-tab="${tab}"`),
+      `${tab} must have a bookmarkable Maintenance address`);
+  }
   for (const tab of ['tasks', 'bulk']) {
-    assert.match(template, new RegExp(`href="#jobs\\?tab=${tab}"`), `${tab} must have a bookmarkable navigation target`);
     assert.match(template, new RegExp(`data-jobs-pane="${tab}"`), `${tab} must have a content pane`);
   }
   const ids = [
-    'jobsView', 'crumbCurrent', 'operationalEyebrow', 'operationalTitle', 'operationalIntro', 'jobsFilters',
+    'jobsView', 'mTasksPane', 'crumbCurrent', 'operationalEyebrow', 'operationalTitle', 'operationalIntro', 'jobsFilters',
     'jobsClearFilters', 'jobsRefresh', 'jobsPrev', 'jobsNext', 'jobsRows', 'operationHistoryRefresh',
     'operationHistoryPrev', 'operationHistoryNext', 'operationHistoryRows', 'jobsNotice', 'jobsFeedback',
     'jobsState', 'jobsTableWrap', 'jobsPagination', 'jobsPageInfo', 'operationHistoryFeedback',
@@ -66,7 +70,7 @@ function walk(root, output = []) {
     addEventListener(type, callback) { documentListeners.set(type, callback); },
   };
   const documentListeners = new Map();
-  const location = { hash: '#jobs', search: '?job_id=target-7', href: 'http://localhost/admin/v2/?job_id=target-7#jobs' };
+  const location = { hash: '#maintenance?tab=tasks', search: '?job_id=target-7', href: 'http://localhost/admin/v2/?job_id=target-7#maintenance?tab=tasks' };
   const windowListeners = new Map();
   let historyUrls = [location.href];
   let historyIndex = 0;
@@ -342,7 +346,7 @@ function walk(root, output = []) {
   assert.equal(currentPlanTwo.closest('tr').isConnected, false, 'the replaced operation row is detached');
 
   location.search = '?job_state=queued&job_action=sync&home_panel=issues&issue_type=job_stalled';
-  resetHistory(`http://localhost/admin/v2/${location.search}#jobs`);
+  resetHistory(`http://localhost/admin/v2/${location.search}#maintenance?tab=tasks`);
   const pollTimers = {
     setTimeout: (callback, delay) => {
       if (delay === 0) callback();
@@ -367,7 +371,7 @@ function walk(root, output = []) {
   assert.equal(jobsPanes[1].hidden, true);
   assert.equal(jobsTabs[0].attributes['aria-current'], 'page', 'the active Jobs tab is announced');
   const taskListRequestsBeforeBulk = calls.filter(url => url.includes('/tasks?queue=')).length;
-  location.hash = '#jobs?tab=bulk';
+  location.hash = '#maintenance?tab=tasks&view=bulk';
   documentListeners.get('adminv2:navigate')({ detail: { route: 'jobs' } });
   await new Promise(resolve => setTimeout(resolve, 0));
   assert.equal(jobsPanes[0].hidden, true, 'Bulk Operations hides the Tasks pane');
@@ -376,8 +380,8 @@ function walk(root, output = []) {
   assert(calls.some(url => url.includes('/operations?')), 'Bulk Operations loads operation history on entry');
   assert.equal(calls.filter(url => url.includes('/tasks?queue=')).length, taskListRequestsBeforeBulk,
     'entering Bulk Operations does not refetch the task queue');
-  assert.match(template, /href="#schedules" data-route="schedules"/, 'Schedules has a main-menu link');
-  location.hash = '#jobs?tab=tasks';
+  assert.match(template, /href="#maintenance\?tab=schedules"/, 'Schedules lives in Maintenance');
+  location.hash = '#maintenance?tab=tasks';
   documentListeners.get('adminv2:navigate')({ detail: { route: 'jobs' } });
   await new Promise(resolve => setTimeout(resolve, 0));
   assert(calls.some(url => url.includes('/tasks?queue=all&state=queued&action=sync&offset=0')),
@@ -452,9 +456,9 @@ function walk(root, output = []) {
   await new Promise(resolve => setTimeout(resolve, 0));
   assert(writes.includes('/admin/api/v2/phash-jobs/p-hash-1/cancel'),
     'pHash task cancellation uses the existing pHash action endpoint');
-  location.hash = '#jobs?tab=schedules';
+  location.hash = '#maintenance?tab=schedules';
   documentListeners.get('adminv2:navigate')?.({ detail: { route: 'schedules' } });
-  assert.equal(elements.jobsView.hidden, true,
+  assert.equal(elements.mTasksPane.hidden, true,
     'the legacy Jobs/Schedules hash must not reactivate the Tasks view while the router redirects it');
   process.stdout.write('PASS: Jobs tab routing, task deep links, operation-history stale-detail races, off-page details, and filter/page Back/Forward history\n');
 })().catch(error => { console.error(error); process.exitCode = 1; });

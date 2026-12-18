@@ -41,6 +41,8 @@
       restore_timeout: 'Restore timed out',
       tools_unavailable: 'PostgreSQL restore tools are unavailable',
       verification_required: 'Verify this backup before testing restore',
+      verification_expired: 'The last verification is older than the allowed age; verify again',
+      verification_invalid: 'The recorded verification cannot be used; verify again',
     };
     return labels[code] || String(code || 'Verification failed');
   };
@@ -307,9 +309,10 @@
   }
 
   $('#backupCreate')?.addEventListener('click', createBackup);
-  document.addEventListener('adminv2:navigate', event => {
-    if (event.detail?.route === 'system' && event.detail?.systemTab === 'backups') loadBackups();
-  });
-  const initial = window.AdminV2.currentRoute();
-  if (initial.route === 'system' && initial.systemTab === 'backups') loadBackups();
+  const backupsActive = () => {
+    const route = window.AdminV2.currentRoute();
+    return route.route === 'maintenance' && route.maintenanceTab === 'backups';
+  };
+  document.addEventListener('adminv2:navigate', () => { if (backupsActive()) loadBackups(); });
+  if (backupsActive()) loadBackups();
 })();

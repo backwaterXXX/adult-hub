@@ -8,10 +8,10 @@ assert.doesNotMatch(html, /systemActivityView|activityRows|activityChangeRows|ac
   'administrative request and change history are removed from the UI');
 assert.doesNotMatch(router, /\/api\/v2\/activity|activityChange|activityRows/,
   'the router does not query the retired history screens');
-assert.match(router, /route === 'quality'[\s\S]*?return retired\(\)/,
-  'Catalog Health report links are redirected into System status');
-assert.match(router, /'admin-history'/,
-  'legacy administrative history hashes keep a route to System status');
+assert.match(router, /'admin-history', 'activity', 'linkcheck'[\s\S]*?return '#maintenance\?tab=status'/,
+  'retired history addresses move to the Maintenance service state');
+assert.match(router, /legacyScreenNotice = 'This screen has been retired/,
+  'the redirect says the screen is gone and the work continues in the background');
 assert.match(html, /id="legacyScreenNotice"/,
   'retired links can show a one-time notice');
 console.log('PASS: retired administrative history has no UI or polling and its old route redirects');

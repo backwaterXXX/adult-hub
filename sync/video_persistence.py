@@ -163,17 +163,50 @@ def persist_prepared_video(
         normalized = normalize_name(candidate)
         if not normalized:
             continue
-        conn.execute("""
+        matched_text = str(proposal.get("matched_text") or "")
+        source_field = str(proposal.get("source_field") or "")
+        reason = str(proposal.get("reason") or "")
+        performer_id = proposal.get("performer_id")
+        changed = (
+            "telegram_performer_proposals.candidate IS DISTINCT FROM EXCLUDED.candidate"
+            " OR telegram_performer_proposals.matched_text IS DISTINCT FROM EXCLUDED.matched_text"
+            " OR telegram_performer_proposals.source_field IS DISTINCT FROM EXCLUDED.source_field"
+            " OR telegram_performer_proposals.reason IS DISTINCT FROM EXCLUDED.reason"
+            " OR telegram_performer_proposals.performer_id IS DISTINCT FROM EXCLUDED.performer_id"
+        )
+        reopen = f"telegram_performer_proposals.status = 'deferred' AND ({changed})"
+        conn.execute(f"""
             INSERT INTO telegram_performer_proposals
                 (video_id,candidate,normalized,matched_text,source_field,reason,performer_id)
             VALUES (%s,%s,%s,%s,%s,%s,%s)
             ON CONFLICT(video_id,normalized) DO UPDATE SET
+                candidate=CASE WHEN {reopen} THEN EXCLUDED.candidate
+                               ELSE telegram_performer_proposals.candidate END,
                 matched_text=EXCLUDED.matched_text, source_field=EXCLUDED.source_field,
-                reason=EXCLUDED.reason, performer_id=EXCLUDED.performer_id
-            WHERE telegram_performer_proposals.status='pending'
-        """, (comp_id, candidate, normalized, str(proposal.get("matched_text") or ""),
-              str(proposal.get("source_field") or ""), str(proposal.get("reason") or ""),
-              proposal.get("performer_id")))
+                reason=EXCLUDED.reason, performer_id=EXCLUDED.performer_id,
+                status=CASE WHEN {reopen} THEN 'pending'
+                            ELSE telegram_performer_proposals.status END,
+                deferred_at=CASE WHEN {reopen} THEN NULL
+                                 ELSE telegram_performer_proposals.deferred_at END,
+                deferred_by=CASE WHEN {reopen} THEN NULL
+                                 ELSE telegram_performer_proposals.deferred_by END,
+                policy_token=CASE WHEN {reopen} THEN ''
+                                  ELSE telegram_performer_proposals.policy_token END,
+                policy_reason=CASE WHEN {reopen} THEN ''
+                                   ELSE telegram_performer_proposals.policy_reason END,
+                policy_batch_id=CASE WHEN {reopen} THEN NULL
+                                     ELSE telegram_performer_proposals.policy_batch_id END,
+                policy_checked_at=CASE WHEN {reopen} THEN NULL
+                                       ELSE telegram_performer_proposals.policy_checked_at END,
+                policy_history=CASE WHEN {reopen} THEN
+                    telegram_performer_proposals.policy_history || jsonb_build_array(
+                        jsonb_build_object('action','policy_reopened','actor','sync',
+                            'at',to_jsonb(CURRENT_TIMESTAMP),'reason','sync_data_changed',
+                            'batch_id',NULL,'from_status','deferred','to_status','pending'))
+                    ELSE telegram_performer_proposals.policy_history END
+            WHERE telegram_performer_proposals.status='pending' OR {reopen}
+        """, (comp_id, candidate, normalized, matched_text, source_field, reason,
+              performer_id))
     # A page flush deletes the junction for the whole batch up front and marks
     # each item here, so only single-video writes pay the per-row delete.
     categories_predeleted = bool(prepared.pop("_categories_predeleted", False))

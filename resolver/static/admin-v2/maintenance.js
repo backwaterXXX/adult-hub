@@ -12,7 +12,7 @@
       feedback.replaceChildren(document.createTextNode(message(result)));
       if (typeof jobId === 'string' && /^[A-Za-z0-9_-]{1,128}$/.test(jobId)) {
         const link = document.createElement('a');
-        link.href = `/admin/v2/?job_id=${encodeURIComponent(jobId)}#jobs`;
+        link.href = `/admin/v2/?job_id=${encodeURIComponent(jobId)}#maintenance`;
         link.textContent = `Open task ${jobId}`;
         feedback.append(document.createTextNode(' '), link);
       }

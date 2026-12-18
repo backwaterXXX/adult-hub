@@ -42,7 +42,7 @@ help:
 	  'setup          Run the interactive standalone setup installer' \
 	  'update         Update standalone services, run migrations, and verify readiness' \
 	  'package-release Package standalone prebuilt Docker Compose release bundle' \
-	  'deploy         Build and restart the release stack with the VERSION image tag' \
+	  'deploy         Stop every writer, migrate when needed, then start the VERSION images' \
 	  'dev            Start the isolated hot-reload resolver and ephemeral test database' \
 	  'dev-down       Stop the isolated development stack' \
 	  'dev-logs       Follow the isolated development resolver logs' \
@@ -126,19 +126,13 @@ package-release:
 	@scripts/package_release.sh '$(APP_VERSION)'
 
 # Application services only: the Telegram auth helper stays out of a deploy.
+# The order lives in common/deploy_upgrade.py so it can be tested on stubs:
+# stop every writer (sync, resolver, standby) -> read the schema with the new
+# image -> migrate only when needed, with an explicit backup confirmation ->
+# verify the new schema -> start the images that were just built. An ambiguous
+# or newer schema is refused before anything is written or started.
 deploy:
-	@printf 'Deploying Adult Hub %s\n' '$(APP_VERSION)'
-	docker compose --project-directory '$(PROD_ROOT)' -f '$(PROD_COMPOSE)' build resolver sync
-	docker compose --project-directory '$(PROD_ROOT)' -f '$(PROD_COMPOSE)' --profile deploy up -d --no-build --wait resolver-standby
-	# Give Caddy (2 s health interval) time to probe the standby before the
-	# primary goes down, so the failover upstream is marked healthy.
-	sleep 4
-	docker compose --project-directory '$(PROD_ROOT)' -f '$(PROD_COMPOSE)' up -d --no-build --wait resolver
-	# Same in reverse: Caddy must mark the new primary healthy before the
-	# standby retires, or there is a moment with no available upstream.
-	sleep 4
-	docker compose --project-directory '$(PROD_ROOT)' -f '$(PROD_COMPOSE)' up -d --no-build sync
-	docker compose --project-directory '$(PROD_ROOT)' -f '$(PROD_COMPOSE)' --profile deploy stop resolver-standby
+	@APP_VERSION='$(APP_VERSION)' PROD_ROOT='$(PROD_ROOT)' PYTHONPATH=. '$(PYTHON)' -m common.deploy_upgrade --root .
 
 dev:
 	docker compose -f docker-compose.dev.yml -p adult-hub-dev up --build -d

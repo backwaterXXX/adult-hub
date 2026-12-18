@@ -112,7 +112,7 @@ class RuleSwitchTest(AutomationCase):
         again = self.run_pass()
 
         self.assertEqual(again["considered"], 0)
-        self.assertEqual(again["held_back"], 1)
+        self.assertEqual(again["held_back"], 0)
 
     def test_an_operator_switch_costs_one_pass_not_one_per_row(self):
         with self.conn:
@@ -291,7 +291,7 @@ class InterruptionTest(AutomationCase):
         # as a failure instead of vanishing, and is put back with a retry time so the
         # next pass does not run into the same wall.
         self.assertEqual({str(key): int(value) for key, value in outcomes.items()},
-                         {"queued_for_review": 2, "failed": 1})
+                         {"closed": 2, "failed": 1})
         self.assertEqual(len(states), 3, "the failed proposal was not kept in the queue")
         self.assertEqual(sorted(str(row[0]) for row in states),
                          ["defer", "review", "review"])

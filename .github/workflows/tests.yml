@@ -14,7 +14,9 @@ jobs:
     steps:
       - uses: actions/checkout@v7
       - name: Validate production Compose configuration
-        run: docker compose -f docker-compose.yml config --quiet
+        # docker-compose.yml refuses to resolve an image without APP_VERSION,
+        # so the validation runs with the release value `make deploy` exports.
+        run: APP_VERSION="$(tr -d '[:space:]' < VERSION)" docker compose -f docker-compose.yml config --quiet
       - name: Build images and start isolated PostgreSQL and resolver stack
         run: |
           compose=(docker compose -f docker-compose.dev.yml -p adult-hub-ci)
@@ -31,6 +33,123 @@ jobs:
       - name: Stop isolated smoke stack
         if: always()
         run: docker compose -f docker-compose.dev.yml -p adult-hub-ci down --volumes --remove-orphans
+
+  # The emergency tools must exist in the published images, not only in a
+  # checkout. Every command below runs in a fresh container from the built
+  # image with no source bind mount, so a missing file or a missing dependency
+  # fails the job instead of hiding behind the working tree.
+  operator-tools-in-images:
+    name: Operator tools inside the release images
+    runs-on: ubuntu-24.04
+    services:
+      postgres:
+        image: postgres:17
+        env:
+          POSTGRES_DB: adult_hub_test
+          POSTGRES_USER: adult_hub
+          POSTGRES_PASSWORD: adult_hub_test
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U adult_hub -d adult_hub_test"
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 5
+    env:
+      OPERATOR_DB_URL: postgresql://adult_hub:adult_hub_test@127.0.0.1:5432/adult_hub_test
+      RESOLVER_IMAGE: adult-hub-resolver:ci
+      SYNC_IMAGE: adult-hub-sync:ci
+    steps:
+      - uses: actions/checkout@v7
+      - name: Build both release images
+        run: |
+          docker build --file resolver/Dockerfile --tag "${RESOLVER_IMAGE}" \
+            --build-arg APP_VERSION=ci .
+          docker build --file sync/Dockerfile --tag "${SYNC_IMAGE}" \
+            --build-arg APP_VERSION=ci .
+      - name: Migrate an empty database to 0052 from inside the image
+        run: |
+          set -euo pipefail
+          docker run --rm --network host -e DATABASE_URL="${OPERATOR_DB_URL}" \
+            "${RESOLVER_IMAGE}" python3 migrate_db.py apply
+          docker run --rm --network host -e DATABASE_URL="${OPERATOR_DB_URL}" \
+            "${RESOLVER_IMAGE}" python3 migrate_db.py status | tee status.txt
+          grep -q '^Current Version: 52$' status.txt
+      - name: Every documented operator tool answers from the image
+        run: |
+          set -euo pipefail
+          for image in "${RESOLVER_IMAGE}" "${SYNC_IMAGE}"; do
+            for tool in catalog_automation face_cast_control apply_approved_cast undo_performer_merge; do
+              echo "checking ${tool} inside ${image}"
+              docker run --rm --network host -e DATABASE_URL="${OPERATOR_DB_URL}" \
+                "${image}" python3 "tools/${tool}.py" --help > /dev/null
+            done
+            docker run --rm --network host -e DATABASE_URL="${OPERATOR_DB_URL}" \
+              "${image}" python3 tools/catalog_automation.py --status > /dev/null
+            docker run --rm --network host -e DATABASE_URL="${OPERATOR_DB_URL}" \
+              "${image}" python3 tools/catalog_automation.py --policy-summary > /dev/null
+          done
+      - name: The stop switch writes, reports and clears the real database state
+        run: |
+          set -euo pipefail
+          tool() {
+            local image="$1"; shift
+            docker run --rm --network host -e DATABASE_URL="${OPERATOR_DB_URL}" \
+              "${image}" python3 "$@"
+          }
+          # Read the stored stop row with the product's own code, so the
+          # assertion is about behaviour and not about a JSON substring.
+          state() {
+            docker run --rm -i --network host -e DATABASE_URL="${OPERATOR_DB_URL}" \
+              -e EXPECT="$1" "${RESOLVER_IMAGE}" python3 - <<'PY'
+          import os, sys
+          from common import catalog_automation_control as control, db
+          status = control.status_summary(db.connect(os.environ["DATABASE_URL"]))
+          if status["error"]:
+              print("unreadable stop state: %s" % status["error"])
+              sys.exit(4)
+          want = os.environ["EXPECT"] == "1"
+          print("stopped=%s expected=%s" % (status["effective_stopped"], want))
+          sys.exit(0 if status["effective_stopped"] == want else 1)
+          PY
+          }
+          tool "${RESOLVER_IMAGE}" tools/catalog_automation.py --stop --actor ci --reason image-check
+          state 1
+          tool "${RESOLVER_IMAGE}" tools/catalog_automation.py --status
+          set +e
+          tool "${RESOLVER_IMAGE}" tools/catalog_automation.py --disable no.such.rule
+          rc=$?
+          set -e
+          [ "${rc}" -eq 2 ] || { echo "an unknown rule id must exit 2, got ${rc}"; exit 1; }
+          tool "${SYNC_IMAGE}" tools/catalog_automation.py --resume --actor ci --reason image-check-done
+          state 0
+      - name: The face switch is independent of the catalog stop
+        run: |
+          set -euo pipefail
+          docker run --rm --network host -e DATABASE_URL="${OPERATOR_DB_URL}" \
+            "${RESOLVER_IMAGE}" python3 tools/face_cast_control.py --status --json > /dev/null
+          # --off exits non-zero when the feature would still run, so a passing
+          # status here already means the stop took effect.
+          docker run --rm --network host -e DATABASE_URL="${OPERATOR_DB_URL}" \
+            "${RESOLVER_IMAGE}" python3 tools/face_cast_control.py --off --actor ci \
+            --reason image-check --json > /dev/null
+          # Read both switches from the database itself: no file crosses the
+          # container boundary, and the assertion is about stored state.
+          docker run --rm -i --network host -e DATABASE_URL="${OPERATOR_DB_URL}" \
+            "${RESOLVER_IMAGE}" python3 - <<'PY'
+          import os, sys
+          from common import catalog_automation_control as control, db, face_cast_control
+          conn = db.connect(os.environ["DATABASE_URL"])
+          face = face_cast_control.status(conn)
+          mode = str(face.get("settings", {}).get("auto_mode", "")).lower()
+          if mode == "auto":
+              print("face analysis must stay out of AUTO")
+              sys.exit(1)
+          if control.status_summary(conn)["effective_stopped"]:
+              print("the face switch must not touch the catalog stop")
+              sys.exit(1)
+          print("face stay-off is independent of the catalog stop")
+          PY
 
   public-tests:
     runs-on: ubuntu-24.04

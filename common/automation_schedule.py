@@ -32,6 +32,8 @@ MODE_INDEPENDENT = "independent"
 MODE_LIBRARY_SYNC = "library-sync"
 
 REASON_GLOBAL_OFF = "global_switch_off"
+REASON_STOP_OVERRIDE = "automation_stop"
+REASON_STOP_UNREADABLE = "automation_stop_unreadable"
 REASON_INDEPENDENT = "independent_schedule_enabled"
 REASON_ROW_MISSING = "schedule_row_missing"
 REASON_ADMIN_DISABLED = "independent_schedule_disabled_by_admin"
@@ -41,6 +43,12 @@ REASON_STAGE_OFF = "library_sync_stage_disabled"
 
 REASON_TEXT = {
     REASON_GLOBAL_OFF: "Catalog automation is switched off in the configuration.",
+    REASON_STOP_OVERRIDE: (
+        "Catalog automation writes are stopped by the emergency stop switch."
+    ),
+    REASON_STOP_UNREADABLE: (
+        "The emergency stop state could not be read; automation writes are refused."
+    ),
     REASON_INDEPENDENT: "The independent database-only schedule owns it.",
     REASON_ROW_MISSING: "The schedule row does not exist yet, so the library sync runs it.",
     REASON_ADMIN_DISABLED: (
@@ -143,6 +151,13 @@ def resolve_mode(conn, *, global_enabled: bool, independent_flag: bool) -> Autom
 
     if not global_enabled:
         return AutomationMode(MODE_OFF, REASON_GLOBAL_OFF, row_enabled, row_revision, stage_enabled)
+    if conn is not None and hasattr(conn, "execute"):
+        from common import catalog_automation_control
+
+        stopped, stop_error = catalog_automation_control.stop_blocks(conn)
+        if stopped:
+            reason = REASON_STOP_UNREADABLE if stop_error else REASON_STOP_OVERRIDE
+            return AutomationMode(MODE_OFF, reason, row_enabled, row_revision, stage_enabled)
 
     if row is None:
         if stage_enabled:

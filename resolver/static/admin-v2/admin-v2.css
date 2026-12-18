@@ -90,6 +90,18 @@ h2 { margin-bottom: 0; font-size: 17px; letter-spacing: -.4px; }
 .spinner { width: 15px; height: 15px; border: 2px solid var(--border-strong); border-top-color: var(--accent); border-radius: 50%; animation: spin .8s linear infinite; }
 @keyframes spin { to { transform: rotate(360deg); } }
 .status-grid { display: grid; grid-template-columns: repeat(4,minmax(0,1fr)); gap: 13px; margin-bottom: 17px; }
+.video-reads-list { list-style: none; margin: 6px 0 0; padding: 0; display: grid; gap: 6px; }
+.video-reads-row { display: flex; gap: 9px; flex-wrap: wrap; align-items: baseline; font-size: 12px; }
+.cast-name { padding: 2px 8px; border-radius: 99px; border: 1px solid var(--border); background: var(--surface-raised); font-weight: 600; }
+.cast-name.is-unknown { border-style: dashed; border-color: color-mix(in srgb, var(--warning) 45%, var(--border)); color: var(--warning); }
+.video-reads-note { color: var(--muted); font-size: 11.5px; }
+.metadata-diff-note { display: block; color: var(--warning); font-size: 11px; margin-bottom: 2px; }
+.metric-card[data-tone="ok"] { border-color: color-mix(in srgb, var(--mint) 28%, var(--border)); }
+.metric-card[data-tone="warning"] { border-color: color-mix(in srgb, var(--warning) 40%, var(--border)); }
+.metric-card[data-tone="danger"] { border-color: color-mix(in srgb, var(--danger) 45%, var(--border)); }
+.metric-card[data-tone="unknown"] .metric-value { color: var(--muted); }
+.metric-card[data-tone="busy"] { border-color: color-mix(in srgb, var(--accent) 35%, var(--border)); }
+.diagnostics-subheading { margin: 18px 0 4px; font-size: 12px; letter-spacing: 0.06em; text-transform: uppercase; color: var(--muted); }
 .metric-card { min-height: 127px; padding: 17px 18px; border: 1px solid var(--border); border-radius: var(--radius); background: var(--surface); }
 .metric-top { display: flex; align-items: center; justify-content: space-between; color: var(--muted); font-size: 11px; }
 .metric-icon { width: 30px; height: 30px; display: grid; place-items: center; border-radius: 9px; color: var(--accent-strong); background: color-mix(in srgb, var(--accent) 11%, var(--surface)); font-size: 17px; }

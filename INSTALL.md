@@ -30,8 +30,9 @@ For a fast three-command setup on a new system, see the [Quick Start in README.m
 5. [Maintenance and Updates](#5-maintenance-and-updates)
    - [Updating Prebuilt Standalone Deployments](#updating-prebuilt-standalone-deployments)
    - [Updating Repository Standalone Deployments (`make update`)](#updating-repository-standalone-deployments-make-update)
-   - [Updating Production Deployments](#updating-production-deployments)
+   - [Updating Production Deployments (WTR with prebuilt GHCR images)](#updating-production-deployments-wtr-with-prebuilt-ghcr-images)
    - [Upgrading to and Rolling Back 0.8.4 (Playback Priority)](#upgrading-to-and-rolling-back-084-playback-priority)
+   - [Upgrading to and Rolling Back 0.8.5 (Legacy Suggestions and the Automation Stop)](#upgrading-to-and-rolling-back-085-legacy-suggestions-and-the-automation-stop)
    - [Schema History, Rollback and Recovery](#schema-history-rollback-and-recovery)
 6. [Storage, Volumes, and Data Persistence](#6-storage-volumes-and-data-persistence)
 7. [Backup and Database Restoration](#7-backup-and-database-restoration)
@@ -340,17 +341,22 @@ The production deployment uses `docker-compose.yml` to integrate Adult Hub into 
 
 ### Applying Migrations
 
-Before launching application services, apply schema migrations to the external database:
+Schema changes belong to the deploy, not before it. `make deploy` stops every writer first, reads
+the schema with the **new** image, and migrates only when the database is behind (see
+[Deployment with `make deploy`](#deployment-with-make-deploy)). A fresh install needs no separate
+migration step; an existing database at `0051` needs a verified backup and
+`CONFIRM_SCHEMA_UPGRADE=1 make deploy`.
+
+Do **not** run `python3 migrate_db.py apply` against a database whose old `resolver`, `sync` or
+`resolver-standby` are still running. Those processes keep writing through the migration, and an
+`apply` that lands `0052` under a still-running 0.8.4 resolver is exactly the state the ordered
+deploy exists to prevent. Use the same command to inspect only:
 
 ```sh
-# Inspect current migration status
 python3 migrate_db.py status
-
-# Apply pending migrations
-python3 migrate_db.py apply
 ```
 
-*(Note: The main `docker-compose.yml` stack uses an external PostgreSQL database and has no `migration` service. Run `migrate_db.py apply` against that database before starting or upgrading the services. The standalone Compose files run the `migration` service automatically and gate resolver/sync on it.)*
+*(Note: The main `docker-compose.yml` stack uses an external PostgreSQL database and has no `migration` service, so the one-off container in the deploy does the work: `docker compose run --rm --no-deps resolver python3 migrate_db.py status`. The standalone Compose files run the `migration` service automatically and gate resolver/sync on it.)*
 
 #### Upgrading from a pre-0.6.0 database
 
@@ -365,20 +371,31 @@ single row: `1 | 0001_baseline`). The numbered upgrade chain no longer exists.
 
 ### Deployment with `make deploy`
 
-To build and start application containers:
+`make deploy` is the ordered deploy itself (`common/deploy_upgrade.py`), not a `docker compose up`
+with a build in front of it:
+
+1. Reads `VERSION`, exports it as `APP_VERSION`, and refuses `dev`, `latest`, a partial tag or an
+   `APP_VERSION` that disagrees with `VERSION`.
+2. Builds `resolver` and `sync` and remembers the image id of each.
+3. Stops `sync`, `resolver` and (with the `deploy` profile) `resolver-standby`, and proves they
+   stopped before the database is touched.
+4. Reads the schema with the new image; refuses a newer or unreadable history; migrates only when
+   the schema is behind, and only with `CONFIRM_SCHEMA_UPGRADE=1`.
+5. Verifies the schema, starts the standby, the resolver and sync with `--no-build`, and checks
+   that each running container is the image this deploy built.
+6. On a failure it stops the services this run started and exits non-zero: `2` refused before the
+   database was read or changed, `3` a step that had already begun failed. The message says which,
+   and never claims the services are stopped when they are not.
 
 ```sh
 make deploy
+# a database at 0051, after a verified backup:
+CONFIRM_SCHEMA_UPGRADE=1 make deploy
 ```
-
-What `make deploy` does:
-1. Reads `VERSION` from the repository root and exports it as `APP_VERSION`.
-2. Builds `resolver` and `sync` images tagged as `adult-hub-resolver:${APP_VERSION}` and `adult-hub-sync:${APP_VERSION}`.
-3. Restarts `resolver` and `sync` services using `--no-build`.
 
 What `make deploy` does **not** do:
 - It does **not** run `git pull`.
-- It does **not** restart any service outside the `resolver` and `sync` containers.
+- It does **not** build from a registry image or touch any host outside the compose project.
 
 ---
 
@@ -409,59 +426,169 @@ git pull
 make update
 ```
 
+For the `0051 → 0052` step the update needs a confirmation, so the usual invocation is:
+
+```sh
+git pull
+CONFIRM_SCHEMA_UPGRADE=1 make update     # only after a backup you verified
+```
+
 The script executes the following automated sequence:
-1. **Safety Verification**:
+1. **Version gate (before any Docker command)**:
+   - Accepts only an explicit `X.Y.Z` from `VERSION` (or a matching `APP_VERSION`) and refuses `dev`, `latest`, `main`, `edge`, a partial tag or a disagreement with `VERSION`, with exit `2`.
+2. **Free-space preflight**:
+   - Requires `UPDATE_MIN_FREE_DISK_MB` (default `1024`) MiB on the install directory and on an external `STANDALONE_DATA_DIR`; an unreadable `df` is never treated as enough.
+3. **Safety Verification**:
    - Ensures `.env` exists and contains `ADULT_HUB_STANDALONE=true`.
    - Verifies that no production `adult-hub` Compose project is running.
-2. **Graceful Sync Shutdown**:
+4. **Graceful Sync Shutdown**:
    - If the `sync` service is currently running, sends SIGTERM and waits up to 240 seconds (`stop -t 240 sync`) for the worker to drain the current channel or stage boundary cleanly, preventing corrupted or half-synced batches.
-3. **Rebuild Application Images**:
-   - Builds fresh `resolver` and `sync` images tagged with the release version in `VERSION`.
-4. **Database Verification and Migration**:
-   - Ensures the standalone PostgreSQL container is running and healthy.
-   - Launches the one-off `migration` container to execute any pending schema migrations.
-   - **Safety gate**: If migration fails, the update halts immediately; old application containers are **not** replaced, preventing data inconsistencies.
-5. **Telegram Authorization Verification**:
+5. **Rebuild Application Images**:
+   - Builds fresh `resolver` and `sync` images tagged with the release version in `VERSION`. If the build fails, the previous sync is restarted only when the database is still at `0051` or older.
+6. **Database Verification and Migration**:
+   - Ensures the standalone PostgreSQL container is `running` + `healthy`; a database that does not become healthy stops the run.
+   - Stops `sync` and `resolver` before the schema is read, and refuses to migrate when `ps` cannot say whether they are still running.
+   - Reads the schema with the new image and applies the same classification as production: a failed read, a missing `Status:` line, `52 + N PENDING`, `NEWER SCHEMA` or `Unknown history` is exit `2` before anything is migrated.
+   - Requires `CONFIRM_SCHEMA_UPGRADE=1` for `0051 → 0052`; a fresh database and an already-current `52` need no flag, and at `52` the migration is skipped.
+   - **Safety gate**: if the migration fails or times out, the script reads the schema again with the new image and says whether the database is at `51`, at `52` or unknown; services stay stopped and 0.8.4 is never started automatically.
+7. **Telegram Authorization Verification**:
    - Verifies that the Telegram session remains valid.
    - If valid, starts `resolver` and `sync` containers with `--no-build`.
    - If authorization is missing or revoked, starts only `resolver` and withholds `sync` until re-authenticated.
-6. **Readiness Probe**:
-   - Polls the resolver readiness endpoint (`/admin/health/ready`) until healthy.
-   - Displays a completion summary with endpoints.
+8. **Readiness Probe**:
+   - Requires `resolver` **and** `sync` to be `running` + `healthy` (state read with `docker inspect`, so `unhealthy` can never pass), and requires only the resolver when sync is deliberately withheld.
+   - On failure it stops the services this run started, reports what is actually running, and exits non-zero without printing a success banner.
 
 Available flags for direct invocation (`scripts/update.sh [OPTIONS]`):
-- `-h, --help`: Display usage summary.
+- `-h, --help`: Display usage summary, including the environment variables below.
 - `--docker-bin PATH`: Custom path to Docker binary (default: `docker`).
 - `--root-dir PATH`: Target installation root (default: repository root).
 - `--skip-docker-check`: Skip Docker daemon connectivity check (for testing or non-standard environments).
 
-### Updating Production Deployments
+Environment used by the script:
+- `APP_VERSION`: Target release tag; must agree with `VERSION` when both are set.
+- `CONFIRM_SCHEMA_UPGRADE=1`: Your confirmation of a verified backup for the `0051 → 0052` step. The script checks the flag, not the archive.
+- `UPDATE_MIN_FREE_DISK_MB`: Free-space threshold in MiB (default `1024`).
+- `UPDATE_READY_TIMEOUT_SECONDS`: How long each service gets to become healthy (default `180`).
 
-For production deployments:
+### Updating Production Deployments (WTR with prebuilt GHCR images)
 
-1. Pull the desired commit or release tag:
+This is the path for a host that runs the images exactly as they were published, pinned by digest:
+no `git pull` of application code on the host, no `make deploy`, no `docker compose build`, no
+local Python. The host keeps `docker-compose.yml`, `.env`, `config.yaml` and the media/data
+directories; everything else comes from the registry.
+
+**Pin by digest, not by tag.** A tag can be moved under you; a digest cannot. Resolve the two
+release images once, offline from the update window, and put them in `.env`:
+
+```sh
+# the release images for 0.8.5, resolved once and recorded
+docker pull ghcr.io/backwaterxxx/adult-hub-resolver@sha256:<resolver-digest>
+docker pull ghcr.io/backwaterxxx/adult-hub-sync@sha256:<sync-digest>
+```
+
+```sh
+# .env  — both services, and the standby, run these exact images
+RESOLVER_IMAGE=ghcr.io/backwaterxxx/adult-hub-resolver@sha256:<resolver-digest>
+SYNC_IMAGE=ghcr.io/backwaterxxx/adult-hub-sync@sha256:<sync-digest>
+APP_VERSION=0.8.5
+```
+
+**Before the window** (none of these steps may be skipped, and none is automated on this path):
+
+1. **A verified backup of the schema you are leaving.** For a production database at `0051`:
    ```sh
-   git pull
+   python3 backup_db.py --db-url "$DATABASE_URL" --dest-dir ./data/backups --keep 7
+   # check the archive and its .sha256 sidecar, and note the timestamp
    ```
-2. Apply database migrations:
-   ```sh
-   python3 migrate_db.py apply
-   ```
-3. Rebuild and launch application services:
-   ```sh
-   make deploy
-   ```
-4. Verify resolver readiness:
-   ```sh
-   curl http://127.0.0.1:8090/admin/health/ready
-   ```
+2. **Free space** for the two new images plus the backup, on the Docker root and on the backup
+   target: `df -h`. A build or pull that runs out of space is how a half-written image ends up
+   being started.
+3. **A maintenance window with no traffic.** Stop or drain the reverse proxy upstream (Caddy) so no
+   client is mid-playback when the resolver goes down; playback leases held by clients expire, the
+   watch progress they report afterwards still lands, but a request during the gap fails.
+4. **The current state, recorded**: `docker compose ps`, `docker compose --profile deploy ps`,
+   and `python3 migrate_db.py status` (read-only — never `apply` while the old services run).
+
+**The order.** `0052` is a schema step, so the old writers must be gone before the database moves
+and the new images must not start before the schema is proven:
+
+```sh
+# 1. take every writer down; `stop` survives restart: unless-stopped, `kill`/`rm -f` does not
+docker compose stop -t 240 sync
+docker compose --profile deploy stop -t 30 resolver-standby
+docker compose stop -t 30 resolver
+docker compose ps                                    # none of sync / resolver / resolver-standby
+docker compose --profile deploy ps
+
+# 2. read the schema with the NEW image (a throwaway container; nothing long-lived starts)
+docker compose run --rm --no-deps resolver python3 migrate_db.py status
+
+# 3. only for 0051 -> 0052, and only after the backup in step 1 is verified
+docker compose run --rm --no-deps resolver python3 migrate_db.py apply
+
+# 4. prove where the database is before starting anything
+docker compose run --rm --no-deps resolver python3 migrate_db.py status   # 52, UP TO DATE
+
+# 5. start the images that were pinned in .env; --no-build, nothing is compiled here
+docker compose --profile deploy up -d --no-build resolver-standby
+docker compose up -d --no-build resolver
+docker compose up -d --no-build sync
+```
+
+If step 2 already prints `Current Version: 52` with `UP TO DATE`, skip step 3: there is nothing to
+migrate, and the rest of the order still applies. A `NEWER SCHEMA` or `Unknown history` answer means
+the database was written by a later release — stop here and start that release instead.
+
+**Verify both services, not one.** A resolver that answers `/admin/health/ready` with `200` proves
+nothing about `sync`, and a `sync` that is "running" but `unhealthy` is a stack that looks up and
+does no work:
+
+```sh
+docker compose --profile deploy ps        # resolver, sync: running + healthy; standby gone or stopped
+curl -fsS http://127.0.0.1:8090/admin/health/ready
+docker compose ps -q resolver | xargs docker inspect --format '{{.Image}}'
+docker image inspect "$RESOLVER_IMAGE" --format '{{.Id}}'   # the two must be the same id
+docker compose ps -q sync     | xargs docker inspect --format '{{.Image}}'
+docker image inspect "$SYNC_IMAGE"     --format '{{.Id}}'
+```
+
+Then re-enable the proxy upstream and watch the first requests before calling the window closed.
+
+**After an error, read the schema before doing anything else.** Every failed step on this path has
+the same first move — a read with the new image, never a guess:
+
+```sh
+docker compose run --rm --no-deps resolver python3 migrate_db.py status
+```
+
+- `Current Version: 51` — the migration did not run or rolled back. Fix the cause and repeat step 3
+  **with every writer still stopped**.
+- `Current Version: 52`, `UP TO DATE` — the commit landed even though the command reported a
+  failure. The database is on this release: start 0.8.5 (step 5), never 0.8.4.
+- `NEWER SCHEMA`, `Unknown history`, a traceback or no output — the state is unknown. Start no
+  release until you know which schema is in place; a running older resolver is not evidence, it
+  answers `200` while hiding rows it does not understand.
+
+**0.8.4 is not a rollback on a database at `0052`** — see
+[Upgrading to and Rolling Back 0.8.5](#upgrading-to-and-rolling-back-085-legacy-suggestions-and-the-automation-stop).
+The supported rollback is a previously prepared 0.8.5 image that understands `0052`, or the
+pre-upgrade dump through `python3 restore_db.py --latest --skip-migrations` as a last resort, with
+everything written since the dump lost.
+
+On a checkout, `make deploy` performs this same order for you (including the `ps` exit status, the
+standby and the image-id check); the manual sequence above is for hosts that deliberately run the
+published images only.
 
 ### Upgrading to and Rolling Back 0.8.4 (Playback Priority)
 
 0.8.4 writes no schema: the database stays at 0051, the chain of `migrate_db.py` does not grow,
 and the migrator reports `UP TO DATE` before and after. Upgrading is therefore the ordinary
-release step — pull the tag, `python3 migrate_db.py apply` (a no-op here), `make deploy` — and
-rolling back is starting the 0.8.3 images again. Nothing has to be restored and no row is lost.
+release step, in the order that always applies — the manual sequence in
+[Updating Production Deployments](#updating-production-deployments-wtr-with-prebuilt-ghcr-images)
+for prebuilt hosts, `make deploy` on a checkout — and rolling back is starting the 0.8.3 images
+again. Nothing has to be restored and no row is lost. This section is historical: 0.8.5 does change
+the schema, so its rules are the ones to follow from here on.
 
 1. Update `resolver` and `sync` from the same release, in that order. A new resolver with an
    old sync is safe: the old sync simply never marks its reads as background. The reverse is
@@ -476,6 +603,176 @@ rolling back is starting the 0.8.3 images again. Nothing has to be restored and 
    row. The 0.8.3 migrator sees the same chain and changes nothing.
 4. A rollback of `resolver` while `sync` stays on 0.8.4 is the mistake to avoid; see step 1.
    If it happens, set `PLAYBACK_PRIORITY_ENABLED=false` on the sync until both are in step.
+
+### Upgrading to and Rolling Back 0.8.5 (Legacy Suggestions and the Automation Stop)
+
+0.8.5 adds exactly one migration, `0052_legacy_proposal_policy`. It is additive and idempotent:
+both legacy suggestion queues (`metadata_review_proposals`, `telegram_performer_proposals`) gain
+a fourth state `deferred` and the audit columns `deferred_at`, `deferred_by`, `policy_token`,
+`policy_reason`, `policy_batch_id`, `policy_checked_at` and `policy_history`. No row is rewritten,
+nothing is dropped, and every earlier step `0001`–`0051` is byte-identical to 0.8.4. A schema
+created by `migrate_db.py apply` on 0.8.5 is identical to a 0.8.4 database upgraded in place.
+
+**Upgrade order matters more than in 0.8.4, because the schema changes.**
+
+Production (`/app/adult-hub`, `make deploy`): the order is not a checklist any more, it is the
+deploy itself (`common/deploy_upgrade.py`, tested on stubs in
+`tests/test_deploy_upgrade_085.py`):
+
+1. Take and verify a backup of the 0051 database, and record `python3 migrate_db.py status`.
+2. Run `make deploy`. When the schema is behind, add the confirmation it asks for:
+   ```sh
+   CONFIRM_SCHEMA_UPGRADE=1 make deploy
+   ```
+   A fresh installation and a database that is already current need no flag.
+3. `make deploy` then, in this order: builds the images; **stops every writer** — `sync`,
+   `resolver` and, when the `deploy` profile is used, `resolver-standby` — and proves they stopped;
+   reads the schema with the **new** image; refuses a newer or unreadable history; applies `0052`
+   only when the schema is behind; verifies the schema afterwards; and only then starts the
+   standby, the resolver and sync, checking that each container runs the image id it just built.
+4. Failure is explicit, and it says which failure it was. Exit code `2` means *refused before the
+   database was read or changed*: nothing was migrated and nothing was started — an ambiguous
+   version, a writer Docker could not confirm stopped (`compose ps` itself failing counts here),
+   a newer or unreadable schema, or a missing `CONFIRM_SCHEMA_UPGRADE=1`. Exit code `3` means a
+   step that had already begun failed: the migrator itself, a read of the schema that could not be
+   completed (before or after the migration), or a service that would not start. After a failed
+   migration the deploy reads the schema again with the new image and tells you which happened —
+   `52 UP TO DATE` (the commit landed) or `unchanged at 51` (it rolled back) — instead of assuming
+   either. Whatever the run had
+   started is stopped again and named, so a half-up stack is never left silently behind. Neither
+   outcome is repaired by starting 0.8.4 — see below.
+
+Two details matter more than they look:
+
+- **`stop` is the reliable way to take a writer down**, not `kill` or `docker rm -f` on a service
+  with `restart: unless-stopped`: a stopped container stays stopped, a killed one is restarted by
+  its policy. The deploy relies on that, and it verifies the result before touching the database.
+- **The image has to be the image.** `make deploy` refuses a version that is `dev`, `latest`, a
+  partial tag, or an `APP_VERSION` that disagrees with `VERSION`, so a checkout is never labelled
+  as another release. `docker-compose.yml` no longer falls back to a `dev` tag: it fails to
+  resolve without `APP_VERSION`, which `make deploy` exports. Verify what is running with:
+
+  ```sh
+  docker compose ps -q resolver | xargs docker inspect --format '{{.Image}}'
+  docker image inspect adult-hub-resolver:0.8.5 --format '{{.Id}}'
+  ```
+
+Standalone (`make update` → `scripts/update.sh`): the same order on one host, plus the gates that
+path needs. It stops `sync`, stops `resolver`, rebuilds, reads the schema with the new image, runs
+the `migration` service, verifies `UP TO DATE`, and only then starts the new services; the
+`migration` gate in `compose.standalone.yml` (`service_completed_successfully`) keeps a failed
+migration from starting the resolver or sync at all. Around that order:
+
+- **Version first, before Docker is touched.** Only an explicit `X.Y.Z` is accepted (`VERSION`, or a
+  matching `APP_VERSION`); `dev`, `latest`, `main`, `edge`, a partial tag like `0.8`, an invalid tag
+  or an `APP_VERSION` that disagrees with `VERSION` exits `2` with no Docker command run. A natural
+  0.8.4 → 0.8.5 upgrade is not a disagreement.
+- **Free space before any state change.** At least `UPDATE_MIN_FREE_DISK_MB` (default `1024`) MiB on
+  the install directory, and on an external `STANDALONE_DATA_DIR` when it is on another filesystem;
+  a failed or unreadable `df` is never treated as enough.
+- **A backup confirmation for `0051 → 0052`.** `CONFIRM_SCHEMA_UPGRADE=1 make update` (the flag
+  passes through `make`) is required; without it the run exits `2` before the migration and before
+  any start, with the old writers still stopped and the database unchanged. The flag is your
+  confirmation — the script checks the flag, not the archive — so take and verify the backup first.
+  A fresh install (`0`) and a database already at `52` need no flag; at `52` the migration is skipped
+  and the update is an ordinary restart.
+- **The same schema reading as production.** A failed `status` command (even with a plausible
+  version in its output), a missing `Status:` line, `Current Version: 52` next to `3 PENDING`,
+  `NEWER SCHEMA`, `Unknown history` or an unreadable answer is exit `2` before anything is migrated
+  or started. A database that does not become healthy stops the run before the schema is read.
+- **An independent read after a failed migration.** Any non-zero migration result, timeouts
+  included, is followed by `migrate_db.py status` in the new image, and the run says whether the
+  database is at `51` (not raised), at `52` (the commit landed) or unknown. Services stay stopped in
+  every case and it never starts 0.8.4 by itself.
+- **Both services, exactly.** After starting, `resolver` must be `running` + `healthy`, and `sync` too
+  whenever Telegram is authorized (an unauthorized install withholds sync and does not demand its
+  health). States are read through `docker inspect`, never by grepping for "healthy", which
+  "unhealthy" also contains. A start or readiness failure stops only the services that run started
+  and reports what is actually running, and the run exits non-zero without printing "Update
+  Succeeded".
+
+**0.8.4 is not a rollback for a database at 0052.** After `0052`, the 0.8.4 `migrate_db.py apply`
+answers `Schema history belongs to a newer release …` and exits with status 2, the old
+`migration` service fails and the Compose gate stops the stack, and `python3 -m sync.runner`
+refuses to start. Only the 0.8.4 **resolver** has no schema gate: it starts, reports
+`/admin/health/ready` = 200 with `database: ok`, and is still wrong — it hides every `deferred`
+row and refuses decisions on them. A green readiness probe of an older resolver is therefore not
+evidence of schema compatibility.
+
+The supported rollback is the same release line: fix forward with a corrected 0.8.5 image, or
+start a previously prepared image that understands 0052. Reverting the code with `git checkout`
+does not revert the schema, and deleting rows from `schema_migrations` is not a supported
+downgrade. Restoring the pre-upgrade dump is the last resort, not a rollback: use
+`python3 restore_db.py --latest --skip-migrations` (a plain `restore_db.py` re-applies 0.8.5's
+migrations and brings the database back to 0052), restore into a separate target while writes are
+stopped, and accept that everything written after that dump is gone — films, watch progress,
+favourites, manual metadata and cast corrections, the policy decisions and the stop history.
+
+**`deferred` is neither consent nor rejection.** A suggestion the policy left in history keeps
+its row with the reason, the batch and the actor that deferred it, and can be reopened or
+reverted (`--archive-optional`, `--revert-batch`). The panel no longer shows suggestion queues,
+so protected `pending` rows (trusted sources, retry errors, unrecognised cases) and `deferred`
+rows are counted and inspected outside the UI:
+
+```sh
+docker compose exec sync python3 tools/catalog_automation.py --policy-summary
+```
+
+**Automation off is not an application outage.** These are two different levers and they do not
+substitute for each other:
+
+- `--stop` stops *automatic catalog writes* (schedule, fallback stage, rule decisions, automatic
+  cast-spelling corrections, the legacy policy pass). The resolver keeps serving, playback keeps
+  working, watch progress and favourites keep saving, manual decisions keep working, backups keep
+  running. Use it when the automation is the problem.
+- An application outage — the resolver does not become ready, sync refuses to start, the database
+  is unreadable — is not fixed by `--stop`. Fix forward inside 0.8.5 (a corrected image, a
+  configuration fix, a restore that you decided on deliberately); do not start 0.8.4 against a
+  schema it refuses to manage.
+
+**Stopping catalog automation without the panel.** 0.8.5 ships a reversible, audited switch that
+needs no schema change. Both images (`adult-hub-resolver` and `adult-hub-sync`) contain the
+operator tools `tools/catalog_automation.py`, `tools/face_cast_control.py`,
+`tools/apply_approved_cast.py` and `tools/undo_performer_merge.py`, so the switch works from the
+image itself and never depends on a checkout on the host:
+
+```sh
+# the normal case: the service is running
+docker compose exec sync python3 tools/catalog_automation.py --stop --actor "your name" --reason "why"
+docker compose exec sync python3 tools/catalog_automation.py --status
+docker compose exec sync python3 tools/catalog_automation.py --resume --actor "your name"
+
+# the service is stopped, crash-looping, or you are mid-update: a one-off container does the same
+docker compose run --rm --no-deps sync python3 tools/catalog_automation.py --status
+docker compose run --rm --no-deps sync python3 tools/catalog_automation.py --policy-summary
+
+# no compose project at all, only the image and a database URL
+docker run --rm -e DATABASE_URL="postgresql://user:pass@host:5432/adulthub" \
+  ghcr.io/backwaterxxx/adult-hub-sync:0.8.5 python3 tools/catalog_automation.py --status
+```
+
+The face switch is separate and equally available:
+`docker compose exec sync python3 tools/face_cast_control.py --status --json` and
+`--off --actor "your name" --reason "why"`. It never turns anything on and it never touches the
+catalog stop.
+
+- It stops automatic catalog writes only: the catalog-automation schedule, the library-sync
+  fallback stage, rule-driven decisions, automatic cast-spelling corrections and the legacy
+  policy pass.
+- It does not stop playback, watch progress, favourites, hiding, backups, Telegram or the manual
+  tools (`undo`, `apply_approved_cast`, `face_cast_control`). Human decisions keep working.
+- It writes one `meta` row (`catalog_automation_stop`) with an audit history. Rule disables,
+  schedule rows and stage switches are never rewritten, so resuming restores exactly the earlier
+  per-rule state.
+- Exit codes: `0` the requested state is in force, `2` it is not (already in the other state or
+  not confirmed), `3` the stored state cannot be read. An unreadable record fails closed — the
+  automation stays blocked — and the CLI refuses to overwrite it so the audit history is not
+  lost. Repair it deliberately, then use the CLI again (from a container that can reach the
+  database, e.g. `docker compose run --rm --no-deps sync psql "$DATABASE_URL" -c ...` if the
+  client is available, or from your own psql):
+  `DELETE FROM meta WHERE key = 'catalog_automation_stop';`
+- The stop protects only while every automatic writer is 0.8.5. A 0.8.4 sync still running after
+  the upgrade ignores it, so stop or remove old writers first.
 
 ### Schema History, Rollback and Recovery
 
@@ -561,10 +858,12 @@ docker compose -p adult-hub-standalone -f compose.standalone.yml exec sync pytho
 # Production:
 docker compose exec sync python3 backup_db.py
 
-# Via Admin System Schedules API / UI (queues a durable worker job):
-curl -X POST http://127.0.0.1:8090/admin/api/v2/system-schedules/database-backup/run \
+# Via the schedules API (queues a durable worker job):
+curl -X POST http://127.0.0.1:8090/admin/api/v2/schedules/system/database-backup/run \
   -H "Origin: http://127.0.0.1:8090" \
   -H "Authorization: Bearer $ADMIN_ACCESS_TOKEN"
+
+# The same action from the panel: Maintenance → Schedules → "Run now" on the database backup row.
 
 # Via Backups API (independent snapshot):
 curl -X POST http://127.0.0.1:8090/admin/api/v2/backups/create \
@@ -694,7 +993,7 @@ When upgrading an existing deployment to the queue-based backup architecture:
 6. **Verify State & Recovery**:
    - Inspect sync logs: `docker compose logs -f sync`
    - Verify orphaned queued/processing schedule states from prior crashes are recovered.
-   - Verify schedule status in Admin UI (`/admin/schedules`) or via API (`GET /admin/api/v2/system-schedules`).
+   - Verify schedule status in the panel (Maintenance → Schedules) or via API (`GET /admin/api/v2/schedules`).
    - Trigger a manual backup via Admin UI or API to verify end-to-end execution through the queue worker.
    - Verify daily artwork generation dispatch is active in the sync logs.
 

@@ -12,12 +12,12 @@ x-logging: &logging
 
 services:
   resolver:
-    image: ${RESOLVER_IMAGE:-adult-hub-resolver:${APP_VERSION:-dev}}
+    image: ${RESOLVER_IMAGE:-adult-hub-resolver:${APP_VERSION:?APP_VERSION must be set - make deploy exports it from VERSION}}
     build:
       context: ${BACKEND_SOURCE_DIR:-.}
       dockerfile: resolver/Dockerfile
       args:
-        APP_VERSION: ${APP_VERSION:-dev}
+        APP_VERSION: ${APP_VERSION:?APP_VERSION must be set - make deploy exports it from VERSION}
     container_name: adult-resolver
     restart: unless-stopped
     logging: *logging
@@ -35,7 +35,7 @@ services:
     environment:
       - TZ=${TZ:-Europe/Warsaw}
       - PYTHONUNBUFFERED=1
-      - APP_VERSION=${APP_VERSION:-dev}
+      - APP_VERSION=${APP_VERSION:?APP_VERSION must be set - make deploy exports it from VERSION}
       - DATABASE_URL=${DATABASE_URL:-${STANDALONE_DATABASE_URL:-}}
       - ADMIN_PUBLIC=${ADMIN_PUBLIC:-${STANDALONE_ADMIN_PUBLIC:-false}}
       - ADULT_HUB_ENABLE_DESKTOP_API=${ADULT_HUB_ENABLE_DESKTOP_API:-false}
@@ -136,12 +136,12 @@ services:
       - "127.0.0.1:8092:8090"
 
   sync:
-    image: ${SYNC_IMAGE:-adult-hub-sync:${APP_VERSION:-dev}}
+    image: ${SYNC_IMAGE:-adult-hub-sync:${APP_VERSION:?APP_VERSION must be set - make deploy exports it from VERSION}}
     build:
       context: ${BACKEND_SOURCE_DIR:-.}
       dockerfile: sync/Dockerfile
       args:
-        APP_VERSION: ${APP_VERSION:-dev}
+        APP_VERSION: ${APP_VERSION:?APP_VERSION must be set - make deploy exports it from VERSION}
     container_name: adult-sync
     restart: unless-stopped
     logging: *logging
@@ -170,7 +170,7 @@ services:
     environment:
       - TZ=${TZ:-Europe/Warsaw}
       - PYTHONUNBUFFERED=1
-      - APP_VERSION=${APP_VERSION:-dev}
+      - APP_VERSION=${APP_VERSION:?APP_VERSION must be set - make deploy exports it from VERSION}
       - DATABASE_URL=${DATABASE_URL:-${STANDALONE_DATABASE_URL:-}}
       - INTERNAL_API_TOKEN=${INTERNAL_API_TOKEN:-${ADMIN_WRITE_TOKEN:-${ADMIN_DUPLICATE_TOKEN:-}}}
       - RESOLVER_PUBLIC_URL=${RESOLVER_PUBLIC_URL:-http://127.0.0.1:8090}

@@ -284,3 +284,40 @@ actually watched and a single seek raised it to 162 MiB; at 16 MiB the same sess
 50 MiB and 66 MiB, and a 15 s source outage at 1 MB/s was still bridged without a stall. The
 priority path did not change viewer latency on that trace, so its value needs measuring on the
 real link during a pilot; treat it as a safety mechanism, not as a speed-up.
+
+0.8.5 adds one schema migration (`0052_legacy_proposal_policy`) and no new table. Both legacy
+suggestion queues gain a fourth state, `deferred`, plus the audit columns that record who deferred
+a row, with which reason, in which batch and when. The step is additive and idempotent: no row is
+rewritten, `0001`–`0051` are unchanged, and a 0.8.4 database upgraded in place ends up byte-for-
+byte identical to a fresh 0.8.5 schema.
+
+What changes for the operator:
+
+- **`deferred` is not a decision.** An ordinary optional suggestion that policy leaves in history
+  keeps its row, its reason and its audit trail instead of pretending to be a human rejection. A
+  manual decision on a deferred row is refused as a conflict rather than silently overwriting the
+  policy record, and a repeated policy pass does not grow the archive. Trusted sources, retry
+  errors and unrecognised rows stay `pending` for automation, which is why they are counted
+  outside the panel (`tools/catalog_automation.py --policy-summary`) now that the Admin V2
+  suggestion screens are gone.
+- **A reversible, audited stop for catalog automation.** `tools/catalog_automation.py
+  --stop/--status/--resume` blocks the catalog schedule, the library-sync fallback stage, rule
+  decisions, automatic cast-spelling corrections and the legacy policy pass, and nothing else:
+  playback, watch progress, favourites, backups, Telegram and the manual tools keep working. It
+  writes one `meta` row with a history, never rewrites rule switches, schedule rows or stage
+  switches, and fails closed (exit 3) on an unreadable record.
+- **Face recognition stays out of this release.** The scheduled analysis and the automatic cast
+  assignment remain off by default and are not part of the panel; nothing in 0.8.5 turns them on.
+
+Upgrade order is stricter than 0.8.4's, and the reverse is not symmetric: after `0052` the 0.8.4
+migrator and sync refuse the database, while the 0.8.4 resolver still reports a green readiness
+probe without understanding `deferred`. `make deploy` now enforces the order itself: it stops
+every writer (`sync`, `resolver`, `resolver-standby`) and verifies they stopped, reads the schema
+with the new image, refuses a newer or unreadable history, applies `0052` only when the schema is
+behind (`CONFIRM_SCHEMA_UPGRADE=1` is the explicit backup acknowledgement), verifies the result
+and only then starts the containers — checking that each one runs the image id it just built.
+`docker-compose.yml` no longer falls back to a `dev` tag, and the standalone compose files name
+the release instead of `0.6.12`. Roll forward inside 0.8.5 rather than to 0.8.4 — `INSTALL.md`
+has the procedure, the `restore_db.py --skip-migrations` caveat and the stop-switch commands,
+which now run from the images themselves (`tools/catalog_automation.py`,
+`tools/face_cast_control.py`, `tools/apply_approved_cast.py`, `tools/undo_performer_merge.py`).

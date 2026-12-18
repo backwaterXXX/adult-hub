@@ -10,12 +10,25 @@ Usage:
     python3 tools/catalog_automation.py --enable  defer.stale_audit
     python3 tools/catalog_automation.py --revert 41                  # dry run
     python3 tools/catalog_automation.py --revert 41 --apply --force
+    python3 tools/catalog_automation.py --correct-cast --limit 200   # dry run
+    python3 tools/catalog_automation.py --correct-cast --apply --limit 200
+    python3 tools/catalog_automation.py --archive-optional --limit 200
+    python3 tools/catalog_automation.py --archive-optional --apply --limit 200
+    python3 tools/catalog_automation.py --archive-optional --after '...'
+    python3 tools/catalog_automation.py --revert-batch triage-... --apply
+    python3 tools/catalog_automation.py --dry-run-candidates
+    python3 tools/catalog_automation.py --policy-summary
+    python3 tools/catalog_automation.py --stop --actor alice --reason "emergency"
+    python3 tools/catalog_automation.py --resume --actor alice
+    python3 tools/catalog_automation.py --status
 
 The run is the same function the sync pass calls, so a manual run and a scheduled
 one behave identically. ``--apply`` is required for anything that writes: the
 default is a dry run that reports exactly the decisions it would have taken. A
 revert restores the value the automation replaced and refuses when somebody has
-edited the film since - ``--force`` is the deliberate exception.
+edited the film since - ``--force`` is the deliberate exception. Optional
+suggestions are archived as policy history, not treated as human rejections; the
+same command can preview, resume by cursor, and revert an old-suggestion batch.
 """
 
 from __future__ import annotations
@@ -39,6 +52,188 @@ def _connect() -> db.Connection:
     return db.connect(db_url)
 
 
+def _emit(payload: dict) -> None:
+    print(json.dumps(payload, indent=2, sort_keys=True, default=str))
+
+
+def _cmd_stop(conn, args) -> int:
+    from common import catalog_automation_control as control
+
+    try:
+        with conn:
+            state = control.set_stop_state(
+                conn, True, actor=args.actor, reason=args.reason or "emergency_stop")
+    except Exception as exc:
+        _emit({"ok": False, "mode": "stop", "error": type(exc).__name__,
+               "detail": str(exc)[:200]})
+        return 3
+    ok, problems, status = control.verify_stopped(conn)
+    _emit({"ok": ok, "mode": "stop", "stopped": ok, "state": state,
+           "status": status, "problems": problems})
+    return 0 if ok else 2
+
+
+def _cmd_resume(conn, args) -> int:
+    from common import catalog_automation_control as control
+
+    try:
+        with conn:
+            state = control.set_stop_state(
+                conn, False, actor=args.actor, reason=args.reason or "resume")
+        status = control.status_summary(conn)
+    except Exception as exc:
+        _emit({"ok": False, "mode": "resume", "error": type(exc).__name__,
+               "detail": str(exc)[:200]})
+        return 3
+    ok = not status.get("error") and not status.get("effective_stopped")
+    _emit({"ok": ok, "mode": "resume", "stopped": bool(status.get("effective_stopped")),
+           "state": state, "status": status})
+    return 0 if ok else (3 if status.get("error") else 2)
+
+
+def _cmd_status(conn, args) -> int:
+    from common import catalog_automation_control as control
+
+    status = control.status_summary(conn)
+    ok = not status.get("error")
+    _emit({"ok": ok, "mode": "status", "status": status})
+    return 0 if ok else 3
+
+
+def _cmd_stats(conn, args) -> int:
+    with conn:
+        automation.ensure_rules(conn)
+        payload = automation.automation_stats(conn, hours=args.hours)
+    _emit({"ok": True, "mode": "stats", **payload})
+    return 0
+
+
+def _cmd_rules(conn, args) -> int:
+    with conn:
+        automation.ensure_rules(conn)
+        stored = automation.load_rules(conn)
+    rules = [{**entry, "enabled": stored.get(entry["rule_id"], {}).get("enabled", True)}
+             for entry in automation.rule_catalog()]
+    _emit({"ok": True, "mode": "rules", "rules": rules})
+    return 0
+
+
+def _cmd_switch(conn, args) -> int:
+    results = []
+    with conn:
+        automation.ensure_rules(conn)
+        for rule_id in args.disable:
+            results.append(automation.set_rule_enabled(conn, rule_id, False))
+        for rule_id in args.enable:
+            results.append(automation.set_rule_enabled(conn, rule_id, True))
+    unknown = [item for item in results if not item.get("found")]
+    _emit({"ok": not unknown, "mode": "switch", "results": results,
+           "unknown": [item.get("rule_id") for item in unknown]})
+    return 0 if not unknown else 2
+
+
+def _cmd_policy_summary(conn, args) -> int:
+    from common.proposal_policy import policy_summary
+
+    with conn:
+        payload = policy_summary(conn)
+    _emit({"ok": True, "mode": "policy_summary", **payload})
+    return 0
+
+
+def _cmd_dry_run_candidates(conn, args) -> int:
+    from common.autonomy_analysis import dry_run_summary
+
+    with conn:
+        payload = dry_run_summary(conn, limit=args.limit)
+        conn.rollback()
+    _emit({"ok": True, **payload})
+    return 0
+
+
+def _cmd_archive_optional(conn, args) -> int:
+    from common.proposal_policy import triage_old_suggestions
+
+    with conn:
+        report = triage_old_suggestions(
+            conn, dry_run=not args.apply, limit=args.limit, after=args.after,
+            batch_id=args.batch_id, source=args.source)
+        if not args.apply:
+            conn.rollback()
+    _emit({"ok": True, "mode": "archive_optional", **report})
+    return 0
+
+
+def _cmd_revert_batch(conn, args) -> int:
+    from common.proposal_policy import revert_archived_batch
+
+    with conn:
+        report = revert_archived_batch(
+            conn, args.revert_batch, dry_run=not args.apply, actor=args.actor)
+        if not args.apply:
+            conn.rollback()
+    _emit({"ok": True, "mode": "revert_batch", **report})
+    return 0
+
+
+def _cmd_correct_cast(conn, args) -> int:
+    from common.cast_corrections import correct_confirmed_cast_spellings
+
+    with conn:
+        report = correct_confirmed_cast_spellings(
+            conn, dry_run=not args.apply, limit=args.limit,
+            after_id=args.after, actor=args.actor)
+        if not args.apply:
+            conn.rollback()
+    _emit({"ok": True, "mode": "correct_cast", **report})
+    return 0
+
+
+def _cmd_revert(conn, args) -> int:
+    with conn:
+        report = automation.revert_decision(
+            conn, args.revert, dry_run=not args.apply, actor=args.actor,
+            force=bool(args.force))
+        if not args.apply:
+            conn.rollback()
+    _emit({"ok": bool(report.get("ok")), "mode": "revert",
+           "applied": bool(args.apply), **report})
+    return 0 if report.get("ok") else 1
+
+
+def _cmd_run(conn, args) -> int:
+    with conn:
+        automation.ensure_rules(conn)
+        report = automation.run_with_advisory_lock(
+            conn, dry_run=not args.apply, limit=args.limit, actor=args.actor,
+            rule_ids=args.rule or None)
+        if not args.apply:
+            conn.rollback()
+    _emit({"ok": True, "applied": bool(args.apply), **report})
+    return 0
+
+
+def _dispatch(conn, args) -> int:
+    commands = (
+        (bool(args.stop), _cmd_stop),
+        (bool(args.resume), _cmd_resume),
+        (bool(args.status), _cmd_status),
+        (bool(args.stats), _cmd_stats),
+        (bool(args.rules), _cmd_rules),
+        (bool(args.disable or args.enable), _cmd_switch),
+        (bool(args.policy_summary), _cmd_policy_summary),
+        (bool(args.dry_run_candidates), _cmd_dry_run_candidates),
+        (bool(args.archive_optional), _cmd_archive_optional),
+        (bool(args.revert_batch), _cmd_revert_batch),
+        (bool(args.correct_cast), _cmd_correct_cast),
+        (args.revert is not None, _cmd_revert),
+    )
+    for selected, handler in commands:
+        if selected:
+            return handler(conn, args)
+    return _cmd_run(conn, args)
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__,
                                      formatter_class=argparse.RawDescriptionHelpFormatter)
@@ -54,80 +249,40 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--enable", action="append", default=[],
                         help="Switch a rule on (repeatable)")
     parser.add_argument("--revert", type=int, default=None,
-                        help="Revert one automatic decision id")
+                        help="Revert one automatic decision id (including a cast correction)")
     parser.add_argument("--force", action="store_true",
                         help="Revert even where the film was edited afterwards")
+    parser.add_argument("--correct-cast", action="store_true",
+                        help="Preview confirmed canonical cast spelling corrections")
+    parser.add_argument("--archive-optional", action="store_true",
+                        help="Preview old optional suggestions to archive as policy history")
+    parser.add_argument("--source", choices=("all", "video_proposals", "video_cast_proposals"),
+                        default="all", help="Queue for --archive-optional")
+    parser.add_argument("--after", default=None,
+                        help="Resume cursor returned by a previous bounded batch")
+    parser.add_argument("--batch-id", default=None,
+                        help="Explicit triage batch id for preview/apply/revert")
+    parser.add_argument("--revert-batch", default=None,
+                        help="Preview or revert a policy archive batch by its batch id")
+    parser.add_argument("--dry-run-candidates", action="store_true",
+                        help="Read-only R3-R5 candidates: typos, profile merges, exact copies")
+    parser.add_argument("--policy-summary", action="store_true",
+                        help="Count policy archives, pending work, and human decisions")
+    parser.add_argument("--stop", action="store_true",
+                        help="Stop all automatic catalog automation writes reversibly")
+    parser.add_argument("--resume", action="store_true",
+                        help="Resume catalog automation writes after --stop")
+    parser.add_argument("--status", action="store_true",
+                        help="Show the emergency stop state and in-flight automation work")
+    parser.add_argument("--reason", default=None,
+                        help="Audit reason recorded with --stop or --resume")
     parser.add_argument("--actor", default="cli")
     args = parser.parse_args(argv)
-
     conn = _connect()
     try:
-        if args.stats:
-            with conn:
-                automation.ensure_rules(conn)
-                payload = automation.automation_stats(conn, hours=args.hours)
-            print(json.dumps({"ok": True, "mode": "stats", **payload}, indent=2,
-                             sort_keys=True, default=str))
-            return 0
-
-        if args.rules:
-            with conn:
-                automation.ensure_rules(conn)
-                stored = automation.load_rules(conn)
-            rules = [{**entry, "enabled": stored.get(entry["rule_id"], {}).get("enabled", True)}
-                     for entry in automation.rule_catalog()]
-            print(json.dumps({"ok": True, "mode": "rules", "rules": rules}, indent=2,
-                             sort_keys=True, default=str))
-            return 0
-
-        if args.disable or args.enable:
-            results = []
-            with conn:
-                automation.ensure_rules(conn)
-                for rule_id in args.disable:
-                    results.append(automation.set_rule_enabled(conn, rule_id, False))
-                for rule_id in args.enable:
-                    results.append(automation.set_rule_enabled(conn, rule_id, True))
-            unknown = [item for item in results if not item.get("found")]
-            print(json.dumps({"ok": not unknown, "mode": "switch", "results": results,
-                              "unknown": [item.get("rule_id") for item in unknown]},
-                             indent=2, sort_keys=True, default=str))
-            return 0 if not unknown else 2
-
-        if args.revert is not None:
-            if args.apply:
-                with conn:
-                    report = automation.revert_decision(
-                        conn, args.revert, dry_run=False, actor=args.actor,
-                        force=bool(args.force))
-            else:
-                with conn:
-                    report = automation.revert_decision(
-                        conn, args.revert, dry_run=True, actor=args.actor,
-                        force=bool(args.force))
-                    conn.rollback()
-            print(json.dumps({"ok": bool(report.get("ok")), "mode": "revert",
-                              "applied": bool(args.apply), **report},
-                             indent=2, sort_keys=True, default=str))
-            return 0 if report.get("ok") else 1
-
-        if args.apply:
-            with conn:
-                automation.ensure_rules(conn)
-                report = automation.run(conn, dry_run=False, limit=args.limit,
-                                        actor=args.actor, rule_ids=args.rule or None)
-        else:
-            with conn:
-                automation.ensure_rules(conn)
-                report = automation.run(conn, dry_run=True, limit=args.limit,
-                                        actor=args.actor, rule_ids=args.rule or None)
-                conn.rollback()
-        print(json.dumps({"ok": True, "applied": bool(args.apply), **report},
-                         indent=2, sort_keys=True, default=str))
-        return 0
+        return _dispatch(conn, args)
     finally:
         conn.close()
-
 
 if __name__ == "__main__":
     raise SystemExit(main())

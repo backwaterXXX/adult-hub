@@ -703,14 +703,14 @@ def _run_catalog_automation(sp: _SyncPass, problems: list | None = None) -> None
     if report.get("failed"):
         if problems is not None:
             problems.append(f"{report['failed']} item(s) failed")
-    if any(report.get(key) for key in ("auto_applied", "closed", "rejected", "deferred",
-                                       "failed")):
+    if any(report.get(key) for key in ("auto_applied", "closed", "archived", "rejected",
+                                       "deferred", "failed")):
         _core.logger.info(
-            "Catalog automation: %s applied, %s closed, %s deferred, %s rejected, "
-            "%s waiting for a person, %s unchanged, %s failed",
-            report.get("auto_applied"), report.get("closed"), report.get("deferred"),
-            report.get("rejected"), report.get("review"), report.get("unchanged"),
-            report.get("failed"),
+            "Catalog automation: %s applied, %s closed, %s archived, %s deferred, "
+            "%s rejected, %s waiting for a person, %s unchanged, %s failed",
+            report.get("auto_applied"), report.get("closed"), report.get("archived"),
+            report.get("deferred"), report.get("rejected"), report.get("review"),
+            report.get("unchanged"), report.get("failed"),
         )
     elif report.get("considered", 0) == 0:
         _core.logger.debug("Catalog automation: no eligible claims.")

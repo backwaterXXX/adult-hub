@@ -475,16 +475,31 @@ def _route_restore_test(router, admin):  # noqa: C901 - preflight branches
                 )
             latest = history.get("latest_verifications", {}).get(path.name)
             now = int(time.time())
-            if not backup_state.verification_is_valid(
-                    latest, version["version_token"], now=now,
-                    max_age_seconds=backup_state.max_verification_age_seconds()):
-                if isinstance(latest, dict) and latest.get("version_token") == version["version_token"]:
-                    code = (latest.get("failure_code") or "verification_invalid")
-                else:
+            # A restore test needs a verification that passed and is still inside the allowed
+            # age. Missing, failed, expired and unusable records are all refused, but the code
+            # and the message say which one it is: an expired record means "verify again",
+            # not "this backup is broken".
+            verified = backup_state.verification_state(
+                latest, version["version_token"], now=now,
+                max_age_seconds=backup_state.max_verification_age_seconds(),
+            )
+            if verified != "valid":
+                if verified == "missing":
                     code = "verification_required"
+                    message = "Verify this exact backup successfully before testing restore."
+                elif verified == "expired":
+                    code = "verification_expired"
+                    message = ("The last verification of this backup is older than the allowed "
+                               "age. Verify it again before testing restore.")
+                elif verified == "failed":
+                    code = latest.get("failure_code") or "verification_invalid"
+                    message = "Verify this exact backup successfully before testing restore."
+                else:
+                    code = "verification_invalid"
+                    message = ("The recorded verification of this backup cannot be used. "
+                               "Verify it again before testing restore.")
                 return admin.JSONResponse(
-                    {"ok": False, "code": code,
-                     "error": "Verify this exact backup successfully before testing restore."},
+                    {"ok": False, "code": code, "error": message, "verification": verified},
                     status_code=409,
                 )
             fresh = await admin.asyncio.to_thread(_verify, path)
