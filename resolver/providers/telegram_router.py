@@ -53,6 +53,14 @@ CHANNEL_ACCESS_RECHECK_SECONDS = float(
 TRANSIENT_FAILURE_RETRY_SECONDS = 30.0
 ENTITY_UNRESOLVED_RETRY_SECONDS = 300.0
 PAIR_RETRY_INFLIGHT_TTL_SECONDS = 60.0
+# When every account of the most reliable tier is cooling down, retrying the best
+# pair is still better than falling through to an account that cannot read the
+# channel at all.  The throttle keeps that fallback from becoming a retry storm.
+PAIR_LAST_RESORT_RETRY_SECONDS = 5.0
+# Failures that describe a persistent condition rather than a blip.  They keep
+# their full cooldown: retrying an unresolved entity or a denied account within
+# seconds only burns Telegram requests and defeats the bounded-attempt rules.
+PERSISTENT_PAIR_FAILURE_KINDS = frozenset({"entity_unresolved", "no_access"})
 
 # A probe fails with a session lock or a short timeout while another client
 # saves the same session file. These failures are never cached, so one short
@@ -167,6 +175,7 @@ class TelegramAccountRouter:
         self._channel_failures: Dict[Tuple[str, str], Tuple[float, str]] = {}
         self._channel_confirmed: Dict[Tuple[str, str], float] = {}
         self._channel_retry_inflight: Dict[Tuple[str, str], float] = {}
+        self._channel_last_resort: Dict[Tuple[str, str], float] = {}
         self._client_factory: Optional[Callable[..., Any]] = None  # for testing/mocking
 
     def _get_account_lock(self, account_id: str) -> asyncio.Lock:
@@ -380,7 +389,40 @@ class TelegramAccountRouter:
             return
         self._channel_failures.pop(key, None)
         self._channel_retry_inflight.pop(key, None)
+        self._channel_last_resort.pop(key, None)
         self._channel_confirmed[key] = self._clock()
+
+    def _last_resort_retry_allowed(
+        self, account_id: str, channel_id: str, now: float
+    ) -> bool:
+        """Whether a cooling best-tier pair may be retried ahead of its cooldown.
+
+        Only a transient failure qualifies: with a single account a short blip
+        would otherwise black the channel out for the whole cooldown.  Persistent
+        conditions (unresolved entity, denied access) and pairs with an in-flight
+        half-open probe keep the normal bounded-attempt behaviour.
+        """
+        key = self._pair_key(account_id, channel_id)
+        failure = self._channel_failures.get(key)
+        if failure is None or failure[1] in PERSISTENT_PAIR_FAILURE_KINDS:
+            return False
+        if key in self._channel_retry_inflight:
+            return False
+        return (
+            now - self._channel_last_resort.get(key, float("-inf"))
+            >= PAIR_LAST_RESORT_RETRY_SECONDS
+        )
+
+    def _release_half_open_retry(self, account_id: str, channel_id: str) -> None:
+        """Give the half-open slot back when a request never reached the pair.
+
+        A context that selects an account and then fails in its own code (missing
+        client, concurrency wait, local validation) would otherwise hold the single
+        half-open slot for its whole TTL and refuse every other request.
+        """
+        if not str(channel_id or "").strip():
+            return
+        self._channel_retry_inflight.pop(self._pair_key(account_id, channel_id), None)
 
     def _account_access_tier(
         self,
@@ -556,7 +598,9 @@ class TelegramAccountRouter:
         candidates = [
             acc.account_id
             for acc in accounts
-            if self._is_candidate_eligible(acc, excluded, access_map, now_ts, clean_channel)
+            # The pair cooldown is applied after tiering: dropping a cooldown pair
+            # here would silently promote a worse account (TG09 finding).
+            if self._is_candidate_eligible(acc, excluded, access_map, now_ts, "")
         ]
 
         if not candidates:
@@ -592,31 +636,42 @@ class TelegramAccountRouter:
 
         async with self._select_lock:
             now_mono = self._clock()
-            eligible = [
-                a_id for a_id in candidates
+            # Prefer the most reliable confirmed access tier; only within the best
+            # tier does the pair cooldown and the least-loaded rule apply.
+            tiers = {
+                a_id: self._account_access_tier(a_id, clean_channel, access_map)
+                for a_id in candidates
+            }
+            best_tier = min(tiers.values())
+            pool = [a_id for a_id in candidates if tiers[a_id] == best_tier]
+
+            ready = [
+                a_id for a_id in pool
                 if self._pair_retry_allowed(a_id, clean_channel, now_mono)
             ]
-            if not eligible:
+            if ready:
+                selected = min(ready, key=lambda a_id: self._active_leases.get(a_id, 0))
+                key = self._pair_key(selected, clean_channel)
+                failure = self._channel_failures.get(key)
+                if failure is not None and now_mono >= failure[0]:
+                    # Half-open retry: one request may probe the expired pair again.
+                    self._channel_retry_inflight[key] = now_mono
+                return selected
+
+            # Every account of the best tier is cooling down.  A worse account that
+            # cannot read the channel is not a substitute, so retry the best pair
+            # once per throttle window instead of failing the request outright.
+            throttled = [
+                a_id for a_id in pool
+                if self._last_resort_retry_allowed(a_id, clean_channel, now_mono)
+            ]
+            if not throttled:
                 raise RuntimeError(
                     f"No eligible Telegram accounts available with access to channel {clean_channel}: "
                     "recent failures are cooling down."
                 )
-
-            # Prefer the most reliable confirmed access tier; only within the
-            # best tier pick the least-loaded account.
-            tiers = {
-                a_id: self._account_access_tier(a_id, clean_channel, access_map)
-                for a_id in eligible
-            }
-            best_tier = min(tiers.values())
-            pool = [a_id for a_id in eligible if tiers[a_id] == best_tier]
-            selected = min(pool, key=lambda a_id: self._active_leases.get(a_id, 0))
-
-            key = self._pair_key(selected, clean_channel)
-            failure = self._channel_failures.get(key)
-            if failure is not None and now_mono >= failure[0]:
-                # Half-open retry: one request may probe the expired pair again.
-                self._channel_retry_inflight[key] = now_mono
+            selected = min(throttled, key=lambda a_id: self._active_leases.get(a_id, 0))
+            self._channel_last_resort[self._pair_key(selected, clean_channel)] = now_mono
             return selected
 
     async def select_eligible_account_general(self) -> str:
@@ -671,7 +726,11 @@ class TelegramAccountRouter:
         else:
             account_id = await self.select_eligible_account_general()
 
-        client = await self.get_client_for_account(account_id)
+        try:
+            client = await self.get_client_for_account(account_id)
+        except BaseException:
+            self._release_half_open_retry(account_id, "")
+            raise
         if self._max_leases_per_account is not None:
             loop = asyncio.get_running_loop()
             deadline = loop.time() + timeout
@@ -683,12 +742,14 @@ class TelegramAccountRouter:
                     wait_evt = self._lease_event
                 remaining = deadline - loop.time()
                 if remaining <= 0:
+                    self._release_half_open_retry(account_id, "")
                     raise RuntimeError(
                         f"Affinity account '{account_id}' reached concurrency limit ({self._max_leases_per_account} operations) and wait timed out."
                     )
                 try:
                     await asyncio.wait_for(wait_evt.wait(), timeout=remaining)
                 except asyncio.TimeoutError:
+                    self._release_half_open_retry(account_id, "")
                     raise RuntimeError(
                         f"Affinity account '{account_id}' reached concurrency limit ({self._max_leases_per_account} operations) and wait timed out."
                     )
@@ -756,7 +817,11 @@ class TelegramAccountRouter:
         else:
             account_id = await self.select_eligible_account(clean_channel)
 
-        client = await self.get_client_for_account(account_id)
+        try:
+            client = await self.get_client_for_account(account_id)
+        except BaseException:
+            self._release_half_open_retry(account_id, clean_channel)
+            raise
 
         if self._max_leases_per_account is not None:
             loop = asyncio.get_running_loop()
@@ -769,12 +834,14 @@ class TelegramAccountRouter:
                     wait_evt = self._lease_event
                 remaining = deadline - loop.time()
                 if remaining <= 0:
+                    self._release_half_open_retry(account_id, clean_channel)
                     raise RuntimeError(
                         f"Affinity account '{account_id}' reached concurrency limit ({self._max_leases_per_account} operations) and wait timed out."
                     )
                 try:
                     await asyncio.wait_for(wait_evt.wait(), timeout=remaining)
                 except asyncio.TimeoutError:
+                    self._release_half_open_retry(account_id, clean_channel)
                     raise RuntimeError(
                         f"Affinity account '{account_id}' reached concurrency limit ({self._max_leases_per_account} operations) and wait timed out."
                     )
