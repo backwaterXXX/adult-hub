@@ -240,9 +240,13 @@ class TestResolverHttpApi(BaseHttpApiTestCase):
         self.assertNotIn('id="systemDiagnosticsView"', response.text)
         self.assertIn('id="systemMaintenanceView"', response.text)
         self.assertNotIn('id="systemSyncActivityView"', response.text)
-        self.assertIn('data-system-tab="maintenance"', response.text)
+        # The system screens are Maintenance tabs now; the old data-system-tab
+        # anchors were replaced by the one tab list the router drives.
+        self.assertIn('id="maintenanceTabList"', response.text)
+        self.assertIn('data-maintenance-tab="actions"', response.text)
         self.assertIn('id="systemStatusView"', response.text)
-        self.assertIn('data-system-tab="backups"', response.text)
+        self.assertIn('data-maintenance-tab="backups"', response.text)
+        self.assertNotIn('data-system-tab=', response.text)
         self.assertNotIn('id="systemActivityView"', response.text)
         self.assertNotIn('/admin/assets-v2/activity.js', response.text)
         self.assertIn('/admin/assets-v2/maintenance.js', response.text)
