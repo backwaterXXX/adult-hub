@@ -315,6 +315,12 @@ class TestMaintenanceUpdateWorkflow(unittest.TestCase):
     def run_update(self, args=None, *, env=None):
         cmd = [str(UPDATE_SCRIPT)] + (args or [])
         run_env = os.environ.copy()
+        # The invoking shell (or CI) may export the very variables these cases are
+        # about, which would silently change what each test proves. Every test that
+        # cares sets them explicitly through `env`, so start from a clean slate.
+        for inherited in ("APP_VERSION", "CONFIRM_SCHEMA_UPGRADE", "UPDATE_MIN_FREE_DISK_MB",
+                          "UPDATE_READY_TIMEOUT_SECONDS"):
+            run_env.pop(inherited, None)
         if env:
             run_env.update(env)
         return subprocess.run(
