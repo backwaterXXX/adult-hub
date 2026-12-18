@@ -254,7 +254,7 @@ class TestStalledJobIssuePostgresIntegration(PgTestCase):
         stalled = [issue for issue in issues if issue["kind"] == "job_stalled"]
         self.assertEqual(len(stalled), 1)
         self.assertEqual(stalled[0]["object_id"], job_id)
-        self.assertEqual(stalled[0]["action"]["route"], f"/admin/v2/?job_id={job_id}#jobs")
+        self.assertEqual(stalled[0]["action"]["route"], f"/admin/v2/?job_id={job_id}#maintenance")
         self.assertNotIn("secret-token", json.dumps(stalled))
         self.assertNotIn("private_marker", json.dumps(stalled))
         self.assertFalse(health["incomplete"])

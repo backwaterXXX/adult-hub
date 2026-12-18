@@ -79,11 +79,12 @@ class AdminRouteTests(unittest.TestCase):
         self.assertEqual(response.status_code, 404)
 
     def test_admin_v2_assets_are_never_cached(self):
-        response = self.request("/admin/assets-v2/quality.js")
+        response = self.request("/admin/assets-v2/admin-v2-status.js")
         self.assertEqual(response.status_code, 200)
         self.assertEqual(response.headers.get("cache-control"), "no-store")
-        self.assertIn("Metadata suggestions", response.text)
-        self.assertIn("quality/proposals", response.text)
+        self.assertIn("renderOverviewCards", response.text)
+        # The retired report asset is gone with the screen that loaded it.
+        self.assertEqual(self.request("/admin/assets-v2/quality.js").status_code, 404)
 
     def test_admin_v2_api_responses_are_never_cached(self):
         with patch.object(admin_module, "ADMIN_PUBLIC", False), \

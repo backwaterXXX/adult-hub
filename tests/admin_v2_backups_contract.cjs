@@ -58,7 +58,7 @@ function makeSandbox(initialResponse, getJsonHandler, postJsonHandler) {
     document,
     window: {
       AdminV2: {
-        currentRoute: () => ({ route: 'system', systemTab: 'backups' }),
+        currentRoute: () => ({ route: 'maintenance', maintenanceTab: 'backups' }),
         getJson: async path => {
           if (path === '/admin/api/v2/backups') return initialResponse;
           return getJsonHandler(path);
@@ -187,7 +187,7 @@ function history() {
   );
   await new Promise(resolve => setTimeout(resolve, 20));
   const staleClick = button(reopened.elements.backupRows.children[0], 'Verify').listeners.click();
-  reopened.listeners['adminv2:navigate']({ detail: { route: 'system', systemTab: 'backups' } });
+  reopened.listeners['adminv2:navigate']({ detail: { route: 'maintenance', maintenanceTab: 'backups' } });
   await new Promise(resolve => setTimeout(resolve, 20));
   staleVerify.resolve({ ok: true, name: 'adulthub-nightly.dump.gz', version_token: 'v1:token-a',
     checksum_status: 'valid', archive_status: 'valid', verified_ok: true, checksum: 'b'.repeat(64),

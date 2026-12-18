@@ -112,8 +112,8 @@ class TestAdminV2IssueSemantics(unittest.TestCase):
         self.assertEqual(len(quality), 2)
         self.assertEqual(artwork["count"], 7)
         self.assertIn("7 open item(s)", artwork["message"])
-        self.assertEqual(artwork["action"]["route"], "/admin/v2/#system")
-        self.assertEqual(artwork["list_route"], "/admin/v2/#system")
+        self.assertEqual(artwork["action"]["route"], "/admin/v2/#maintenance?tab=status")
+        self.assertEqual(artwork["list_route"], "/admin/v2/#maintenance?tab=status")
         self.assertEqual(artwork["first_seen"], admin_v2_issues._iso_time(NOW - 120))
         self.assertTrue(health["available"]["quality_audit"])
         self.assertFalse(health["incomplete"])
@@ -128,7 +128,7 @@ class TestAdminV2IssueSemantics(unittest.TestCase):
 
         audit = next(issue for issue in issues if issue["kind"] == "quality_audit")
         self.assertEqual(audit["severity"], "low")
-        self.assertEqual(audit["action"]["route"], "/admin/v2/#system")
+        self.assertEqual(audit["action"]["route"], "/admin/v2/#maintenance?tab=status")
         self.assertNotIn("count", audit)
         self.assertTrue(health["available"]["quality_audit"])
 
@@ -155,13 +155,13 @@ class TestAdminV2IssueSemantics(unittest.TestCase):
         missing_issue = next(issue for issue in missing if issue["kind"] == "backup")
         self.assertEqual(missing_issue["title"], "No database backup is available")
         self.assertEqual(missing_issue["severity"], "high")
-        self.assertEqual(missing_issue["action"]["route"], "/admin/v2/#system?tab=backups")
+        self.assertEqual(missing_issue["action"]["route"], "/admin/v2/#maintenance?tab=backups")
         self.assertTrue(missing_health["available"]["backup_inventory"])
 
         stale_issue = next(issue for issue in stale if issue["kind"] == "backup")
         self.assertEqual(stale_issue["title"], "Database backup is overdue")
         self.assertIn("2 hours old", stale_issue["message"])
-        self.assertEqual(stale_issue["action"]["route"], "/admin/v2/#system?tab=backups")
+        self.assertEqual(stale_issue["action"]["route"], "/admin/v2/#maintenance?tab=backups")
         self.assertEqual(stale_health["freshness"]["backup_at"], admin_v2_issues._iso_time(NOW - 7200))
 
         self.assertFalse(any(issue["kind"] == "backup" for issue in fresh))
@@ -169,7 +169,7 @@ class TestAdminV2IssueSemantics(unittest.TestCase):
 
         unavailable_issue = next(issue for issue in unavailable if issue["kind"] == "backup")
         self.assertEqual(unavailable_issue["title"], "Backup inventory unavailable")
-        self.assertEqual(unavailable_issue["action"]["route"], "/admin/v2/#system?tab=backups")
+        self.assertEqual(unavailable_issue["action"]["route"], "/admin/v2/#maintenance?tab=backups")
         self.assertFalse(unavailable_health["available"]["backup_inventory"])
         self.assertTrue(unavailable_health["incomplete"])
 
@@ -335,7 +335,7 @@ class TestAdminV2IssueSemantics(unittest.TestCase):
         self.assertIn("3 synchronization tasks", issue["message"])
         self.assertIn("120 minutes", issue["message"])
         self.assertEqual(issue["first_seen"], admin_v2_issues._iso_time(NOW - 7200))
-        self.assertEqual(issue["action"]["route"], "/admin/v2/?job_state=queued&job_action=sync#jobs")
+        self.assertEqual(issue["action"]["route"], "/admin/v2/?job_state=queued&job_action=sync#maintenance")
 
     def test_failed_retry_groups_suppressing_newer_success_are_listed(self):
         admin = make_admin()
@@ -352,7 +352,7 @@ class TestAdminV2IssueSemantics(unittest.TestCase):
         self.assertEqual(len(failures), 1)
         self.assertEqual(failures[0]["object_id"], "only-b")
         self.assertEqual(failures[0]["message"], "The “backup_create” operation failed. Review the task and retry it if appropriate.")
-        self.assertEqual(failures[0]["action"]["route"], "/admin/v2/?job_id=only-b#jobs")
+        self.assertEqual(failures[0]["action"]["route"], "/admin/v2/?job_id=only-b#maintenance")
 
     def test_full_history_listing_keeps_feed_complete_past_done_page_cap(self):
         admin = make_admin()
@@ -459,7 +459,7 @@ class TestAdminV2IssueSemantics(unittest.TestCase):
         self.assertIn("more than 90 seconds", stalled[0]["message"])
         self.assertEqual(stalled[0]["first_seen"], admin_v2_issues._iso_time(NOW - 5))
         self.assertEqual(stalled[0]["last_seen"], admin_v2_issues._iso_time(NOW))
-        self.assertEqual(stalled[0]["action"]["route"], "/admin/v2/?job_id=stalled-1#jobs")
+        self.assertEqual(stalled[0]["action"]["route"], "/admin/v2/?job_id=stalled-1#maintenance")
         self.assertEqual(health["thresholds"]["processing_stale_warning_seconds"], 90)
         self.assertFalse(health["incomplete"])
 
@@ -487,7 +487,7 @@ class TestAdminV2ProblemGroups(unittest.TestCase):
              "last_seen": NOW - 100, "count": 8, "title": "Synchronization failed"},
             {"kind": "job_failure", "object_id": "sync", "severity": "high", "status": "open",
              "last_seen": NOW, "count": 4, "title": "Synchronization failed", "operation_label": "sync",
-             "action": {"label": "Review failures", "route": "/admin/v2/?job_state=failed&job_action=sync#jobs"}},
+             "action": {"label": "Review failures", "route": "/admin/v2/?job_state=failed&job_action=sync#maintenance"}},
             {"kind": "job_failure", "object_id": "linkcheck", "severity": "high", "status": "open",
              "last_seen": NOW - 50, "title": "Link check failed"},
             {"kind": "sync_backlog", "severity": "low", "status": "open", "last_seen": NOW - 10, "title": "Sync queue is old"},
@@ -502,7 +502,7 @@ class TestAdminV2ProblemGroups(unittest.TestCase):
         self.assertEqual(first["severity"], "high", "a group keeps the most urgent severity of its rows")
         self.assertEqual(first["label"], "Synchronization failed — sync")
         self.assertEqual(first["action"], {"label": "Review failures",
-                                           "route": "/admin/v2/?job_state=failed&job_action=sync#jobs"})
+                                           "route": "/admin/v2/?job_state=failed&job_action=sync#maintenance"})
         backlog = next(group for group in summary["groups"] if group["kind"] == "sync_backlog")
         self.assertEqual(backlog["occurrences"], 2, "a row without a count is one occurrence")
         self.assertEqual([group["kind"] for group in summary["groups"]],
@@ -538,14 +538,14 @@ class TestAdminV2ProblemGroups(unittest.TestCase):
             {"kind": "quality_finding", "object_id": "missing_artwork", "severity": "medium", "status": "open",
              "last_seen": NOW, "count": 7, "title": "Artwork files are missing",
              "action": {"label": "Review video", "route": "/admin/v2/?video_id=1#library"},
-             "list_route": "/admin/v2/#system"},
+             "list_route": "/admin/v2/#maintenance?tab=status"},
             {"kind": "quality_finding", "object_id": "missing_artwork", "severity": "medium", "status": "open",
              "last_seen": NOW - 5, "title": "Artwork files are missing",
              "action": {"label": "Review video", "route": "/admin/v2/?video_id=2#library"},
-             "list_route": "/admin/v2/#system"},
+             "list_route": "/admin/v2/#maintenance?tab=status"},
         ]
         self.assertEqual(self.summarize(rows)["groups"][0]["action"]["route"],
-                         "/admin/v2/#system")
+                         "/admin/v2/#maintenance?tab=status")
         self.assertEqual(self.summarize(rows[:1])["groups"][0]["action"]["route"],
                          "/admin/v2/?video_id=1#library",
                          "a single-object group keeps its own precise link")
