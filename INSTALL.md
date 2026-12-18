@@ -32,6 +32,7 @@ For a fast three-command setup on a new system, see the [Quick Start in README.m
    - [Updating Repository Standalone Deployments (`make update`)](#updating-repository-standalone-deployments-make-update)
    - [Updating Production Deployments](#updating-production-deployments)
    - [Upgrading to and Rolling Back 0.8.4 (Playback Priority)](#upgrading-to-and-rolling-back-084-playback-priority)
+   - [Upgrading to and Rolling Back 0.8.5 (Legacy Suggestions and the Automation Stop)](#upgrading-to-and-rolling-back-085-legacy-suggestions-and-the-automation-stop)
    - [Schema History, Rollback and Recovery](#schema-history-rollback-and-recovery)
 6. [Storage, Volumes, and Data Persistence](#6-storage-volumes-and-data-persistence)
 7. [Backup and Database Restoration](#7-backup-and-database-restoration)
@@ -476,6 +477,83 @@ rolling back is starting the 0.8.3 images again. Nothing has to be restored and 
    row. The 0.8.3 migrator sees the same chain and changes nothing.
 4. A rollback of `resolver` while `sync` stays on 0.8.4 is the mistake to avoid; see step 1.
    If it happens, set `PLAYBACK_PRIORITY_ENABLED=false` on the sync until both are in step.
+
+### Upgrading to and Rolling Back 0.8.5 (Legacy Suggestions and the Automation Stop)
+
+0.8.5 adds exactly one migration, `0052_legacy_proposal_policy`. It is additive and idempotent:
+both legacy suggestion queues (`metadata_review_proposals`, `telegram_performer_proposals`) gain
+a fourth state `deferred` and the audit columns `deferred_at`, `deferred_by`, `policy_token`,
+`policy_reason`, `policy_batch_id`, `policy_checked_at` and `policy_history`. No row is rewritten,
+nothing is dropped, and every earlier step `0001`–`0051` is byte-identical to 0.8.4. A schema
+created by `migrate_db.py apply` on 0.8.5 is identical to a 0.8.4 database upgraded in place.
+
+**Upgrade order matters more than in 0.8.4, because the schema changes.**
+
+1. Take and verify a backup of the 0051 database, and record `python3 migrate_db.py status`.
+2. Stop the old `sync` before the migration. The old sync also starts migrations itself, and it
+   cannot be restarted once the database is at 0052.
+3. Apply `0052` before the first 0.8.5 service starts reading or writing:
+   - standalone / prebuilt: `scripts/update.sh` already runs the `migration` service after
+     stopping sync and before replacing the resolver, and exits without touching the services if
+     that step fails;
+   - production (`docker-compose.yml` + `make deploy`): `docker-compose.yml` has no `migration`
+     service, so run `python3 migrate_db.py apply` explicitly, after stopping sync, before
+     `make deploy`. Do not rely on the new sync to migrate the database after the new resolver is
+     already serving.
+4. Start `resolver`, then `sync`, from the same release and confirm
+   `python3 migrate_db.py status` reports `52 UP TO DATE`.
+
+**0.8.4 is not a rollback for a database at 0052.** After `0052`, the 0.8.4 `migrate_db.py apply`
+answers `Schema history belongs to a newer release …` and exits with status 2, the old
+`migration` service fails and the Compose gate stops the stack, and `python3 -m sync.runner`
+refuses to start. Only the 0.8.4 **resolver** has no schema gate: it starts, reports
+`/admin/health/ready` = 200 with `database: ok`, and is still wrong — it hides every `deferred`
+row and refuses decisions on them. A green readiness probe of an older resolver is therefore not
+evidence of schema compatibility.
+
+The supported rollback is the same release line: fix forward with a corrected 0.8.5 image, or
+start a previously prepared image that understands 0052. Reverting the code with `git checkout`
+does not revert the schema, and deleting rows from `schema_migrations` is not a supported
+downgrade. Restoring the pre-upgrade dump is the last resort, not a rollback: use
+`python3 restore_db.py --latest --skip-migrations` (a plain `restore_db.py` re-applies 0.8.5's
+migrations and brings the database back to 0052), restore into a separate target while writes are
+stopped, and accept that everything written after that dump is gone — films, watch progress,
+favourites, manual metadata and cast corrections, the policy decisions and the stop history.
+
+**`deferred` is neither consent nor rejection.** A suggestion the policy left in history keeps
+its row with the reason, the batch and the actor that deferred it, and can be reopened or
+reverted (`--archive-optional`, `--revert-batch`). The panel no longer shows suggestion queues,
+so protected `pending` rows (trusted sources, retry errors, unrecognised cases) and `deferred`
+rows are counted and inspected outside the UI:
+
+```sh
+docker compose exec sync python3 tools/catalog_automation.py --policy-summary
+```
+
+**Stopping catalog automation without the panel.** 0.8.5 ships a reversible, audited switch that
+needs no schema change; on a production stack run it in the `resolver` or `sync` container:
+
+```sh
+docker compose exec sync python3 tools/catalog_automation.py --stop --actor "your name" --reason "why"
+docker compose exec sync python3 tools/catalog_automation.py --status
+docker compose exec sync python3 tools/catalog_automation.py --resume --actor "your name"
+```
+
+- It stops automatic catalog writes only: the catalog-automation schedule, the library-sync
+  fallback stage, rule-driven decisions, automatic cast-spelling corrections and the legacy
+  policy pass.
+- It does not stop playback, watch progress, favourites, hiding, backups, Telegram or the manual
+  tools (`undo`, `apply_approved_cast`, `face_cast_control`). Human decisions keep working.
+- It writes one `meta` row (`catalog_automation_stop`) with an audit history. Rule disables,
+  schedule rows and stage switches are never rewritten, so resuming restores exactly the earlier
+  per-rule state.
+- Exit codes: `0` the requested state is in force, `2` it is not (already in the other state or
+  not confirmed), `3` the stored state cannot be read. An unreadable record fails closed — the
+  automation stays blocked — and the CLI refuses to overwrite it so the audit history is not
+  lost. Repair it deliberately, then use the CLI again:
+  `DELETE FROM meta WHERE key = 'catalog_automation_stop';`
+- The stop protects only while every automatic writer is 0.8.5. A 0.8.4 sync still running after
+  the upgrade ignores it, so stop or remove old writers first.
 
 ### Schema History, Rollback and Recovery
 
