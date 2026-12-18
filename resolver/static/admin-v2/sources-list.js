@@ -359,9 +359,6 @@
       else link.removeAttribute('aria-current');
     });
     if (!active) { state.entered = false; return; }
-    setText($('#crumbCurrent'), 'Sources');
-    setText($('#operationalEyebrow'), 'SOURCES');
-    setText($('#operationalTitle'), 'Sources');
     setText($('#operationalIntro'), tab === 'history' ? 'Synchronization outcomes and details.' : 'Manage channels and request synchronization.');
     if (!state.entered || changed) {
       state.entered = true;

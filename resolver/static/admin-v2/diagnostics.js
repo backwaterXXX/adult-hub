@@ -80,7 +80,7 @@
           copy.append(el('strong', '', title));
           copy.append(el('p', '', `${error} · ${date(task.updated_at || task.created_at)}`));
           const link = el('a', 'button button-quiet', 'View task');
-          link.href = `/admin/v2/?job_id=${encodeURIComponent(task.id)}&job_queue=${encodeURIComponent(task.queue || 'jobs')}#jobs`;
+          link.href = `/admin/v2/?job_id=${encodeURIComponent(task.id)}&job_queue=${encodeURIComponent(task.queue || 'jobs')}#maintenance`;
           row.append(copy, link); failures.append(row);
         }
       }
@@ -88,9 +88,13 @@
       if (seq === requestSeq) host.replaceChildren(el('p', 'catalog-state', 'Service status is unknown. The latest check could not be completed.'));
     }
   }
-  document.addEventListener('adminv2:navigate', event => {
-    if (event.detail?.route === 'system' && event.detail?.systemTab === 'status') void loadSystemStatus();
+  const statusActive = () => {
+    const route = window.AdminV2.currentRoute();
+    return route.route === 'maintenance' && route.maintenanceTab === 'status';
+  };
+  document.addEventListener('adminv2:navigate', () => {
+    if (statusActive()) void loadSystemStatus();
     else requestSeq += 1;
   });
-  if (window.AdminV2.currentRoute().route === 'system' && window.AdminV2.currentRoute().systemTab === 'status') void loadSystemStatus();
+  if (statusActive()) void loadSystemStatus();
 })();

@@ -71,20 +71,20 @@ def collect_backup_issues(admin, now, health, issues, *, monitor_freshness=True)
                 issues.append(_issue(
                     "backup", "high", "Backup inventory unavailable",
                     "The configured backup directory could not be read. Check the directory and permissions.",
-                    "backup", None, now, now, "Review backups", "/admin/v2/#system?tab=backups",
+                    "backup", None, now, now, "Review backups", "/admin/v2/#maintenance?tab=backups",
                 ))
             elif latest is None:
                 issues.append(_issue(
                     "backup", "high", "No database backup is available",
                     "No database backup file was found in the configured backup directory. Create a backup and verify it.",
-                    "backup", None, now, now, "Review backups", "/admin/v2/#system?tab=backups",
+                    "backup", None, now, now, "Review backups", "/admin/v2/#maintenance?tab=backups",
                 ))
             elif latest_at is None:
                 health["available"]["backup_inventory"] = False
                 issues.append(_issue(
                     "backup", "high", "Backup time is unavailable",
                     "The latest database backup has no usable modification time. Review the backup inventory.",
-                    "backup", None, now, now, "Review backups", "/admin/v2/#system?tab=backups",
+                    "backup", None, now, now, "Review backups", "/admin/v2/#maintenance?tab=backups",
                 ))
             elif now - latest_at >= health["thresholds"]["backup_warning_seconds"]:
                 threshold = health["thresholds"]["backup_warning_seconds"]
@@ -93,7 +93,7 @@ def collect_backup_issues(admin, now, health, issues, *, monitor_freshness=True)
                     "backup", "high", "Database backup is overdue",
                     f"The latest database backup is {age_hours} hours old; the configured warning limit is "
                     f"{threshold // 3600} hours. Create and verify a fresh backup.",
-                    "backup", None, latest_at, now, "Review backups", "/admin/v2/#system?tab=backups",
+                    "backup", None, latest_at, now, "Review backups", "/admin/v2/#maintenance?tab=backups",
                 ))
     except Exception:
         health["available"]["backup_inventory"] = False
@@ -101,7 +101,7 @@ def collect_backup_issues(admin, now, health, issues, *, monitor_freshness=True)
             issues.append(_issue(
                 "backup", "high", "Backup inventory unavailable",
                 "The backup inventory could not be loaded. Check the configured backup directory and try again.",
-                "backup", None, now, now, "Review backups", "/admin/v2/#system?tab=backups",
+                "backup", None, now, now, "Review backups", "/admin/v2/#maintenance?tab=backups",
             ))
         return
 
@@ -139,7 +139,7 @@ def collect_backup_issues(admin, now, health, issues, *, monitor_freshness=True)
                 and (row.get("failure_code") or "verification_failed") == cause)
             issue = _issue(
                 "backup", "high", title, message, "backup", f"integrity:{latest_name}",
-                first or now, last or now, "Review backups", "/admin/v2/#system?tab=backups",
+                first or now, last or now, "Review backups", "/admin/v2/#maintenance?tab=backups",
             )
             issue["operation_id"] = f"backup-integrity:{latest_name}"
             issues.append(_remember_issue(issue, count, first, last))
@@ -187,7 +187,7 @@ def collect_backup_issues(admin, now, health, issues, *, monitor_freshness=True)
                 and (row.get("outcome") != "passed" or row.get("cleanup_failed")))
         issue = _issue(
             "backup", "high", title, message, "backup", object_id,
-            first or now, last or now, "Review backups", "/admin/v2/#system?tab=backups",
+            first or now, last or now, "Review backups", "/admin/v2/#maintenance?tab=backups",
         )
         issue["operation_id"] = operation_id
         issues.append(_remember_issue(issue, count, first, last))
@@ -215,7 +215,7 @@ def collect_backup_issues(admin, now, health, issues, *, monitor_freshness=True)
             )
             issue = _issue(
                 "backup", "high", title, message, "backup", "backup-restore-test",
-                since, now, "Review backups", "/admin/v2/#system?tab=backups",
+                since, now, "Review backups", "/admin/v2/#maintenance?tab=backups",
             )
             issue["operation_id"] = "backup-restore-test"
             issues.append(issue)
@@ -226,7 +226,7 @@ def collect_backup_issues(admin, now, health, issues, *, monitor_freshness=True)
             issue = _issue(
                 "backup", "high", "Restore test target is not configured safely",
                 "The weekly restore-test schedule is enabled, but its dedicated target connection is missing or unsafe.",
-                "backup", "restore-target", now, now, "Review backups", "/admin/v2/#system?tab=backups",
+                "backup", "restore-target", now, now, "Review backups", "/admin/v2/#maintenance?tab=backups",
             )
             issue["operation_id"] = "backup-restore-target"
             issues.append(issue)
