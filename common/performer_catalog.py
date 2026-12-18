@@ -139,7 +139,14 @@ def _normalized_with_spans(text: str) -> tuple[str, list[tuple[int, int]]]:
     return "".join(output), spans
 
 
-def _edit_distance_one(left: str, right: str) -> bool:
+def _legacy_edit_distance_one(left: str, right: str) -> bool:
+    """The pre-0.8.5 matcher kept for the production proposal path.
+
+    Its equal-length substitution branch advances only the left pointer and
+    therefore misses a plain substitution.  Fixing it would widen automatic typo
+    proposals, so the corrected matcher below is used by the dry-run report until
+    that widening is explicitly approved.
+    """
     if abs(len(left) - len(right)) > 1:
         return False
     i = j = edits = 0
@@ -159,6 +166,39 @@ def _edit_distance_one(left: str, right: str) -> bool:
         else:
             j += 1
     return edits + int(i < len(left) or j < len(right)) == 1
+
+
+def _edit_distance_one(left: str, right: str) -> bool:
+    """Whether two normalized keys are exactly one edit apart.
+
+    Supports one substitution, one insertion/deletion, or one adjacent
+    transposition, which is the contract the typo rules always described.  The
+    production matcher calls :func:`_legacy_edit_distance_one` until the wider
+    candidate set has been observed in dry-run.
+    """
+    if left == right or abs(len(left) - len(right)) > 1:
+        return False
+    if len(left) == len(right):
+        mismatches = [index for index, (a, b) in enumerate(zip(left, right)) if a != b]
+        if len(mismatches) == 1:
+            return True
+        if len(mismatches) == 2 and mismatches[1] == mismatches[0] + 1:
+            first = mismatches[0]
+            return left[first] == right[first + 1] and left[first + 1] == right[first]
+        return False
+    longer, shorter = (left, right) if len(left) > len(right) else (right, left)
+    i = j = 0
+    skipped = False
+    while i < len(longer) and j < len(shorter):
+        if longer[i] == shorter[j]:
+            i += 1
+            j += 1
+        elif not skipped:
+            skipped = True
+            i += 1
+        else:
+            return False
+    return True
 
 
 def build_alias_index(records: Iterable[dict]) -> dict[str, list[dict]]:
@@ -373,14 +413,20 @@ def _is_reviewable_credit(candidate: str) -> bool:
     return True
 
 
-def _closest_typo_record(candidate_key: str, prepared: dict, index: dict) -> dict | None:
-    """Return the single closest catalog record one edit away from candidate_key, if unambiguous."""
+def _closest_typo_record(candidate_key: str, prepared: dict, index: dict, *,
+                          matcher=None) -> dict | None:
+    """Return the single closest catalog record one edit away from candidate_key, if unambiguous.
+
+    Production keeps the legacy matcher (see :func:`_legacy_edit_distance_one`);
+    callers such as the dry-run report can pass the corrected ``_edit_distance_one``.
+    """
+    check = matcher or _legacy_edit_distance_one
     scored = []
     for length in (len(candidate_key) - 1, len(candidate_key), len(candidate_key) + 1):
         if length < 10:
             continue
         for alias_key in prepared["keys_by_length"].get(length, ()):
-            if _edit_distance_one(candidate_key, alias_key):
+            if check(candidate_key, alias_key):
                 scored.extend((1, record) for record in index[alias_key])
     if not scored:
         return None

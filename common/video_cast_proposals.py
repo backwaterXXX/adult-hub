@@ -79,9 +79,27 @@ def upsert_proposal(conn, *, video_id: str, performer_name: str, source: str,
     resolved_source = _validate_source(source)
     proposal_id = f"prop-{uuid.uuid4().hex}"
     payload = _evidence(evidence)
-
+    previous = conn.execute(
+        "SELECT proposal_id, status, decided_by FROM video_cast_proposals"
+        " WHERE video_id = %s AND source = %s"
+        "   AND coalesce(performer_id, '') = coalesce(%s, '')"
+        "   AND lower(performer_name) = lower(%s) FOR UPDATE",
+        (video, resolved_source, performer_id, name),
+    ).fetchone()
+    expected_actor = _policy_actor_for(
+        conn, video_id=video, performer_id=performer_id, performer_name=name,
+        source=resolved_source, confidence=confidence, evidence=evidence or {})
+    changed_evidence = (
+        "(video_cast_proposals.evidence IS DISTINCT FROM EXCLUDED.evidence"
+        " OR video_cast_proposals.confidence IS DISTINCT FROM EXCLUDED.confidence)"
+    )
+    reopen_condition = (
+        "video_cast_proposals.status = 'skipped'"
+        " AND video_cast_proposals.decided_by LIKE 'policy:%%'"
+        f" AND {changed_evidence}"
+    )
     row = conn.execute(
-        """
+        f"""
         INSERT INTO video_cast_proposals
             (proposal_id, video_id, performer_id, performer_name, source,
              confidence, evidence, note, decision_job_id)
@@ -93,17 +111,43 @@ def upsert_proposal(conn, *, video_id: str, performer_name: str, source: str,
             note = COALESCE(EXCLUDED.note, video_cast_proposals.note),
             decision_job_id = COALESCE(EXCLUDED.decision_job_id,
                                        video_cast_proposals.decision_job_id),
+            status = CASE WHEN {reopen_condition}
+                          THEN 'pending' ELSE video_cast_proposals.status END,
+            decided_at = CASE WHEN {reopen_condition}
+                              THEN NULL ELSE video_cast_proposals.decided_at END,
+            decided_by = CASE WHEN {reopen_condition}
+                              THEN NULL ELSE video_cast_proposals.decided_by END,
             updated_at = CURRENT_TIMESTAMP
-        RETURNING proposal_id
+        RETURNING proposal_id, status
         """,
         (proposal_id, video, performer_id, name, resolved_source,
          None if confidence is None else float(confidence), payload, note,
          None if decision_job_id is None else str(decision_job_id).strip() or None),
     ).fetchone()
     stored_id = str(row[0])
+    returned_status = str(row[1]) if len(row) > 1 else "pending"
     if stored_id == proposal_id:
         _record_event(conn, stored_id, "created", None, "pending", actor, note)
+    elif (previous is not None and len(previous) >= 3
+          and str(previous[1]) == "skipped"
+          and str(previous[2] or "").startswith("policy:")
+          and str(previous[2] or "") != expected_actor
+          and returned_status == "pending"):
+        _record_event(conn, stored_id, "reverted", "skipped", "pending", "policy",
+                      "policy reopen: new claim fingerprint or rule version")
     return stored_id
+
+
+def _policy_actor_for(conn, *, video_id: str, performer_id: str | None,
+                      performer_name: str, source: str, confidence: float | None,
+                      evidence: dict[str, Any]) -> str:
+    from common.proposals import policy_actor, policy_closure_token
+
+    token = policy_closure_token(
+        conn, kind="cast", video_id=str(video_id), performer_id=performer_id,
+        payload={"performer_name": str(performer_name)},
+        evidence=evidence or {}, confidence=confidence, source=source, source_ref=None)
+    return policy_actor("review.identity_assignment", token)
 
 
 def _row(conn_row, columns: tuple[str, ...] = _COLUMNS) -> dict[str, Any]:
@@ -176,6 +220,74 @@ def revert_proposal(conn, proposal_id: str, *, actor: str = "reviewer",
     if row is None:
         return False
     _record_event(conn, proposal_id, "reverted", None, "pending", actor, note)
+    return True
+
+
+def archive_policy_proposal(conn, proposal_id: str, *,
+                            batch_id: str | None = None) -> bool:
+    """Archive one optional legacy cast suggestion as policy history.
+
+    The existing ``skipped`` status and ``decided_by`` field already distinguish a
+    policy closure from a human rejection, so no schema change is needed.  The
+    fingerprint in ``decided_by`` lets a later claim with new evidence reopen it.
+    """
+    row = conn.execute(
+        "SELECT video_id, performer_id, performer_name, source, status, confidence,"
+        "       evidence, decided_by FROM video_cast_proposals"
+        " WHERE proposal_id = %s FOR UPDATE",
+        (str(proposal_id),),
+    ).fetchone()
+    if row is None:
+        return False
+    status, decided_by = str(row[4]), row[7]
+    if status not in ("pending", "skipped"):
+        return False
+    if status == "skipped" and not str(decided_by or "").startswith("policy:"):
+        return False
+    evidence = row[6]
+    if isinstance(evidence, (str, bytes)):
+        try:
+            evidence = json.loads(evidence)
+        except ValueError:
+            evidence = {}
+    expected = _policy_actor_for(
+        conn, video_id=str(row[0]), performer_id=row[1], performer_name=str(row[2]),
+        source=str(row[3]), confidence=row[5], evidence=evidence or {})
+    if status == "skipped" and str(decided_by or "") == expected:
+        return False
+    conn.execute(
+        "UPDATE video_cast_proposals SET status = 'skipped', decided_at = CURRENT_TIMESTAMP,"
+        " decided_by = %s, updated_at = CURRENT_TIMESTAMP WHERE proposal_id = %s",
+        (expected, str(proposal_id)),
+    )
+    if status == "pending":
+        from common.automation_attention import POLICY_VERSION
+
+        note_body = {"rule_id": "review.identity_assignment",
+                     "policy_version": int(POLICY_VERSION)}
+        if batch_id:
+            note_body["batch_id"] = str(batch_id)
+        _record_event(conn, str(proposal_id), "skipped", "pending", "skipped",
+                      "policy", json.dumps(note_body, sort_keys=True))
+    return True
+
+
+def reopen_policy_proposal(conn, proposal_id: str, *, actor: str = "policy",
+                           note: str | None = None) -> bool:
+    """Undo a legacy policy archive without touching a human skip/reject."""
+    row = conn.execute(
+        "SELECT status, decided_by FROM video_cast_proposals"
+        " WHERE proposal_id = %s FOR UPDATE", (str(proposal_id),),
+    ).fetchone()
+    if row is None or str(row[0]) != "skipped" or not str(row[1] or "").startswith("policy:"):
+        return False
+    conn.execute(
+        "UPDATE video_cast_proposals SET status = 'pending', decided_at = NULL,"
+        " decided_by = NULL, updated_at = CURRENT_TIMESTAMP WHERE proposal_id = %s",
+        (str(proposal_id),),
+    )
+    _record_event(conn, str(proposal_id), "reverted", "skipped", "pending",
+                  str(actor)[:120] or "policy", note)
     return True
 
 

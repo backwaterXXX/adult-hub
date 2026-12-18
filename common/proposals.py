@@ -105,9 +105,9 @@ def rejected_claim(conn, *, kind: str, video_id: str | None, performer_id: str |
     if kind in ("cast", "performer_name", "alias") and not wanted:
         return None
     for proposal_id, status, decided_by, stored in rows:
-        if str(decided_by or "").startswith("automation:"):
-            # Automation rejecting the same claim again is its own business; only a
-            # person's decision is the answer a re-run must not ask for again.
+        if is_non_human_actor(decided_by):
+            # Automation/policy closure of the same claim is not a person's answer;
+            # only a human decision permanently suppresses a re-run.
             continue
         body = stored
         if isinstance(body, (str, bytes)):
@@ -127,6 +127,186 @@ def dedupe_key(kind: str, *, video_id: str | None, performer_id: str | None,
     body = json.dumps({"kind": kind, "video": video_id or "", "performer": performer_id or "",
                        "claim": claim or {}}, sort_keys=True, default=str)
     return hashlib.sha256(body.encode("utf-8")).hexdigest()
+
+
+POLICY_ACTOR_PREFIX = "policy:"
+
+
+def is_policy_actor(actor: Any) -> bool:
+    """Whether an actor marks a policy decision rather than a human rejection."""
+    return str(actor or "").startswith(POLICY_ACTOR_PREFIX)
+
+
+def is_non_human_actor(actor: Any) -> bool:
+    """Automation/policy decisions never replace a person's rejection."""
+    value = str(actor or "")
+    return value.startswith("automation:") or is_policy_actor(value)
+
+
+def policy_actor(rule_id: str, token: str) -> str:
+    """The actor stored on a policy archive; the token makes re-filing comparable."""
+    from common.automation_attention import POLICY_VERSION
+
+    return f"{POLICY_ACTOR_PREFIX}{POLICY_VERSION}:{rule_id}:{token}"
+
+
+def parse_policy_actor(actor: Any) -> tuple[int, str, str] | None:
+    """Return ``(policy_version, rule_id, token)`` from a policy actor, or None."""
+    text = str(actor or "")
+    if not is_policy_actor(text):
+        return None
+    parts = text.split(":", 3)
+    if len(parts) != 4:
+        return None
+    try:
+        version = int(parts[1])
+    except (TypeError, ValueError):
+        return None
+    return version, parts[2], parts[3]
+
+
+def _rules_epoch(conn) -> int:
+    """The current automation-rules epoch, or zero when the registry is absent."""
+    try:
+        from common.automation import RULES_EPOCH_SQL
+
+        row = conn.execute("SELECT " + RULES_EPOCH_SQL).fetchone()
+        return int(row[0] or 0) if row else 0
+    except Exception:
+        return 0
+
+
+def policy_closure_token(conn, *, kind: str, video_id: str | None,
+                         performer_id: str | None, payload: dict[str, Any] | None,
+                         evidence: dict[str, Any] | None, confidence: Any,
+                         source: str | None, source_ref: str | None) -> str:
+    """Fingerprint the claim and the rule environment that produced a policy closure.
+
+    The fingerprint is deliberately based on the question asked, its evidence and the
+    rules epoch.  A repeated sync of the same claim has the same token and stays
+    archived; new evidence, a changed claim, or a rule/version change gets a new token
+    and can be evaluated again.  Human rejections are handled separately and are
+    never invalidated by this token.
+    """
+    from common.automation_attention import POLICY_VERSION
+
+    body_payload = payload or {}
+    if kind in ("cast", "performer_name", "alias"):
+        claim_material: Any = claim_text(kind, body_payload)
+    else:
+        claim_material = body_payload
+    body = {
+        "policy_version": int(POLICY_VERSION),
+        "rules_epoch": _rules_epoch(conn),
+        "kind": str(kind or ""),
+        "video_id": str(video_id or ""),
+        "performer_id": str(performer_id or ""),
+        "claim": claim_material,
+        "evidence": evidence or {},
+        "confidence": confidence,
+        "source": str(source or ""),
+        "source_ref": str(source_ref or ""),
+    }
+    serialized = json.dumps(body, sort_keys=True, default=str, separators=(",", ":"))
+    return hashlib.sha256(serialized.encode("utf-8")).hexdigest()
+
+
+def _decode_json(value: Any) -> dict[str, Any]:
+    if isinstance(value, dict):
+        return value
+    if isinstance(value, (str, bytes, bytearray)):
+        try:
+            loaded = json.loads(value)
+        except ValueError:
+            return {}
+        return loaded if isinstance(loaded, dict) else {}
+    return {}
+
+
+def _record_policy_event(conn, proposal_id: str, action: str, from_status: str,
+                         to_status: str, actor: str, note: str | None) -> None:
+    conn.execute(
+        "INSERT INTO video_proposal_events"
+        " (proposal_id, action, from_status, to_status, actor, note)"
+        " VALUES (%s, %s, %s, %s, %s, %s)",
+        (proposal_id, action, from_status, to_status, actor, note),
+    )
+
+
+def archive_policy_proposal(conn, *, proposal_id: str, rule_id: str, token: str,
+                           batch_id: str | None = None,
+                           actor: str = "policy") -> bool:
+    """Archive an optional suggestion as policy history, not a human rejection."""
+    row = conn.execute(
+        "SELECT status, decided_by FROM video_proposals WHERE proposal_id = %s FOR UPDATE",
+        (str(proposal_id),),
+    ).fetchone()
+    if row is None:
+        return False
+    status, decided_by = str(row[0]), row[1]
+    if status not in ("pending", "skipped"):
+        return False
+    if status == "skipped" and not is_policy_actor(decided_by):
+        return False
+    archived_by = policy_actor(rule_id, token)
+    if status == "skipped" and str(decided_by or "") == archived_by:
+        return False
+    conn.execute(
+        "UPDATE video_proposals SET status = 'skipped', decided_at = CURRENT_TIMESTAMP,"
+        " decided_by = %s, updated_at = CURRENT_TIMESTAMP WHERE proposal_id = %s",
+        (archived_by, str(proposal_id)),
+    )
+    if status == "pending":
+        from common.automation_attention import POLICY_VERSION
+
+        note_body = {"rule_id": str(rule_id), "policy_version": int(POLICY_VERSION),
+                     "token": token}
+        if batch_id:
+            note_body["batch_id"] = str(batch_id)
+        _record_policy_event(
+            conn, str(proposal_id), "policy_archived", "pending", "skipped",
+            str(actor)[:120] or "policy",
+            json.dumps(note_body, sort_keys=True, default=str),
+        )
+    return True
+
+
+def reopen_policy_proposal(conn, proposal_id: str, *, actor: str = "policy",
+                           note: str | None = None) -> bool:
+    """Put a policy-archived suggestion back into evaluation without touching human rows."""
+    row = conn.execute(
+        "SELECT status, decided_by FROM video_proposals WHERE proposal_id = %s FOR UPDATE",
+        (str(proposal_id),),
+    ).fetchone()
+    if row is None or str(row[0]) != "skipped" or not is_policy_actor(row[1]):
+        return False
+    conn.execute(
+        "UPDATE video_proposals SET status = 'pending', decided_at = NULL, decided_by = NULL,"
+        " applied_at = NULL, applied_by = NULL, updated_at = CURRENT_TIMESTAMP"
+        " WHERE proposal_id = %s",
+        (str(proposal_id),),
+    )
+    _record_policy_event(conn, str(proposal_id), "policy_reopened", "skipped", "pending",
+                         str(actor)[:120] or "policy", note)
+    return True
+
+
+def _reopen_with_claim(conn, proposal_id: str, *, key: str, payload: dict[str, Any],
+                       evidence: dict[str, Any], confidence: float | None, source: str,
+                       source_ref: str | None, actor: str, note: str | None) -> dict[str, Any]:
+    conn.execute(
+        "UPDATE video_proposals SET dedupe_key = %s, payload = %s::jsonb,"
+        " evidence = %s::jsonb, confidence = %s, source = %s, source_ref = %s,"
+        " status = 'pending', decided_at = NULL, decided_by = NULL,"
+        " applied_at = NULL, applied_by = NULL, updated_at = CURRENT_TIMESTAMP"
+        " WHERE proposal_id = %s",
+        (key, json.dumps(payload), json.dumps(evidence), confidence, source, source_ref,
+         str(proposal_id)),
+    )
+    _record_policy_event(conn, str(proposal_id), "policy_reopened", "skipped", "pending",
+                         str(actor)[:120] or "pipeline", note)
+    return {"proposal_id": str(proposal_id), "status": "pending", "created": False,
+            "reopened": True, "superseded": []}
 
 
 def _knowledge(conn, kind: str) -> tuple:
@@ -159,6 +339,112 @@ def _row(conn_row, columns: tuple[str, ...] = _COLUMNS) -> dict[str, Any]:
     return record
 
 
+def _supersede_rivals(conn, *, kind: str, source: str, key: str,
+                      video_id: str | None, actor: str) -> list[str]:
+    if not source:
+        return []
+    rivals = conn.execute(
+        "SELECT proposal_id FROM video_proposals"
+        " WHERE kind = %s AND source = %s AND status = 'pending' AND dedupe_key <> %s"
+        "   AND video_id IS NOT DISTINCT FROM %s",
+        (kind, source, key, video_id),
+    ).fetchall()
+    for (rival_id,) in rivals:
+        conn.execute(
+            "UPDATE video_proposals SET status = 'superseded',"
+            " updated_at = CURRENT_TIMESTAMP WHERE proposal_id = %s AND status = 'pending'",
+            (str(rival_id),),
+        )
+        _record_event(conn, str(rival_id), "superseded", "pending", "superseded",
+                      actor, f"replaced by a new {source} claim")
+    return [str(rival[0]) for rival in rivals]
+
+
+def _refresh_pending_claim(conn, proposal_id: str, *, payload: dict[str, Any],
+                           evidence: dict[str, Any], confidence: Any, source: str,
+                           source_ref: str | None, rival_ids: list[str]) -> dict[str, Any]:
+    conn.execute(
+        "UPDATE video_proposals SET payload = %s::jsonb, evidence = %s::jsonb,"
+        " confidence = %s, source = %s, source_ref = %s, updated_at = CURRENT_TIMESTAMP"
+        " WHERE proposal_id = %s",
+        (json.dumps(payload), json.dumps(evidence), confidence, source, source_ref,
+         proposal_id),
+    )
+    return {"proposal_id": proposal_id, "status": "pending", "created": False,
+            "superseded": rival_ids}
+
+
+def _policy_claim_result(conn, *, stored_id: str, stored_by: Any,
+                         kind: str, video_id: str | None, performer_id: str | None,
+                         key: str, payload: dict[str, Any], evidence: dict[str, Any],
+                         confidence: Any, source: str, source_ref: str | None,
+                         actor: str, rival_ids: list[str]) -> dict[str, Any] | None:
+    parsed = parse_policy_actor(stored_by)
+    stored_rule = parsed[1] if parsed else "review.identity_assignment"
+    token = policy_closure_token(
+        conn, kind=kind, video_id=video_id, performer_id=performer_id,
+        payload=payload, evidence=evidence, confidence=confidence, source=source,
+        source_ref=source_ref)
+    if policy_actor(stored_rule, token) == str(stored_by or ""):
+        return {"proposal_id": str(stored_id), "status": "skipped", "created": False,
+                "suppressed": True, "policy_archived": True, "superseded": rival_ids}
+    reopened = _reopen_with_claim(
+        conn, str(stored_id), key=key, payload=payload, evidence=evidence,
+        confidence=confidence, source=source, source_ref=source_ref, actor=actor,
+        note="new claim fingerprint or rule version reopened a policy archive")
+    reopened["superseded"] = rival_ids
+    return reopened
+
+
+def _resolve_decided_claim(conn, *, kind: str, video_id: str | None,
+                           performer_id: str | None, key: str, payload: dict[str, Any],
+                           evidence: dict[str, Any], confidence: Any, source: str,
+                           source_ref: str | None, actor: str,
+                           rival_ids: list[str]) -> dict[str, Any] | None:
+    decided = conn.execute(
+        "SELECT proposal_id, status, decided_by FROM video_proposals"
+        " WHERE dedupe_key = %s AND status IN ('rejected', 'skipped')"
+        " ORDER BY updated_at DESC LIMIT 1", (key,),
+    ).fetchone()
+    if decided is None:
+        return None
+    decided_id, decided_status, decided_by = str(decided[0]), str(decided[1]), decided[2]
+    if not is_policy_actor(decided_by):
+        return {"proposal_id": decided_id, "status": decided_status, "created": False,
+                "suppressed": True, "superseded": rival_ids}
+    return _policy_claim_result(
+        conn, stored_id=decided_id, stored_by=decided_by, kind=kind, video_id=video_id,
+        performer_id=performer_id, key=key, payload=payload, evidence=evidence,
+        confidence=confidence, source=source, source_ref=source_ref, actor=actor,
+        rival_ids=rival_ids)
+
+
+def _resolve_reworded_policy(conn, *, kind: str, video_id: str | None,
+                             performer_id: str | None, key: str, payload: dict[str, Any],
+                             evidence: dict[str, Any], confidence: Any, source: str,
+                             source_ref: str | None, actor: str,
+                             rival_ids: list[str]) -> dict[str, Any] | None:
+    wanted_text = claim_text(kind, payload)
+    if kind not in ("cast", "performer_name", "alias") or not wanted_text:
+        return None
+    policy_rows = conn.execute(
+        "SELECT proposal_id, decided_by, payload FROM video_proposals"
+        " WHERE kind = %s AND video_id IS NOT DISTINCT FROM %s"
+        "   AND performer_id IS NOT DISTINCT FROM %s AND status = 'skipped'"
+        "   AND decided_by LIKE %s ORDER BY updated_at DESC LIMIT 25",
+        (kind, video_id, performer_id, POLICY_ACTOR_PREFIX + "%"),
+    ).fetchall()
+    for stored_id, stored_by, stored_payload in policy_rows:
+        if claim_text(kind, _decode_json(stored_payload)) != wanted_text:
+            continue
+        return _policy_claim_result(
+            conn, stored_id=str(stored_id), stored_by=stored_by, kind=kind,
+            video_id=video_id, performer_id=performer_id, key=key, payload=payload,
+            evidence=evidence, confidence=confidence, source=source,
+            source_ref=source_ref, actor=actor, rival_ids=rival_ids)
+    return None
+
+
 def upsert_proposal(conn, *, kind: str, source: str, video_id: str | None = None,
                     performer_id: str | None = None, payload: dict[str, Any] | None = None,
                     evidence: dict[str, Any] | None = None,
@@ -172,9 +458,9 @@ def upsert_proposal(conn, *, kind: str, source: str, video_id: str | None = None
     several people - a film with three cast members - leave the flag off: their
     claims are different claims and have to wait side by side.
 
-    Returns ``suppressed: True`` when the same claim was already rejected or
-    skipped for this film: the reviewer has answered it, and a re-run must not ask
-    again. ``revert_proposal`` re-opens the row, so nothing is lost by asking.
+    Returns ``suppressed: True`` when a person already rejected or skipped the claim.
+    A policy archive is refreshed only when its fingerprint or the rule epoch
+    changed; the reviewer's decision is never reopened by a rerun.
     """
     ensure_kinds(conn)
     subject, _human_only = _knowledge(conn, kind)
@@ -183,67 +469,33 @@ def upsert_proposal(conn, *, kind: str, source: str, video_id: str | None = None
     if confidence is not None and not 0.0 <= float(confidence) <= 1.0:
         raise ValueError("Confidence must be between 0 and 1")
     key = dedupe_key(kind, video_id=video_id, performer_id=performer_id, claim=claim)
-    payload = dict(payload or {})
-    evidence = dict(evidence or {})
-
-    # A source that names one winner cannot leave its earlier winner pending too:
-    # two live proposals from the same source contradict each other, and the
-    # reviewer would have to guess which one the run still believes.
-    rivals = []
-    if exclusive:
-        rivals = conn.execute(
-            "SELECT proposal_id FROM video_proposals"
-            " WHERE kind = %s AND source = %s AND status = 'pending' AND dedupe_key <> %s"
-            "   AND video_id IS NOT DISTINCT FROM %s",
-            (kind, source, key, video_id),
-        ).fetchall()
-    for (rival_id,) in rivals:
-        conn.execute(
-            "UPDATE video_proposals SET status = 'superseded',"
-            " updated_at = CURRENT_TIMESTAMP WHERE proposal_id = %s AND status = 'pending'",
-            (str(rival_id),),
-        )
-        _record_event(conn, str(rival_id), "superseded", "pending", "superseded",
-                      actor, f"replaced by a new {source} claim")
-
+    payload, evidence = dict(payload or {}), dict(evidence or {})
+    rival_ids = (_supersede_rivals(conn, kind=kind, source=source, key=key,
+                                   video_id=video_id, actor=actor) if exclusive else [])
     existing = conn.execute(
-        "SELECT proposal_id, status, payload, evidence FROM video_proposals"
-        " WHERE dedupe_key = %s AND status = 'pending'",
+        "SELECT proposal_id FROM video_proposals WHERE dedupe_key = %s AND status = 'pending'",
         (key,),
     ).fetchone()
     if existing is not None:
-        proposal_id = str(existing[0])
-        conn.execute(
-            "UPDATE video_proposals SET payload = %s::jsonb, evidence = %s::jsonb,"
-            " confidence = %s, source = %s, source_ref = %s, updated_at = CURRENT_TIMESTAMP"
-            " WHERE proposal_id = %s",
-            (json.dumps(payload), json.dumps(evidence), confidence, source, source_ref,
-             proposal_id),
-        )
-        return {"proposal_id": proposal_id, "status": "pending", "created": False,
-                "superseded": [str(rival[0]) for rival in rivals]}
-
-    # A decision is remembered: a re-run that makes the same claim about the same
-    # film must not put it back in the queue. Withdrawing the decision re-opens
-    # the row, so this remembers the reviewer, not the pipeline.
-    decided = conn.execute(
-        "SELECT proposal_id, status FROM video_proposals"
-        " WHERE dedupe_key = %s AND status IN ('rejected', 'skipped')"
-        " ORDER BY updated_at DESC LIMIT 1",
-        (key,),
-    ).fetchone()
-    if decided is not None:
-        return {"proposal_id": str(decided[0]), "status": str(decided[1]), "created": False,
-                "suppressed": True, "superseded": [str(rival[0]) for rival in rivals]}
-    # The same claim, spelled differently by the next run of the same source, is the
-    # same question: a person's rejection already covers it.
+        return _refresh_pending_claim(
+            conn, str(existing[0]), payload=payload, evidence=evidence,
+            confidence=confidence, source=source, source_ref=source_ref,
+            rival_ids=rival_ids)
+    common_args = {
+        "kind": kind, "video_id": video_id, "performer_id": performer_id, "key": key,
+        "payload": payload, "evidence": evidence, "confidence": confidence,
+        "source": source, "source_ref": source_ref, "actor": actor,
+        "rival_ids": rival_ids,
+    }
     refused = rejected_claim(conn, kind=kind, video_id=video_id,
                              performer_id=performer_id, payload=payload)
     if refused is not None:
         return {"proposal_id": refused["proposal_id"], "status": refused["status"],
-                "created": False, "suppressed": True,
-                "superseded": [str(rival[0]) for rival in rivals]}
-
+                "created": False, "suppressed": True, "superseded": rival_ids}
+    result = (_resolve_decided_claim(conn, **common_args)
+              or _resolve_reworded_policy(conn, **common_args))
+    if result is not None:
+        return result
     proposal_id = uuid4().hex
     conn.execute(
         "INSERT INTO video_proposals"
@@ -255,7 +507,7 @@ def upsert_proposal(conn, *, kind: str, source: str, video_id: str | None = None
     )
     _record_event(conn, proposal_id, "created", None, "pending", actor, None)
     return {"proposal_id": proposal_id, "status": "pending", "created": True,
-            "superseded": [str(rival[0]) for rival in rivals]}
+            "superseded": rival_ids}
 
 
 def decide_proposal(conn, proposal_id: str, *, status: str, actor: str = "reviewer",

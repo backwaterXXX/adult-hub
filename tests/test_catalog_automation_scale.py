@@ -138,7 +138,10 @@ class ScaleTest(PgTestCase):
         with self.conn:
             settled = automation.run(self.conn, limit=100)
         self.assertEqual(settled["considered"], 0)
-        self.assertEqual(settled["held_back"], 250)
+        self.assertEqual(settled["held_back"], 0)
+        self.assertEqual(self.conn.execute(
+            "SELECT count(*) FROM video_proposals WHERE status = 'pending'"
+        ).fetchone()[0], 0)
 
     def test_a_changed_claim_is_evaluated_again(self):
         self.seed_review(3)
@@ -154,7 +157,7 @@ class ScaleTest(PgTestCase):
             report = automation.run(self.conn, limit=10)
 
         self.assertEqual(report["considered"], 1)
-        self.assertEqual(report["held_back"], 2)
+        self.assertEqual(report["held_back"], 0)
 
     def test_a_state_row_from_another_rules_epoch_is_not_trusted(self):
         # The epoch is the sum of the rule versions, and ``ensure_rules`` writes the
@@ -179,7 +182,7 @@ class ScaleTest(PgTestCase):
         # The second pass re-evaluated them and refreshed the epoch, so the third
         # one is back to doing nothing: a deploy costs one pass, not every pass.
         self.assertEqual(again["considered"], 0)
-        self.assertEqual(again["held_back"], 2)
+        self.assertEqual(again["held_back"], 0)
 
     def test_an_empty_catalog_is_not_an_error(self):
         with self.conn:

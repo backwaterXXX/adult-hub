@@ -490,8 +490,10 @@ def _run_independent_catalog_automation() -> tuple[bool, bool, int | None]:
     else:
         _automation_empty_streak = 0
         LOGGER.info(
-            "[sync-daemon] Independent catalog automation: %s applied, %s closed, %s deferred, %s review",
-            report.get("auto_applied"), report.get("closed"), report.get("deferred"), report.get("review"),
+            "[sync-daemon] Independent catalog automation: %s applied, %s closed,"
+            " %s archived, %s deferred, %s review",
+            report.get("auto_applied"), report.get("closed"), report.get("archived"),
+            report.get("deferred"), report.get("review"),
         )
     delay = _next_automation_delay_seconds(
         report, success=True, consecutive_empty=_automation_empty_streak, consecutive_failures=0,

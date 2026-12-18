@@ -30,7 +30,18 @@ REQUIRED = "required"
 OPTIONAL = "optional"
 WAITING = "waiting"
 
-CLASSIFIER_VERSION = 1
+CLASSIFIER_VERSION = 2
+#: The policy layer that turns an evaluated optional suggestion into history.
+#: Bumping this value makes earlier policy closures eligible for one fresh
+#: evaluation without treating them as a human rejection.
+POLICY_VERSION = 2
+
+#: The four things a policy pass can do with a claim.  They are deliberately
+#: derived from the one table below instead of living in a second rule engine.
+DISPOSITION_AUTOMATIC = "automatic"
+DISPOSITION_ARCHIVE = "archive"
+DISPOSITION_WAIT = "wait"
+DISPOSITION_REQUIRED = "required"
 
 #: Every decision the engine can reach, classified once.
 RULE_CLASS: dict[str, str] = {
@@ -58,6 +69,7 @@ RULE_CLASS: dict[str, str] = {
     "auto_apply.already_satisfied": WAITING,
     "auto_apply.formatting_only": WAITING,
     "auto_apply.published_metadata": WAITING,
+    "auto_apply.canonical_credit_spelling": WAITING,
     "reject.unknown_video": WAITING,
     "reject.invalid_claim": WAITING,
     "reject.repeated_rejection": WAITING,
@@ -175,6 +187,40 @@ def classify(rule_id: str | None, *, decision: str | None = None) -> str:
     if rule_id is None:
         return WAITING
     return RULE_CLASS.get(str(rule_id), REQUIRED)
+
+
+def policy_disposition(rule_id: str | None, decision: str | None) -> str:
+    """The one backend contract for what happens to an evaluated claim.
+
+    ``automatic`` writes only what the existing ``auto_apply`` rules proved,
+    ``archive`` keeps an optional suggestion as history instead of leaving it in
+    the manual queue, ``wait`` leaves a claim pending for new data, and
+    ``required`` is reserved for real failures, unresolved conflicts, and the
+    unsafe lost-cast case.  The classification table above remains the single
+    source of truth; this function only maps (rule, decision) to an action.
+    """
+    if decision == "auto_apply":
+        return DISPOSITION_AUTOMATIC
+    if decision == "reject":
+        return DISPOSITION_ARCHIVE
+    if decision == "defer":
+        return DISPOSITION_WAIT
+    if decision == "review":
+        return (DISPOSITION_ARCHIVE if classify(rule_id, decision=decision) == OPTIONAL
+                else DISPOSITION_REQUIRED)
+    if rule_id is None:
+        return DISPOSITION_WAIT
+    kind = classify(rule_id, decision=decision)
+    if kind == OPTIONAL:
+        return DISPOSITION_ARCHIVE
+    if kind == WAITING:
+        return DISPOSITION_WAIT
+    return DISPOSITION_REQUIRED
+
+
+def archives_optional_suggestion(rule_id: str | None, decision: str | None) -> bool:
+    """Whether a review outcome is ordinary optional history, not manual work."""
+    return decision == "review" and policy_disposition(rule_id, decision) == DISPOSITION_ARCHIVE
 
 
 def _age_days(value: Any, now: float) -> float:
