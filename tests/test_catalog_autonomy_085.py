@@ -422,7 +422,7 @@ class OldSuggestionBatchTest(PolicyFixture):
         self.assertEqual(reverted["restored"]["video_cast_proposals"], 0,
                          "a reopened row is not a silent policy revert")
 
-    def test_legacy_queues_without_policy_state_need_a_migration(self):
+    def test_legacy_queues_gain_a_distinct_policy_state(self):
         self.performer()
         self.video()
         with self.conn:
@@ -438,14 +438,28 @@ class OldSuggestionBatchTest(PolicyFixture):
                 "         'stashdb', 'scene-1')")
         report = triage_old_suggestions(
             self.conn, dry_run=True, source="all", batch_id="legacy-check")
-        self.assertEqual(report["migration_required"],
-                         {"metadata": 1, "performer_name": 1})
+        self.assertEqual(report["migration_required"], {})
+        self.assertEqual(report["archived"], 2)
         self.assertEqual(self.conn.execute(
             "SELECT status FROM telegram_performer_proposals"
         ).fetchone()[0], "pending")
         self.assertEqual(self.conn.execute(
             "SELECT status FROM metadata_review_proposals"
         ).fetchone()[0], "pending")
+        with self.conn:
+            applied = triage_old_suggestions(
+                self.conn, dry_run=False, source="all", batch_id="legacy-check")
+        self.assertEqual(applied["archived"], 2)
+        self.assertEqual(self.conn.execute(
+            "SELECT status, policy_batch_id FROM telegram_performer_proposals"
+        ).fetchone(), ("deferred", "legacy-check"))
+        self.assertEqual(self.conn.execute(
+            "SELECT status, policy_batch_id FROM metadata_review_proposals"
+        ).fetchone(), ("deferred", "legacy-check"))
+        with self.conn:
+            reverted = revert_archived_batch(
+                self.conn, "legacy-check", dry_run=False)
+        self.assertEqual(reverted["restored_total"], 2)
 
 
 class ConfirmedCastCorrectionTest(PolicyFixture):

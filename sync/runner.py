@@ -457,7 +457,22 @@ def _run_independent_catalog_automation() -> tuple[bool, bool, int | None]:
     limit = int(getattr(sync_settings, "CATALOG_AUTOMATION_PER_RUN", 200))
     conn = None
     try:
+        from common import catalog_automation_control
+
         conn = db.connect(DB_URL)
+        stopped, stop_error = catalog_automation_control.stop_blocks(conn)
+        if stopped:
+            if stop_error:
+                LOGGER.warning(
+                    "[sync-daemon] Catalog automation stop state could not be read (%s); no work run.",
+                    stop_error,
+                )
+                return False, False, _next_automation_delay_seconds(
+                    {}, success=False, consecutive_empty=_automation_empty_streak,
+                    consecutive_failures=_automation_fail_streak + 1,
+                )
+            LOGGER.info("[sync-daemon] Catalog automation writes are stopped by the emergency switch.")
+            return True, False, None
         with conn:
             report = automation.run_with_advisory_lock(conn, limit=limit)
     except Exception as e:
@@ -547,6 +562,11 @@ def _automation_slot_is_ours(mode) -> bool:
     the panel shows; claiming them here would report work the configuration switched
     off as done.
     """
+    from common import automation_schedule
+
+    if mode.reason in (automation_schedule.REASON_STOP_OVERRIDE,
+                       automation_schedule.REASON_STOP_UNREADABLE):
+        return False
     if mode.independent:
         return True
     if not system_run_pending:

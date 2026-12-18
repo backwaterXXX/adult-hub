@@ -85,6 +85,9 @@ from common.migrations.m0050_face_decision_auto_gate import (
 from common.migrations.m0051_backup_recovery_history import (
     migration as backup_recovery_history,
 )
+from common.migrations.m0052_legacy_proposal_policy import (
+    migration as legacy_proposal_policy,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -142,6 +145,7 @@ MIGRATIONS: tuple[Migration, ...] = (
     phash_schedule_face_auto_cast,
     face_decision_auto_gate,
     backup_recovery_history,
+    legacy_proposal_policy,
 )
 
 

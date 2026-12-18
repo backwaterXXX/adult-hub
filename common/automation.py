@@ -1284,6 +1284,24 @@ def _handle(conn, record: dict[str, Any], evaluation: Evaluation, *,
     return None
 
 
+def _stop_flag(conn) -> tuple[bool, str | None]:
+    from common import catalog_automation_control
+
+    return catalog_automation_control.stop_blocks(conn)
+
+
+def _idle_report(*, dry_run: bool = False, stopped: bool = False,
+                 stop_error: str | None = None, busy: bool = False) -> dict[str, Any]:
+    return {
+        "busy": busy, "dry_run": bool(dry_run), "stopped": bool(stopped),
+        "stop_error": stop_error, "considered": 0, "unchanged": 0,
+        "auto_applied": 0, "closed": 0, "archived": 0, "deferred": 0,
+        "review": 0, "rejected": 0, "failed": 0, "changes": 0,
+        "cast_first": 0, "cast_widened": 0, "samples": [], "pending": 0,
+        "held_back": 0, "rules": {}, "truncated": False,
+    }
+
+
 def run_with_advisory_lock(
     conn,
     *,
@@ -1294,38 +1312,83 @@ def run_with_advisory_lock(
     now: float | None = None,
 ) -> dict[str, Any]:
     """Run ``run()`` under a non-blocking PostgreSQL transaction advisory lock."""
+    stopped, stop_error = _stop_flag(conn)
+    if stopped:
+        return _idle_report(dry_run=dry_run, stopped=True, stop_error=stop_error)
     if not dry_run and hasattr(conn, "execute"):
         row = conn.execute("SELECT pg_try_advisory_xact_lock(%s)", (AUTOMATION_RUN_LOCK_ID,)).fetchone()
         if row is not None and not bool(row[0]):
-            return {
-                "busy": True,
-                "dry_run": False,
-                "considered": 0,
-                "unchanged": 0,
-                "auto_applied": 0,
-                "closed": 0,
-                "archived": 0,
-                "deferred": 0,
-                "review": 0,
-                "rejected": 0,
-                "failed": 0,
-                "changes": 0,
-                "cast_first": 0,
-                "cast_widened": 0,
-                "samples": [],
-                "pending": 0,
-                "held_back": 0,
-                "rules": {},
-                "truncated": False,
-            }
+            return _idle_report(dry_run=False, busy=True)
     report = run(conn, dry_run=dry_run, limit=limit, actor=actor, rule_ids=rule_ids, now=now)
     report["busy"] = False
-    from common.cast_corrections import DEFAULT_LIMIT, correct_confirmed_cast_spellings
+    if not report.get("stopped"):
+        stopped, stop_error = _stop_flag(conn)
+        if stopped:
+            report["stopped"] = True
+            report["stop_error"] = stop_error
+    if not report.get("stopped"):
+        from common.cast_corrections import DEFAULT_LIMIT, correct_confirmed_cast_spellings
 
-    report["cast_corrections"] = correct_confirmed_cast_spellings(
-        conn, dry_run=bool(dry_run), limit=min(max(1, int(limit)), DEFAULT_LIMIT),
-        actor=actor)
+        report["cast_corrections"] = correct_confirmed_cast_spellings(
+            conn, dry_run=bool(dry_run), limit=min(max(1, int(limit)), DEFAULT_LIMIT),
+            actor=actor)
+        from common.legacy_proposal_policy import run_legacy_policy
+
+        report["legacy_policy"] = run_legacy_policy(
+            conn, dry_run=bool(dry_run), limit=min(max(1, int(limit)), DEFAULT_LIMIT),
+            actor=actor)
     return report
+
+
+def _stop_mid_run(conn, report: dict[str, Any]) -> bool:
+    if report.get("dry_run"):
+        return False
+    stopped, stop_error = _stop_flag(conn)
+    if not stopped:
+        return False
+    report["stopped"] = True
+    report["stop_error"] = stop_error
+    return True
+
+
+def _process_claim_record(conn, record: dict[str, Any], report: dict[str, Any], *,
+                          dry_run: bool, rules: dict[str, Any], current: float,
+                          wanted: set[str] | None, batch_lookup, actor: str,
+                          names_now: str) -> None:
+    report["considered"] += 1
+    evaluation = None
+    try:
+        evaluation = evaluate(conn, record, rules=rules, now=current,
+                              answers_fn=batch_lookup)
+        version = int((rules.get(evaluation.rule_id) or {}).get("rule_version") or 1)
+        if wanted and evaluation.rule_id not in wanted:
+            report["unchanged"] += 1
+            return
+        if _state_matches(conn, record, version, current, rule_id=evaluation.rule_id):
+            if not dry_run:
+                _refresh_state_inputs(conn, record)
+            report["unchanged"] += 1
+            return
+        defer_count = _defer_count(conn, str(record["proposal_id"]))
+        if dry_run:
+            _count_dry_run(report, conn, record, evaluation)
+            return
+        outcome = _with_row_savepoint(
+            conn, _handle, conn, record, evaluation, actor=actor,
+            rule_version=version, defer_count=defer_count, names_now=names_now)
+        _reflect(report, evaluation, outcome)
+    except Exception as exc:
+        report["failed"] += 1
+        _record_failure(conn, record, evaluation, exc, actor=actor, now=current)
+        _add_sample(report, {"proposal_id": record.get("proposal_id"),
+                             "rule_id": getattr(evaluation, "rule_id", None),
+                             "error": type(exc).__name__, "detail": str(exc)[:200]})
+        return
+    bucket = report["rules"].setdefault(evaluation.rule_id, {})
+    bucket[evaluation.decision] = bucket.get(evaluation.decision, 0) + 1
+    _add_sample(report, {"proposal_id": record.get("proposal_id"),
+                         "kind": record.get("kind"), "rule_id": evaluation.rule_id,
+                         "decision": evaluation.decision, "details": evaluation.details})
 
 
 def run(conn, *, dry_run: bool = False, limit: int = DEFAULT_BATCH,
@@ -1342,6 +1405,9 @@ def run(conn, *, dry_run: bool = False, limit: int = DEFAULT_BATCH,
     current = float(now) if now is not None else time.time()
     batch = max(1, min(int(limit), MAX_BATCH))
     wanted = {str(rule_id) for rule_id in rule_ids} if rule_ids else None
+    stopped, stop_error = _stop_flag(conn)
+    if stopped:
+        return _idle_report(dry_run=dry_run, stopped=True, stop_error=stop_error)
     ensure_rules(conn)
     rules = load_rules(conn)
     # A proposal whose conclusion still holds is not selected at all. Without this
@@ -1411,43 +1477,14 @@ def run(conn, *, dry_run: bool = False, limit: int = DEFAULT_BATCH,
                               "changes": 0, "cast_first": 0, "cast_widened": 0,
                               "samples": [], "pending": pending_total,
                               "held_back": max(0, pending_total - len(rows)),
-                              "rules": {}, "truncated": len(rows) >= batch}
+                              "rules": {}, "truncated": len(rows) >= batch,
+                              "stopped": False, "stop_error": None}
     for record in records:
-        report["considered"] += 1
-        evaluation = None
-        try:
-            evaluation = evaluate(conn, record, rules=rules, now=current, answers_fn=_batch_lookup)
-            version = int((rules.get(evaluation.rule_id) or {}).get("rule_version") or 1)
-            if wanted and evaluation.rule_id not in wanted:
-                report["unchanged"] += 1
-                continue
-            if _state_matches(conn, record, version, current,
-                             rule_id=evaluation.rule_id):
-                if not dry_run:
-                    _refresh_state_inputs(conn, record)
-                report["unchanged"] += 1
-                continue
-            defer_count = _defer_count(conn, str(record["proposal_id"]))
-            if dry_run:
-                _count_dry_run(report, conn, record, evaluation)
-                continue
-            outcome = _with_row_savepoint(
-                conn, _handle, conn, record, evaluation, actor=actor,
-                rule_version=version, defer_count=defer_count, names_now=names_now)
-            _reflect(report, evaluation, outcome)
-        except Exception as exc:
-            report["failed"] += 1
-            _record_failure(conn, record, evaluation, exc, actor=actor, now=current)
-            _add_sample(report, {"proposal_id": record.get("proposal_id"),
-                                 "rule_id": getattr(evaluation, "rule_id", None),
-                                 "error": type(exc).__name__, "detail": str(exc)[:200]})
-            continue
-        bucket = report["rules"].setdefault(evaluation.rule_id, {})
-        bucket[evaluation.decision] = bucket.get(evaluation.decision, 0) + 1
-        _add_sample(report, {"proposal_id": record.get("proposal_id"),
-                             "kind": record.get("kind"), "rule_id": evaluation.rule_id,
-                             "decision": evaluation.decision,
-                             "details": evaluation.details})
+        if _stop_mid_run(conn, report):
+            break
+        _process_claim_record(
+            conn, record, report, dry_run=dry_run, rules=rules, current=current,
+            wanted=wanted, batch_lookup=_batch_lookup, actor=actor, names_now=names_now)
     return report
 
 

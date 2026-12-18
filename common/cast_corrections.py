@@ -246,7 +246,14 @@ def correct_confirmed_cast_spellings(conn, *, dry_run: bool = True,
         "dry_run": bool(dry_run), "rule_id": RULE_ID, "scanned": 0,
         "videos_changed": 0, "corrections": 0, "samples": [],
         "has_more": False, "next_after": cursor, "rule_enabled": _rule_enabled(conn),
+        "stopped": False,
     }
+    from common import catalog_automation_control
+
+    if catalog_automation_control.is_stopped(conn):
+        report["stopped"] = True
+        report["skipped"] = "automation_stopped"
+        return report
     if not report["rule_enabled"]:
         report["skipped"] = "rule_disabled"
         return report
