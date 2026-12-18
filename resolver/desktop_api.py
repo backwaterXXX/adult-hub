@@ -470,6 +470,17 @@ def _verify_client_session(conn: db.Connection, token: str) -> dict[str, Any]:
 # ---------------------------------------------------------------------------
 
 
+def _client_phash_enabled() -> bool:
+    """Report the pHash feature flag without failing discovery if env parsing breaks."""
+    try:
+        from resolver.admin_v2_phash import _phash_upload_enabled
+
+        return bool(_phash_upload_enabled())
+    except Exception:
+        logger.debug("Could not resolve pHash feature state", exc_info=True)
+        return False
+
+
 @router.get("/api/v1/version")
 async def get_version_discovery() -> JSONResponse:
     """Desktop-oriented discovery endpoint advertising implemented v1 capabilities."""
@@ -485,6 +496,10 @@ async def get_version_discovery() -> JSONResponse:
             "user_state": True,
             "similar_videos": True,
             "transcoding": False,
+            # Additive 0.8.6 hints: the client uses them to confirm server support
+            # before it sends metrics_version=2 or the v1 pHash routes.
+            "video_phash": _client_phash_enabled(),
+            "playback_quality_metrics_version": PLAYBACK_QUALITY_METRICS_VERSION,
         },
         "endpoints": {
             "auth": "/api/v1/auth",
@@ -493,6 +508,7 @@ async def get_version_discovery() -> JSONResponse:
             "playback": "/api/v1/playback",
             "user": "/api/v1/user",
             "artwork": "/api/v1/artwork",
+            "video_phash": "/api/v1/video-phash",
         },
     }
     return _api_response(discovery, status_code=200, cache_control="public, max-age=300")
@@ -1717,7 +1733,40 @@ async def get_generic_artwork(
 # ---------------------------------------------------------------------------
 
 
+PLAYBACK_QUALITY_METRICS_VERSION = 2
+
+# Upper bounds double as the contract for every stored metric.
+_PLAYBACK_QUALITY_METRIC_LIMITS = {
+    "first_frame_ms": 3_600_000,
+    "rebuffer_count": 100_000,
+    "rebuffer_duration_ms": 43_200_000,
+    "seek_resume_count": 100_000,
+    "seek_resume_avg_ms": 3_600_000,
+    "seek_instant_count": 100_000,
+    "dropped_frames": 100_000_000,
+    "retry_count": 1_000,
+}
+# Only these two columns accept "no measurement" at all; the remaining counters are
+# NOT NULL DEFAULT 0 in resolver_playback_quality_events (migration 0034).
+_PLAYBACK_QUALITY_NULLABLE_METRICS = frozenset({"first_frame_ms", "seek_resume_avg_ms"})
+
+
 def _validate_playback_quality_payload(payload: dict[str, Any]) -> tuple[str, dict[str, Any]]:
+    """Validate a v1 (complete) or v2 (partial) playback quality report.
+
+    v1 is unchanged: every metric is required and an absent counter means 0.
+    v2 is opt-in through ``metrics_version: 2`` and lets a player omit whatever it
+    could not measure; an omitted or null latency is stored as NULL instead of a
+    fabricated zero. Counters stay cumulative session counters: a player that
+    started playback always knows them, so an omitted counter still falls back to
+    the column default and is documented as a known storage limitation.
+    """
+    version = payload.get("metrics_version", 1)
+    if type(version) is not int or version not in (1, PLAYBACK_QUALITY_METRICS_VERSION):
+        raise BoundedValidationError(
+            f"metrics_version must be 1 or {PLAYBACK_QUALITY_METRICS_VERSION}"
+        )
+
     def bounded_int(name: str, maximum: int, *, nullable: bool = False) -> int | None:
         value = payload.get(name, None if nullable else 0)
         if nullable and value is None:
@@ -1733,17 +1782,19 @@ def _validate_playback_quality_payload(payload: dict[str, Any]) -> tuple[str, di
     if type(started) is not bool:
         raise BoundedValidationError("started must be a boolean")
 
-    return session_id, {
-        "started": started,
-        "first_frame_ms": bounded_int("first_frame_ms", 3_600_000, nullable=True),
-        "rebuffer_count": bounded_int("rebuffer_count", 100_000),
-        "rebuffer_duration_ms": bounded_int("rebuffer_duration_ms", 43_200_000),
-        "seek_resume_count": bounded_int("seek_resume_count", 100_000),
-        "seek_resume_avg_ms": bounded_int("seek_resume_avg_ms", 3_600_000, nullable=True),
-        "seek_instant_count": bounded_int("seek_instant_count", 100_000),
-        "dropped_frames": bounded_int("dropped_frames", 100_000_000),
-        "retry_count": bounded_int("retry_count", 1_000),
-    }
+    metrics: dict[str, Any] = {"started": started}
+    for name, maximum in _PLAYBACK_QUALITY_METRIC_LIMITS.items():
+        if version == 1:
+            metrics[name] = bounded_int(
+                name, maximum, nullable=name in _PLAYBACK_QUALITY_NULLABLE_METRICS,
+            )
+        elif name in _PLAYBACK_QUALITY_NULLABLE_METRICS:
+            metrics[name] = bounded_int(name, maximum, nullable=True)
+        else:
+            # Absent counter: fill the NOT NULL column default rather than invent a
+            # separate NULL path that would need a schema change.
+            metrics[name] = bounded_int(name, maximum)
+    return session_id, metrics
 
 
 @router.post("/api/v1/usage/playback-quality")
