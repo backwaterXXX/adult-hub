@@ -77,7 +77,30 @@ def validate_photo_url(value) -> str:
     return urlunsplit(("https", netloc, parts.path or "/", parts.query, ""))
 
 
-def validate_profile(name: str, bio, photo, aliases) -> dict:
+def _name_is_established(conn, name: str) -> bool:
+    """True when the catalog already knows this performer under exactly this name.
+
+    The name-shape heuristic exists to stop titles and scene codes from becoming
+    *new* performers. A card that already exists (for example ``Ada L.``, whose
+    initials end in a dot) must still be editable, so the heuristic is not
+    reapplied to a name the catalog already stored.
+    """
+    for table, column in (("video_performers", "performer_name"),
+                          ("performer_catalog", "name"),
+                          ("performer_bios", "name"),
+                          ("performer_profile_overrides", "name")):
+        try:
+            row = conn.execute(
+                f"SELECT 1 FROM {table} WHERE lower({column})=lower(%s) LIMIT 1", (name,)
+            ).fetchone()
+        except Exception:
+            continue
+        if row:
+            return True
+    return False
+
+
+def validate_profile(name: str, bio, photo, aliases, *, established: bool = False) -> dict:
     if not isinstance(name, str) or not name.strip() or len(name.strip()) > MAX_ALIAS_LENGTH:
         raise PerformerProfileError("Performer name is invalid.")
     if not isinstance(bio, str) or len(bio) > MAX_BIO_LENGTH or any(ord(char) < 32 and char not in "\n\r\t" for char in bio):
@@ -99,7 +122,7 @@ def validate_profile(name: str, bio, photo, aliases) -> dict:
             raise PerformerProfileError(f"Alias is not safe to use for performer matching: {alias}.")
         seen.add(key)
         cleaned.append(alias)
-    if not is_valid_performer_name(canonical):
+    if not established and not is_valid_performer_name(canonical):
         raise PerformerProfileError("Canonical performer name is invalid.")
     return {"bio": bio.strip(), "photo": photo, "aliases": cleaned}
 
@@ -244,7 +267,9 @@ def update_profile(conn, *, name: str, expected_revision: int, profile: dict,
 
     reset_fields = reset_fields or []
     _check_profile_request(expected_revision, reset_fields)
-    valid = validate_profile(name, profile.get("bio"), profile.get("photo"), profile.get("aliases"))
+    valid = validate_profile(name, profile.get("bio"), profile.get("photo"),
+                             profile.get("aliases"),
+                             established=_name_is_established(conn, name))
     # Serializes first-write requests too, where no override row exists yet.
     lock_profile_enrichment(conn, name)
     name, old_fields, revision = _lock_profile_override(conn, name)

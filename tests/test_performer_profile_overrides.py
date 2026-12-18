@@ -4,6 +4,7 @@ import json
 
 from common.performer_profiles import (
     PerformerProfileConflict,
+    PerformerProfileError,
     get_override_fields,
     merge_override_names,
     read_profile,
@@ -84,3 +85,23 @@ class TestPerformerProfileOverrides(PgTestCase):
         self.assertCountEqual(restored["aliases"], ["Provider Alias"])
         self.assertEqual(get_override_fields(self.conn, "Canonical Name"), set())
 
+    def test_a_name_the_catalog_already_stored_can_still_be_edited(self):
+        """Initials ending in a dot are real catalog names, not junk to be rejected."""
+        self.conn.execute("INSERT INTO videos(id,title) VALUES ('profile-initials','Initials fixture')")
+        self.conn.execute(
+            "INSERT INTO video_performers(video_id,performer_name,position) VALUES (%s,%s,%s)",
+            ("profile-initials", "Ada L.", 0),
+        )
+        profile = update_profile(
+            self.conn, name="Ada L.", expected_revision=0,
+            profile={"bio": "Manual bio for an initials card", "photo": "", "aliases": []},
+        )
+        self.assertEqual(profile["revision"], 1)
+        self.assertEqual(read_profile(self.conn, "Ada L.")["bio"], "Manual bio for an initials card")
+
+    def test_a_name_the_catalog_does_not_know_is_still_rejected(self):
+        with self.assertRaises(PerformerProfileError):
+            update_profile(
+                self.conn, name="Ghost F.", expected_revision=0,
+                profile={"bio": "Junk name", "photo": "", "aliases": []},
+            )
