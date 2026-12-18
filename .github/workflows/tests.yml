@@ -128,20 +128,24 @@ jobs:
           set -euo pipefail
           docker run --rm --network host -e DATABASE_URL="${OPERATOR_DB_URL}" \
             "${RESOLVER_IMAGE}" python3 tools/face_cast_control.py --status --json > /dev/null
+          # --off exits non-zero when the feature would still run, so a passing
+          # status here already means the stop took effect.
           docker run --rm --network host -e DATABASE_URL="${OPERATOR_DB_URL}" \
             "${RESOLVER_IMAGE}" python3 tools/face_cast_control.py --off --actor ci \
-            --reason image-check --json > face.json
+            --reason image-check --json > /dev/null
+          # Read both switches from the database itself: no file crosses the
+          # container boundary, and the assertion is about stored state.
           docker run --rm -i --network host -e DATABASE_URL="${OPERATOR_DB_URL}" \
             "${RESOLVER_IMAGE}" python3 - <<'PY'
-          import json, os, sys
-          from common import catalog_automation_control as control, db
-          payload = json.load(open("face.json"))
-          mode = str(payload.get("settings", {}).get("auto_mode", "")).lower()
+          import os, sys
+          from common import catalog_automation_control as control, db, face_cast_control
+          conn = db.connect(os.environ["DATABASE_URL"])
+          face = face_cast_control.status(conn)
+          mode = str(face.get("settings", {}).get("auto_mode", "")).lower()
           if mode == "auto":
               print("face analysis must stay out of AUTO")
               sys.exit(1)
-          status = control.status_summary(db.connect(os.environ["DATABASE_URL"]))
-          if status["effective_stopped"]:
+          if control.status_summary(conn)["effective_stopped"]:
               print("the face switch must not touch the catalog stop")
               sys.exit(1)
           print("face stay-off is independent of the catalog stop")
