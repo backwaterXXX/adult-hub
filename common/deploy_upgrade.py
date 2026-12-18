@@ -90,13 +90,22 @@ class SchemaPlan:
 
 
 class Refused(RuntimeError):
-    """The transition is unsafe; nothing was written and nothing was started."""
+    """The transition stopped before the database was read or written.
+
+    Nothing was migrated and no service was started. When the message does not
+    say the services are stopped, they are not: check `docker compose ps`.
+    """
 
     exit_code = EXIT_REFUSED
 
 
 class Failed(RuntimeError):
-    """The transition started and did not complete; services stay stopped."""
+    """A step did not complete; the message says what is running and what is not.
+
+    Exit 3 means the run had already built images or touched the database, so the
+    message must be read before repeating: a half-started stack and a schema that
+    changed under a failed migrator are different problems.
+    """
 
     exit_code = EXIT_FAILED
 
@@ -185,6 +194,16 @@ class Docker:
         args = ([ "--profile", profile] if profile else []) + [
             "ps", "--status", "running", "-q", service]
         result = self.compose(*args, capture=True)
+        if result.returncode != 0:
+            # Silence proves nothing and error text is not a container id, so an
+            # old writer cannot be ruled out: refuse instead of guessing.
+            detail = (result.stdout or "").strip()[-1000:]
+            raise Refused(
+                f"Cannot ask Docker whether {service} is running (`compose ps` exited "
+                f"{result.returncode}). An old writer cannot be ruled out, so the schema is "
+                "not read or changed and no service is started."
+                + (f"\n{detail}" if detail else "")
+            )
         return bool((result.stdout or "").strip())
 
     def stop(self, service: str, *, timeout: int, profile: str | None = None) -> None:
@@ -192,14 +211,17 @@ class Docker:
             "stop", "-t", str(timeout), service]
         result = self.compose(*args)
         if result.returncode != 0:
-            raise Failed(f"Stopping {service} failed; refusing to migrate while it may write.")
+            raise Failed(
+                f"Stopping {service} failed (`compose stop` exited {result.returncode}). "
+                "It may still be running and could keep writing through the migration."
+            )
 
     def up(self, service: str, *, profile: str | None = None) -> None:
         args = (["--profile", profile] if profile else []) + [
             "up", "-d", "--no-build", "--wait", service]
         result = self.compose(*args)
         if result.returncode != 0:
-            raise Failed(f"Starting {service} failed; the database is already on the new schema.")
+            raise Failed(f"Starting {service} failed (`compose up` exited {result.returncode}).")
 
     def one_off(self, *command: str) -> str:
         """Run a command in a throwaway container from the new image."""
@@ -220,6 +242,11 @@ class Docker:
     def container_image(self, service: str, *, profile: str | None = None) -> str:
         args = (["--profile", profile] if profile else []) + ["ps", "-q", service]
         result = self.compose(*args, capture=True)
+        if result.returncode != 0:
+            raise Failed(
+                f"Cannot ask Docker for the {service} container (`compose ps` exited "
+                f"{result.returncode}), so its image cannot be verified."
+            )
         container = (result.stdout or "").strip().splitlines()
         if not container:
             return ""
@@ -252,10 +279,16 @@ class DeploySequence:
         self.evidence["images"] = ", ".join(f"{name}={image[:19]}" for name, image in expected.items())
 
         self.log("Stopping every writer before the schema is read or changed…")
-        self.docker.stop("sync", timeout=240)
-        self.docker.stop("resolver", timeout=30)
-        if self.use_standby:
-            self.docker.stop("resolver-standby", timeout=30, profile="deploy")
+        try:
+            self.docker.stop("sync", timeout=240)
+            self.docker.stop("resolver", timeout=30)
+            if self.use_standby:
+                self.docker.stop("resolver-standby", timeout=30, profile="deploy")
+        except Failed as exc:
+            raise Refused(
+                "Stopping the old writers failed, so the database was not read or changed and "
+                "nothing was started.\n" + str(exc) + "\n" + self._writers_report()
+            ) from exc
         still_running = self._still_running()
         if still_running:
             raise Refused(
@@ -266,7 +299,14 @@ class DeploySequence:
             )
 
         self.log("Reading the schema with the new image…")
-        plan = parse_status(self.docker.schema_status())
+        try:
+            status_text = self.docker.schema_status()
+        except Failed as exc:
+            raise Failed(
+                "Reading the database schema with the new image failed, so nothing was migrated "
+                "and no service was started; the database is unchanged.\n" + str(exc)
+            ) from exc
+        plan = parse_status(status_text)
         self.evidence["schema_before"] = f"{plan.state} (version {plan.current}, latest {plan.latest})"
         self.log(f"  schema: {plan.state} (version {plan.current}, latest {plan.latest})")
 
@@ -276,33 +316,123 @@ class DeploySequence:
                 f"and this release ends at {plan.latest}.\n" + STOP_INSTRUCTIONS
             )
         if plan.needs_migration:
-            if plan.state == "behind" and not self.confirm_upgrade:
-                raise Refused(BACKUP_INSTRUCTIONS.format(current=plan.current, latest=plan.latest))
-            self.log(f"Applying migrations {plan.current} -> {plan.latest}…")
-            try:
-                self.docker.apply_migrations()
-            except Failed as exc:
-                raise Failed(
-                    "The migrator failed. Every step runs in one transaction, so the schema is "
-                    f"unchanged at {plan.current} and the services stay stopped; nothing was "
-                    "started.\n" + str(exc) + "\n" + STOP_INSTRUCTIONS
-                ) from exc
-            after = parse_status(self.docker.schema_status())
-            self.evidence["schema_after"] = f"{after.state} (version {after.current})"
-            if after.state != "current":
-                raise Failed(
-                    f"The migration did not finish: the database reports {after.state} "
-                    f"(version {after.current}) after applying.\n"
-                    "The services stay stopped. Read the migrator output above; if a step failed "
-                    "it rolled back and the schema is unchanged, so fix the cause and repeat. "
-                    "Do not start an older release against this database and do not edit "
-                    "schema_migrations by hand."
-                )
+            after = self._migrate(plan)
             self.log(f"  schema is now {after.current}")
 
         self._start(expected)
         self.evidence["schema"] = str(parse_status(self.docker.schema_status()).current)
         return self.evidence
+
+    def _migrate(self, plan: SchemaPlan) -> SchemaPlan:
+        """Apply the schema step and prove the database reached this release."""
+        if plan.state == "behind" and not self.confirm_upgrade:
+            raise Refused(BACKUP_INSTRUCTIONS.format(current=plan.current, latest=plan.latest))
+        self.log(f"Applying migrations {plan.current} -> {plan.latest}…")
+        try:
+            self.docker.apply_migrations()
+        except (Failed, OSError, subprocess.SubprocessError) as exc:
+            raise self._migration_failure(plan, exc) from exc
+        try:
+            after_text = self.docker.schema_status()
+        except Failed as exc:
+            raise Failed(
+                "The migration command returned, but the follow-up read of the schema failed, so "
+                "the schema cannot be confirmed and nothing was started.\n" + str(exc)
+            ) from exc
+        after = parse_status(after_text)
+        self.evidence["schema_after"] = f"{after.state} (version {after.current})"
+        if after.state != "current":
+            raise Failed(
+                f"The migration did not finish: the database reports {after.state} "
+                f"(version {after.current}) after applying.\n"
+                "The services stay stopped. Read the migrator output above; if a step failed it "
+                "rolled back and the schema is unchanged, so fix the cause and repeat. Do not "
+                "start an older release against this database and do not edit schema_migrations "
+                "by hand."
+            )
+        return after
+
+    def _writers_report(self) -> str:
+        """Say which old writers Docker still sees, or that it cannot say."""
+        try:
+            running = self._still_running()
+        except Refused as exc:
+            return "Docker cannot say which services are running: " + str(exc)
+        if not running:
+            return "Docker reports that sync, resolver and resolver-standby are all stopped."
+        return (
+            "These services may still be running and writing: " + ", ".join(running) + ". "
+            "Stop them before repeating (`docker compose stop -t 30 <service>`)."
+        )
+
+    def _stop_started(self, started: list[tuple[str, str | None]]) -> str:
+        """Stop only the services this run started; report what is running now."""
+        if not started:
+            return "No service from this run had started yet, so there was nothing to stop."
+        stopped: list[str] = []
+        problems: list[str] = []
+        for service, profile in reversed(started):
+            try:
+                self.docker.stop(service, timeout=30, profile=profile)
+                stopped.append(service)
+            except Exception as exc:  # cleanup must not hide the original failure
+                problems.append(f"{service} ({exc})")
+        lines = []
+        if stopped:
+            lines.append("Stopped what this run had started: " + ", ".join(stopped) + ".")
+        if problems:
+            lines.append("Could not stop: " + "; ".join(problems) + " — check `docker compose ps`.")
+        try:
+            running = self._still_running()
+        except Refused as exc:
+            lines.append("Docker cannot say what is still running: " + str(exc))
+        else:
+            lines.append("Running now: " + (", ".join(running) if running else "nothing") + ".")
+        return "\n".join(lines)
+
+    def _migration_failure(self, plan: SchemaPlan, exc: Exception) -> Failed:
+        """Read the schema again after a failed migrator and describe what is there."""
+        detail = (
+            f"The migrator did not finish cleanly ({exc}). Nothing was started and the services "
+            "stay stopped.\n"
+        )
+        try:
+            after = parse_status(self.docker.schema_status())
+        except Exception as read_error:  # the re-read can fail too; that is an answer
+            return Failed(
+                detail
+                + "An independent read of the schema failed as well, so the state is unknown: the "
+                f"database may still be at {plan.current} or already at {plan.latest}.\n"
+                f"({read_error})\n"
+                "Read it with `docker compose run --rm --no-deps resolver python3 migrate_db.py "
+                "status` before anything else. Do not start 0.8.4 and do not edit "
+                "schema_migrations."
+            )
+        self.evidence["schema_after"] = f"{after.state} (version {after.current})"
+        if after.state == "current":
+            return Failed(
+                detail
+                + f"An independent read with the new image reports schema {after.current} "
+                "(UP TO DATE), so the migration committed before the command failed: the "
+                "database is already on this release's schema. Do not start an older release "
+                "against it; confirm with the status command above, then run `make deploy` "
+                "again — the schema is current, so it will not migrate a second time."
+            )
+        if after.state in ("behind", "fresh") and after.current <= plan.current:
+            return Failed(
+                detail
+                + f"An independent read with the new image reports schema {after.current}, so the "
+                f"migration rolled back and the schema is unchanged at {plan.current}. Fix the "
+                f"cause and run `make deploy` again.\n" + STOP_INSTRUCTIONS
+            )
+        return Failed(
+            detail
+            + f"An independent read with the new image reports {after.state} "
+            f"(version {after.current}), which is neither the previous schema nor this release's "
+            "one, so the database state is unknown. Start no release until you know which schema "
+            "is in place, then start the release that owns it. Do not edit schema_migrations by "
+            "hand."
+        )
 
     def _still_running(self) -> list[str]:
         running = []
@@ -315,19 +445,29 @@ class DeploySequence:
         return running
 
     def _start(self, expected: dict[str, str]) -> None:
-        if self.use_standby:
-            self.log("Starting the standby with the new image…")
-            self.docker.up("resolver-standby", profile="deploy")
-            self._verify_image("resolver-standby", expected["resolver"], profile="deploy")
-            # Caddy probes the standby every 2 s; let it mark the upstream healthy.
+        started: list[tuple[str, str | None]] = []
+        try:
+            if self.use_standby:
+                self.log("Starting the standby with the new image…")
+                self.docker.up("resolver-standby", profile="deploy")
+                started.append(("resolver-standby", "deploy"))
+                self._verify_image("resolver-standby", expected["resolver"], profile="deploy")
+                # Caddy probes the standby every 2 s; let it mark the upstream healthy.
+                self.pause(4)
+            self.log("Starting the resolver with the new image…")
+            self.docker.up("resolver")
+            started.append(("resolver", None))
+            self._verify_image("resolver", expected["resolver"])
             self.pause(4)
-        self.log("Starting the resolver with the new image…")
-        self.docker.up("resolver")
-        self._verify_image("resolver", expected["resolver"])
-        self.pause(4)
-        self.log("Starting sync with the new image…")
-        self.docker.up("sync")
-        self._verify_image("sync", expected["sync"])
+            self.log("Starting sync with the new image…")
+            self.docker.up("sync")
+            started.append(("sync", None))
+            self._verify_image("sync", expected["sync"])
+        except Failed as exc:
+            # Leaving half a stack up is how an operator ends up with a resolver
+            # serving old code next to a new schema, so undo this run's starts and
+            # report the state instead of hiding the original error.
+            raise Failed(str(exc) + "\n" + self._stop_started(started)) from exc
         if self.use_standby:
             self.docker.stop("resolver-standby", timeout=30, profile="deploy")
         self.log(

@@ -8,6 +8,7 @@ text.
 
 from __future__ import annotations
 
+import subprocess
 import unittest
 from pathlib import Path
 
@@ -65,13 +66,18 @@ class FakeDocker:
     """A recording stand-in for the real command runner."""
 
     def __init__(self, statuses, *, running_after_stop=(), images=None,
-                 container_images=None, migration_error=None):
+                 container_images=None, migration_error=None, running_error=None,
+                 up_errors=None, stop_errors=None, status_errors=None):
         self.statuses = list(statuses)
         self.running_after_stop = set(running_after_stop)
         self.images = images or {"resolver": ROCKET, "sync": SYNC_ID}
         self.container_images = container_images or {
             "resolver": ROCKET, "sync": SYNC_ID, "resolver-standby": ROCKET}
         self.migration_error = migration_error
+        self.running_error = running_error
+        self.up_errors = dict(up_errors or {})
+        self.stop_errors = dict(stop_errors or {})
+        self.status_errors = list(status_errors or [])
         self.calls: list[tuple] = []
         self.migrated = False
 
@@ -85,13 +91,19 @@ class FakeDocker:
 
     def stop(self, service, *, timeout, profile=None):
         self.calls.append(("stop", service, timeout, profile))
+        if self.stop_errors.get(service):
+            raise self.stop_errors[service]
 
     def running(self, service, *, profile=None):
         self.calls.append(("running", service))
+        if self.running_error:
+            raise self.running_error
         return service in self.running_after_stop
 
     def up(self, service, *, profile=None):
         self.calls.append(("up", service, profile))
+        if self.up_errors.get(service):
+            raise self.up_errors[service]
 
     def container_image(self, service, *, profile=None):
         self.calls.append(("container_image", service))
@@ -99,6 +111,10 @@ class FakeDocker:
 
     def schema_status(self):
         self.calls.append(("schema_status",))
+        if self.status_errors:
+            error = self.status_errors.pop(0)
+            if error:
+                raise error
         if not self.statuses:
             return CURRENT
         return self.statuses.pop(0)
@@ -257,7 +273,8 @@ class TestRefusals(unittest.TestCase):
 
 class TestMigrationFailures(unittest.TestCase):
     def test_a_failed_migration_leaves_the_schema_untouched_and_services_stopped(self):
-        docker = FakeDocker([BEHIND], migration_error=Failed("migrator exited 1"))
+        # The independent re-read still reports 51, so the rollback is proven.
+        docker = FakeDocker([BEHIND, BEHIND], migration_error=Failed("migrator exited 1"))
         with self.assertRaises(Failed) as caught:
             sequence(docker, confirm_upgrade=True).run()
         message = str(caught.exception)
@@ -284,6 +301,143 @@ class TestMigrationFailures(unittest.TestCase):
         self.assertIn("resolver", str(caught.exception))
         # sync must never be started behind a resolver that is the wrong image
         self.assertNotIn("sync", docker.services_started())
+
+
+class TestWriterChecksMustBeAnswerable(unittest.TestCase):
+    """A1/A6: a `ps` that fails proves nothing, so nothing may follow it."""
+
+    def _docker(self, *, returncode, stdout):
+        docker = deploy.Docker(Path("."), docker_bin="docker", log=lambda _line: None)
+        docker.compose = lambda *args, capture=False: subprocess.CompletedProcess(
+            args=list(args), returncode=returncode, stdout=stdout, stderr="")
+        return docker
+
+    def test_a_silent_ps_failure_is_not_read_as_nothing_running(self):
+        docker = self._docker(returncode=1, stdout="")
+        with self.assertRaises(Refused) as caught:
+            docker.running("resolver")
+        self.assertIn("resolver", str(caught.exception))
+
+    def test_a_noisy_ps_failure_is_not_read_as_a_running_container(self):
+        # The old code treated the error text itself as proof that it was running.
+        docker = self._docker(returncode=1, stdout="Cannot connect to the Docker daemon\n")
+        with self.assertRaises(Refused) as caught:
+            docker.running("resolver")
+        self.assertIn("Cannot ask Docker", str(caught.exception))
+
+    def test_an_unanswerable_writer_check_stops_before_the_schema_is_read(self):
+        docker = FakeDocker([BEHIND], running_error=Refused("Cannot ask Docker about sync."))
+        with self.assertRaises(Refused):
+            sequence(docker, confirm_upgrade=True).run()
+        self.assertNotIn("schema_status", docker.names())
+        self.assertNotIn("apply", docker.names())
+        self.assertEqual(docker.services_started(), [])
+
+
+class TestMigrationFailureIsReadBack(unittest.TestCase):
+    """A2: a failed migrator says nothing about the schema; the schema does."""
+
+    def test_a_failure_that_landed_the_commit_is_reported_as_52(self):
+        docker = FakeDocker([BEHIND, CURRENT], migration_error=Failed("migrator exited 1"))
+        with self.assertRaises(Failed) as caught:
+            sequence(docker, confirm_upgrade=True).run()
+        message = str(caught.exception)
+        self.assertIn("52", message)
+        self.assertNotIn("unchanged at 51", message)
+        self.assertEqual(docker.names().count("schema_status"), 2)
+        self.assertEqual(docker.services_started(), [])
+
+    def test_an_unknown_result_is_not_reported_as_unchanged(self):
+        docker = FakeDocker([BEHIND, "Traceback: connection reset"],
+                            migration_error=Failed("migrator exited 137"))
+        with self.assertRaises(Failed) as caught:
+            sequence(docker, confirm_upgrade=True).run()
+        message = str(caught.exception)
+        self.assertIn("unknown", message.lower())
+        self.assertNotIn("unchanged at 51", message)
+        self.assertEqual(docker.services_started(), [])
+
+    def test_a_failure_before_the_commit_still_says_the_schema_is_unchanged(self):
+        docker = FakeDocker([BEHIND, BEHIND], migration_error=Failed("migrator exited 1"))
+        with self.assertRaises(Failed) as caught:
+            sequence(docker, confirm_upgrade=True).run()
+        message = str(caught.exception)
+        self.assertIn("unchanged at 51", message)
+        self.assertIn("nothing was started", message.lower())
+
+    def test_the_migrator_output_is_kept_in_the_message(self):
+        docker = FakeDocker([BEHIND, CURRENT],
+                            migration_error=Failed("column xyz does not exist"))
+        with self.assertRaises(Failed) as caught:
+            sequence(docker, confirm_upgrade=True).run()
+        self.assertIn("column xyz does not exist", str(caught.exception))
+
+
+class TestPartialStartIsCleanedUp(unittest.TestCase):
+    """A3: a start that fails must not leave a half-running stack behind."""
+
+    def test_a_failed_sync_start_stops_the_resolver_and_standby_of_this_run(self):
+        docker = FakeDocker([CURRENT, CURRENT],
+                            up_errors={"sync": Failed("Starting sync failed.")})
+        with self.assertRaises(Failed) as caught:
+            sequence(docker).run()
+        message = str(caught.exception)
+        self.assertIn("Starting sync failed", message)
+        stopped = [call[1] for call in docker.calls if call[0] == "stop"]
+        self.assertIn("resolver", stopped)
+        self.assertIn("resolver-standby", stopped)
+        self.assertIn("resolver", message)
+
+    def test_a_failed_resolver_start_stops_the_standby_of_this_run(self):
+        docker = FakeDocker([CURRENT, CURRENT],
+                            up_errors={"resolver": Failed("Starting resolver failed.")})
+        with self.assertRaises(Failed) as caught:
+            sequence(docker).run()
+        stopped = [call[1] for call in docker.calls if call[0] == "stop"]
+        self.assertIn("resolver-standby", stopped)
+        self.assertIn("Starting resolver failed", str(caught.exception))
+
+    def test_nothing_is_stopped_when_the_first_start_fails(self):
+        # The standby never started, so the run must not stop it either.
+        docker = FakeDocker([CURRENT, CURRENT],
+                            up_errors={"resolver-standby": Failed("Starting standby failed.")})
+        with self.assertRaises(Failed):
+            sequence(docker).run()
+        cleanup_stops = [call for call in docker.calls if call[0] == "stop"][3:]
+        self.assertEqual(cleanup_stops, [])
+
+
+class TestStopFailureIsHonest(unittest.TestCase):
+    """A4: a `stop` that failed means the old writers may still be running."""
+
+    def test_a_failed_stop_refuses_and_names_what_may_still_be_running(self):
+        docker = FakeDocker([CURRENT], stop_errors={"sync": Failed("compose stop exited 1")},
+                            running_after_stop=("sync", "resolver", "resolver-standby"))
+        with self.assertRaises(Refused) as caught:
+            sequence(docker).run()
+        message = str(caught.exception)
+        self.assertIn("may still be running", message)
+        self.assertIn("sync", message)
+        # The old text claimed the services were stopped, which they were not.
+        self.assertNotIn("services are stopped", message)
+        self.assertNotIn("schema_status", docker.names())
+        self.assertNotIn("apply", docker.names())
+        self.assertEqual(docker.services_started(), [])
+
+
+class TestSchemaReadFailure(unittest.TestCase):
+    """A5: a failed schema read happens before anything is written."""
+
+    def test_a_failed_schema_read_says_nothing_was_migrated(self):
+        docker = FakeDocker([CURRENT],
+                            status_errors=[Failed("The command failed inside the new image")])
+        with self.assertRaises(Failed) as caught:
+            sequence(docker, confirm_upgrade=True).run()
+        message = str(caught.exception).lower()
+        self.assertIn("nothing was migrated", message)
+        self.assertNotIn("after the migration", message)
+        self.assertNotIn("apply", docker.names())
+        self.assertEqual(docker.services_started(), [])
 
 
 if __name__ == "__main__":
