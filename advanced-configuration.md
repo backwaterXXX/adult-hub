@@ -83,6 +83,26 @@ Configure these settings in `.env` or Compose only when tuning specific performa
 | `TELEGRAM_FINGERPRINT_MAX_BYTES_PER_SECOND`| `2097152` | Maximum download bandwidth for fingerprinting jobs (2 MB/s). |
 | `TELEGRAM_FINGERPRINT_USAGE_PATH` | `/data/cache/telegram-fingerprint-daily-usage.json` | Path to persistent daily bandwidth counter. |
 
+#### Telling a viewer apart from indexer traffic
+
+The lease file `/data/cache/active-telegram-playbacks.json` holds opaque handles, not people: a
+handle only means "some request on the play route claimed the viewer role". Two independent
+sources answer whether somebody was actually watching.
+
+- `resolver_usage_events.kind` is `playback` only for a request that declared viewer intent
+  (`usage=playback`) or came in unmarked. Indexer work must declare its own role in the URL
+  (`usage=probe` for the bounded codec/availability probes, `usage=background` for a job that
+  yields to a viewer) and is recorded as `scan`, so a scan-heavy hour with no `kind='playback'`
+  row means nobody was watching, whatever the lease file shows.
+- The user agent separates the tools: `Lavf/…` is ffprobe/ffmpeg, `python-httpx/…` is a sync
+  worker, and a browser or TV player sends a `Mozilla/…` or device string. The resolver never
+  trusts any of that on its own — it is a diagnostic, not an authorisation.
+
+If `/admin/play/.../stream` requests arrive without a `usage` parameter and without the internal
+transfer marker, the resolver must treat them as playback: refusing to protect an unmarked
+request would leave a real viewer unprotected. The fix therefore lives in every automatic
+caller, and the codec backfill names its role explicitly.
+
 #### Optional wide frames for face matching
 
 These switches make the pHash run also keep a few wider JPEG frames per video. The frames come from the same single decode pass that produces the pHash sample, so enabling them does not download anything extra. They are off by default: nothing in the application consumes the frames yet, and every enabled run writes them to disk.

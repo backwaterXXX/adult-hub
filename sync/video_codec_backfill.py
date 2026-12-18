@@ -8,6 +8,13 @@ to guess: the codec has to be recorded once per file, from the file itself.
 The probe is the bounded head of the resolver stream — a few hundred kilobytes
 per film, the same order as the OSHASH ranges — and it never re-runs for a row
 that already carries a codec.
+
+The probe is indexer work, not a viewer.  It therefore names the trusted probe
+role in its URL: without it the prioritisation layer reads an unmarked play
+request as a 90 s playback lease, which both inflates the "someone is watching"
+signal and makes the worker defer its own background actions.  A probe that
+cannot get an answer (a viewer became active, or an older resolver rejects the
+role) is a deferral, never a broken film.
 """
 from __future__ import annotations
 
@@ -19,6 +26,7 @@ import subprocess
 import time
 from typing import Any, Optional
 
+from common import transfer_priority
 from common.external_metadata import record_attempt
 
 logger = logging.getLogger(__name__)
@@ -30,6 +38,17 @@ CODEC_PROBE_TIMEOUT_SECONDS = 60
 CODEC_PROBE_SIZE_BYTES = 400_000
 CODEC_PROBE_ANALYSE_MICROSECONDS = 2_000_000
 CODEC_ATTEMPT_SOURCE = "telegram_codec"
+# The play route classifies a request by the role it declares.  ``probe`` is the
+# trusted non-viewer role: the resolver answers it, but it neither opens nor
+# renews a playback lease, and it is never deferred with a 425.
+CODEC_PROBE_ROLE_QUERY = "usage=probe"
+# ffprobe reports an HTTP-level rejection (425 deferral, 422 unsupported role,
+# proxy 4xx/5xx) with this wording.  It says nothing about the film itself.
+_HTTP_REJECTION_MARKERS = ("server returned 4", "server returned 5")
+
+
+class CodecProbeRejected(RuntimeError):
+    """The probe request itself was refused; the film was never examined."""
 
 
 def codec_backfill_limit() -> int:
@@ -42,9 +61,23 @@ def codec_backfill_limit() -> int:
 
 
 def _play_url(video_id: str) -> str:
+    """The probe URL: the shared play route plus an explicit non-viewer role."""
     from sync.scene_scraper_oshash import _telegram_play_url
 
-    return _telegram_play_url(video_id)
+    url = _telegram_play_url(video_id)
+    separator = "&" if "?" in url else "?"
+    return f"{url}{separator}{CODEC_PROBE_ROLE_QUERY}"
+
+
+def _playback_active() -> bool:
+    """Whether a real viewer is streaming right now.
+
+    Fail open: a broken lease ledger must not stop the codec backfill forever.
+    """
+    try:
+        return transfer_priority.priority_enabled() and transfer_priority.playback_active()
+    except Exception:
+        return False
 
 
 def _probe_video_stream(url: str, ffprobe: str, *, timeout: float) -> Optional[dict]:
@@ -62,6 +95,12 @@ def _probe_video_stream(url: str, ffprobe: str, *, timeout: float) -> Optional[d
         logger.debug("Codec probe failed to run for %s", url, exc_info=True)
         return None
     if result.returncode != 0:
+        stderr = str(getattr(result, "stderr", "") or "").lower()
+        if any(marker in stderr for marker in _HTTP_REJECTION_MARKERS):
+            raise CodecProbeRejected(
+                "resolver refused the probe request: "
+                f"{stderr.strip().splitlines()[-1][:160] if stderr.strip() else 'no detail'}"
+            )
         return None
     try:
         payload = json.loads(result.stdout or "{}")
@@ -142,9 +181,17 @@ def backfill_missing_video_codecs(conn: Any, limit: Optional[int] = None, *,
     for video_id in _candidate_ids(conn, batch):
         if callable(stop_requested) and stop_requested():
             break
+        if _playback_active():
+            # Yield to the viewer without touching the queue: the rows stay
+            # codec-less and the next pass picks them up where this one stopped.
+            logger.debug("Codec backfill paused: a viewer is active")
+            break
         checked += 1
         try:
             codec = probe_video_codec(video_id)
+        except CodecProbeRejected as exc:
+            logger.warning("Codec backfill paused: %s", exc)
+            break
         except Exception as exc:
             logger.debug("Codec probe error for %s (%s)", video_id, type(exc).__name__)
             codec = None
@@ -152,6 +199,10 @@ def backfill_missing_video_codecs(conn: Any, limit: Optional[int] = None, *,
             _store_codec(conn, video_id, codec)
             record_attempt(conn, "video", video_id, CODEC_ATTEMPT_SOURCE, "found")
             updated += 1
+        elif _playback_active():
+            # A viewer appeared while the probe ran: no verdict from this attempt.
+            logger.debug("Codec backfill paused after a probe: a viewer is active")
+            break
         else:
             record_attempt(conn, "video", video_id, CODEC_ATTEMPT_SOURCE, "error",
                            error=RuntimeError("codec probe found no video stream"))
