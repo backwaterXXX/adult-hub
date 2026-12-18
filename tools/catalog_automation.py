@@ -18,6 +18,9 @@ Usage:
     python3 tools/catalog_automation.py --revert-batch triage-... --apply
     python3 tools/catalog_automation.py --dry-run-candidates
     python3 tools/catalog_automation.py --policy-summary
+    python3 tools/catalog_automation.py --stop --actor alice --reason "emergency"
+    python3 tools/catalog_automation.py --resume --actor alice
+    python3 tools/catalog_automation.py --status
 
 The run is the same function the sync pass calls, so a manual run and a scheduled
 one behave identically. ``--apply`` is required for anything that writes: the
@@ -51,6 +54,50 @@ def _connect() -> db.Connection:
 
 def _emit(payload: dict) -> None:
     print(json.dumps(payload, indent=2, sort_keys=True, default=str))
+
+
+def _cmd_stop(conn, args) -> int:
+    from common import catalog_automation_control as control
+
+    try:
+        with conn:
+            state = control.set_stop_state(
+                conn, True, actor=args.actor, reason=args.reason or "emergency_stop")
+    except Exception as exc:
+        _emit({"ok": False, "mode": "stop", "error": type(exc).__name__,
+               "detail": str(exc)[:200]})
+        return 3
+    ok, problems, status = control.verify_stopped(conn)
+    _emit({"ok": ok, "mode": "stop", "stopped": ok, "state": state,
+           "status": status, "problems": problems})
+    return 0 if ok else 2
+
+
+def _cmd_resume(conn, args) -> int:
+    from common import catalog_automation_control as control
+
+    try:
+        with conn:
+            state = control.set_stop_state(
+                conn, False, actor=args.actor, reason=args.reason or "resume")
+        status = control.status_summary(conn)
+    except Exception as exc:
+        _emit({"ok": False, "mode": "resume", "error": type(exc).__name__,
+               "detail": str(exc)[:200]})
+        return 3
+    ok = not status.get("error") and not status.get("effective_stopped")
+    _emit({"ok": ok, "mode": "resume", "stopped": bool(status.get("effective_stopped")),
+           "state": state, "status": status})
+    return 0 if ok else (3 if status.get("error") else 2)
+
+
+def _cmd_status(conn, args) -> int:
+    from common import catalog_automation_control as control
+
+    status = control.status_summary(conn)
+    ok = not status.get("error")
+    _emit({"ok": ok, "mode": "status", "status": status})
+    return 0 if ok else 3
 
 
 def _cmd_stats(conn, args) -> int:
@@ -168,6 +215,9 @@ def _cmd_run(conn, args) -> int:
 
 def _dispatch(conn, args) -> int:
     commands = (
+        (bool(args.stop), _cmd_stop),
+        (bool(args.resume), _cmd_resume),
+        (bool(args.status), _cmd_status),
         (bool(args.stats), _cmd_stats),
         (bool(args.rules), _cmd_rules),
         (bool(args.disable or args.enable), _cmd_switch),
@@ -217,7 +267,15 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--dry-run-candidates", action="store_true",
                         help="Read-only R3-R5 candidates: typos, profile merges, exact copies")
     parser.add_argument("--policy-summary", action="store_true",
-                        help="Count policy archives, pending work, and migration-required queues")
+                        help="Count policy archives, pending work, and human decisions")
+    parser.add_argument("--stop", action="store_true",
+                        help="Stop all automatic catalog automation writes reversibly")
+    parser.add_argument("--resume", action="store_true",
+                        help="Resume catalog automation writes after --stop")
+    parser.add_argument("--status", action="store_true",
+                        help="Show the emergency stop state and in-flight automation work")
+    parser.add_argument("--reason", default=None,
+                        help="Audit reason recorded with --stop or --resume")
     parser.add_argument("--actor", default="cli")
     args = parser.parse_args(argv)
     conn = _connect()

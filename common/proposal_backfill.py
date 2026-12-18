@@ -32,6 +32,7 @@ STATUS_MAP = {
     "accepted": "approved",
     "rejected": "rejected",
     "skipped": "skipped",
+    "deferred": "skipped",
     "withdrawn": "withdrawn",
 }
 
@@ -85,18 +86,24 @@ def _cast_row(row) -> LegacyClaim:
 
 
 def _performer_name_row(row) -> LegacyClaim:
+    status = str(row[7])
+    deferred = status == "deferred"
     return LegacyClaim(
         kind="performer_name", source_ref=str(row[0]), video_id=str(row[1]),
         performer_id=row[8], source=str(row[5] or "title"),
         payload={"candidate": row[2], "normalized": row[3], "matched_text": row[4],
                  "source_field": row[5], "reason": row[6]},
         evidence={"source_field": row[5], "reason": row[6], "matched_text": row[4]},
-        confidence=None, status=str(row[7]), created_at=row[9],
+        confidence=None, status=status, created_at=row[9],
+        decided_at=row[10] if deferred else None,
+        decided_by=(f"policy:legacy:{row[12]}:{row[13]}" if deferred else None),
         claim={"normalized": row[3]},
     )
 
 
 def _metadata_row(row) -> LegacyClaim:
+    status = str(row[8])
+    deferred = status == "deferred"
     return LegacyClaim(
         kind="metadata", source_ref=str(row[0]), video_id=str(row[1]), performer_id=None,
         source=str(row[4] or "").split(":")[0] or "stashdb",
@@ -105,7 +112,9 @@ def _metadata_row(row) -> LegacyClaim:
         evidence={"external_id": row[5], "confidence": row[7],
                   "candidate_fingerprint": row[2], "expected_revision": row[6]},
         confidence=None if row[7] is None else float(row[7]),
-        status=str(row[8]), created_at=row[9], decided_at=row[10], decided_by="legacy",
+        status=status, created_at=row[9],
+        decided_at=row[11] if deferred else row[10],
+        decided_by=(f"policy:legacy:{row[13]}:{row[14]}" if deferred else "legacy"),
         claim={"candidate_fingerprint": row[2]},
     )
 
@@ -120,13 +129,15 @@ _QUEUES: dict[str, tuple[str, Callable[[Any], LegacyClaim]]] = {
     ),
     "performer_name": (
         """SELECT id, video_id, candidate, normalized, matched_text, source_field, reason,
-                  status, performer_id, created_at
+                  status, performer_id, created_at, deferred_at, deferred_by,
+                  policy_reason, policy_token
            FROM telegram_performer_proposals ORDER BY id""",
         _performer_name_row,
     ),
     "metadata": (
         """SELECT id, video_id, candidate_fingerprint, changes, source, external_id,
-                  expected_revision, confidence, status, created_at, reviewed_at
+                  expected_revision, confidence, status, created_at, reviewed_at,
+                  deferred_at, deferred_by, policy_reason, policy_token
            FROM metadata_review_proposals ORDER BY id""",
         _metadata_row,
     ),

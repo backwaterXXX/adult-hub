@@ -441,7 +441,15 @@ CREATE TABLE public.metadata_review_proposals (
     last_attempt_at timestamp with time zone,
     next_attempt_at timestamp with time zone DEFAULT CURRENT_TIMESTAMP NOT NULL,
     last_error text DEFAULT ''::text NOT NULL,
-    CONSTRAINT metadata_review_proposals_status_check CHECK ((status = ANY (ARRAY['pending'::text, 'accepted'::text, 'rejected'::text])))
+    deferred_at timestamp with time zone,
+    deferred_by text,
+    policy_token text DEFAULT ''::text NOT NULL,
+    policy_reason text DEFAULT ''::text NOT NULL,
+    policy_batch_id text,
+    policy_checked_at timestamp with time zone,
+    policy_history jsonb DEFAULT '[]'::jsonb NOT NULL,
+    CONSTRAINT metadata_review_proposals_status_check CHECK ((status = ANY (ARRAY['pending'::text, 'accepted'::text, 'rejected'::text, 'deferred'::text]))),
+    CONSTRAINT metadata_review_proposals_policy_history_check CHECK ((jsonb_typeof(policy_history) = 'array'::text))
 );
 
 CREATE SEQUENCE public.metadata_review_proposals_id_seq
@@ -893,7 +901,15 @@ CREATE TABLE public.telegram_performer_proposals (
     status text DEFAULT 'pending'::text NOT NULL,
     performer_id text,
     created_at timestamp with time zone DEFAULT CURRENT_TIMESTAMP NOT NULL,
-    CONSTRAINT telegram_performer_proposals_status_check CHECK ((status = ANY (ARRAY['pending'::text, 'approved'::text, 'rejected'::text])))
+    deferred_at timestamp with time zone,
+    deferred_by text,
+    policy_token text DEFAULT ''::text NOT NULL,
+    policy_reason text DEFAULT ''::text NOT NULL,
+    policy_batch_id text,
+    policy_checked_at timestamp with time zone,
+    policy_history jsonb DEFAULT '[]'::jsonb NOT NULL,
+    CONSTRAINT telegram_performer_proposals_status_check CHECK ((status = ANY (ARRAY['pending'::text, 'approved'::text, 'rejected'::text, 'deferred'::text]))),
+    CONSTRAINT telegram_performer_proposals_policy_history_check CHECK ((jsonb_typeof(policy_history) = 'array'::text))
 );
 
 CREATE SEQUENCE public.telegram_performer_proposals_id_seq
@@ -1588,6 +1604,10 @@ CREATE INDEX idx_metadata_review_retry ON public.metadata_review_proposals USING
 
 CREATE INDEX idx_metadata_review_video ON public.metadata_review_proposals USING btree (video_id, status, created_at DESC);
 
+CREATE INDEX idx_metadata_review_deferred ON public.metadata_review_proposals USING btree (policy_batch_id, deferred_at DESC) WHERE (status = 'deferred'::text);
+
+CREATE INDEX idx_metadata_review_policy_check ON public.metadata_review_proposals USING btree (policy_checked_at, id) WHERE (status = 'deferred'::text);
+
 CREATE INDEX idx_performer_alias_lower_alias ON public.performer_catalog_aliases USING btree (lower(alias)) WHERE approved;
 
 CREATE INDEX idx_performer_alias_normalized ON public.performer_catalog_aliases USING btree (normalized);
@@ -1617,6 +1637,10 @@ CREATE INDEX idx_telegram_account_channels_lookup ON public.telegram_account_cha
 CREATE INDEX idx_telegram_channel_access_status ON public.telegram_channel_access USING btree (status, next_retry_at);
 
 CREATE INDEX idx_telegram_performer_proposals_status ON public.telegram_performer_proposals USING btree (status, created_at);
+
+CREATE INDEX idx_telegram_performer_proposals_deferred ON public.telegram_performer_proposals USING btree (policy_batch_id, deferred_at DESC) WHERE (status = 'deferred'::text);
+
+CREATE INDEX idx_telegram_performer_proposals_policy_check ON public.telegram_performer_proposals USING btree (policy_checked_at, id) WHERE (status = 'deferred'::text);
 
 CREATE INDEX idx_telegram_unavailable_channel_check ON public.telegram_unavailable_quarantine USING btree (channel_id, last_checked_at);
 

@@ -406,23 +406,28 @@ def _has_rejected_review(conn: Any, video_id: str, alias_keys: set[str]) -> bool
 def _has_rejected_claim(
     conn: Any, video_id: str, performer_id: str, alias_keys: set[str],
 ) -> bool:
+    from common.proposals import is_non_human_actor
+
     cast_rows = conn.execute(
-        "SELECT performer_id, performer_name FROM video_cast_proposals "
+        "SELECT performer_id, performer_name, decided_by FROM video_cast_proposals "
         "WHERE video_id = %s AND status IN ('rejected', 'skipped')",
         (str(video_id),),
     ).fetchall()
-    for pid, pname in cast_rows:
+    for pid, pname, decided_by in cast_rows:
+        if is_non_human_actor(decided_by):
+            continue
         if (pid and str(pid) == str(performer_id)) or flatten_name(pname) in alias_keys:
             return True
 
     prop_rows = conn.execute(
-        "SELECT payload FROM video_proposals "
+        "SELECT payload, decided_by FROM video_proposals "
         "WHERE video_id = %s AND status IN ('rejected', 'skipped')",
         (str(video_id),),
     ).fetchall()
     if any(
-        _rejected_payload_claim(raw_payload, performer_id, alias_keys)
-        for (raw_payload,) in prop_rows
+        not is_non_human_actor(decided_by)
+        and _rejected_payload_claim(raw_payload, performer_id, alias_keys)
+        for raw_payload, decided_by in prop_rows
     ):
         return True
     if _has_rejected_review(conn, str(video_id), alias_keys):

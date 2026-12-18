@@ -233,20 +233,8 @@ def _triage_cast_proposals(conn, *, dry_run: bool, limit: int, after: Any,
 
 
 def _migration_required_counts(conn) -> dict[str, Any]:
-    """Legacy queues whose state column cannot distinguish policy from rejection."""
-    result: dict[str, Any] = {}
-    for table, label in (
-        ("telegram_performer_proposals", "performer_name"),
-        ("metadata_review_proposals", "metadata"),
-    ):
-        try:
-            row = conn.execute(
-                f"SELECT count(*) FROM {table} WHERE status = 'pending'"
-            ).fetchone()
-            result[label] = int(row[0] or 0) if row else 0
-        except Exception:
-            result[label] = None
-    return result
+    """Compatibility marker: migration 0052 gives both legacy queues a policy state."""
+    return {}
 
 
 def triage_old_suggestions(conn, *, dry_run: bool = True, limit: int = DEFAULT_LIMIT,
@@ -254,18 +242,23 @@ def triage_old_suggestions(conn, *, dry_run: bool = True, limit: int = DEFAULT_L
                            source: str = "all") -> dict[str, Any]:
     """Preview or archive old optional suggestions in bounded, resumable batches.
 
-    ``source`` is ``all``, ``video_proposals``, or ``video_cast_proposals``.  The
-    two legacy queues without a distinct policy-archive state are reported as
-    ``migration_required`` and never rewritten with a human-looking status.
+    ``source`` is ``all``, ``video_proposals``, ``video_cast_proposals``,
+    ``metadata_review_proposals`` or ``telegram_performer_proposals``.
     """
+    from common import legacy_proposal_policy
+
     safe_limit = max(1, min(int(limit), MAX_LIMIT))
     batch = _validate_batch_id(batch_id)
-    if source not in ("all", "video_proposals", "video_cast_proposals"):
-        raise ValueError("source must be all, video_proposals, or video_cast_proposals")
+    all_sources = (
+        "video_proposals", "video_cast_proposals",
+        legacy_proposal_policy.METADATA_SOURCE,
+        legacy_proposal_policy.PERFORMER_SOURCE,
+    )
+    if source not in ("all", *all_sources):
+        raise ValueError("source must be all or one of the proposal queues")
     reports: dict[str, Any] = {}
     remaining = safe_limit
-    sources = (["video_proposals", "video_cast_proposals"]
-               if source == "all" else [source])
+    sources = list(all_sources) if source == "all" else [source]
     for position, name in enumerate(sources):
         if remaining <= 0:
             reports[name] = {"source": name, "skipped": "limit_reached", "has_more": True}
@@ -279,10 +272,14 @@ def triage_old_suggestions(conn, *, dry_run: bool = True, limit: int = DEFAULT_L
             part = _triage_video_proposals(
                 conn, dry_run=dry_run, limit=remaining, after=source_after,
                 batch_id=batch)
-        else:
+        elif name == "video_cast_proposals":
             part = _triage_cast_proposals(
                 conn, dry_run=dry_run, limit=remaining, after=source_after,
                 batch_id=batch)
+        else:
+            part = legacy_proposal_policy.triage_pending_legacy(
+                conn, name, dry_run=dry_run, limit=remaining, after=source_after,
+                batch_id=batch, actor=f"policy:triage:{batch}")
         reports[name] = part
         remaining -= int(part.get("scanned") or 0)
     return {
@@ -394,14 +391,21 @@ def revert_archived_batch(conn, batch_id: str, *, dry_run: bool = True,
                           actor: str = "policy") -> dict[str, Any]:
     """Re-open only the policy-archived rows a specific triage batch wrote."""
     batch = _validate_batch_marker(batch_id)
+    from common import legacy_proposal_policy
+
     videos, video_conflicts = _undo_video_policy_batch(
         conn, batch, dry_run=dry_run, actor=actor)
     casts, cast_conflicts = _undo_cast_policy_batch(
         conn, batch, dry_run=dry_run, actor=actor)
-    restored = {"video_proposals": videos, "video_cast_proposals": casts}
+    legacy = legacy_proposal_policy.revert_deferred_batch(
+        conn, batch, dry_run=dry_run, actor=actor)
+    restored = {
+        "video_proposals": videos, "video_cast_proposals": casts,
+        **legacy["restored"],
+    }
     return {"ok": True, "dry_run": bool(dry_run), "batch_id": batch,
-            "restored": restored, "restored_total": videos + casts,
-            "conflicts": [*video_conflicts, *cast_conflicts]}
+            "restored": restored, "restored_total": sum(restored.values()),
+            "conflicts": [*video_conflicts, *cast_conflicts, *legacy["conflicts"]]}
 
 
 def policy_summary(conn) -> dict[str, Any]:
@@ -428,4 +432,10 @@ def policy_summary(conn) -> dict[str, Any]:
             result["queues"][name] = int(row[0] or 0) if row else 0
         except Exception:
             result["queues"][name] = None
+    from common import legacy_proposal_policy
+
+    try:
+        result["queues"].update(legacy_proposal_policy.legacy_policy_summary(conn))
+    except Exception:
+        pass
     return result

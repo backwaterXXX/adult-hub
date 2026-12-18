@@ -156,7 +156,7 @@ class TestModeAgainstDatabase(PgTestCase):
         mode = self._resolve(flag=True)
         self.assertTrue(mode.independent)
 
-    def test_a_broken_lookup_is_treated_as_a_missing_row(self):
+    def test_a_broken_stop_state_lookup_fails_closed(self):
         class _Broken:
             def execute(self, *_args, **_kwargs):
                 raise RuntimeError("relation does not exist")
@@ -164,8 +164,8 @@ class TestModeAgainstDatabase(PgTestCase):
         mode = automation_schedule.resolve_mode(
             _Broken(), global_enabled=True, independent_flag=False,
         )
-        self.assertTrue(mode.library_sync)
-        self.assertEqual(mode.reason, automation_schedule.REASON_ROW_MISSING)
+        self.assertTrue(mode.off)
+        self.assertEqual(mode.reason, automation_schedule.REASON_STOP_UNREADABLE)
 
 
 class TestLibrarySyncStageHonoursTheMode(PgTestCase):
