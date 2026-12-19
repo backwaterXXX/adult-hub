@@ -25,6 +25,9 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 UPDATE_SCRIPT = ROOT / "scripts" / "update.sh"
 SETUP_SCRIPT = ROOT / "scripts" / "setup.sh"
+# The release the repository is on: setup.sh copies this file, so the update
+# output names it and a version bump must not stale the assertion below.
+RELEASE_VERSION = (ROOT / "VERSION").read_text(encoding="utf-8").strip()
 
 
 def make_mock_docker(
@@ -1060,7 +1063,7 @@ class TestMaintenanceUpdateWorkflow(unittest.TestCase):
         )
         self.assertEqual(res.returncode, 0, f"make update failed:\n{res.stdout}\n{res.stderr}")
         self.assertIn("Update Succeeded", res.stdout)
-        self.assertIn("Updating Adult Hub Standalone to version 0.8.5", res.stdout)
+        self.assertIn(f"Updating Adult Hub Standalone to version {RELEASE_VERSION}", res.stdout)
         calls = (self.isolated_root / "docker_calls.log").read_text()
         self.assertIn("run --rm --no-deps migration", calls)
 
