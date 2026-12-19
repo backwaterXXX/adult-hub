@@ -321,3 +321,47 @@ the release instead of `0.6.12`. Roll forward inside 0.8.5 rather than to 0.8.4 
 has the procedure, the `restore_db.py --skip-migrations` caveat and the stop-switch commands,
 which now run from the images themselves (`tools/catalog_automation.py`,
 `tools/face_cast_control.py`, `tools/apply_approved_cast.py`, `tools/undo_performer_merge.py`).
+
+0.8.6 adds no migration: the database stays where 0.8.5 left it (`0052`), `0001`–`0052` are
+unchanged, and an upgrade is a version and image change. What it adds is the server side of the
+three things the companion players ask for, all of it additive:
+
+- **Client pHash on the v1 surface.** `POST /api/v1/video-phash/generate`, `GET
+  /api/v1/video-phash/jobs/{job_id}` and `GET /api/v1/video-phash/thumbnail?video_id=…`
+  authenticate with the client session (`Authorization: Bearer`), not with `ADMIN_ACCESS_TOKEN`,
+  and are gated by
+  `PHASH_UPLOAD_ENABLED` like the admin route they mirror. The surface is deliberately not tied
+  to the Desktop API flag: it is a client operation, not part of the catalog slice. The old
+  `/admin/api/v2/video-phash/*` paths still answer for the players already installed; exactly
+  those method/path pairs skip the admin-token middleware and everything else under
+  `/admin/api/v2/` stays behind it. A job is keyed by the film and re-checks that the caller can
+  still see it, so two clients asking for the same film share one task instead of racing.
+- **A job that is not ready says so.** A queued job carries `deferred` and `retry_after_seconds`
+  when the resolver will not have an answer soon. The client has its own budget (fifteen minutes,
+  a bounded number of polls) and that budget bounds only what the client does — the resolver keeps
+  working, and a thumbnail computed later is still written by the server. Stopping the observation
+  is not a failure and not a cancellation, and no client is asked to re-send a POST whose result
+  was ambiguous.
+- **Partial playback quality reports.** `metrics_version: 2` lets a client send only the counters
+  it actually measured. Two fields may be honestly absent — `first_frame_ms` and
+  `seek_resume_avg_ms` — and are stored as `NULL`, never as zero. Every other counter is
+  `NOT NULL DEFAULT 0` in `resolver_playback_quality_events` (migration `0034`), so a v2 report that
+  leaves one out is refused with the field named rather than stored as a fabricated zero; storing
+  "not measured" for those columns needs a migration this release does not take. Nothing in the
+  code aggregates that table yet (it has a writer and a retention prune); any future report must
+  use `NULL`-skipping `AVG`/`COUNT` instead of `COALESCE(col, 0)`. Version 1 is unchanged: an
+  absent counter still falls back to the column default, which is what installed clients rely on.
+
+`/api/v1/version` now also advertises `capabilities.video_phash`,
+`capabilities.playback_quality_metrics_version` and `endpoints.video_phash`, so a player confirms
+support before it uses either surface; against an older server it sees no such capability and
+keeps to version 1 reports and the legacy pHash path. Update `resolver` and `sync` together as
+usual. Rolling the images back to 0.8.5 is schema-safe — both releases are `0052` — with one
+asymmetry to know about: the 0.8.5 validator ignores `metrics_version` and fills absent counters
+with zero, so a newer client's partial report is accepted there as a zero instead of being
+refused. `INSTALL.md` has the 0.8.6 upgrade and rollback note.
+
+This release changes no playback setting: the 16 MiB read-ahead and the playback-priority
+switches are as 0.8.5 left them, the face-analysis and automatic cast flags stay off by default,
+and no measurement here claims smoother playback on a real link or a real set — the quality
+counters are what a client measured, not a verdict on the stream.

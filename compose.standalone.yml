@@ -35,7 +35,7 @@ services:
       start_period: 10s
 
   migration:
-    image: ${SYNC_IMAGE:-ghcr.io/backwaterxxx/adult-hub-sync:${APP_VERSION:-0.8.5}}
+    image: ${SYNC_IMAGE:-ghcr.io/backwaterxxx/adult-hub-sync:${APP_VERSION:-0.8.6}}
     build:
       context: .
       dockerfile: sync/Dockerfile
@@ -59,7 +59,7 @@ services:
       - ${STANDALONE_CONFIG_PATH:-./standalone/config.yaml}:/config/config.yaml:ro
 
   resolver:
-    image: ${RESOLVER_IMAGE:-ghcr.io/backwaterxxx/adult-hub-resolver:${APP_VERSION:-0.8.5}}
+    image: ${RESOLVER_IMAGE:-ghcr.io/backwaterxxx/adult-hub-resolver:${APP_VERSION:-0.8.6}}
     build:
       context: .
       dockerfile: resolver/Dockerfile
@@ -164,7 +164,7 @@ services:
       - FACE_ANALYSIS_RECOVERY_HOURS=${FACE_ANALYSIS_RECOVERY_HOURS:-1}
 
   sync:
-    image: ${SYNC_IMAGE:-ghcr.io/backwaterxxx/adult-hub-sync:${APP_VERSION:-0.8.5}}
+    image: ${SYNC_IMAGE:-ghcr.io/backwaterxxx/adult-hub-sync:${APP_VERSION:-0.8.6}}
     build:
       context: .
       dockerfile: sync/Dockerfile
@@ -254,7 +254,7 @@ services:
       - PHASH_ML_FRAMES_DIR=${PHASH_ML_FRAMES_DIR:-/data/cache/phash-ml-frames}
 
   telegram-auth:
-    image: ${RESOLVER_IMAGE:-ghcr.io/backwaterxxx/adult-hub-resolver:${APP_VERSION:-0.8.5}}
+    image: ${RESOLVER_IMAGE:-ghcr.io/backwaterxxx/adult-hub-resolver:${APP_VERSION:-0.8.6}}
     build:
       context: .
       dockerfile: resolver/Dockerfile

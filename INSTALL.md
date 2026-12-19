@@ -33,6 +33,7 @@ For a fast three-command setup on a new system, see the [Quick Start in README.m
    - [Updating Production Deployments (WTR with prebuilt GHCR images)](#updating-production-deployments-wtr-with-prebuilt-ghcr-images)
    - [Upgrading to and Rolling Back 0.8.4 (Playback Priority)](#upgrading-to-and-rolling-back-084-playback-priority)
    - [Upgrading to and Rolling Back 0.8.5 (Legacy Suggestions and the Automation Stop)](#upgrading-to-and-rolling-back-085-legacy-suggestions-and-the-automation-stop)
+   - [Upgrading to and Rolling Back 0.8.6 (Client pHash and Partial Playback Metrics)](#upgrading-to-and-rolling-back-086-client-phash-and-partial-playback-metrics)
    - [Schema History, Rollback and Recovery](#schema-history-rollback-and-recovery)
 6. [Storage, Volumes, and Data Persistence](#6-storage-volumes-and-data-persistence)
 7. [Backup and Database Restoration](#7-backup-and-database-restoration)
@@ -773,6 +774,71 @@ catalog stop.
   `DELETE FROM meta WHERE key = 'catalog_automation_stop';`
 - The stop protects only while every automatic writer is 0.8.5. A 0.8.4 sync still running after
   the upgrade ignores it, so stop or remove old writers first.
+
+### Upgrading to and Rolling Back 0.8.6 (Client pHash and Partial Playback Metrics)
+
+0.8.6 adds **no migration**. The schema stays at `0052`, steps `0001`–`0052` are byte-identical to
+0.8.5, and nothing is created, altered or dropped. An upgrade from 0.8.5 is therefore a version and
+image change: no `CONFIRM_SCHEMA_UPGRADE`, no `migrate_db.py apply`, no `--skip-migrations` caveat.
+A database still at `0051` (an installation coming from 0.8.4) applies `0052` in one pass exactly as
+described in [Upgrading to and Rolling Back 0.8.5](#upgrading-to-and-rolling-back-085-legacy-suggestions-and-the-automation-stop) —
+follow that section, not this one.
+
+**The order is still stop, pin, verify, start.** `make deploy` performs it; on a host that runs the
+published images only, the manual sequence from
+[Updating Production Deployments](#updating-production-deployments-wtr-with-prebuilt-ghcr-images)
+applies with one difference: because the schema does not move, step 3 (`migrate_db.py apply`) is
+always skipped and step 2 prints `Current Version: 52`, `UP TO DATE`. Pin both digests before the
+window (`RESOLVER_IMAGE`, `SYNC_IMAGE`, `APP_VERSION=0.8.6`) and start `resolver` and `sync`
+together — the sync image carries the same version and operator tools, and a mixed pair is not a
+supported state even when the difference looks cosmetic.
+
+**What to check after the start**, beyond the readiness probe that proves nothing on its own:
+
+```sh
+curl -fsS http://127.0.0.1:8090/admin/health/ready
+docker compose ps -q resolver | xargs docker inspect --format '{{.Image}}'
+docker image inspect "$RESOLVER_IMAGE" --format '{{.Id}}'    # the same id
+curl -fsS http://127.0.0.1:8090/api/v1/version | jq '.capabilities, .endpoints'
+```
+
+- `/api/v1/version` exists only with `ADULT_HUB_ENABLE_DESKTOP_API=true`; it now also carries
+  `capabilities.video_phash`, `capabilities.playback_quality_metrics_version` and
+  `endpoints.video_phash`. `video_phash` is `true` only when `PHASH_UPLOAD_ENABLED=true`: the
+  capability reports the feature switch, and a read that fails is reported as `false` instead of
+  failing the whole discovery response.
+- The client pHash routes (`/api/v1/video-phash/generate`, `/jobs/{job_id}`, `/thumbnail`) are
+  mounted independently of the Desktop API flag, so a player that finds them by path still has to be
+  enabled by `PHASH_UPLOAD_ENABLED`; with the flag off they answer `404 {"error":"Fingerprint
+  generation is disabled."}` and nothing is queued.
+- **A narrower admin exemption now exists and is worth knowing about.** The three legacy pHash
+  operations under `/admin/api/v2/video-phash/*` authenticate with the client session instead of
+  `ADMIN_ACCESS_TOKEN`, so exactly those method/path pairs skip the admin-token middleware; the rest
+  of `/admin/api/v2/` — including `/video-phash/status` and `/video-phash/frames` — stays behind it.
+  Nothing else about admin protection changes, and with `ADMIN_ACCESS_TOKEN` unset the admin API is
+  open exactly as it was before.
+- Telemetry: `POST /api/v1/usage/playback-quality` accepts `metrics_version: 2`. Only
+  `first_frame_ms` and `seek_resume_avg_ms` may be absent or `null` and are stored as `NULL`; a v2
+  body that omits any other counter is refused with `400` and the field named, because those columns
+  are `NOT NULL DEFAULT 0`. Version 1 bodies are unchanged. Nothing reads or aggregates
+  `resolver_playback_quality_events` yet — the table has a writer and a retention prune only — so no
+  report or panel can be distorted by a missing counter, and any future aggregate must use
+  `NULL`-skipping `AVG`/`COUNT`.
+
+**Rolling back to 0.8.5 needs no restore.** Both releases are `0052`, so stopping 0.8.6 and starting
+the pinned 0.8.5 digests is a supported rollback with nothing lost: no migration to reverse, no
+`restore_db.py`, no `--skip-migrations`. Two asymmetries are worth stating instead of discovering:
+
+- `/api/v1/version` on 0.8.5 loses `video_phash` and `playback_quality_metrics_version`, so a newer
+  player stops using the v1 pHash routes and version 2 reports, and falls back to version 1 and the
+  legacy admin path. That is a degradation, not a failure.
+- The 0.8.5 validator ignores an unknown `metrics_version` and fills absent counters with zero, so a
+  newer client's partial report is **accepted there as a zero** rather than refused. Reports written
+  during a rollback window are therefore less trustworthy than reports written before or after it;
+  note the window if those numbers ever matter.
+
+0.8.6 changes no playback setting: the read-ahead of 16 MiB, the playback-priority switches, the
+face-analysis flags and the automatic cast switch are exactly as 0.8.5 left them.
 
 ### Schema History, Rollback and Recovery
 
