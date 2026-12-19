@@ -414,6 +414,69 @@ class StreamTransferScenariosTest(unittest.IsolatedAsyncioTestCase):
         self.assertGreater(snap["background"]["client_bytes"], 0)
         self.assertGreater(snap["playback"]["client_bytes"], 0)
 
+    async def test_partial_read_cache_hit_bytes_subset_of_client_bytes(self) -> None:
+        """SEEK70 regression: cache_hit_bytes must count served bytes, not full block.
+
+        Before the fix, _attach_cached_locked counted e.size (full block) as a
+        cache hit while client_bytes counted only len(chunk) (served portion).
+        For a partial-range read into a cached block this made cache_hit_bytes
+        LARGER than client_bytes, violating the documented invariant
+        cache_hit_bytes ⊆ client_bytes.
+
+        Uses read_ahead_bytes=0 to disable prefetch, making the first pass
+        deterministically all fresh fetches (no cache hits from prefetch
+        completing before demand reaches the block).
+        """
+        mgr = _mgr(read_ahead_bytes=0)
+
+        async def fetch(off: int, ln: int) -> bytes:
+            self.metrics.add_provider_payload(ln, "playback")
+            await asyncio.sleep(0)
+            return b"p" * ln
+
+        # First pass: fetch 2 full blocks into cache (all fresh, no prefetch).
+        await self._play(mgr, "partial", 0, 2 * BLOCK, fetch)
+        await asyncio.sleep(0.05)
+
+        # Second pass: read only the SECOND HALF of block 0 (partial range).
+        # This is a cache hit on block 0, but only BLOCK//2 bytes are served.
+        half = BLOCK // 2
+        got = await self._play(mgr, "partial", half, half, fetch)
+        await asyncio.sleep(0.05)
+        await mgr.close()
+
+        snap = self.metrics.snapshot()
+        totals = snap["totals"]
+        self.assertEqual(got, half)
+        # The invariant: cache_hit_bytes must never exceed client_bytes.
+        self.assertLessEqual(
+            totals["cache_hit_bytes"],
+            totals["client_bytes"],
+            f"cache_hit_bytes={totals['cache_hit_bytes']} > "
+            f"client_bytes={totals['client_bytes']} — invariant violated",
+        )
+        # First pass: 2*BLOCK client bytes (fresh fetch, no cache hit).
+        # Second pass: half client bytes + half cache hit bytes.
+        self.assertEqual(totals["client_bytes"], 2 * BLOCK + half)
+        self.assertEqual(totals["cache_hit_bytes"], half)
+
+    async def test_cache_hit_bytes_zero_on_fresh_fetch(self) -> None:
+        """SEEK70: a block fetched on-demand (not from cache) must not count as cache hit."""
+        mgr = _mgr(read_ahead_bytes=0)
+
+        async def fetch(off: int, ln: int) -> bytes:
+            self.metrics.add_provider_payload(ln, "playback")
+            await asyncio.sleep(0)
+            return b"f" * ln
+
+        await self._play(mgr, "fresh", 0, BLOCK, fetch)
+        await asyncio.sleep(0.05)
+        await mgr.close()
+
+        snap = self.metrics.snapshot()
+        self.assertEqual(snap["totals"]["cache_hit_bytes"], 0)
+        self.assertEqual(snap["totals"]["client_bytes"], BLOCK)
+
 
 if __name__ == "__main__":
     unittest.main()

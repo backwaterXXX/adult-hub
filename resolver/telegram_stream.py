@@ -542,7 +542,7 @@ class ParallelTelegramStreamManager:
                 if self._closed:
                     raise RuntimeError("ParallelTelegramStreamManager is closed")
 
-                entry, job = await self._acquire_block(
+                entry, job, from_cache = await self._acquire_block(
                     key, effective_job_key, cur_blk, total, fetch, consumer_token, registered_jobs,
                     last_block, read_ahead_blocks, account_id=effective_account_id,
                     background=background,
@@ -565,9 +565,13 @@ class ParallelTelegramStreamManager:
                 try:
                     if chunk:
                         entry.served = True
-                        get_transfer_metrics().add_client_bytes(
-                            len(chunk), "background" if background else "playback"
-                        )
+                        role = "background" if background else "playback"
+                        get_transfer_metrics().add_client_bytes(len(chunk), role)
+                        if from_cache:
+                            # Count only actually-served bytes so the documented
+                            # invariant cache_hit_bytes ⊆ client_bytes holds even
+                            # for partial-range reads (seek into mid-block).
+                            get_transfer_metrics().add_cache_hit_bytes(len(chunk), role)
                         yield chunk
                 finally:
                     # On resume from yield release previous pin BEFORE acquiring next block
@@ -600,11 +604,17 @@ class ParallelTelegramStreamManager:
         read_ahead_blocks: int,
         account_id: Optional[str] = None,
         background: bool = False,
-    ) -> Tuple[_CacheEntry, Optional[_Job]]:
-        """Pin the cache entry for one block, waiting for its fetch if needed."""
+    ) -> Tuple[_CacheEntry, Optional[_Job], bool]:
+        """Pin the cache entry for one block, waiting for its fetch if needed.
+
+        Returns ``(entry, job, from_cache)``. ``from_cache`` is True when the
+        entry was found already cached by ``_attach_cached_locked`` on any
+        retry iteration (i.e. no provider fetch was needed for this reader).
+        """
         cache_key = (key, cur_blk)
         entry: Optional[_CacheEntry] = None
         job: Optional[_Job] = None
+        from_cache: bool = False
         _acquire_attempts = 0
 
         # Retry if a prefetch entry was evicted before we pinned it:
@@ -623,7 +633,9 @@ class ParallelTelegramStreamManager:
                 entry = self._attach_cached_locked(
                     key, cache_key, cur_blk, now, background=background,
                 )
-                if entry is None:
+                if entry is not None:
+                    from_cache = True
+                else:
                     job = self._attach_demand_locked(
                         key, job_key, cur_blk, total, fetch, consumer_token, registered_jobs,
                         account_id=account_id, background=background,
@@ -653,19 +665,23 @@ class ParallelTelegramStreamManager:
                         self._cache.move_to_end(cache_key)
                     # else: evicted before pinning; loop re-acquires.
 
-        return entry, job
+        return entry, job, from_cache
 
     def _attach_cached_locked(
         self, key: str, cache_key: Tuple[str, int], cur_blk: int, now: float,
         background: bool = False,
     ) -> Optional[_CacheEntry]:
-        """Pin a live cache entry for the reader. Returns None on a miss."""
+        """Pin a live cache entry for the reader. Returns None on a miss.
+
+        Cache-hit bytes are counted at serve time in ``stream`` (actual bytes
+        yielded), not here at attach time (full block size). Counting the full
+        block here would break the documented invariant
+        ``cache_hit_bytes ⊆ client_bytes`` for partial-range reads.
+        """
         e = self._cache.get(cache_key)
         if e is not None and e.expires_at > now:
             self._cache.move_to_end(cache_key)
             e.pinned_count += 1
-            role = "background" if background else "playback"
-            get_transfer_metrics().add_cache_hit_bytes(e.size, role)
             self.on_cache_hit(key, cur_blk)
             return e
         return None

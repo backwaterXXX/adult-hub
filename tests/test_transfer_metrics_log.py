@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import json
 import os
+import time
 import unittest
 
 os.environ.setdefault(
@@ -42,6 +43,10 @@ class PeriodLogFormatTest(unittest.TestCase):
     def test_second_record_delta_matches_growth(self) -> None:
         self.m.add_provider_payload(100, "playback")
         self.m.period_log_record()
+        # Ensure a measurable monotonic clock gap between the two records;
+        # without this the two calls can land on the same clock tick and
+        # window_s would be 0.0 (pre-existing flaky failure on fast machines).
+        time.sleep(0.001)
         self.m.add_provider_payload(40, "playback")
         self.m.add_client_bytes(10, "playback")
         rec = self.m.period_log_record()
