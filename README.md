@@ -375,3 +375,14 @@ will read. No API endpoint, request or response shape changes, and no playback s
 (read-ahead, priority switches, buffer sizes) changes. Rolling back to 0.8.6 is schema-safe
 with one asymmetry: 0.8.6 does not cancel a pending first-block download on early disconnect.
 `INSTALL.md` has the 0.8.7 upgrade and rollback note.
+
+0.8.8 adds no migration: the database stays at `0052`, `0001`–`0052` are unchanged, and an
+upgrade is a version and image change. It adds process-local, ID-free transfer diagnostics to
+the resolver — a single periodic logger emitting bounded JSON lines with cumulative and
+per-window counters for provider payload, client bytes, cache hits, dropped bytes, and block
+completions, split by playback/background role. Consumer-idle measurement reports maximum
+yield gaps and provider bytes fetched while consumers were idle, with explicit measurement
+modes. No API endpoint, request or response shape changes, and no playback setting changes.
+The logger can be disabled with `TRANSFER_METRICS_LOG_ENABLED=false`. Rolling back to 0.8.7
+is schema-safe; the only asymmetry is that 0.8.7 does not emit the diagnostics lines.
+`INSTALL.md` has the 0.8.8 upgrade and rollback note.

@@ -35,7 +35,7 @@ services:
       start_period: 10s
 
   migration:
-    image: ${SYNC_IMAGE:-ghcr.io/backwaterxxx/adult-hub-sync:${APP_VERSION:-0.8.7}}
+    image: ${SYNC_IMAGE:-ghcr.io/backwaterxxx/adult-hub-sync:${APP_VERSION:-0.8.8}}
     build:
       context: .
       dockerfile: sync/Dockerfile
@@ -59,7 +59,7 @@ services:
       - ${STANDALONE_CONFIG_PATH:-./standalone/config.yaml}:/config/config.yaml:ro
 
   resolver:
-    image: ${RESOLVER_IMAGE:-ghcr.io/backwaterxxx/adult-hub-resolver:${APP_VERSION:-0.8.7}}
+    image: ${RESOLVER_IMAGE:-ghcr.io/backwaterxxx/adult-hub-resolver:${APP_VERSION:-0.8.8}}
     build:
       context: .
       dockerfile: resolver/Dockerfile
@@ -123,6 +123,8 @@ services:
       - TELEGRAM_SIGNATURE_CHANNEL=${TELEGRAM_SIGNATURE_CHANNEL:-}
       - TELEGRAM_PARALLEL_STREAM_ENABLED=${TELEGRAM_PARALLEL_STREAM_ENABLED:-false}
       - TELEGRAM_DOWNLOAD_WORKERS=${TELEGRAM_DOWNLOAD_WORKERS:-3}
+      - TRANSFER_METRICS_LOG_ENABLED=${TRANSFER_METRICS_LOG_ENABLED:-true}
+      - TRANSFER_METRICS_LOG_INTERVAL_SECONDS=${TRANSFER_METRICS_LOG_INTERVAL_SECONDS:-300}
       - TELEGRAM_DOWNLOAD_GLOBAL_WORKERS=${TELEGRAM_DOWNLOAD_GLOBAL_WORKERS:-6}
       - TELEGRAM_DOWNLOAD_BLOCK_BYTES=${TELEGRAM_DOWNLOAD_BLOCK_BYTES:-524288}
       - TELEGRAM_DOWNLOAD_BLOCK_TIMEOUT_SECONDS=${TELEGRAM_DOWNLOAD_BLOCK_TIMEOUT_SECONDS:-300}
@@ -164,7 +166,7 @@ services:
       - FACE_ANALYSIS_RECOVERY_HOURS=${FACE_ANALYSIS_RECOVERY_HOURS:-1}
 
   sync:
-    image: ${SYNC_IMAGE:-ghcr.io/backwaterxxx/adult-hub-sync:${APP_VERSION:-0.8.7}}
+    image: ${SYNC_IMAGE:-ghcr.io/backwaterxxx/adult-hub-sync:${APP_VERSION:-0.8.8}}
     build:
       context: .
       dockerfile: sync/Dockerfile
@@ -254,7 +256,7 @@ services:
       - PHASH_ML_FRAMES_DIR=${PHASH_ML_FRAMES_DIR:-/data/cache/phash-ml-frames}
 
   telegram-auth:
-    image: ${RESOLVER_IMAGE:-ghcr.io/backwaterxxx/adult-hub-resolver:${APP_VERSION:-0.8.7}}
+    image: ${RESOLVER_IMAGE:-ghcr.io/backwaterxxx/adult-hub-resolver:${APP_VERSION:-0.8.8}}
     build:
       context: .
       dockerfile: resolver/Dockerfile

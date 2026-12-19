@@ -345,10 +345,32 @@ async def _lifespan(_app: FastAPI):
     _enable_stall_dump()
     watchdog = _start_connection_watchdog()
     maintenance = _start_biometric_maintenance()
+    transfer_metrics_log = _start_transfer_metrics_log()
     yield
+    await _stop_transfer_metrics_log(transfer_metrics_log)
     await _stop_biometric_maintenance(maintenance)
     await _stop_connection_watchdog(watchdog)
     await _on_shutdown()
+
+
+def _start_transfer_metrics_log():
+    """Start the single periodic transfer-metrics log task, or None if off."""
+    try:
+        from resolver.transfer_metrics import start_transfer_metrics_log
+
+        return start_transfer_metrics_log()
+    except Exception:
+        logger.debug("Transfer metrics logger could not start", exc_info=True)
+        return None
+
+
+async def _stop_transfer_metrics_log(task) -> None:
+    try:
+        from resolver.transfer_metrics import stop_transfer_metrics_log
+
+        await stop_transfer_metrics_log(task)
+    except Exception:
+        logger.debug("Ignored exception stopping transfer metrics logger")
 
 
 def _start_biometric_maintenance():

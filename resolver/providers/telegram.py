@@ -401,6 +401,109 @@ class ChannelRestrictedError(Exception):
     """Raised when Telegram marks a channel entity as restricted."""
 
 
+async def _stream_sequential_metered(client, download_target, *, offset: int, length):
+    """SEEK72 D1 + SEEK75 R1 + SEEK79 B2/B3: sequential download with correct
+    byte accounting and idle tracking.
+
+    R1 fix: ``dropped`` must exclude bytes already delivered to the client
+    via ``yield``. On interruption (error or ``aclose()``), only the
+    undelivered portion of the attempt payload is counted as dropped:
+    ``dropped = max(0, attempt_payload - delivered)``.
+
+    SEEK79 B2: registers as a ``"sequential"`` playback stream so
+    ``idle_measurement`` distinguishes it from ``"no_active_playback_stream"``.
+    SEEK79 B3: calls ``note_playback_fetch_start()`` before each chunk fetch
+    and ``note_playback_yield()`` after, so demand-driven bytes are not
+    counted as consumer-idle.
+
+    Extracted from ``_download_range_once`` to keep its cyclomatic complexity
+    within the lint limit.
+    """
+    from common.transfer_priority import current_transfer_role
+    from resolver.transfer_metrics import (
+        begin_provider_attempt,
+        end_provider_attempt,
+        get_transfer_metrics,
+    )
+
+    role = current_transfer_role()
+    metrics = get_transfer_metrics()
+    token = begin_provider_attempt()
+    delivered = 0
+    try:
+        # SEEK79 B2: register sequential stream for idle measurement.
+        metrics.note_playback_stream_open(mode="sequential")
+        gen = _download_sequential(
+            client, download_target, offset=offset, length=length
+        )
+        while True:
+            # SEEK79 B3: mark demand_in_flight before fetching.
+            metrics.note_playback_fetch_start()
+            try:
+                chunk = await gen.__anext__()
+            except StopAsyncIteration:
+                break
+            delivered += len(chunk)
+            metrics.add_client_bytes(len(chunk), role)
+            metrics.note_playback_yield()
+            yield chunk
+    except BaseException:
+        attempt_payload = end_provider_attempt(token)
+        # R1: only undelivered bytes are dropped — bytes already yielded to
+        # the client must not inflate provider_dropped_bytes.
+        dropped = max(0, attempt_payload - delivered)
+        if dropped > 0:
+            metrics.add_provider_dropped(dropped, role)
+        raise
+    else:
+        end_provider_attempt(token)  # success: payload not dropped
+    finally:
+        # SEEK79 B2: unregister sequential stream.
+        metrics.note_playback_stream_close(mode="sequential")
+
+
+def _make_metered_fetch(client, download_target):
+    """SEEK72 D2: build a fetch function with per-inner-retry dropped accounting.
+
+    Extracted from ``_download_range_once`` for complexity. Each ``retry_call``
+    attempt gets its own provider-attempt holder so payload from failed inner
+    attempts is recorded as provider_dropped, not lost.
+    """
+    from common.transfer_priority import current_transfer_role
+    from resolver.transfer_metrics import (
+        begin_provider_attempt,
+        end_provider_attempt,
+        get_transfer_metrics,
+    )
+
+    async def _fetch(blk_offset: int, blk_length: int) -> bytes:
+        async def _attempt() -> bytes:
+            token = begin_provider_attempt()
+            try:
+                result = await _download_block(
+                    client, download_target, blk_offset, blk_length
+                )
+            except BaseException:
+                dropped = end_provider_attempt(token)
+                if dropped > 0:
+                    get_transfer_metrics().add_provider_dropped(
+                        dropped, current_transfer_role()
+                    )
+                raise
+            end_provider_attempt(token)  # success: payload not dropped
+            return result
+
+        # A block is fully downloaded before delivery, so retrying it is safe.
+        # File-reference errors need a fresh message and cannot be fixed here.
+        return await retry_call(
+            _attempt,
+            retryable=lambda exc: is_retryable(exc) and type(exc).__name__ not in {
+                "FileReferenceExpiredError", "FileReferenceInvalidError"},
+        )
+
+    return _fetch
+
+
 class TelegramProvider(BaseProvider):
     """Provider MTProto: prywatne kanaly jako kategorie (etap 1, bez hashtagow)."""
 
@@ -954,28 +1057,26 @@ class TelegramProvider(BaseProvider):
             )
 
             if not use_parallel:
-                async for chunk in _download_sequential(client, download_target, offset=offset or 0, length=length):
+                async for chunk in _stream_sequential_metered(
+                    client, download_target, offset=offset or 0, length=length
+                ):
                     yield chunk
                 return
 
             manager = _get_global_stream_manager()
 
-            async def _fetch(blk_offset: int, blk_length: int) -> bytes:
-                # A block is fully downloaded before delivery, so retrying it is safe.
-                # File-reference errors need a fresh message and cannot be fixed here.
-                return await retry_call(
-                    lambda: _download_block(client, download_target, blk_offset, blk_length),
-                    retryable=lambda exc: is_retryable(exc) and type(exc).__name__ not in {
-                        "FileReferenceExpiredError", "FileReferenceInvalidError"},
-                )
+            _fetch = _make_metered_fetch(client, download_target)
 
             target_doc_id = getattr(target_doc, "id", None) or unique_id
             canonical_cache_key = f"tg:{channel_ref}:{message_id}:{target_doc_id}:{int(total)}"
             from common import transfer_priority
 
+            # SEEK75 R2: metrics role is derived from current_transfer_role()
+            # regardless of priority_enabled(). The priority flag controls
+            # scheduling only — it must not change metrics attribution.
+            # ``probe`` maps to background via TransferMetrics._bucket().
             background = (
                 transfer_priority.current_transfer_role() != "playback"
-                and transfer_priority.priority_enabled()
             )
             async for chunk in manager.stream(
                 key=canonical_cache_key,

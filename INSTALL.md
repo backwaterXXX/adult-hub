@@ -35,6 +35,7 @@ For a fast three-command setup on a new system, see the [Quick Start in README.m
    - [Upgrading to and Rolling Back 0.8.5 (Legacy Suggestions and the Automation Stop)](#upgrading-to-and-rolling-back-085-legacy-suggestions-and-the-automation-stop)
    - [Upgrading to and Rolling Back 0.8.6 (Client pHash and Partial Playback Metrics)](#upgrading-to-and-rolling-back-086-client-phash-and-partial-playback-metrics)
    - [Upgrading to and Rolling Back 0.8.7 (Seek Cancellation)](#upgrading-to-and-rolling-back-087-seek-cancellation)
+   - [Upgrading to and Rolling Back 0.8.8 (Transfer Metrics and Idle Measurement)](#upgrading-to-and-rolling-back-088-transfer-metrics-and-idle-measurement)
    - [Schema History, Rollback and Recovery](#schema-history-rollback-and-recovery)
 6. [Storage, Volumes, and Data Persistence](#6-storage-volumes-and-data-persistence)
 7. [Backup and Database Restoration](#7-backup-and-database-restoration)
@@ -861,6 +862,35 @@ the pinned 0.8.6 digests is a supported rollback with nothing lost. The only asy
 not cancel a pending first-block download on early client disconnect, so a rollback reverts to the
 0.8.6 behaviour where abandoned pre-header streams hold their queue slot until the first block
 completes. No data is affected.
+
+### Upgrading to and Rolling Back 0.8.8 (Transfer Metrics and Idle Measurement)
+
+0.8.8 adds **no migration**. The schema stays at `0052`, steps `0001`–`0052` are byte-identical to
+0.8.7, and nothing is created, altered or dropped. An upgrade from 0.8.7 is a version and image
+change only: no `CONFIRM_SCHEMA_UPGRADE`, no `migrate_db.py apply`.
+
+0.8.8 adds process-local, ID-free transfer diagnostics to the resolver. A single periodic logger
+task emits bounded JSON lines with cumulative and per-window counters for provider payload,
+client bytes, cache hits, dropped bytes, and block completions, split by playback/background
+role. An anonymous per-process `run_id` lets log aggregators distinguish interleaved series and
+segment counters across restarts. Consumer-idle measurement reports the maximum gap without a
+playback yield and provider bytes fetched while consumers were idle, with explicit
+`idle_measurement` modes (`active`, `sequential`, `mixed`, `no_active_playback_stream`).
+SEEK79 fixes ensure idle periods ending in resume-from-cache or stream close are not lost,
+sequential streams are distinguishable from no-stream, demand-driven fetches (resume, seek,
+slow source) are not misclassified as consumer idle, and logger error rollback preserves
+per-window idle data. No API endpoint, request or response shape changes; no playback setting
+(read-ahead, priority switches, buffer sizes) changes. The logger can be disabled with
+`TRANSFER_METRICS_LOG_ENABLED=false` and its interval tuned with
+`TRANSFER_METRICS_LOG_INTERVAL_SECONDS` (clamped to 300–900 s).
+
+**The order is still stop, pin, verify, start.** Pin both digests before the window
+(`RESOLVER_IMAGE`, `SYNC_IMAGE`, `APP_VERSION=0.8.8`) and start `resolver` and `sync` together.
+
+**Rolling back to 0.8.7 needs no restore.** Both releases are `0052`, so stopping 0.8.8 and
+starting the pinned 0.8.7 digests is a supported rollback with nothing lost. The only asymmetry:
+0.8.7 does not emit periodic transfer-metrics log lines, so a rollback silences the diagnostics
+introduced in 0.8.8. No data is affected.
 
 ### Schema History, Rollback and Recovery
 

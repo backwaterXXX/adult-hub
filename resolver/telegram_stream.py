@@ -20,17 +20,60 @@ from typing import (
     Tuple,
 )
 
+from common.transfer_priority import transfer_role
+from resolver.transfer_metrics import begin_provider_attempt, end_provider_attempt, get_transfer_metrics
+
 logger = logging.getLogger(__name__)
 
 
 class _CacheEntry:
-    __slots__ = ("data", "size", "expires_at", "pinned_count")
+    __slots__ = ("data", "size", "expires_at", "pinned_count", "served", "role")
 
-    def __init__(self, data: bytes, expires_at: float):
+    def __init__(self, data: bytes, expires_at: float, role: str = "playback"):
         self.data: bytes = data
         self.size: int = len(data)
         self.expires_at: float = expires_at
         self.pinned_count: int = 0
+        # True once any consumer received a slice — eviction before this is unused.
+        self.served: bool = False
+        self.role: str = role
+
+
+class _IdleTracker:
+    """SEEK76 + SEEK79: per-stream idle tracking guard.
+
+    Encapsulates playback stream open/yield/close notification so the
+    ``stream`` method stays within the cyclomatic complexity lint limit.
+    Background streams are no-ops (excluded from idle measurement).
+
+    SEEK79 B2: ``mode`` selects "parallel" (default) or "sequential" stream
+    registration for idle_measurement reporting.
+    SEEK79 B3: ``note_fetch_start()`` marks the generator as actively fetching
+    (demand_in_flight=True) so demand-driven bytes are not counted as idle.
+    """
+
+    __slots__ = ("_metrics", "_enabled", "_mode")
+
+    def __init__(self, metrics, background: bool, mode: str = "parallel") -> None:
+        self._metrics = metrics
+        self._enabled = not background
+        self._mode = mode
+        if self._enabled:
+            metrics.note_playback_stream_open(mode=mode)
+
+    def note_fetch_start(self) -> None:
+        """SEEK79 B3: generator resumed, about to acquire the next block."""
+        if self._enabled:
+            self._metrics.note_playback_fetch_start()
+
+    def note_yield(self) -> None:
+        if self._enabled:
+            self._metrics.note_playback_yield()
+
+    def close(self) -> None:
+        if self._enabled:
+            self._metrics.note_playback_stream_close(mode=self._mode)
+            self._enabled = False
 
 
 class _Job:
@@ -51,6 +94,7 @@ class _Job:
         "started",
         "account_id",
         "background",
+        "metrics_role",
         "preempted",
     )
 
@@ -73,6 +117,10 @@ class _Job:
         self.length: int = length
         self.fetch_fn = fetch_fn
         self.background: bool = bool(background)
+        # SEEK72 D4: immutable metrics role set at creation. Promotion
+        # (background→playback) changes scheduling priority but must NOT
+        # retroactively change which role bucket received the provider payload.
+        self.metrics_role: str = "background" if background else "playback"
         # Viewer demand 0 < viewer prefetch 1 < background demand 2 < background prefetch 3.
         self.priority: int = (2 if self.background else 0) if priority == 0 else (
             3 if self.background else 1)
@@ -187,13 +235,20 @@ class ParallelTelegramStreamManager:
     def _evict_unpinned_locked(self, needed_bytes: int) -> None:
         """Evict unpinned entries until we can accommodate needed_bytes."""
         now = time.monotonic()
+        metrics = get_transfer_metrics()
+
+        def _drop(k: Tuple[str, int], entry: _CacheEntry) -> None:
+            self._cache.pop(k)
+            self._current_cache_bytes -= entry.size
+            self.on_eviction(k[0], k[1], entry.size)
+            if not entry.served:
+                metrics.add_evicted_unused(entry.size, entry.role)
+
         # 1. Clean expired unpinned entries
         for k in list(self._cache.keys()):
             entry = self._cache[k]
             if entry.pinned_count == 0 and entry.expires_at <= now:
-                self._cache.pop(k)
-                self._current_cache_bytes -= entry.size
-                self.on_eviction(k[0], k[1], entry.size)
+                _drop(k, entry)
 
         # 2. Evict LRU unpinned entries until under budget
         for k in list(self._cache.keys()):
@@ -206,9 +261,7 @@ class ParallelTelegramStreamManager:
                 break
             entry = self._cache[k]
             if entry.pinned_count == 0:
-                self._cache.pop(k)
-                self._current_cache_bytes -= entry.size
-                self.on_eviction(k[0], k[1], entry.size)
+                _drop(k, entry)
 
     def _background_limit_locked(self) -> int:
         # Keep viewer slots available while background work is queued.
@@ -344,17 +397,26 @@ class ParallelTelegramStreamManager:
         timeout_seconds = self.download_timeout_seconds
         attempts = 1 + self.timeout_retries
         preempted = False
+        metrics = get_transfer_metrics()
+        role = job.metrics_role
         try:
             for attempt in range(1, attempts + 1):
-                fetch_task = asyncio.create_task(job.fetch_fn(job.offset, job.length))
+                # Bind the attempt to this job's role for provider payload accounting.
+                # begin/end wrap create_task so the fetch task shares the Attempt
+                # holder by reference (context copy keeps the same object).
+                attempt_token = begin_provider_attempt()
+                with transfer_role(role):
+                    fetch_task = asyncio.create_task(job.fetch_fn(job.offset, job.length))
                 job.fetch_task = fetch_task
                 try:
                     data = await asyncio.wait_for(fetch_task, timeout=timeout_seconds)
                     data = _validate_fetched_block(job, data)
+                    end_provider_attempt(attempt_token)
                     exc = None
                     break
                 except asyncio.TimeoutError:
                     exc = asyncio.TimeoutError(f"Block fetch timed out after {timeout_seconds}s")
+                    metrics.add_provider_dropped(end_provider_attempt(attempt_token), role)
                     if attempt < attempts:
                         logger.warning(
                             "Block fetch for %s block %s timed out after %ss "
@@ -362,6 +424,7 @@ class ParallelTelegramStreamManager:
                             job.key, job.block_index, timeout_seconds, attempt, attempts,
                         )
                 except asyncio.CancelledError:
+                    metrics.add_provider_dropped(end_provider_attempt(attempt_token), role)
                     if job.preempted:
                         preempted = True
                     else:
@@ -369,6 +432,7 @@ class ParallelTelegramStreamManager:
                     break
                 except BaseException as e:
                     exc = e
+                    metrics.add_provider_dropped(end_provider_attempt(attempt_token), role)
                     break
         finally:
             job.fetch_task = None
@@ -383,6 +447,10 @@ class ParallelTelegramStreamManager:
                         self._fail_job_locked(job, exc)
                 self._mem_cond.notify_all()
                 self._maybe_start_workers()
+            self._update_resident_gauge()
+
+    def _update_resident_gauge(self) -> None:
+        get_transfer_metrics().set_cache_resident_bytes(self._current_cache_bytes)
 
     def _release_preempted_job_locked(self, job: _Job) -> None:
         """Return a preempted prefetch job to the queue without losing consumers.
@@ -445,11 +513,16 @@ class ParallelTelegramStreamManager:
             self._cache.move_to_end(cache_key)
         else:
             actual_size = len(data)
-            entry = _CacheEntry(data=data, expires_at=expires_at)
+            entry = _CacheEntry(
+                data=data,
+                expires_at=expires_at,
+                role=job.metrics_role,
+            )
             # Pinned for all awaiting demand readers so other workers cannot evict
             entry.pinned_count = len(job.demand_consumers)
             self._cache[cache_key] = entry
             self._current_cache_bytes += actual_size
+            get_transfer_metrics().add_block_completed(actual_size, entry.role)
             self.on_block_fetched(
                 job.cache_key,
                 job.block_index,
@@ -505,13 +578,17 @@ class ParallelTelegramStreamManager:
         consumer_token = object()
         registered_jobs: Dict[Tuple[str, int], _Job] = {}
         current_pinned: Optional[_CacheEntry] = None
+        idle = _IdleTracker(get_transfer_metrics(), background)
 
         try:
             for cur_blk in range(start_block, last_block + 1):
                 if self._closed:
                     raise RuntimeError("ParallelTelegramStreamManager is closed")
 
-                entry, job = await self._acquire_block(
+                # SEEK79 B3: mark demand_in_flight before acquiring the block.
+                # Bytes fetched during acquisition are demand-driven, not idle.
+                idle.note_fetch_start()
+                entry, job, from_cache = await self._acquire_block(
                     key, effective_job_key, cur_blk, total, fetch, consumer_token, registered_jobs,
                     last_block, read_ahead_blocks, account_id=effective_account_id,
                     background=background,
@@ -533,6 +610,8 @@ class ParallelTelegramStreamManager:
 
                 try:
                     if chunk:
+                        self._record_served_chunk(entry, chunk, from_cache, background)
+                        idle.note_yield()
                         yield chunk
                 finally:
                     # On resume from yield release previous pin BEFORE acquiring next block
@@ -541,11 +620,30 @@ class ParallelTelegramStreamManager:
                         current_pinned = None
 
         finally:
+            idle.close()
             if current_pinned is not None:
                 await self._unpin(current_pinned)
                 current_pinned = None
 
             await self._release_registered_jobs(registered_jobs, consumer_token)
+
+    @staticmethod
+    def _record_served_chunk(
+        entry: _CacheEntry, chunk: bytes, from_cache: bool, background: bool
+    ) -> None:
+        """Record client/cache-hit bytes for a served chunk.
+
+        Extracted from ``stream`` to keep its cyclomatic complexity within the
+        lint limit. Cache-hit bytes count only actually-served bytes (not the
+        full block size) so the documented invariant
+        ``cache_hit_bytes ⊆ client_bytes`` holds even for partial-range reads.
+        """
+        entry.served = True
+        role = "background" if background else "playback"
+        metrics = get_transfer_metrics()
+        metrics.add_client_bytes(len(chunk), role)
+        if from_cache:
+            metrics.add_cache_hit_bytes(len(chunk), role)
 
     async def _unpin(self, entry: _CacheEntry) -> None:
         async with self._lock:
@@ -565,11 +663,17 @@ class ParallelTelegramStreamManager:
         read_ahead_blocks: int,
         account_id: Optional[str] = None,
         background: bool = False,
-    ) -> Tuple[_CacheEntry, Optional[_Job]]:
-        """Pin the cache entry for one block, waiting for its fetch if needed."""
+    ) -> Tuple[_CacheEntry, Optional[_Job], bool]:
+        """Pin the cache entry for one block, waiting for its fetch if needed.
+
+        Returns ``(entry, job, from_cache)``. ``from_cache`` is True when the
+        entry was found already cached by ``_attach_cached_locked`` on any
+        retry iteration (i.e. no provider fetch was needed for this reader).
+        """
         cache_key = (key, cur_blk)
         entry: Optional[_CacheEntry] = None
         job: Optional[_Job] = None
+        from_cache: bool = False
         _acquire_attempts = 0
 
         # Retry if a prefetch entry was evicted before we pinned it:
@@ -585,8 +689,12 @@ class ParallelTelegramStreamManager:
             async with self._lock:
                 now = time.monotonic()
                 # 1. Early demand block scheduling MUST precede prefetch start
-                entry = self._attach_cached_locked(key, cache_key, cur_blk, now)
-                if entry is None:
+                entry = self._attach_cached_locked(
+                    key, cache_key, cur_blk, now, background=background,
+                )
+                if entry is not None:
+                    from_cache = True
+                else:
                     job = self._attach_demand_locked(
                         key, job_key, cur_blk, total, fetch, consumer_token, registered_jobs,
                         account_id=account_id, background=background,
@@ -616,12 +724,19 @@ class ParallelTelegramStreamManager:
                         self._cache.move_to_end(cache_key)
                     # else: evicted before pinning; loop re-acquires.
 
-        return entry, job
+        return entry, job, from_cache
 
     def _attach_cached_locked(
         self, key: str, cache_key: Tuple[str, int], cur_blk: int, now: float,
+        background: bool = False,
     ) -> Optional[_CacheEntry]:
-        """Pin a live cache entry for the reader. Returns None on a miss."""
+        """Pin a live cache entry for the reader. Returns None on a miss.
+
+        Cache-hit bytes are counted at serve time in ``stream`` (actual bytes
+        yielded), not here at attach time (full block size). Counting the full
+        block here would break the documented invariant
+        ``cache_hit_bytes ⊆ client_bytes`` for partial-range reads.
+        """
         e = self._cache.get(cache_key)
         if e is not None and e.expires_at > now:
             self._cache.move_to_end(cache_key)
@@ -798,6 +913,13 @@ class ParallelTelegramStreamManager:
                 if not job.future.done():
                     job.future.cancel()
             self._jobs.clear()
+            # SEEK72 D5: count unserved cache entries as evicted_unused BEFORE
+            # clearing, so close() doesn't silently drop unserved prefetched
+            # blocks from the metrics balance.
+            metrics = get_transfer_metrics()
+            for entry in self._cache.values():
+                if not entry.served:
+                    metrics.add_evicted_unused(entry.size, entry.role)
             self._cache.clear()
             self._current_cache_bytes = 0
             self._reserved_inflight_bytes = 0
@@ -806,6 +928,43 @@ class ParallelTelegramStreamManager:
             self._active_workers = 0
             self._worker_tasks.clear()
             self._mem_cond.notify_all()
+
+        self._record_close_metrics()
+
+    def _record_close_metrics(self) -> None:
+        """SEEK72 D6: emit close line respecting opt-out, unified JSON format.
+
+        Extracted from ``close`` to keep its cyclomatic complexity within the
+        lint limit. Respects TRANSFER_METRICS_LOG_ENABLED and uses the same
+        JSON format as periodic lines (with "event":"close").
+        """
+        from resolver.transfer_metrics import transfer_log_enabled, _RUN_ID
+
+        metrics = get_transfer_metrics()
+        metrics.set_cache_resident_bytes(0)
+        if not transfer_log_enabled():
+            return
+        try:
+            from resolver.transfer_metrics import format_period_log_line
+
+            record = metrics.period_log_record()
+            record["event"] = "close"
+            logger.info("transfer_metrics %s", format_period_log_line(record))
+        except Exception:
+            # SEEK75 R3: fallback must also be valid JSON (not a Python dict)
+            # so log parsers never encounter a non-JSON line.
+            import json as _json
+
+            try:
+                fallback = metrics.snapshot()
+                fallback["event"] = "close"
+                fallback["run_id"] = _RUN_ID
+                logger.info(
+                    "transfer_metrics %s",
+                    _json.dumps(fallback, separators=(",", ":"), sort_keys=True, default=str),
+                )
+            except Exception:
+                logger.warning("transfer_metrics close log failed")
 
     # Clear extension points for metrics
     def on_cache_hit(self, key: str, block_index: int) -> None:

@@ -188,6 +188,13 @@ async def _download_sequential(
             data = bytes(chunk)
             if not data:
                 continue
+            # Actual payload observed from the provider (not ordered length).
+            from common.transfer_priority import current_transfer_role
+            from resolver.transfer_metrics import get_transfer_metrics
+
+            get_transfer_metrics().add_provider_payload(
+                len(data), current_transfer_role()
+            )
             out, skip, remaining, stop = _consume_chunk(data, skip, remaining)
             if out:
                 yield out
