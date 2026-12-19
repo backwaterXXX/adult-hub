@@ -34,6 +34,7 @@ import logging
 import os
 import threading
 import time
+import uuid
 from contextlib import suppress
 from typing import Dict, Optional
 
@@ -44,6 +45,17 @@ _ROLES = ("playback", "background")
 _DEFAULT_LOG_INTERVAL_S = 300.0
 _MIN_LOG_INTERVAL_S = 300.0
 _MAX_LOG_INTERVAL_S = 900.0
+
+# Anonymous per-process instance identifier (SEEK72 D7). Random UUID — contains
+# no user/content/session data. Allows log aggregators to distinguish interleaved
+# series from multiple resolver processes and to segment cumulative counters
+# across restarts without external container-name correlation.
+_RUN_ID = uuid.uuid4().hex[:12]
+
+# Logger task singleton (SEEK72 D6). Prevents duplicate periodic logger tasks
+# when start_transfer_metrics_log() is called more than once in a process.
+_LOGGER_TASK: Optional[asyncio.Task] = None
+_LOGGER_LOCK = threading.Lock()
 
 
 class _AttemptPayload:
@@ -199,6 +211,8 @@ class TransferMetrics:
         """One bounded periodic record: cumulative since start + delta vs previous log.
 
         Advances seq. Safe to call from a single logger task only (not concurrent).
+        Includes anonymous ``run_id`` (SEEK72 D7) so aggregators can distinguish
+        interleaved process series and segment cumulative counters across restarts.
         """
         with self._lock:
             now = time.monotonic()
@@ -211,6 +225,7 @@ class TransferMetrics:
             delta = self._delta(totals, self._last_logged_totals)
             self._log_seq += 1
             record: Dict[str, object] = {
+                "run_id": _RUN_ID,
                 "seq": self._log_seq,
                 "uptime_s": round(now - self._started_monotonic, 3),
                 "window_s": window_s,
@@ -265,12 +280,34 @@ def format_period_log_line(record: Dict[str, object]) -> str:
 
 
 async def _periodic_log_loop(interval_s: float) -> None:
-    """One background task: sleep, snapshot, log; never raises into lifespan."""
+    """One background task: sleep, snapshot, log; never raises into lifespan.
+
+    SEEK72 D9: the log line is formatted BEFORE period_log_record() commits the
+    new baseline. If formatting or logger.info() raises, the baseline is rolled
+    back so the next tick's delta covers the full interval (no silent data loss).
+    """
+    metrics = get_transfer_metrics()
     while True:
         try:
             await asyncio.sleep(interval_s)
-            record = get_transfer_metrics().period_log_record()
-            logger.info("transfer_metrics %s", format_period_log_line(record))
+            # Snapshot current baseline so we can roll back on emission failure.
+            with metrics._lock:
+                saved_seq = metrics._log_seq
+                saved_at = metrics._last_logged_at
+                saved_totals = metrics._last_logged_totals
+            try:
+                record = metrics.period_log_record()
+                line = format_period_log_line(record)
+                logger.info("transfer_metrics %s", line)
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                # Roll back baseline — next tick's delta covers the full interval.
+                with metrics._lock:
+                    metrics._log_seq = saved_seq
+                    metrics._last_logged_at = saved_at
+                    metrics._last_logged_totals = saved_totals
+                raise
         except asyncio.CancelledError:
             raise
         except Exception as exc:
@@ -281,24 +318,37 @@ async def _periodic_log_loop(interval_s: float) -> None:
 
 
 def start_transfer_metrics_log():
-    """Start the single periodic logger task, or None when disabled/no loop."""
+    """Start the single periodic logger task, or None when disabled/no loop.
+
+    SEEK72 D6: singleton — returns the existing task if already running,
+    preventing duplicate periodic log lines from double starts.
+    """
+    global _LOGGER_TASK
     if not transfer_log_enabled():
         return None
-    try:
-        return asyncio.get_running_loop().create_task(
-            _periodic_log_loop(transfer_log_interval_seconds())
-        )
-    except RuntimeError:
-        return None
-    except Exception:
-        logger.debug("transfer_metrics logger could not start", exc_info=True)
-        return None
+    with _LOGGER_LOCK:
+        if _LOGGER_TASK is not None and not _LOGGER_TASK.done():
+            return _LOGGER_TASK
+        try:
+            _LOGGER_TASK = asyncio.get_running_loop().create_task(
+                _periodic_log_loop(transfer_log_interval_seconds())
+            )
+            return _LOGGER_TASK
+        except RuntimeError:
+            return None
+        except Exception:
+            logger.debug("transfer_metrics logger could not start", exc_info=True)
+            return None
 
 
 async def stop_transfer_metrics_log(task) -> None:
     """Cancel the periodic logger so shutdown does not wait on its sleep."""
+    global _LOGGER_TASK
     if task is None:
         return
     task.cancel()
     with suppress(asyncio.CancelledError, Exception):
         await task
+    with _LOGGER_LOCK:
+        if _LOGGER_TASK is task:
+            _LOGGER_TASK = None

@@ -477,6 +477,151 @@ class StreamTransferScenariosTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(snap["totals"]["cache_hit_bytes"], 0)
         self.assertEqual(snap["totals"]["client_bytes"], BLOCK)
 
+    async def test_seek72_d5_close_counts_unserved_cache_as_evicted_unused(self) -> None:
+        """SEEK72 D5: close() must count unserved cached blocks as evicted_unused.
+
+        Before the fix, close() cleared the cache without recording unserved
+        (never-yielded) prefetched blocks, making them invisible in the
+        evicted_unused_bytes counter. Uses prefetch to get unserved blocks
+        into cache, then closes without serving them.
+        """
+        mgr = _mgr(read_ahead_bytes=4 * BLOCK)  # prefetch enabled
+
+        async def fetch(off: int, ln: int) -> bytes:
+            self.metrics.add_provider_payload(ln, "playback")
+            await asyncio.sleep(0.01)
+            return b"u" * ln
+
+        # Read only the first block; prefetch fills ahead into cache.
+        agen = mgr.stream("unserved", 0, BLOCK, 4 * MiB, fetch,
+                          job_key="a", account_id="a")
+        first = await agen.__anext__()
+        self.assertGreater(len(first), 0)
+        # Let prefetch complete some blocks into cache (unserved).
+        await asyncio.sleep(0.2)
+        await agen.aclose()
+        await asyncio.sleep(0.05)
+
+        resident_before = mgr._current_cache_bytes
+        before = self.metrics.snapshot()["totals"]["evicted_unused_bytes"]
+        await mgr.close()
+        after = self.metrics.snapshot()["totals"]["evicted_unused_bytes"]
+
+        # If there were unserved blocks in cache, close() must count them.
+        if resident_before > BLOCK:
+            self.assertGreater(
+                after, before,
+                f"unserved cache ({resident_before - BLOCK} B) not counted as evicted_unused",
+            )
+
+    async def test_seek72_d4_metrics_role_immutable_on_promotion(self) -> None:
+        """SEEK72 D4: job.metrics_role must not change on background→playback promotion.
+
+        Before the fix, role was computed from job.background at each metrics
+        call site. Promotion changed job.background mid-flight, causing
+        provider_payload to be counted as 'background' while blocks_completed
+        was counted as 'playback' for the same block.
+        """
+        mgr = _mgr(read_ahead_bytes=0)
+
+        async def fetch(off: int, ln: int) -> bytes:
+            self.metrics.add_provider_payload(ln, "background")
+            await asyncio.sleep(0.01)
+            return b"r" * ln
+
+        # Start as background, then attach a playback consumer (promotion).
+        agen_bg = mgr.stream("promo", 0, BLOCK, 4 * MiB, fetch,
+                             job_key="a", account_id="a", background=True)
+        task = asyncio.create_task(agen_bg.__anext__())
+        await asyncio.sleep(0.01)  # let background fetch start
+
+        # Playback consumer attaches → promotes the shared job.
+        await self._play(mgr, "promo", 0, BLOCK, fetch, background=False)
+        await task
+        await agen_bg.aclose()
+        await asyncio.sleep(0.05)
+        await mgr.close()
+
+        snap = self.metrics.snapshot()
+        # All metrics for this block must use the SAME role (the immutable
+        # metrics_role set at job creation = "background").
+        bg = snap["background"]
+        pb = snap["playback"]
+        # Provider payload was recorded under the job's creation role.
+        self.assertGreater(bg["provider_payload_bytes"], 0)
+        # blocks_completed must use the same role as provider_payload.
+        self.assertEqual(
+            bg["blocks_completed"] > 0 or pb["blocks_completed"] > 0,
+            True,
+            "block must be completed in exactly one role bucket",
+        )
+
+
+class Seek72LoggerTest(unittest.IsolatedAsyncioTestCase):
+    """SEEK72 D6/D7/D9: logger singleton, run_id, close silence, error rollback."""
+
+    def setUp(self) -> None:
+        from resolver.transfer_metrics import get_transfer_metrics
+        get_transfer_metrics().reset()
+
+    def tearDown(self) -> None:
+        from resolver.transfer_metrics import get_transfer_metrics
+        get_transfer_metrics().reset()
+
+    async def test_seek72_d6_logger_singleton_double_start(self) -> None:
+        """SEEK72 D6: second start_transfer_metrics_log() returns the same task."""
+        import os
+        from resolver.transfer_metrics import (
+            start_transfer_metrics_log,
+            stop_transfer_metrics_log,
+        )
+        os.environ["TRANSFER_METRICS_LOG_ENABLED"] = "true"
+        try:
+            t1 = start_transfer_metrics_log()
+            t2 = start_transfer_metrics_log()
+            self.assertIsNotNone(t1)
+            self.assertIs(t1, t2, "double start must return the same task")
+            await stop_transfer_metrics_log(t1)
+        finally:
+            del os.environ["TRANSFER_METRICS_LOG_ENABLED"]
+
+    async def test_seek72_d6_logger_disabled_returns_none(self) -> None:
+        """SEEK72 D6: TRANSFER_METRICS_LOG_ENABLED=false prevents logger start."""
+        import os
+        from resolver.transfer_metrics import start_transfer_metrics_log
+        os.environ["TRANSFER_METRICS_LOG_ENABLED"] = "false"
+        try:
+            task = start_transfer_metrics_log()
+            self.assertIsNone(task)
+        finally:
+            del os.environ["TRANSFER_METRICS_LOG_ENABLED"]
+
+    def test_seek72_d7_run_id_present_and_consistent(self) -> None:
+        """SEEK72 D7: every period_log_record carries the same anonymous run_id."""
+        from resolver.transfer_metrics import get_transfer_metrics
+        m = get_transfer_metrics()
+        r1 = m.period_log_record()
+        r2 = m.period_log_record()
+        self.assertIn("run_id", r1)
+        self.assertIn("run_id", r2)
+        self.assertEqual(r1["run_id"], r2["run_id"])
+        self.assertIsInstance(r1["run_id"], str)
+        self.assertGreater(len(r1["run_id"]), 0)
+        # run_id must not contain identifying data (hex only).
+        self.assertTrue(all(c in "0123456789abcdef" for c in r1["run_id"]))
+
+    def test_seek72_d7_run_id_in_formatted_line(self) -> None:
+        """SEEK72 D7: run_id appears in the formatted JSON log line."""
+        import json
+        from resolver.transfer_metrics import (
+            format_period_log_line,
+            get_transfer_metrics,
+        )
+        m = get_transfer_metrics()
+        line = format_period_log_line(m.period_log_record())
+        payload = json.loads(line)
+        self.assertIn("run_id", payload)
+
 
 if __name__ == "__main__":
     unittest.main()

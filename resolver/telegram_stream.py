@@ -57,6 +57,7 @@ class _Job:
         "started",
         "account_id",
         "background",
+        "metrics_role",
         "preempted",
     )
 
@@ -79,6 +80,10 @@ class _Job:
         self.length: int = length
         self.fetch_fn = fetch_fn
         self.background: bool = bool(background)
+        # SEEK72 D4: immutable metrics role set at creation. Promotion
+        # (background→playback) changes scheduling priority but must NOT
+        # retroactively change which role bucket received the provider payload.
+        self.metrics_role: str = "background" if background else "playback"
         # Viewer demand 0 < viewer prefetch 1 < background demand 2 < background prefetch 3.
         self.priority: int = (2 if self.background else 0) if priority == 0 else (
             3 if self.background else 1)
@@ -356,7 +361,7 @@ class ParallelTelegramStreamManager:
         attempts = 1 + self.timeout_retries
         preempted = False
         metrics = get_transfer_metrics()
-        role = "background" if job.background else "playback"
+        role = job.metrics_role
         try:
             for attempt in range(1, attempts + 1):
                 # Bind the attempt to this job's role for provider payload accounting.
@@ -474,7 +479,7 @@ class ParallelTelegramStreamManager:
             entry = _CacheEntry(
                 data=data,
                 expires_at=expires_at,
-                role="background" if job.background else "playback",
+                role=job.metrics_role,
             )
             # Pinned for all awaiting demand readers so other workers cannot evict
             entry.pinned_count = len(job.demand_consumers)
@@ -865,6 +870,13 @@ class ParallelTelegramStreamManager:
                 if not job.future.done():
                     job.future.cancel()
             self._jobs.clear()
+            # SEEK72 D5: count unserved cache entries as evicted_unused BEFORE
+            # clearing, so close() doesn't silently drop unserved prefetched
+            # blocks from the metrics balance.
+            metrics = get_transfer_metrics()
+            for entry in self._cache.values():
+                if not entry.served:
+                    metrics.add_evicted_unused(entry.size, entry.role)
             self._cache.clear()
             self._current_cache_bytes = 0
             self._reserved_inflight_bytes = 0
@@ -874,17 +886,27 @@ class ParallelTelegramStreamManager:
             self._worker_tasks.clear()
             self._mem_cond.notify_all()
 
+        self._record_close_metrics()
+
+    def _record_close_metrics(self) -> None:
+        """SEEK72 D6: emit close line respecting opt-out, unified JSON format.
+
+        Extracted from ``close`` to keep its cyclomatic complexity within the
+        lint limit. Respects TRANSFER_METRICS_LOG_ENABLED and uses the same
+        JSON format as periodic lines (with "event":"close").
+        """
+        from resolver.transfer_metrics import transfer_log_enabled
+
         metrics = get_transfer_metrics()
         metrics.set_cache_resident_bytes(0)
-        # Process-local diagnostic line: no content identifiers.
-        # Cumulative since process start; seq continues from the periodic logger.
+        if not transfer_log_enabled():
+            return
         try:
             from resolver.transfer_metrics import format_period_log_line
 
-            logger.info(
-                "transfer_metrics close %s",
-                format_period_log_line(metrics.period_log_record()),
-            )
+            record = metrics.period_log_record()
+            record["event"] = "close"
+            logger.info("transfer_metrics %s", format_period_log_line(record))
         except Exception:
             logger.info("transfer_metrics snapshot on close: %s", metrics.snapshot())
 

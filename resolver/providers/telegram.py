@@ -401,6 +401,80 @@ class ChannelRestrictedError(Exception):
     """Raised when Telegram marks a channel entity as restricted."""
 
 
+async def _stream_sequential_metered(client, download_target, *, offset: int, length):
+    """SEEK72 D1: sequential download with client_bytes + dropped accounting.
+
+    Extracted from ``_download_range_once`` to keep its cyclomatic complexity
+    within the lint limit. Wraps the sequential path with attempt tracking so
+    partial payloads on failure are recorded as provider_dropped (same
+    semantics as the parallel path's ``_execute_job``).
+    """
+    from common.transfer_priority import current_transfer_role
+    from resolver.transfer_metrics import (
+        begin_provider_attempt,
+        end_provider_attempt,
+        get_transfer_metrics,
+    )
+
+    role = current_transfer_role()
+    token = begin_provider_attempt()
+    try:
+        async for chunk in _download_sequential(
+            client, download_target, offset=offset, length=length
+        ):
+            get_transfer_metrics().add_client_bytes(len(chunk), role)
+            yield chunk
+    except BaseException:
+        dropped = end_provider_attempt(token)
+        if dropped > 0:
+            get_transfer_metrics().add_provider_dropped(dropped, role)
+        raise
+    else:
+        end_provider_attempt(token)  # success: payload not dropped
+
+
+def _make_metered_fetch(client, download_target):
+    """SEEK72 D2: build a fetch function with per-inner-retry dropped accounting.
+
+    Extracted from ``_download_range_once`` for complexity. Each ``retry_call``
+    attempt gets its own provider-attempt holder so payload from failed inner
+    attempts is recorded as provider_dropped, not lost.
+    """
+    from common.transfer_priority import current_transfer_role
+    from resolver.transfer_metrics import (
+        begin_provider_attempt,
+        end_provider_attempt,
+        get_transfer_metrics,
+    )
+
+    async def _fetch(blk_offset: int, blk_length: int) -> bytes:
+        async def _attempt() -> bytes:
+            token = begin_provider_attempt()
+            try:
+                result = await _download_block(
+                    client, download_target, blk_offset, blk_length
+                )
+            except BaseException:
+                dropped = end_provider_attempt(token)
+                if dropped > 0:
+                    get_transfer_metrics().add_provider_dropped(
+                        dropped, current_transfer_role()
+                    )
+                raise
+            end_provider_attempt(token)  # success: payload not dropped
+            return result
+
+        # A block is fully downloaded before delivery, so retrying it is safe.
+        # File-reference errors need a fresh message and cannot be fixed here.
+        return await retry_call(
+            _attempt,
+            retryable=lambda exc: is_retryable(exc) and type(exc).__name__ not in {
+                "FileReferenceExpiredError", "FileReferenceInvalidError"},
+        )
+
+    return _fetch
+
+
 class TelegramProvider(BaseProvider):
     """Provider MTProto: prywatne kanaly jako kategorie (etap 1, bez hashtagow)."""
 
@@ -954,20 +1028,15 @@ class TelegramProvider(BaseProvider):
             )
 
             if not use_parallel:
-                async for chunk in _download_sequential(client, download_target, offset=offset or 0, length=length):
+                async for chunk in _stream_sequential_metered(
+                    client, download_target, offset=offset or 0, length=length
+                ):
                     yield chunk
                 return
 
             manager = _get_global_stream_manager()
 
-            async def _fetch(blk_offset: int, blk_length: int) -> bytes:
-                # A block is fully downloaded before delivery, so retrying it is safe.
-                # File-reference errors need a fresh message and cannot be fixed here.
-                return await retry_call(
-                    lambda: _download_block(client, download_target, blk_offset, blk_length),
-                    retryable=lambda exc: is_retryable(exc) and type(exc).__name__ not in {
-                        "FileReferenceExpiredError", "FileReferenceInvalidError"},
-                )
+            _fetch = _make_metered_fetch(client, download_target)
 
             target_doc_id = getattr(target_doc, "id", None) or unique_id
             canonical_cache_key = f"tg:{channel_ref}:{message_id}:{target_doc_id}:{int(total)}"
