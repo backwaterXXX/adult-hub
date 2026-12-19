@@ -623,5 +623,145 @@ class Seek72LoggerTest(unittest.IsolatedAsyncioTestCase):
         self.assertIn("run_id", payload)
 
 
+def _import_sequential_metered():
+    """Import _stream_sequential_metered without requiring telethon.
+
+    Loads telegram.py with telethon stubbed out, since the function itself
+    only depends on _download_sequential + transfer_metrics (no telethon).
+    """
+    import sys
+    from unittest.mock import MagicMock
+
+    # Stub telethon and its submodules before importing telegram.py
+    for name in list(sys.modules):
+        if name.startswith("telethon"):
+            del sys.modules[name]
+    telethon_mock = MagicMock()
+    sys.modules["telethon"] = telethon_mock
+    sys.modules["telethon.tl"] = telethon_mock.tl
+    sys.modules["telethon.tl.functions"] = telethon_mock.tl.functions
+    sys.modules["telethon.tl.types"] = telethon_mock.tl.types
+    sys.modules["telethon.errors"] = telethon_mock.errors
+
+    from resolver.providers.telegram import _stream_sequential_metered
+    return _stream_sequential_metered
+
+
+class Seek75RegressionTest(unittest.IsolatedAsyncioTestCase):
+    """SEEK75 R1/R2/R3 regression tests on synthetic data."""
+
+    def setUp(self) -> None:
+        from resolver.transfer_metrics import get_transfer_metrics
+        get_transfer_metrics().reset()
+        self.metrics = get_transfer_metrics()
+
+    def tearDown(self) -> None:
+        from resolver.transfer_metrics import get_transfer_metrics
+        get_transfer_metrics().reset()
+
+    async def test_r1_sequential_yield_then_error_excludes_delivered_from_dropped(self) -> None:
+        """R1: bytes already yielded must NOT be counted as dropped on error.
+
+        Reproduces SEEK75 SEQ_YIELD_THEN_ERROR: 100 B delivered, then error.
+        Expected: client=100, dropped=0 (not dropped=100).
+        """
+        from unittest.mock import patch, MagicMock
+        _stream_sequential_metered = _import_sequential_metered()
+
+        async def fake_download(client, target, *, offset, length):
+            self.metrics.add_provider_payload(100, "playback")
+            yield b"x" * 100
+            raise ConnectionResetError("simulated")
+
+        with patch("resolver.providers.telegram._download_sequential", fake_download):
+            gen = _stream_sequential_metered(MagicMock(), MagicMock(), offset=0, length=100)
+            received = 0
+            try:
+                async for chunk in gen:
+                    received += len(chunk)
+            except ConnectionResetError:
+                pass
+
+        snap = self.metrics.snapshot()["totals"]
+        self.assertEqual(received, 100)
+        self.assertEqual(snap["client_bytes"], 100)
+        self.assertEqual(snap["provider_payload_bytes"], 100)
+        # R1: delivered bytes must NOT be in dropped
+        self.assertEqual(snap["provider_dropped_bytes"], 0)
+
+    async def test_r1_sequential_partial_delivery_then_error(self) -> None:
+        """R1: partial delivery — only undelivered payload counts as dropped.
+
+        Provider sends 200 B total, client receives 100 B, then error.
+        Expected: provider=200, client=100, dropped=100 (not 200).
+        """
+        from unittest.mock import patch, MagicMock
+        _stream_sequential_metered = _import_sequential_metered()
+
+        async def fake_download(client, target, *, offset, length):
+            self.metrics.add_provider_payload(100, "playback")
+            yield b"a" * 100
+            self.metrics.add_provider_payload(100, "playback")
+            raise ConnectionResetError("simulated")
+
+        with patch("resolver.providers.telegram._download_sequential", fake_download):
+            gen = _stream_sequential_metered(MagicMock(), MagicMock(), offset=0, length=200)
+            received = 0
+            try:
+                async for chunk in gen:
+                    received += len(chunk)
+            except ConnectionResetError:
+                pass
+
+        snap = self.metrics.snapshot()["totals"]
+        self.assertEqual(received, 100)
+        self.assertEqual(snap["client_bytes"], 100)
+        self.assertEqual(snap["provider_payload_bytes"], 200)
+        # R1: dropped = payload - delivered = 200 - 100 = 100
+        self.assertEqual(snap["provider_dropped_bytes"], 100)
+
+    def test_r2_probe_maps_to_background_bucket(self) -> None:
+        """R2: 'probe' role must map to background, not playback."""
+        self.metrics.add_provider_payload(100, "probe")
+        snap = self.metrics.snapshot()
+        self.assertEqual(snap["background"]["provider_payload_bytes"], 100)
+        self.assertEqual(snap["playback"]["provider_payload_bytes"], 0)
+
+    def test_r2_unknown_role_defaults_to_playback(self) -> None:
+        """R2: unknown roles default to playback (conservative)."""
+        self.metrics.add_provider_payload(50, "unknown_role")
+        snap = self.metrics.snapshot()
+        self.assertEqual(snap["playback"]["provider_payload_bytes"], 50)
+        self.assertEqual(snap["background"]["provider_payload_bytes"], 0)
+
+    def test_r3_first_delta_equals_cumulative_no_traffic_loss(self) -> None:
+        """R3: summing delta per run_id must not lose pre-first-tick traffic."""
+        from resolver.transfer_metrics import get_transfer_metrics
+        m = get_transfer_metrics()
+        m.add_provider_payload(1000, "playback")
+        r1 = m.period_log_record()
+        m.add_provider_payload(500, "playback")
+        r2 = m.period_log_record()
+
+        # Sum of deltas must equal final cumulative (no loss).
+        delta_sum = r1["delta"]["provider_payload_bytes"] + r2["delta"]["provider_payload_bytes"]
+        self.assertEqual(delta_sum, 1500)
+        self.assertEqual(r2["cumulative"]["provider_payload_bytes"], 1500)
+        # First delta = first cumulative (not zero).
+        self.assertEqual(r1["delta"]["provider_payload_bytes"], 1000)
+
+    def test_r3_logged_at_utc_present(self) -> None:
+        """R3: every record carries a UTC wall-clock timestamp."""
+        import time
+        from resolver.transfer_metrics import get_transfer_metrics
+        m = get_transfer_metrics()
+        before = time.time()
+        rec = m.period_log_record()
+        after = time.time()
+        self.assertIn("logged_at", rec)
+        self.assertGreaterEqual(rec["logged_at"], before)
+        self.assertLessEqual(rec["logged_at"], after)
+
+
 if __name__ == "__main__":
     unittest.main()

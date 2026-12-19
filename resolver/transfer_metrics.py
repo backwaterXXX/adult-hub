@@ -133,6 +133,16 @@ class TransferMetrics:
 
     @staticmethod
     def _bucket(role: str) -> str:
+        """Map transfer roles to metrics buckets (SEEK75 R2).
+
+        ``probe`` (small ≤128 KiB reads) is background work — it is not
+        viewer-initiated playback. Unknown roles default to ``playback``
+        (conservative: viewer traffic must not be hidden in background).
+        Role assignment is independent of PLAYBACK_PRIORITY_ENABLED — that
+        flag controls scheduling priority only, not metrics attribution.
+        """
+        if role == "probe":
+            return "background"
         return role if role in _ROLES else "playback"
 
     def add_provider_payload(self, n: int, role: str = "playback") -> None:
@@ -213,21 +223,32 @@ class TransferMetrics:
         Advances seq. Safe to call from a single logger task only (not concurrent).
         Includes anonymous ``run_id`` (SEEK72 D7) so aggregators can distinguish
         interleaved process series and segment cumulative counters across restarts.
+
+        SEEK75 R3: the first record's ``delta`` equals its ``cumulative`` (not
+        zero) and ``window_s`` equals ``uptime_s`` — the first window spans
+        from process start to the first tick. This way summing ``delta`` per
+        ``run_id`` yields the correct total without losing pre-first-tick
+        traffic. ``logged_at`` provides a UTC wall-clock timestamp for
+        external windowing (e.g. 24h boundaries).
         """
         with self._lock:
             now = time.monotonic()
             totals = self._totals_locked()
-            window_s = (
-                0.0
-                if self._last_logged_at is None
-                else round(now - self._last_logged_at, 3)
-            )
-            delta = self._delta(totals, self._last_logged_totals)
+            uptime_s = round(now - self._started_monotonic, 3)
+            if self._last_logged_at is None:
+                # R3: first window spans process start → first tick.
+                # delta = cumulative (no previous baseline to subtract).
+                window_s = uptime_s
+                delta = dict(totals)
+            else:
+                window_s = round(now - self._last_logged_at, 3)
+                delta = self._delta(totals, self._last_logged_totals)
             self._log_seq += 1
             record: Dict[str, object] = {
                 "run_id": _RUN_ID,
                 "seq": self._log_seq,
-                "uptime_s": round(now - self._started_monotonic, 3),
+                "logged_at": time.time(),
+                "uptime_s": uptime_s,
                 "window_s": window_s,
                 "resident": self._cache_resident_bytes,
                 "cumulative": totals,

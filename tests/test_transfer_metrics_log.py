@@ -32,13 +32,21 @@ class PeriodLogFormatTest(unittest.TestCase):
     def tearDown(self) -> None:
         self.m.reset()
 
-    def test_first_record_marks_zero_delta(self) -> None:
+    def test_first_record_delta_equals_cumulative(self) -> None:
+        """SEEK75 R3: first delta = cumulative (no pre-first-tick traffic loss).
+
+        Summing delta per run_id must yield the correct total — the first
+        window spans process start → first tick, so its delta IS the
+        cumulative at that point (no previous baseline to subtract).
+        """
         self.m.add_provider_payload(100, "playback")
         rec = self.m.period_log_record()
         self.assertEqual(rec["seq"], 1)
-        self.assertEqual(rec["window_s"], 0.0)
-        self.assertEqual(rec["delta"]["provider_payload_bytes"], 0)
+        self.assertGreater(rec["window_s"], 0.0)  # = uptime_s, not 0
+        self.assertEqual(rec["delta"]["provider_payload_bytes"], 100)  # = cumulative
         self.assertEqual(rec["cumulative"]["provider_payload_bytes"], 100)
+        self.assertIn("logged_at", rec)  # R3: UTC wall-clock timestamp
+        self.assertIn("run_id", rec)
 
     def test_second_record_delta_matches_growth(self) -> None:
         self.m.add_provider_payload(100, "playback")

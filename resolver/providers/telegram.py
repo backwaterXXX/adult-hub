@@ -402,12 +402,15 @@ class ChannelRestrictedError(Exception):
 
 
 async def _stream_sequential_metered(client, download_target, *, offset: int, length):
-    """SEEK72 D1: sequential download with client_bytes + dropped accounting.
+    """SEEK72 D1 + SEEK75 R1: sequential download with correct byte accounting.
+
+    R1 fix: ``dropped`` must exclude bytes already delivered to the client
+    via ``yield``. On interruption (error or ``aclose()``), only the
+    undelivered portion of the attempt payload is counted as dropped:
+    ``dropped = max(0, attempt_payload - delivered)``.
 
     Extracted from ``_download_range_once`` to keep its cyclomatic complexity
-    within the lint limit. Wraps the sequential path with attempt tracking so
-    partial payloads on failure are recorded as provider_dropped (same
-    semantics as the parallel path's ``_execute_job``).
+    within the lint limit.
     """
     from common.transfer_priority import current_transfer_role
     from resolver.transfer_metrics import (
@@ -418,14 +421,19 @@ async def _stream_sequential_metered(client, download_target, *, offset: int, le
 
     role = current_transfer_role()
     token = begin_provider_attempt()
+    delivered = 0
     try:
         async for chunk in _download_sequential(
             client, download_target, offset=offset, length=length
         ):
+            delivered += len(chunk)
             get_transfer_metrics().add_client_bytes(len(chunk), role)
             yield chunk
     except BaseException:
-        dropped = end_provider_attempt(token)
+        attempt_payload = end_provider_attempt(token)
+        # R1: only undelivered bytes are dropped — bytes already yielded to
+        # the client must not inflate provider_dropped_bytes.
+        dropped = max(0, attempt_payload - delivered)
         if dropped > 0:
             get_transfer_metrics().add_provider_dropped(dropped, role)
         raise
@@ -1042,9 +1050,12 @@ class TelegramProvider(BaseProvider):
             canonical_cache_key = f"tg:{channel_ref}:{message_id}:{target_doc_id}:{int(total)}"
             from common import transfer_priority
 
+            # SEEK75 R2: metrics role is derived from current_transfer_role()
+            # regardless of priority_enabled(). The priority flag controls
+            # scheduling only — it must not change metrics attribution.
+            # ``probe`` maps to background via TransferMetrics._bucket().
             background = (
                 transfer_priority.current_transfer_role() != "playback"
-                and transfer_priority.priority_enabled()
             )
             async for chunk in manager.stream(
                 key=canonical_cache_key,

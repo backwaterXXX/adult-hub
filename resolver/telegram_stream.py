@@ -895,7 +895,7 @@ class ParallelTelegramStreamManager:
         lint limit. Respects TRANSFER_METRICS_LOG_ENABLED and uses the same
         JSON format as periodic lines (with "event":"close").
         """
-        from resolver.transfer_metrics import transfer_log_enabled
+        from resolver.transfer_metrics import transfer_log_enabled, _RUN_ID
 
         metrics = get_transfer_metrics()
         metrics.set_cache_resident_bytes(0)
@@ -908,7 +908,20 @@ class ParallelTelegramStreamManager:
             record["event"] = "close"
             logger.info("transfer_metrics %s", format_period_log_line(record))
         except Exception:
-            logger.info("transfer_metrics snapshot on close: %s", metrics.snapshot())
+            # SEEK75 R3: fallback must also be valid JSON (not a Python dict)
+            # so log parsers never encounter a non-JSON line.
+            import json as _json
+
+            try:
+                fallback = metrics.snapshot()
+                fallback["event"] = "close"
+                fallback["run_id"] = _RUN_ID
+                logger.info(
+                    "transfer_metrics %s",
+                    _json.dumps(fallback, separators=(",", ":"), sort_keys=True, default=str),
+                )
+            except Exception:
+                logger.warning("transfer_metrics close log failed")
 
     # Clear extension points for metrics
     def on_cache_hit(self, key: str, block_index: int) -> None:
