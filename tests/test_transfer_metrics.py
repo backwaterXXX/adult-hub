@@ -763,5 +763,76 @@ class Seek75RegressionTest(unittest.IsolatedAsyncioTestCase):
         self.assertLessEqual(rec["logged_at"], after)
 
 
+class Seek76IdleMeasurementTest(unittest.IsolatedAsyncioTestCase):
+    """SEEK76: minimal consumer-idle measurement tests."""
+
+    def setUp(self) -> None:
+        from resolver.transfer_metrics import get_transfer_metrics
+        get_transfer_metrics().reset()
+        self.metrics = get_transfer_metrics()
+
+    def tearDown(self) -> None:
+        from resolver.transfer_metrics import get_transfer_metrics
+        get_transfer_metrics().reset()
+
+    def test_idle_fields_present_in_period_record(self) -> None:
+        """SEEK76: period_log_record includes idle sub-object."""
+        rec = self.metrics.period_log_record()
+        self.assertIn("idle", rec)
+        idle = rec["idle"]
+        self.assertIn("consumer_idle_s_max", idle)
+        self.assertIn("provider_bytes_while_idle", idle)
+        self.assertIn("idle_measurement", idle)
+
+    def test_idle_no_active_streams_marked(self) -> None:
+        """SEEK76: no active playback streams → idle_measurement marked."""
+        rec = self.metrics.period_log_record()
+        self.assertEqual(rec["idle"]["idle_measurement"], "no_active_playback_stream")
+        self.assertEqual(rec["idle"]["consumer_idle_s_max"], 0.0)
+
+    def test_idle_active_stream_not_idle(self) -> None:
+        """SEEK76: active stream with recent yield → no idle."""
+        self.metrics.note_playback_stream_open()
+        self.metrics.note_playback_yield()
+        rec = self.metrics.period_log_record()
+        self.assertEqual(rec["idle"]["idle_measurement"], "active")
+        self.assertEqual(rec["idle"]["consumer_idle_s_max"], 0.0)
+        self.metrics.note_playback_stream_close()
+
+    def test_idle_background_excluded(self) -> None:
+        """SEEK76: background payload during playback idle is NOT counted."""
+        self.metrics.note_playback_stream_open()
+        # Simulate time passing without yield by manipulating the timer.
+        import time
+        self.metrics._last_playback_yield_at = time.monotonic() - 20.0
+        # Background payload should NOT count as provider_bytes_while_idle.
+        self.metrics.add_provider_payload(1000, "background")
+        rec = self.metrics.period_log_record()
+        self.assertEqual(rec["idle"]["provider_bytes_while_idle"], 0)
+        self.metrics.note_playback_stream_close()
+
+    def test_idle_window_metrics_reset(self) -> None:
+        """SEEK76: idle metrics are per-window (reset after each record)."""
+        self.metrics.note_playback_stream_open()
+        import time
+        self.metrics._last_playback_yield_at = time.monotonic() - 20.0
+        self.metrics.add_provider_payload(500, "playback")
+        r1 = self.metrics.period_log_record()
+        # First record should have idle data.
+        self.assertGreater(r1["idle"]["consumer_idle_s_max"], 0)
+        # Second record immediately after — idle max should be reset.
+        self.metrics.note_playback_yield()  # reset idle timer
+        r2 = self.metrics.period_log_record()
+        self.assertEqual(r2["idle"]["consumer_idle_s_max"], 0.0)
+        self.metrics.note_playback_stream_close()
+
+    def test_idle_stream_close_resets_tracking(self) -> None:
+        """SEEK76: closing the last stream clears idle tracking."""
+        self.metrics.note_playback_stream_open()
+        self.metrics.note_playback_stream_close()
+        rec = self.metrics.period_log_record()
+        self.assertEqual(rec["idle"]["idle_measurement"], "no_active_playback_stream")
+
+
 if __name__ == "__main__":
     unittest.main()

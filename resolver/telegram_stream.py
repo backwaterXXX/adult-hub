@@ -39,6 +39,32 @@ class _CacheEntry:
         self.role: str = role
 
 
+class _IdleTracker:
+    """SEEK76: per-stream idle tracking guard.
+
+    Encapsulates playback stream open/yield/close notification so the
+    ``stream`` method stays within the cyclomatic complexity lint limit.
+    Background streams are no-ops (excluded from idle measurement).
+    """
+
+    __slots__ = ("_metrics", "_enabled")
+
+    def __init__(self, metrics, background: bool) -> None:
+        self._metrics = metrics
+        self._enabled = not background
+        if self._enabled:
+            metrics.note_playback_stream_open()
+
+    def note_yield(self) -> None:
+        if self._enabled:
+            self._metrics.note_playback_yield()
+
+    def close(self) -> None:
+        if self._enabled:
+            self._metrics.note_playback_stream_close()
+            self._enabled = False
+
+
 class _Job:
     __slots__ = (
         "key",
@@ -541,6 +567,7 @@ class ParallelTelegramStreamManager:
         consumer_token = object()
         registered_jobs: Dict[Tuple[str, int], _Job] = {}
         current_pinned: Optional[_CacheEntry] = None
+        idle = _IdleTracker(get_transfer_metrics(), background)
 
         try:
             for cur_blk in range(start_block, last_block + 1):
@@ -570,6 +597,7 @@ class ParallelTelegramStreamManager:
                 try:
                     if chunk:
                         self._record_served_chunk(entry, chunk, from_cache, background)
+                        idle.note_yield()
                         yield chunk
                 finally:
                     # On resume from yield release previous pin BEFORE acquiring next block
@@ -578,6 +606,7 @@ class ParallelTelegramStreamManager:
                         current_pinned = None
 
         finally:
+            idle.close()
             if current_pinned is not None:
                 await self._unpin(current_pinned)
                 current_pinned = None

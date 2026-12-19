@@ -130,6 +130,18 @@ class TransferMetrics:
         self._log_seq = 0
         self._last_logged_at: Optional[float] = None
         self._last_logged_totals: Optional[Dict[str, int]] = None
+        # SEEK76: minimal consumer-idle measurement for open playback Ranges.
+        # Signal: no yield from any active playback stream generator for
+        # > _IDLE_THRESHOLD_S. This measures "consumer not receiving" — it does
+        # NOT distinguish user pause from full client buffer from slow source.
+        # Background traffic and closed Ranges are excluded. Sequential path
+        # has no reliable signal → marked as no-measurement (null in logs).
+        _IDLE_THRESHOLD_S = 15.0
+        self._idle_threshold_s = _IDLE_THRESHOLD_S
+        self._playback_streams_active = 0
+        self._last_playback_yield_at: Optional[float] = None
+        self._consumer_idle_s_max = 0.0  # per-window max, reset each record
+        self._provider_bytes_while_idle = 0  # per-window, reset each record
 
     @staticmethod
     def _bucket(role: str) -> str:
@@ -152,7 +164,18 @@ class TransferMetrics:
         if att is not None:
             att.bytes += n
         with self._lock:
-            self._roles[self._bucket(role)].provider_payload_bytes += n
+            bucket = self._bucket(role)
+            self._roles[bucket].provider_payload_bytes += n
+            # SEEK76: track provider bytes fetched while playback consumers
+            # are idle (> threshold since last yield). Background excluded.
+            if bucket == "playback" and self._playback_streams_active > 0:
+                now = time.monotonic()
+                self._update_idle_locked(now)
+                if (
+                    self._last_playback_yield_at is not None
+                    and now - self._last_playback_yield_at > self._idle_threshold_s
+                ):
+                    self._provider_bytes_while_idle += n
 
     def add_provider_dropped(self, n: int, role: str = "playback") -> None:
         if n <= 0:
@@ -189,6 +212,40 @@ class TransferMetrics:
     def set_cache_resident_bytes(self, n: int) -> None:
         with self._lock:
             self._cache_resident_bytes = max(0, int(n))
+
+    # --- SEEK76: minimal consumer-idle measurement ---
+
+    def note_playback_stream_open(self) -> None:
+        """Register an active playback stream generator (open Range)."""
+        with self._lock:
+            self._playback_streams_active += 1
+            if self._last_playback_yield_at is None:
+                self._last_playback_yield_at = time.monotonic()
+
+    def note_playback_stream_close(self) -> None:
+        """Unregister a playback stream generator (Range closed)."""
+        with self._lock:
+            self._playback_streams_active = max(0, self._playback_streams_active - 1)
+            if self._playback_streams_active == 0:
+                self._last_playback_yield_at = None
+
+    def note_playback_yield(self) -> None:
+        """Record that a playback consumer received a chunk (yield happened)."""
+        with self._lock:
+            self._last_playback_yield_at = time.monotonic()
+
+    def _update_idle_locked(self, now: float) -> None:
+        """Update per-window idle max. Called under lock before snapshotting.
+
+        Only counts when playback streams are active. The idle signal is
+        'no yield from any active playback consumer for > threshold'.
+        This does NOT distinguish user pause from full buffer or slow source.
+        """
+        if self._playback_streams_active <= 0 or self._last_playback_yield_at is None:
+            return
+        idle_s = now - self._last_playback_yield_at
+        if idle_s > self._idle_threshold_s:
+            self._consumer_idle_s_max = max(self._consumer_idle_s_max, idle_s)
 
     def snapshot(self) -> Dict[str, object]:
         """JSON-safe snapshot. resident is a gauge; roles are period sums."""
@@ -233,6 +290,8 @@ class TransferMetrics:
         """
         with self._lock:
             now = time.monotonic()
+            # SEEK76: update idle max before snapshotting.
+            self._update_idle_locked(now)
             totals = self._totals_locked()
             uptime_s = round(now - self._started_monotonic, 3)
             if self._last_logged_at is None:
@@ -244,6 +303,19 @@ class TransferMetrics:
                 window_s = round(now - self._last_logged_at, 3)
                 delta = self._delta(totals, self._last_logged_totals)
             self._log_seq += 1
+            # SEEK76: idle metrics are per-window (reset after each record).
+            # consumer_idle_s_max: max idle seconds observed this window (0 if
+            # no active playback streams or none exceeded threshold).
+            # provider_bytes_while_idle: playback payload fetched while consumers
+            # were idle this window. Denominator for idle ratio: delta
+            # provider_payload_bytes for playback in the same window.
+            idle_record: Dict[str, object] = {
+                "consumer_idle_s_max": round(self._consumer_idle_s_max, 3),
+                "provider_bytes_while_idle": self._provider_bytes_while_idle,
+                "idle_measurement": (
+                    "active" if self._playback_streams_active > 0 else "no_active_playback_stream"
+                ),
+            }
             record: Dict[str, object] = {
                 "run_id": _RUN_ID,
                 "seq": self._log_seq,
@@ -255,7 +327,11 @@ class TransferMetrics:
                 "delta": delta,
                 "playback": self._roles["playback"].snapshot(),
                 "background": self._roles["background"].snapshot(),
+                "idle": idle_record,
             }
+            # Reset per-window idle metrics.
+            self._consumer_idle_s_max = 0.0
+            self._provider_bytes_while_idle = 0
             self._last_logged_at = now
             self._last_logged_totals = totals
             return record
@@ -269,6 +345,11 @@ class TransferMetrics:
             self._log_seq = 0
             self._last_logged_at = None
             self._last_logged_totals = None
+            # SEEK76: reset idle tracking state.
+            self._playback_streams_active = 0
+            self._last_playback_yield_at = None
+            self._consumer_idle_s_max = 0.0
+            self._provider_bytes_while_idle = 0
 
 
 _METRICS = TransferMetrics()
