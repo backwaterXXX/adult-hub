@@ -11,6 +11,7 @@ from common.config import get_telegram_metadata_timeout
 from fastapi import HTTPException, Request
 from fastapi.responses import Response, StreamingResponse
 from starlette.background import BackgroundTask
+from starlette.requests import ClientDisconnect
 from common import telegram_playback_activity
 from common import transfer_priority
 from resolver.providers.telegram_errors import TelegramMessageNotFound
@@ -178,12 +179,104 @@ async def _stop_heartbeat(services: TelegramProxyServices, heartbeat_task) -> No
 
 
 async def _close_stream_iterator(iterator) -> None:
+    if iterator is None:
+        return
     close_iterator = getattr(iterator, "aclose", None)
     if callable(close_iterator):
         try:
             await close_iterator()
         except Exception:
             _LOGGER.debug("Ignored exception in _close_stream_iterator", exc_info=True)
+
+
+async def _watch_for_disconnect(receive, event: asyncio.Event) -> None:
+    """Single reader of the ASGI receive channel for one request.
+
+    Runs for the whole request lifetime (first-chunk wait + streaming) so the
+    client going away is detected even before the first byte is sent.  Sets
+    ``event`` on ``http.disconnect`` and returns; exactly one task reads
+    ``receive`` so no disconnect message is swallowed by a competing reader.
+    """
+    try:
+        while True:
+            message = await receive()
+            if message.get("type") == "http.disconnect":
+                event.set()
+                return
+    except asyncio.CancelledError:
+        raise
+    except Exception:
+        # A broken receive channel must not hang the request; treat it as a
+        # disconnect so pending work is released instead of leaking slots.
+        event.set()
+
+
+class _DisconnectAwareStreamingResponse(StreamingResponse):
+    """StreamingResponse sharing the proxy's single ASGI receive reader.
+
+    ``proxy_telegram_response`` starts one disconnect watcher before awaiting
+    the first chunk, so a client that abandons the Range before any byte
+    arrives is detected immediately.  This response reuses that watcher's
+    event instead of starting a second ``receive()`` reader, keeping exactly
+    one consumer of the ASGI receive channel for the whole request and handing
+    disconnect handling smoothly from the first-chunk phase to streaming.
+    """
+
+    def __init__(self, *args, disconnect_event=None, disconnect_task=None,
+                 raw_iterator=None, **kwargs):
+        super().__init__(*args, **kwargs)
+        self._disconnect_event = disconnect_event
+        self._disconnect_task = disconnect_task
+        self._raw_iterator = raw_iterator
+
+    async def __call__(self, scope, receive, send) -> None:
+        if scope["type"] == "websocket" or self._disconnect_event is None:
+            await super().__call__(scope, receive, send)
+            return
+        try:
+            spec_version = tuple(
+                int(p) for p in scope.get("asgi", {}).get("spec_version", "2.0").split(".")
+            )
+            if spec_version >= (2, 4):
+                # Server raises on send() to a closed socket; no receive reader.
+                try:
+                    await self.stream_response(send)
+                except OSError:
+                    raise ClientDisconnect()
+            else:
+                # Race the body stream against the shared disconnect event.
+                # The watcher task (not this response) owns receive().
+                stream_task = asyncio.create_task(self.stream_response(send))
+                disconnect_wait = asyncio.create_task(self._disconnect_event.wait())
+                try:
+                    done, _ = await asyncio.wait(
+                        {stream_task, disconnect_wait},
+                        return_when=asyncio.FIRST_COMPLETED,
+                    )
+                    if disconnect_wait in done and not stream_task.done():
+                        stream_task.cancel()
+                    await asyncio.gather(stream_task, return_exceptions=True)
+                    if stream_task.cancelled():
+                        raise ClientDisconnect()
+                    exc = stream_task.exception()
+                    if exc is not None:
+                        raise exc
+                finally:
+                    for t in (stream_task, disconnect_wait):
+                        if not t.done():
+                            t.cancel()
+                    await asyncio.gather(stream_task, disconnect_wait,
+                                         return_exceptions=True)
+            if self.background is not None:
+                await self.background()
+        finally:
+            # Guarantee the download iterator is closed even when the body
+            # generator never started (disconnect before the first byte was
+            # sent), releasing its queue tokens without waiting for cache TTL.
+            await _close_stream_iterator(self._raw_iterator)
+            if self._disconnect_task is not None and not self._disconnect_task.done():
+                self._disconnect_task.cancel()
+                await asyncio.gather(self._disconnect_task, return_exceptions=True)
 
 
 async def _finish_stream(services: TelegramProxyServices, iterator, playback_handle) -> None:
@@ -197,30 +290,81 @@ async def _finish_stream(services: TelegramProxyServices, iterator, playback_han
     await _close_stream_iterator(iterator)
 
 
-async def _open_first_chunk(services: TelegramProxyServices, stream, ref: str):
+async def _open_first_chunk(services: TelegramProxyServices, stream, ref: str, *,
+                            disconnect_event: Optional[asyncio.Event] = None):
     """Read the first chunk before any response headers are sent.
 
     ``download_range`` is an async generator, so nothing touches Telegram until the first
     ``__anext__()``. Peeking it here lets a stream that cannot produce a single byte answer
     with a truthful status (404 for a message that no longer exists, 502 otherwise) instead
     of starting a 200/206 response that the client then sees truncated.
+
+    When ``disconnect_event`` is provided, the wait races the first chunk against
+    the shared disconnect watcher: a client that abandons the Range before any
+    byte arrives is detected now, and the pending ``__anext__()`` is cancelled
+    so the provider iterator's cleanup releases its queue tokens immediately
+    instead of holding worker slots until the first block completes.
     """
     iterator = stream.__aiter__()
+    if disconnect_event is None:
+        # Legacy path (no receive channel on the request): unchanged behaviour.
+        try:
+            return iterator, await iterator.__anext__()
+        except StopAsyncIteration:
+            # An empty download is still a complete, valid answer.
+            return iterator, b""
+        except TelegramMessageNotFound as error:
+            await _close_stream_iterator(iterator)
+            raise HTTPException(status_code=404, detail=str(error)) from error
+        except HTTPException:
+            await _close_stream_iterator(iterator)
+            raise
+        except Exception as error:
+            await _close_stream_iterator(iterator)
+            _LOGGER.warning("Telegram stream failed for %s: %s", ref, error)
+            raise HTTPException(status_code=502, detail=f"Telegram download failed: {error}") from error
+
+    first_chunk_task = services.asyncio.create_task(iterator.__anext__())
+    disconnect_wait = services.asyncio.create_task(disconnect_event.wait())
     try:
-        return iterator, await iterator.__anext__()
-    except StopAsyncIteration:
-        # An empty download is still a complete, valid answer.
-        return iterator, b""
-    except TelegramMessageNotFound as error:
-        await _close_stream_iterator(iterator)
-        raise HTTPException(status_code=404, detail=str(error)) from error
-    except HTTPException:
-        await _close_stream_iterator(iterator)
-        raise
-    except Exception as error:
-        await _close_stream_iterator(iterator)
-        _LOGGER.warning("Telegram stream failed for %s: %s", ref, error)
-        raise HTTPException(status_code=502, detail=f"Telegram download failed: {error}") from error
+        done, _ = await services.asyncio.wait(
+            {first_chunk_task, disconnect_wait},
+            return_when=services.asyncio.FIRST_COMPLETED,
+        )
+        if disconnect_wait in done:
+            # Client went away before the first byte; finish the pending
+            # operation first, then close its iterator so queue tokens are
+            # released.  Never report this as a provider failure.
+            if not first_chunk_task.done():
+                first_chunk_task.cancel()
+            await services.asyncio.gather(first_chunk_task, return_exceptions=True)
+            await _close_stream_iterator(iterator)
+            raise ClientDisconnect()
+        # First chunk arrived first; stop listening for disconnect here (the
+        # response phase reuses the same watcher event).
+        disconnect_wait.cancel()
+        await services.asyncio.gather(disconnect_wait, return_exceptions=True)
+        try:
+            return iterator, first_chunk_task.result()
+        except StopAsyncIteration:
+            # An empty download is still a complete, valid answer.
+            return iterator, b""
+        except TelegramMessageNotFound as error:
+            await _close_stream_iterator(iterator)
+            raise HTTPException(status_code=404, detail=str(error)) from error
+        except HTTPException:
+            await _close_stream_iterator(iterator)
+            raise
+        except Exception as error:
+            await _close_stream_iterator(iterator)
+            _LOGGER.warning("Telegram stream failed for %s: %s", ref, error)
+            raise HTTPException(status_code=502, detail=f"Telegram download failed: {error}") from error
+    finally:
+        for t in (first_chunk_task, disconnect_wait):
+            if not t.done():
+                t.cancel()
+        await services.asyncio.gather(first_chunk_task, disconnect_wait,
+                                      return_exceptions=True)
 
 
 async def _tg_gen(services: TelegramProxyServices, iterator, ref: str, playback_handle,
@@ -313,6 +457,8 @@ async def proxy_telegram_response(  # noqa: C901 - lease lifecycle and truthfuln
     playback_handle = None
     heartbeat_task = None
     lease_transferred = False
+    disconnect_event = None
+    disconnect_watcher_task = None
     try:
         if role == "playback" and not is_head and transfer_priority.priority_enabled():
             # The lease starts before file_size/first block, so startup and a
@@ -349,13 +495,26 @@ async def proxy_telegram_response(  # noqa: C901 - lease lifecycle and truthfuln
         elif is_head:
             return _head_response(total)
 
-        # download_range is an async generator, so opening it does not contact Telegram. Stalls are
+        # Download_range is an async generator, so opening it does not contact Telegram. Stalls are
         # bounded per chunk in the download stream instead, so no timeout is applied here.
+        #
+        # Start the single disconnect watcher BEFORE awaiting the first chunk so
+        # a client that abandons the Range before any byte arrives is detected
+        # immediately instead of holding queue slots until the first block
+        # completes.  The same watcher/event is handed to the streaming response
+        # below, keeping exactly one reader of the ASGI receive channel.
+        receive = getattr(request, "receive", None)
+        if callable(receive) and not is_head:
+            disconnect_event = services.asyncio.Event()
+            disconnect_watcher_task = services.asyncio.create_task(
+                _watch_for_disconnect(receive, disconnect_event))
+
         with transfer_priority.transfer_role("background" if role in {"background", "probe"} else "playback"):
             stream = await _open_download(services, prov, ref, offset, length)
             # The first chunk decides whether the response can carry bytes at all: a message that no
             # longer exists must answer 404 here, before the status line and headers are sent.
-            iterator, first_chunk = await _open_first_chunk(services, stream, ref)
+            iterator, first_chunk = await _open_first_chunk(
+                services, stream, ref, disconnect_event=disconnect_event)
 
         if role == "playback" and transfer_priority.priority_enabled():
             if playback_handle is not None:
@@ -373,10 +532,21 @@ async def proxy_telegram_response(  # noqa: C901 - lease lifecycle and truthfuln
             services, iterator, ref, playback_handle, first_chunk,
             heartbeat_task=heartbeat_task, role=role,
         )
+        response_kwargs = {}
+        if disconnect_event is not None:
+            response_kwargs = {
+                "disconnect_event": disconnect_event,
+                "disconnect_task": disconnect_watcher_task,
+                "raw_iterator": iterator,
+            }
+        response_class = (
+            _DisconnectAwareStreamingResponse if disconnect_event is not None
+            else StreamingResponse
+        )
         if partial_headers is not None:
-            response = StreamingResponse(
+            response = response_class(
                 body, status_code=206, headers=partial_headers,
-                media_type="application/octet-stream")
+                media_type="application/octet-stream", **response_kwargs)
         else:
             tg_headers = {"Accept-Ranges": "bytes", "Content-Type": "application/octet-stream"}
             if total is not None:
@@ -384,7 +554,9 @@ async def proxy_telegram_response(  # noqa: C901 - lease lifecycle and truthfuln
                 # Without it, clients such as FFmpeg can treat the response as an
                 # open-ended stream and report an ever-growing playback duration.
                 tg_headers["Content-Length"] = str(total)
-            response = StreamingResponse(body, headers=tg_headers, media_type="application/octet-stream")
+            response = response_class(body, headers=tg_headers,
+                                      media_type="application/octet-stream",
+                                      **response_kwargs)
         if playback_handle:
             async def _cleanup_lease(_handle=playback_handle, _task=heartbeat_task):
                 await _cancel_task(services, _task)
@@ -399,6 +571,7 @@ async def proxy_telegram_response(  # noqa: C901 - lease lifecycle and truthfuln
         return response
     except BaseException:
         await _cancel_task(services, heartbeat_task)
+        await _cancel_task(services, disconnect_watcher_task)
         if playback_handle and not lease_transferred:
             try:
                 await services.asyncio.to_thread(
