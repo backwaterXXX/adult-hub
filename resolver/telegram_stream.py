@@ -564,14 +564,7 @@ class ParallelTelegramStreamManager:
 
                 try:
                     if chunk:
-                        entry.served = True
-                        role = "background" if background else "playback"
-                        get_transfer_metrics().add_client_bytes(len(chunk), role)
-                        if from_cache:
-                            # Count only actually-served bytes so the documented
-                            # invariant cache_hit_bytes ⊆ client_bytes holds even
-                            # for partial-range reads (seek into mid-block).
-                            get_transfer_metrics().add_cache_hit_bytes(len(chunk), role)
+                        self._record_served_chunk(entry, chunk, from_cache, background)
                         yield chunk
                 finally:
                     # On resume from yield release previous pin BEFORE acquiring next block
@@ -585,6 +578,24 @@ class ParallelTelegramStreamManager:
                 current_pinned = None
 
             await self._release_registered_jobs(registered_jobs, consumer_token)
+
+    @staticmethod
+    def _record_served_chunk(
+        entry: _CacheEntry, chunk: bytes, from_cache: bool, background: bool
+    ) -> None:
+        """Record client/cache-hit bytes for a served chunk.
+
+        Extracted from ``stream`` to keep its cyclomatic complexity within the
+        lint limit. Cache-hit bytes count only actually-served bytes (not the
+        full block size) so the documented invariant
+        ``cache_hit_bytes ⊆ client_bytes`` holds even for partial-range reads.
+        """
+        entry.served = True
+        role = "background" if background else "playback"
+        metrics = get_transfer_metrics()
+        metrics.add_client_bytes(len(chunk), role)
+        if from_cache:
+            metrics.add_cache_hit_bytes(len(chunk), role)
 
     async def _unpin(self, entry: _CacheEntry) -> None:
         async with self._lock:
