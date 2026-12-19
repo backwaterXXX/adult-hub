@@ -36,6 +36,10 @@ from resolver.playback_attempts import record_playback_attempt
 from resolver import play_signing
 from resolver import client_api_access
 from resolver import client_rate_limit
+from resolver.client_phash import (
+    is_legacy_alias_request as _is_client_phash_alias,
+    mount_client_phash_api,
+)
 from common import transfer_priority
 from common.client_auth.service import verify_access_token
 from resolver.usage_stats import (
@@ -183,7 +187,13 @@ async def limit_client_requests(request: Request, call_next):
 async def require_optional_admin_token(request: Request, call_next):
     path = request.url.path.rstrip("/")
     token = admin_module.ADMIN_ACCESS_TOKEN
-    if token and (path in {"/admin", "/admin/v2"} or path.startswith("/admin/api/v2/")):
+    # The three client pHash operations that legacy clients call through the admin
+    # prefix authenticate with their own client session, never with the admin
+    # secret.  Only those exact method/path pairs skip this middleware; the rest of
+    # the admin API (including /video-phash/status and /video-phash/frames) stays
+    # protected.
+    if token and (path in {"/admin", "/admin/v2"} or path.startswith("/admin/api/v2/")) \
+            and not _is_client_phash_alias(request.url.path, request.method):
         if admin_module._admin_blocked(request):
             return JSONResponse({"error": "Admin access denied."}, status_code=403,
                                 headers={"Cache-Control": "no-store"})
@@ -1246,6 +1256,11 @@ async def proxy_fetch_response(request: Request, url: str, cache_key: Optional[s
 
 
 app.include_router(api)
+
+# Client pHash surface (/api/v1/video-phash/*). Optional per deployment through
+# PHASH_UPLOAD_ENABLED, but never gated by the Desktop API flag: the three
+# operations are client operations, not part of the Desktop catalog slice.
+mount_client_phash_api(app, admin_module)
 
 # Explicit opt-in staging for Desktop API slice (disabled by default)
 from resolver.desktop_api import mount_desktop_api  # noqa: E402

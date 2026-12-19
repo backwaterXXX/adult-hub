@@ -45,6 +45,22 @@ def declared_routes(paths, *, v2):
     return found
 
 
+# 0.8.6: the three client pHash operations are declared once in
+# resolver/client_phash.register_routes() and mounted on both the v1 client surface
+# and this legacy alias, so the decorator scan below cannot see them.
+SHARED_CLIENT_PHASH_ROUTES = {"generate": "POST", "jobs/{job_id}": "GET", "thumbnail": "GET"}
+
+
+def shared_v2_client_phash_routes():
+    """Routes the alias module delegates to the shared client pHash handlers."""
+    source = (ROOT / "resolver/admin_v2_phash.py").read_text(encoding="utf-8")
+    marker = "register_routes(router, admin, prefix=\"/api/v2/video-phash\""
+    if marker not in source:
+        return set()
+    return {f"{method} /api/v2/video-phash/{operation}"
+            for operation, method in SHARED_CLIENT_PHASH_ROUTES.items()}
+
+
 def declared_shared_resolver_routes():
     """Routes mounted under /admin for resolver/sync clients, not the Admin UI."""
     found = set()
@@ -95,6 +111,7 @@ class TestAdminV1V2RouteInventory(unittest.TestCase):
         routes = declared_routes(sorted((ROOT / "resolver").glob("admin*.py")), v2=False)
         self.assertEqual(routes, set())
         v2_routes = declared_routes(sorted((ROOT / "resolver").glob("admin*.py")), v2=True)
+        v2_routes |= shared_v2_client_phash_routes()
         expected_client_routes = {
             f"{item['method']} {item['path'].replace('/api/v1/', '/api/v2/').removeprefix('/admin')}"
             for item in self.inventory["client_integration_routes"]
@@ -109,6 +126,7 @@ class TestAdminV1V2RouteInventory(unittest.TestCase):
 
     def test_stage6_retired_routes_are_unmounted_and_required_routes_remain(self):
         routes = declared_routes(sorted((ROOT / "resolver").glob("admin*.py")), v2=True)
+        routes |= shared_v2_client_phash_routes()
         fixture_retired = set(self.inventory["retired_admin_v2_routes"])
         self.assertTrue(fixture_retired)
         for route in fixture_retired:
