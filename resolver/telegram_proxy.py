@@ -229,7 +229,7 @@ class _DisconnectAwareStreamingResponse(StreamingResponse):
         self._disconnect_task = disconnect_task
         self._raw_iterator = raw_iterator
 
-    async def __call__(self, scope, receive, send) -> None:
+    async def __call__(self, scope, receive, send) -> None:  # noqa: C901 - spec-version branches
         if scope["type"] == "websocket" or self._disconnect_event is None:
             await super().__call__(scope, receive, send)
             return
@@ -290,8 +290,10 @@ async def _finish_stream(services: TelegramProxyServices, iterator, playback_han
     await _close_stream_iterator(iterator)
 
 
-async def _open_first_chunk(services: TelegramProxyServices, stream, ref: str, *,
-                            disconnect_event: Optional[asyncio.Event] = None):
+async def _open_first_chunk(  # noqa: C901 - legacy + disconnect-race branches
+    services: TelegramProxyServices, stream, ref: str, *,
+    disconnect_event: Optional[asyncio.Event] = None,
+):
     """Read the first chunk before any response headers are sent.
 
     ``download_range`` is an async generator, so nothing touches Telegram until the first

@@ -233,10 +233,6 @@ class DisconnectBeforeFirstBlockTests(unittest.IsolatedAsyncioTestCase):
         request_a = _make_request(receive=receive_a)
 
         # Viewer B uses a different account and a different position.
-        provider_b = _BlockingProvider(manager)
-        provider_b.fetch_release.set()  # B's fetches complete immediately
-        services_b = _make_services(provider_b)
-
         task_a = await self._start_proxy(request_a, services_a)
         await asyncio.wait_for(provider_a.fetch_started.wait(), timeout=5.0)
 
