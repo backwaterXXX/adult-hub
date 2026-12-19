@@ -834,5 +834,186 @@ class Seek76IdleMeasurementTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(rec["idle"]["idle_measurement"], "no_active_playback_stream")
 
 
+class Seek79IdleFixTest(unittest.IsolatedAsyncioTestCase):
+    """SEEK79 B1-B4: regression tests for idle measurement fixes."""
+
+    def setUp(self) -> None:
+        from resolver.transfer_metrics import get_transfer_metrics
+        get_transfer_metrics().reset()
+        self.metrics = get_transfer_metrics()
+
+    def tearDown(self) -> None:
+        from resolver.transfer_metrics import get_transfer_metrics
+        get_transfer_metrics().reset()
+
+    # --- B1: idle max flushed before timer overwrite/clear ---
+
+    def test_b1_yield_flushes_idle_max_before_overwrite(self) -> None:
+        """B1: pause ending in resume-from-cache (yield) must not lose idle max."""
+        import time
+        self.metrics.note_playback_stream_open()
+        # Simulate: last yield was 20s ago (consumer paused).
+        self.metrics._last_playback_yield_at = time.monotonic() - 20.0
+        # Consumer resumes from cache — yield happens without fetch.
+        # B1 fix: idle max (20s) must be flushed BEFORE timer overwrite.
+        self.metrics.note_playback_yield()
+        rec = self.metrics.period_log_record()
+        self.assertGreater(
+            rec["idle"]["consumer_idle_s_max"], 15.0,
+            "B1: idle max must survive yield (resume-from-cache)",
+        )
+        self.metrics.note_playback_stream_close()
+
+    def test_b1_close_flushes_idle_max_before_clear(self) -> None:
+        """B1: pause ending in stream close must not lose idle max."""
+        import time
+        self.metrics.note_playback_stream_open()
+        # Simulate: last yield was 20s ago (consumer paused, then closed).
+        self.metrics._last_playback_yield_at = time.monotonic() - 20.0
+        # Stream closes without further yield.
+        # B1 fix: idle max (20s) must be flushed BEFORE timer clear.
+        self.metrics.note_playback_stream_close()
+        rec = self.metrics.period_log_record()
+        self.assertGreater(
+            rec["idle"]["consumer_idle_s_max"], 15.0,
+            "B1: idle max must survive stream close",
+        )
+
+    # --- B2: sequential mode idle_measurement ---
+
+    def test_b2_sequential_mode_reported(self) -> None:
+        """B2: sequential-only streams report idle_measurement='sequential'."""
+        self.metrics.note_playback_stream_open(mode="sequential")
+        rec = self.metrics.period_log_record()
+        self.assertEqual(rec["idle"]["idle_measurement"], "sequential")
+        self.metrics.note_playback_stream_close(mode="sequential")
+        rec2 = self.metrics.period_log_record()
+        self.assertEqual(rec2["idle"]["idle_measurement"], "no_active_playback_stream")
+
+    def test_b2_mixed_mode_reported(self) -> None:
+        """B2: parallel + sequential streams report idle_measurement='mixed'."""
+        self.metrics.note_playback_stream_open(mode="parallel")
+        self.metrics.note_playback_stream_open(mode="sequential")
+        rec = self.metrics.period_log_record()
+        self.assertEqual(rec["idle"]["idle_measurement"], "mixed")
+        self.metrics.note_playback_stream_close(mode="sequential")
+        rec2 = self.metrics.period_log_record()
+        self.assertEqual(rec2["idle"]["idle_measurement"], "active")
+        self.metrics.note_playback_stream_close(mode="parallel")
+
+    def test_b2_sequential_distinct_from_no_stream(self) -> None:
+        """B2: sequential active is distinguishable from no active stream."""
+        # No streams.
+        rec0 = self.metrics.period_log_record()
+        self.assertEqual(rec0["idle"]["idle_measurement"], "no_active_playback_stream")
+        # Sequential stream active.
+        self.metrics.note_playback_stream_open(mode="sequential")
+        rec1 = self.metrics.period_log_record()
+        self.assertEqual(rec1["idle"]["idle_measurement"], "sequential")
+        self.assertNotEqual(
+            rec1["idle"]["idle_measurement"],
+            rec0["idle"]["idle_measurement"],
+            "B2: sequential must be distinguishable from no-stream",
+        )
+        self.metrics.note_playback_stream_close(mode="sequential")
+
+    # --- B3: demand_in_flight separates idle from demand/slow-source ---
+
+    def test_b3_demand_in_flight_excludes_provider_bytes_from_idle(self) -> None:
+        """B3: bytes fetched during demand_in_flight are NOT counted as idle."""
+        import time
+        self.metrics.note_playback_stream_open()
+        # Simulate: consumer paused 20s ago.
+        self.metrics._last_playback_yield_at = time.monotonic() - 20.0
+        # Consumer resumes — generator starts fetching (demand_in_flight=True).
+        self.metrics.note_playback_fetch_start()
+        # Bytes fetched during demand are NOT idle.
+        self.metrics.add_provider_payload(4096, "playback")
+        rec = self.metrics.period_log_record()
+        self.assertEqual(
+            rec["idle"]["provider_bytes_while_idle"], 0,
+            "B3: demand-driven fetch must not count as idle bytes",
+        )
+        self.metrics.note_playback_stream_close()
+
+    def test_b3_parked_on_yield_counts_provider_bytes_as_idle(self) -> None:
+        """B3: bytes fetched while generator is parked on yield ARE idle."""
+        import time
+        self.metrics.note_playback_stream_open()
+        self.metrics.note_playback_yield()  # generator parked, demand_in_flight=False
+        # Simulate: 20s passed since yield (consumer paused, prefetch continues).
+        self.metrics._last_playback_yield_at = time.monotonic() - 20.0
+        # Prefetch fetches bytes while consumer is idle.
+        self.metrics.add_provider_payload(4096, "playback")
+        rec = self.metrics.period_log_record()
+        self.assertEqual(
+            rec["idle"]["provider_bytes_while_idle"], 4096,
+            "B3: prefetch during consumer idle must count as idle bytes",
+        )
+        self.metrics.note_playback_stream_close()
+
+    def test_b3_demand_in_flight_excludes_idle_time(self) -> None:
+        """B3: time during demand_in_flight is NOT counted as consumer idle.
+
+        Scenario: consumer resumes, generator fetches slowly (20s). The fetch
+        time is source-bound, not consumer idle. demand_in_flight=True must
+        suppress idle accumulation during the fetch.
+        """
+        import time
+        self.metrics.note_playback_stream_open()
+        self.metrics.note_playback_yield()  # parked, demand_in_flight=False
+        # Consumer resumes — generator starts fetching (slow source).
+        self.metrics.note_playback_fetch_start()  # demand_in_flight=True
+        # Simulate 20s of slow fetching — last yield was 20s ago, but the
+        # generator is actively fetching (not parked on yield).
+        self.metrics._last_playback_yield_at = time.monotonic() - 20.0
+        rec = self.metrics.period_log_record()
+        self.assertEqual(
+            rec["idle"]["consumer_idle_s_max"], 0.0,
+            "B3: slow-source fetch time must not count as consumer idle",
+        )
+        self.metrics.note_playback_stream_close()
+
+    def test_b3_resume_after_pause_sequence(self) -> None:
+        """B3: full resume sequence — pause, fetch_start, fetch, yield — no false idle."""
+        import time
+        self.metrics.note_playback_stream_open()
+        self.metrics.note_playback_yield()
+        # Consumer pauses for 20s.
+        self.metrics._last_playback_yield_at = time.monotonic() - 20.0
+        # Consumer resumes: generator wakes, fetches, yields.
+        self.metrics.note_playback_fetch_start()  # demand_in_flight=True
+        self.metrics.add_provider_payload(4096, "playback")  # demand fetch
+        self.metrics.note_playback_yield()  # chunk delivered, parked again
+        rec = self.metrics.period_log_record()
+        # The 20s pause SHOULD be recorded as idle (consumer was parked).
+        # But the 4096 bytes fetched during resume should NOT be idle bytes.
+        self.assertEqual(
+            rec["idle"]["provider_bytes_while_idle"], 0,
+            "B3: resume fetch bytes must not be idle",
+        )
+        self.metrics.note_playback_stream_close()
+
+    # --- B1+B3: idle window checkpoint prevents double-counting ---
+
+    def test_b1_window_checkpoint_no_double_count(self) -> None:
+        """B1: idle spanning two windows is split, not double-counted."""
+        import time
+        self.metrics.note_playback_stream_open()
+        # Idle starts 20s ago.
+        self.metrics._last_playback_yield_at = time.monotonic() - 20.0
+        # First record: captures 20s idle, checkpoints timer.
+        r1 = self.metrics.period_log_record()
+        self.assertGreater(r1["idle"]["consumer_idle_s_max"], 15.0)
+        # Second record immediately after: idle timer was checkpointed,
+        # so idle should be ~0 (not 20s again).
+        r2 = self.metrics.period_log_record()
+        self.assertEqual(
+            r2["idle"]["consumer_idle_s_max"], 0.0,
+            "B1: window checkpoint must prevent double-counting idle",
+        )
+        self.metrics.note_playback_stream_close()
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -40,20 +40,31 @@ class _CacheEntry:
 
 
 class _IdleTracker:
-    """SEEK76: per-stream idle tracking guard.
+    """SEEK76 + SEEK79: per-stream idle tracking guard.
 
     Encapsulates playback stream open/yield/close notification so the
     ``stream`` method stays within the cyclomatic complexity lint limit.
     Background streams are no-ops (excluded from idle measurement).
+
+    SEEK79 B2: ``mode`` selects "parallel" (default) or "sequential" stream
+    registration for idle_measurement reporting.
+    SEEK79 B3: ``note_fetch_start()`` marks the generator as actively fetching
+    (demand_in_flight=True) so demand-driven bytes are not counted as idle.
     """
 
-    __slots__ = ("_metrics", "_enabled")
+    __slots__ = ("_metrics", "_enabled", "_mode")
 
-    def __init__(self, metrics, background: bool) -> None:
+    def __init__(self, metrics, background: bool, mode: str = "parallel") -> None:
         self._metrics = metrics
         self._enabled = not background
+        self._mode = mode
         if self._enabled:
-            metrics.note_playback_stream_open()
+            metrics.note_playback_stream_open(mode=mode)
+
+    def note_fetch_start(self) -> None:
+        """SEEK79 B3: generator resumed, about to acquire the next block."""
+        if self._enabled:
+            self._metrics.note_playback_fetch_start()
 
     def note_yield(self) -> None:
         if self._enabled:
@@ -61,7 +72,7 @@ class _IdleTracker:
 
     def close(self) -> None:
         if self._enabled:
-            self._metrics.note_playback_stream_close()
+            self._metrics.note_playback_stream_close(mode=self._mode)
             self._enabled = False
 
 
@@ -574,6 +585,9 @@ class ParallelTelegramStreamManager:
                 if self._closed:
                     raise RuntimeError("ParallelTelegramStreamManager is closed")
 
+                # SEEK79 B3: mark demand_in_flight before acquiring the block.
+                # Bytes fetched during acquisition are demand-driven, not idle.
+                idle.note_fetch_start()
                 entry, job, from_cache = await self._acquire_block(
                     key, effective_job_key, cur_blk, total, fetch, consumer_token, registered_jobs,
                     last_block, read_ahead_blocks, account_id=effective_account_id,

@@ -402,12 +402,19 @@ class ChannelRestrictedError(Exception):
 
 
 async def _stream_sequential_metered(client, download_target, *, offset: int, length):
-    """SEEK72 D1 + SEEK75 R1: sequential download with correct byte accounting.
+    """SEEK72 D1 + SEEK75 R1 + SEEK79 B2/B3: sequential download with correct
+    byte accounting and idle tracking.
 
     R1 fix: ``dropped`` must exclude bytes already delivered to the client
     via ``yield``. On interruption (error or ``aclose()``), only the
     undelivered portion of the attempt payload is counted as dropped:
     ``dropped = max(0, attempt_payload - delivered)``.
+
+    SEEK79 B2: registers as a ``"sequential"`` playback stream so
+    ``idle_measurement`` distinguishes it from ``"no_active_playback_stream"``.
+    SEEK79 B3: calls ``note_playback_fetch_start()`` before each chunk fetch
+    and ``note_playback_yield()`` after, so demand-driven bytes are not
+    counted as consumer-idle.
 
     Extracted from ``_download_range_once`` to keep its cyclomatic complexity
     within the lint limit.
@@ -420,14 +427,25 @@ async def _stream_sequential_metered(client, download_target, *, offset: int, le
     )
 
     role = current_transfer_role()
+    metrics = get_transfer_metrics()
     token = begin_provider_attempt()
     delivered = 0
     try:
-        async for chunk in _download_sequential(
+        # SEEK79 B2: register sequential stream for idle measurement.
+        metrics.note_playback_stream_open(mode="sequential")
+        gen = _download_sequential(
             client, download_target, offset=offset, length=length
-        ):
+        )
+        while True:
+            # SEEK79 B3: mark demand_in_flight before fetching.
+            metrics.note_playback_fetch_start()
+            try:
+                chunk = await gen.__anext__()
+            except StopAsyncIteration:
+                break
             delivered += len(chunk)
-            get_transfer_metrics().add_client_bytes(len(chunk), role)
+            metrics.add_client_bytes(len(chunk), role)
+            metrics.note_playback_yield()
             yield chunk
     except BaseException:
         attempt_payload = end_provider_attempt(token)
@@ -435,10 +453,13 @@ async def _stream_sequential_metered(client, download_target, *, offset: int, le
         # the client must not inflate provider_dropped_bytes.
         dropped = max(0, attempt_payload - delivered)
         if dropped > 0:
-            get_transfer_metrics().add_provider_dropped(dropped, role)
+            metrics.add_provider_dropped(dropped, role)
         raise
     else:
         end_provider_attempt(token)  # success: payload not dropped
+    finally:
+        # SEEK79 B2: unregister sequential stream.
+        metrics.note_playback_stream_close(mode="sequential")
 
 
 def _make_metered_fetch(client, download_target):

@@ -23,6 +23,29 @@ Each periodic line carries:
 
 Restart zeros counters and seq. Multiple resolver processes each emit their
 own independent lines; there is no cross-process aggregation.
+
+Consumer-idle measurement (SEEK76 + SEEK79)
+--------------------------------------------
+The ``idle`` object in each periodic record reports:
+  consumer_idle_s_max      — max seconds without a yield from any active
+                             playback generator while parked on yield
+                             (demand_in_flight=False), per window
+  provider_bytes_while_idle — playback payload bytes fetched while consumers
+                             were idle (parked on yield past threshold)
+  idle_measurement         — "active" (parallel streams), "sequential"
+                             (sequential fallback), "mixed" (both),
+                             "no_active_playback_stream" (none)
+
+SEEK79 B3: idle is only counted when the generator is parked on ``yield``
+(demand_in_flight=False). Bytes fetched while the generator is actively
+acquiring the next block (demand_in_flight=True) are demand-driven (resume,
+seek) or source-bound (slow Telegram) — NOT consumer idle. This separation
+requires the generator to call note_playback_fetch_start() before each block
+acquisition and note_playback_yield() when the chunk is ready.
+
+Limitations (SEEK77 L1/L2): a global yield timer masks one viewer's pause when
+another is active; full client buffer and slow source produce similar signals.
+Do not use idle fields for prefetch decisions without correlation.
 """
 
 from __future__ import annotations
@@ -130,16 +153,21 @@ class TransferMetrics:
         self._log_seq = 0
         self._last_logged_at: Optional[float] = None
         self._last_logged_totals: Optional[Dict[str, int]] = None
-        # SEEK76: minimal consumer-idle measurement for open playback Ranges.
+        # SEEK76 + SEEK79: consumer-idle measurement for open playback Ranges.
         # Signal: no yield from any active playback stream generator for
-        # > _IDLE_THRESHOLD_S. This measures "consumer not receiving" — it does
-        # NOT distinguish user pause from full client buffer from slow source.
-        # Background traffic and closed Ranges are excluded. Sequential path
-        # has no reliable signal → marked as no-measurement (null in logs).
+        # > _IDLE_THRESHOLD_S while the generator is suspended on yield
+        # (demand_in_flight=False). This measures "consumer not receiving" —
+        # it does NOT distinguish user pause from full client buffer.
+        # Background traffic and closed Ranges are excluded.
+        # SEEK79 B3: demand_in_flight distinguishes "generator actively fetching"
+        # (consumer demanded data / slow source) from "generator parked on yield"
+        # (consumer idle). Only the latter counts as idle.
         _IDLE_THRESHOLD_S = 15.0
         self._idle_threshold_s = _IDLE_THRESHOLD_S
-        self._playback_streams_active = 0
+        self._playback_streams_active = 0  # parallel mode streams
+        self._playback_streams_sequential = 0  # SEEK79 B2: sequential mode streams
         self._last_playback_yield_at: Optional[float] = None
+        self._demand_in_flight = False  # SEEK79 B3: generator actively fetching
         self._consumer_idle_s_max = 0.0  # per-window max, reset each record
         self._provider_bytes_while_idle = 0  # per-window, reset each record
 
@@ -166,13 +194,20 @@ class TransferMetrics:
         with self._lock:
             bucket = self._bucket(role)
             self._roles[bucket].provider_payload_bytes += n
-            # SEEK76: track provider bytes fetched while playback consumers
-            # are idle (> threshold since last yield). Background excluded.
-            if bucket == "playback" and self._playback_streams_active > 0:
+            # SEEK76 + SEEK79 B3: track provider bytes fetched while playback
+            # consumers are idle (> threshold since last yield AND generator
+            # parked on yield, not actively fetching). Background excluded.
+            # demand_in_flight=True means the fetch is demand-driven (resume,
+            # seek) or source-bound (slow Telegram) — NOT consumer idle.
+            total_active = (
+                self._playback_streams_active + self._playback_streams_sequential
+            )
+            if bucket == "playback" and total_active > 0:
                 now = time.monotonic()
                 self._update_idle_locked(now)
                 if (
-                    self._last_playback_yield_at is not None
+                    not self._demand_in_flight
+                    and self._last_playback_yield_at is not None
                     and now - self._last_playback_yield_at > self._idle_threshold_s
                 ):
                     self._provider_bytes_while_idle += n
@@ -213,36 +248,94 @@ class TransferMetrics:
         with self._lock:
             self._cache_resident_bytes = max(0, int(n))
 
-    # --- SEEK76: minimal consumer-idle measurement ---
+    # --- SEEK76 + SEEK79: consumer-idle measurement ---
 
-    def note_playback_stream_open(self) -> None:
-        """Register an active playback stream generator (open Range)."""
+    def note_playback_stream_open(self, mode: str = "parallel") -> None:
+        """Register an active playback stream generator (open Range).
+
+        SEEK79 B2: ``mode`` distinguishes ``"parallel"`` (prefetching stream
+        manager) from ``"sequential"`` (standalone fallback). Both count as
+        active playback for idle measurement; the mode is reported in logs.
+        """
         with self._lock:
-            self._playback_streams_active += 1
+            if mode == "sequential":
+                self._playback_streams_sequential += 1
+            else:
+                self._playback_streams_active += 1
             if self._last_playback_yield_at is None:
                 self._last_playback_yield_at = time.monotonic()
+                self._demand_in_flight = False
 
-    def note_playback_stream_close(self) -> None:
-        """Unregister a playback stream generator (Range closed)."""
+    def note_playback_stream_close(self, mode: str = "parallel") -> None:
+        """Unregister a playback stream generator (Range closed).
+
+        SEEK79 B1: flush the pending idle maximum BEFORE clearing the timer,
+        so a pause that ends with close (not yield) is not lost.
+        """
         with self._lock:
-            self._playback_streams_active = max(0, self._playback_streams_active - 1)
-            if self._playback_streams_active == 0:
+            now = time.monotonic()
+            # B1: save idle max before state change.
+            self._update_idle_locked(now)
+            if mode == "sequential":
+                self._playback_streams_sequential = max(
+                    0, self._playback_streams_sequential - 1
+                )
+            else:
+                self._playback_streams_active = max(
+                    0, self._playback_streams_active - 1
+                )
+            if (
+                self._playback_streams_active == 0
+                and self._playback_streams_sequential == 0
+            ):
                 self._last_playback_yield_at = None
+                self._demand_in_flight = False
 
     def note_playback_yield(self) -> None:
-        """Record that a playback consumer received a chunk (yield happened)."""
+        """Record that a playback consumer received a chunk (yield happened).
+
+        SEEK79 B1: flush the pending idle maximum BEFORE overwriting the
+        timestamp, so a pause that ends with resume-from-cache (yield without
+        intervening fetch) is not lost.
+        SEEK79 B3: yield marks the generator as parked (demand_in_flight=False).
+        """
         with self._lock:
-            self._last_playback_yield_at = time.monotonic()
+            now = time.monotonic()
+            # B1: save idle max before overwriting the timer.
+            self._update_idle_locked(now)
+            self._last_playback_yield_at = now
+            self._demand_in_flight = False
+
+    def note_playback_fetch_start(self) -> None:
+        """SEEK79 B3: mark that the generator resumed and is actively fetching.
+
+        Called when the generator wakes from a yield and begins acquiring the
+        next block. While demand_in_flight is True, provider bytes are NOT
+        counted as idle — they are demand-driven (resume, seek) or source-bound
+        (slow Telegram), not consumer-idle prefetch.
+        """
+        with self._lock:
+            now = time.monotonic()
+            # Flush idle accumulated while parked on the previous yield.
+            self._update_idle_locked(now)
+            self._demand_in_flight = True
 
     def _update_idle_locked(self, now: float) -> None:
         """Update per-window idle max. Called under lock before snapshotting.
 
-        Only counts when playback streams are active. The idle signal is
-        'no yield from any active playback consumer for > threshold'.
-        This does NOT distinguish user pause from full buffer or slow source.
+        Only counts when playback streams are active AND the generator is
+        parked on yield (demand_in_flight=False, SEEK79 B3). The idle signal is
+        'no yield from any active playback consumer for > threshold while not
+        actively fetching'. This does NOT distinguish user pause from full
+        client buffer.
         """
-        if self._playback_streams_active <= 0 or self._last_playback_yield_at is None:
+        total_active = (
+            self._playback_streams_active + self._playback_streams_sequential
+        )
+        if total_active <= 0 or self._last_playback_yield_at is None:
             return
+        if self._demand_in_flight:
+            return  # B3: actively fetching — not consumer idle.
         idle_s = now - self._last_playback_yield_at
         if idle_s > self._idle_threshold_s:
             self._consumer_idle_s_max = max(self._consumer_idle_s_max, idle_s)
@@ -303,18 +396,29 @@ class TransferMetrics:
                 window_s = round(now - self._last_logged_at, 3)
                 delta = self._delta(totals, self._last_logged_totals)
             self._log_seq += 1
-            # SEEK76: idle metrics are per-window (reset after each record).
+            # SEEK76 + SEEK79: idle metrics are per-window (reset after each record).
             # consumer_idle_s_max: max idle seconds observed this window (0 if
             # no active playback streams or none exceeded threshold).
             # provider_bytes_while_idle: playback payload fetched while consumers
-            # were idle this window. Denominator for idle ratio: delta
-            # provider_payload_bytes for playback in the same window.
+            # were idle this window (generator parked on yield, SEEK79 B3).
+            # Denominator for idle ratio: delta provider_payload_bytes for
+            # playback in the same window.
+            # SEEK79 B2: idle_measurement distinguishes parallel, sequential,
+            # mixed, and no-active-stream states.
+            total_parallel = self._playback_streams_active
+            total_sequential = self._playback_streams_sequential
+            if total_parallel > 0 and total_sequential > 0:
+                idle_mode = "mixed"
+            elif total_parallel > 0:
+                idle_mode = "active"
+            elif total_sequential > 0:
+                idle_mode = "sequential"
+            else:
+                idle_mode = "no_active_playback_stream"
             idle_record: Dict[str, object] = {
                 "consumer_idle_s_max": round(self._consumer_idle_s_max, 3),
                 "provider_bytes_while_idle": self._provider_bytes_while_idle,
-                "idle_measurement": (
-                    "active" if self._playback_streams_active > 0 else "no_active_playback_stream"
-                ),
+                "idle_measurement": idle_mode,
             }
             record: Dict[str, object] = {
                 "run_id": _RUN_ID,
@@ -332,6 +436,13 @@ class TransferMetrics:
             # Reset per-window idle metrics.
             self._consumer_idle_s_max = 0.0
             self._provider_bytes_while_idle = 0
+            # SEEK79 B1: checkpoint the idle timer at the window boundary.
+            # Without this, an idle period spanning two windows would be
+            # double-counted (the next window would measure from the original
+            # yield, not from this record). After checkpoint, the next window
+            # measures idle from this record's timestamp.
+            if self._last_playback_yield_at is not None:
+                self._last_playback_yield_at = now
             self._last_logged_at = now
             self._last_logged_totals = totals
             return record
@@ -345,9 +456,11 @@ class TransferMetrics:
             self._log_seq = 0
             self._last_logged_at = None
             self._last_logged_totals = None
-            # SEEK76: reset idle tracking state.
+            # SEEK76 + SEEK79: reset idle tracking state.
             self._playback_streams_active = 0
+            self._playback_streams_sequential = 0
             self._last_playback_yield_at = None
+            self._demand_in_flight = False
             self._consumer_idle_s_max = 0.0
             self._provider_bytes_while_idle = 0
 
@@ -384,9 +497,12 @@ def format_period_log_line(record: Dict[str, object]) -> str:
 async def _periodic_log_loop(interval_s: float) -> None:
     """One background task: sleep, snapshot, log; never raises into lifespan.
 
-    SEEK72 D9: the log line is formatted BEFORE period_log_record() commits the
-    new baseline. If formatting or logger.info() raises, the baseline is rolled
-    back so the next tick's delta covers the full interval (no silent data loss).
+    SEEK72 D9 + SEEK79 B4: the log line is formatted BEFORE period_log_record()
+    commits the new baseline. If formatting or logger.info() raises, the
+    baseline is rolled back so the next tick's delta covers the full interval
+    (no silent data loss). SEEK79 B4: the rollback also restores per-window
+    idle fields (_consumer_idle_s_max, _provider_bytes_while_idle) — otherwise
+    an idle window would be silently discarded on a transient logger error.
     """
     metrics = get_transfer_metrics()
     while True:
@@ -397,6 +513,9 @@ async def _periodic_log_loop(interval_s: float) -> None:
                 saved_seq = metrics._log_seq
                 saved_at = metrics._last_logged_at
                 saved_totals = metrics._last_logged_totals
+                # SEEK79 B4: also save per-window idle fields.
+                saved_idle_max = metrics._consumer_idle_s_max
+                saved_idle_bytes = metrics._provider_bytes_while_idle
             try:
                 record = metrics.period_log_record()
                 line = format_period_log_line(record)
@@ -409,6 +528,9 @@ async def _periodic_log_loop(interval_s: float) -> None:
                     metrics._log_seq = saved_seq
                     metrics._last_logged_at = saved_at
                     metrics._last_logged_totals = saved_totals
+                    # SEEK79 B4: restore idle fields too.
+                    metrics._consumer_idle_s_max = saved_idle_max
+                    metrics._provider_bytes_while_idle = saved_idle_bytes
                 raise
         except asyncio.CancelledError:
             raise

@@ -89,5 +89,68 @@ class PeriodLogFormatTest(unittest.TestCase):
             del os.environ["TRANSFER_METRICS_LOG_INTERVAL_SECONDS"]
 
 
+class Seek79B4RollbackTest(unittest.TestCase):
+    """SEEK79 B4: logger error rollback must preserve per-window idle fields."""
+
+    def setUp(self) -> None:
+        self.m = get_transfer_metrics()
+        self.m.reset()
+
+    def tearDown(self) -> None:
+        self.m.reset()
+
+    def test_b4_rollback_restores_idle_fields(self) -> None:
+        """B4: simulated logger failure must not lose idle window data.
+
+        Mimics the save/restore pattern in _periodic_log_loop: save baseline,
+        call period_log_record() (which resets idle fields), then roll back
+        on simulated logger.info() failure. Idle fields must survive.
+        """
+        # Setup: active stream with idle time and idle bytes.
+        self.m.note_playback_stream_open()
+        self.m._last_playback_yield_at = time.monotonic() - 20.0
+        self.m.add_provider_payload(4096, "playback")
+
+        # Simulate the logger's save-before-record pattern.
+        with self.m._lock:
+            saved_seq = self.m._log_seq
+            saved_at = self.m._last_logged_at
+            saved_totals = self.m._last_logged_totals
+            saved_idle_max = self.m._consumer_idle_s_max
+            saved_idle_bytes = self.m._provider_bytes_while_idle
+
+        # period_log_record() resets idle fields (commits new baseline).
+        record = self.m.period_log_record()
+        self.assertGreater(record["idle"]["consumer_idle_s_max"], 0)
+
+        # Verify idle fields were reset by the record.
+        with self.m._lock:
+            self.assertEqual(self.m._consumer_idle_s_max, 0.0)
+            self.assertEqual(self.m._provider_bytes_while_idle, 0)
+
+        # Simulate logger.info() failure → rollback.
+        with self.m._lock:
+            self.m._log_seq = saved_seq
+            self.m._last_logged_at = saved_at
+            self.m._last_logged_totals = saved_totals
+            self.m._consumer_idle_s_max = saved_idle_max
+            self.m._provider_bytes_while_idle = saved_idle_bytes
+
+        # B4: idle fields must be restored (not lost).
+        with self.m._lock:
+            self.assertEqual(
+                self.m._provider_bytes_while_idle, 4096,
+                "B4: provider_bytes_while_idle must survive rollback",
+            )
+
+        # Next record should include the restored idle data.
+        rec2 = self.m.period_log_record()
+        self.assertEqual(
+            rec2["idle"]["provider_bytes_while_idle"], 4096,
+            "B4: next record must include restored idle bytes",
+        )
+        self.m.note_playback_stream_close()
+
+
 if __name__ == "__main__":
     unittest.main()
