@@ -850,7 +850,16 @@ class ParallelTelegramStreamManager:
         metrics = get_transfer_metrics()
         metrics.set_cache_resident_bytes(0)
         # Process-local diagnostic line: no content identifiers.
-        logger.info("transfer_metrics snapshot on close: %s", metrics.snapshot())
+        # Cumulative since process start; seq continues from the periodic logger.
+        try:
+            from resolver.transfer_metrics import format_period_log_line
+
+            logger.info(
+                "transfer_metrics close %s",
+                format_period_log_line(metrics.period_log_record()),
+            )
+        except Exception:
+            logger.info("transfer_metrics snapshot on close: %s", metrics.snapshot())
 
     # Clear extension points for metrics
     def on_cache_hit(self, key: str, block_index: int) -> None:

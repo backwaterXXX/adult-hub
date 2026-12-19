@@ -9,15 +9,41 @@ Categories must not be summed when they overlap:
   provider_dropped ⊆ provider_payload (dropped subset of received)
   cache_hit_bytes ⊆ client_bytes (a hit serve is also a client serve)
   resident gauge is instantaneous and not part of any period sum
+
+Periodic log semantics
+----------------------
+Cumulative counters are **since process start** (never reset in production).
+Each periodic line carries:
+  seq            — monotonic log sequence for this process (starts at 1)
+  uptime_s       — seconds since process metrics init
+  window_s       — seconds since the previous periodic line (0 on first)
+  cumulative     — totals since process start
+  delta          — change since previous periodic line (zeros on first)
+  resident       — instantaneous cache gauge (not a period sum)
+
+Restart zeros counters and seq. Multiple resolver processes each emit their
+own independent lines; there is no cross-process aggregation.
 """
 
 from __future__ import annotations
 
+import asyncio
 import contextvars
+import json
+import logging
+import os
 import threading
+import time
+from contextlib import suppress
 from typing import Dict, Optional
 
+logger = logging.getLogger(__name__)
+
 _ROLES = ("playback", "background")
+# Prompt window: 5–15 minutes. Default 5 min; clamp into that band.
+_DEFAULT_LOG_INTERVAL_S = 300.0
+_MIN_LOG_INTERVAL_S = 300.0
+_MAX_LOG_INTERVAL_S = 900.0
 
 
 class _AttemptPayload:
@@ -88,6 +114,10 @@ class TransferMetrics:
         }
         # Instantaneous gauge fed by the stream manager cache size.
         self._cache_resident_bytes = 0
+        self._started_monotonic = time.monotonic()
+        self._log_seq = 0
+        self._last_logged_at: Optional[float] = None
+        self._last_logged_totals: Optional[Dict[str, int]] = None
 
     @staticmethod
     def _bucket(role: str) -> str:
@@ -145,17 +175,64 @@ class TransferMetrics:
                 "cache_resident_bytes": self._cache_resident_bytes,
                 "playback": self._roles["playback"].snapshot(),
                 "background": self._roles["background"].snapshot(),
-                "totals": {
-                    key: sum(self._roles[r].snapshot()[key] for r in _ROLES)
-                    for key in RoleTransferCounters().__slots__  # type: ignore[attr-defined]
-                },
+                "totals": self._totals_locked(),
             }
+
+    def _totals_locked(self) -> Dict[str, int]:
+        keys = RoleTransferCounters.__slots__
+        totals = dict.fromkeys(keys, 0)
+        for role in _ROLES:
+            snap = self._roles[role].snapshot()
+            for key in keys:
+                totals[key] += snap[key]
+        return totals
+
+    @staticmethod
+    def _delta(
+        current: Dict[str, int], previous: Optional[Dict[str, int]]
+    ) -> Dict[str, int]:
+        if previous is None:
+            return dict.fromkeys(current, 0)
+        return {key: current[key] - previous.get(key, 0) for key in current}
+
+    def period_log_record(self) -> Dict[str, object]:
+        """One bounded periodic record: cumulative since start + delta vs previous log.
+
+        Advances seq. Safe to call from a single logger task only (not concurrent).
+        """
+        with self._lock:
+            now = time.monotonic()
+            totals = self._totals_locked()
+            window_s = (
+                0.0
+                if self._last_logged_at is None
+                else round(now - self._last_logged_at, 3)
+            )
+            delta = self._delta(totals, self._last_logged_totals)
+            self._log_seq += 1
+            record: Dict[str, object] = {
+                "seq": self._log_seq,
+                "uptime_s": round(now - self._started_monotonic, 3),
+                "window_s": window_s,
+                "resident": self._cache_resident_bytes,
+                "cumulative": totals,
+                "delta": delta,
+                "playback": self._roles["playback"].snapshot(),
+                "background": self._roles["background"].snapshot(),
+            }
+            self._last_logged_at = now
+            self._last_logged_totals = totals
+            return record
 
     def reset(self) -> None:
         with self._lock:
             for role in _ROLES:
                 self._roles[role] = RoleTransferCounters()
             self._cache_resident_bytes = 0
+            # Tests only: production counters stay cumulative until process exit.
+            self._log_seq = 0
+            self._last_logged_at = None
+            self._last_logged_totals = None
 
 
 _METRICS = TransferMetrics()
@@ -163,3 +240,65 @@ _METRICS = TransferMetrics()
 
 def get_transfer_metrics() -> TransferMetrics:
     return _METRICS
+
+
+def transfer_log_interval_seconds() -> float:
+    """Periodic log interval in seconds, clamped to 5–15 minutes."""
+    raw = os.getenv("TRANSFER_METRICS_LOG_INTERVAL_SECONDS", "").strip()
+    try:
+        value = float(raw) if raw else _DEFAULT_LOG_INTERVAL_S
+    except (TypeError, ValueError):
+        return _DEFAULT_LOG_INTERVAL_S
+    return max(_MIN_LOG_INTERVAL_S, min(value, _MAX_LOG_INTERVAL_S))
+
+
+def transfer_log_enabled() -> bool:
+    """Opt-out flag: set TRANSFER_METRICS_LOG_ENABLED=false to silence periodic lines."""
+    raw = os.getenv("TRANSFER_METRICS_LOG_ENABLED", "true").strip().lower()
+    return raw not in {"0", "false", "no", "off"}
+
+
+def format_period_log_line(record: Dict[str, object]) -> str:
+    """Single-line, ID-free JSON payload for the periodic log entry."""
+    # separators keep the line small; no indent.
+    return json.dumps(record, separators=(",", ":"), sort_keys=True)
+
+
+async def _periodic_log_loop(interval_s: float) -> None:
+    """One background task: sleep, snapshot, log; never raises into lifespan."""
+    while True:
+        try:
+            await asyncio.sleep(interval_s)
+            record = get_transfer_metrics().period_log_record()
+            logger.info("transfer_metrics %s", format_period_log_line(record))
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            # Telemetry must not affect playback; skip this tick.
+            logger.warning(
+                "transfer_metrics periodic log failed (%s)", type(exc).__name__
+            )
+
+
+def start_transfer_metrics_log():
+    """Start the single periodic logger task, or None when disabled/no loop."""
+    if not transfer_log_enabled():
+        return None
+    try:
+        return asyncio.get_running_loop().create_task(
+            _periodic_log_loop(transfer_log_interval_seconds())
+        )
+    except RuntimeError:
+        return None
+    except Exception:
+        logger.debug("transfer_metrics logger could not start", exc_info=True)
+        return None
+
+
+async def stop_transfer_metrics_log(task) -> None:
+    """Cancel the periodic logger so shutdown does not wait on its sleep."""
+    if task is None:
+        return
+    task.cancel()
+    with suppress(asyncio.CancelledError, Exception):
+        await task

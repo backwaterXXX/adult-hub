@@ -1,0 +1,80 @@
+"""Narrow SEEK68 checks: period log format and delta aggregation only.
+
+Not part of the default full suite run unless explicitly selected.
+Does not start the background logger task.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import unittest
+
+os.environ.setdefault(
+    "CONFIG_PATH",
+    os.path.join(os.path.dirname(__file__), "fixtures", "config_telegram_only.yaml"),
+)
+os.environ.setdefault("DATABASE_URL", "")
+
+from resolver.transfer_metrics import (
+    format_period_log_line,
+    get_transfer_metrics,
+    transfer_log_interval_seconds,
+)
+
+
+class PeriodLogFormatTest(unittest.TestCase):
+    def setUp(self) -> None:
+        self.m = get_transfer_metrics()
+        self.m.reset()
+
+    def tearDown(self) -> None:
+        self.m.reset()
+
+    def test_first_record_marks_zero_delta(self) -> None:
+        self.m.add_provider_payload(100, "playback")
+        rec = self.m.period_log_record()
+        self.assertEqual(rec["seq"], 1)
+        self.assertEqual(rec["window_s"], 0.0)
+        self.assertEqual(rec["delta"]["provider_payload_bytes"], 0)
+        self.assertEqual(rec["cumulative"]["provider_payload_bytes"], 100)
+
+    def test_second_record_delta_matches_growth(self) -> None:
+        self.m.add_provider_payload(100, "playback")
+        self.m.period_log_record()
+        self.m.add_provider_payload(40, "playback")
+        self.m.add_client_bytes(10, "playback")
+        rec = self.m.period_log_record()
+        self.assertEqual(rec["seq"], 2)
+        self.assertGreater(rec["window_s"], 0.0)
+        self.assertEqual(rec["delta"]["provider_payload_bytes"], 40)
+        self.assertEqual(rec["delta"]["client_bytes"], 10)
+        self.assertEqual(rec["cumulative"]["provider_payload_bytes"], 140)
+
+    def test_line_is_single_line_json_without_ids(self) -> None:
+        self.m.add_client_bytes(7, "background")
+        line = format_period_log_line(self.m.period_log_record())
+        self.assertNotIn("\n", line)
+        payload = json.loads(line)
+        self.assertIn("cumulative", payload)
+        self.assertIn("delta", payload)
+        flat = line.lower()
+        for banned in ("http://", "https://", "token", "user_id", "video_id", "channel"):
+            self.assertNotIn(banned, flat)
+        self.assertLess(len(line), 4096)
+
+    def test_interval_clamped_to_five_to_fifteen_minutes(self) -> None:
+        os.environ["TRANSFER_METRICS_LOG_INTERVAL_SECONDS"] = "10"
+        try:
+            self.assertEqual(transfer_log_interval_seconds(), 300.0)
+        finally:
+            del os.environ["TRANSFER_METRICS_LOG_INTERVAL_SECONDS"]
+        os.environ["TRANSFER_METRICS_LOG_INTERVAL_SECONDS"] = "99999"
+        try:
+            self.assertEqual(transfer_log_interval_seconds(), 900.0)
+        finally:
+            del os.environ["TRANSFER_METRICS_LOG_INTERVAL_SECONDS"]
+
+
+if __name__ == "__main__":
+    unittest.main()
