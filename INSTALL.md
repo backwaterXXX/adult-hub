@@ -34,6 +34,7 @@ For a fast three-command setup on a new system, see the [Quick Start in README.m
    - [Upgrading to and Rolling Back 0.8.4 (Playback Priority)](#upgrading-to-and-rolling-back-084-playback-priority)
    - [Upgrading to and Rolling Back 0.8.5 (Legacy Suggestions and the Automation Stop)](#upgrading-to-and-rolling-back-085-legacy-suggestions-and-the-automation-stop)
    - [Upgrading to and Rolling Back 0.8.6 (Client pHash and Partial Playback Metrics)](#upgrading-to-and-rolling-back-086-client-phash-and-partial-playback-metrics)
+   - [Upgrading to and Rolling Back 0.8.7 (Seek Cancellation)](#upgrading-to-and-rolling-back-087-seek-cancellation)
    - [Schema History, Rollback and Recovery](#schema-history-rollback-and-recovery)
 6. [Storage, Volumes, and Data Persistence](#6-storage-volumes-and-data-persistence)
 7. [Backup and Database Restoration](#7-backup-and-database-restoration)
@@ -839,6 +840,27 @@ the pinned 0.8.5 digests is a supported rollback with nothing lost: no migration
 
 0.8.6 changes no playback setting: the read-ahead of 16 MiB, the playback-priority switches, the
 face-analysis flags and the automatic cast switch are exactly as 0.8.5 left them.
+
+### Upgrading to and Rolling Back 0.8.7 (Seek Cancellation)
+
+0.8.7 adds **no migration**. The schema stays at `0052`, steps `0001`–`0052` are byte-identical to
+0.8.6, and nothing is created, altered or dropped. An upgrade from 0.8.6 is a version and image
+change only: no `CONFIRM_SCHEMA_UPGRADE`, no `migrate_db.py apply`.
+
+0.8.7 fixes seek cancellation in the resolver's Telegram proxy. When a client abandons a stream
+before the first block arrives, the pending provider download is now cancelled instead of holding
+its queue slot until the first block completes. When a download job loses its last consumer, the
+job is dropped instead of continuing to fetch bytes nobody will read. No API endpoint, request or
+response shape changes; no playback setting (read-ahead, priority switches, buffer sizes) changes.
+
+**The order is still stop, pin, verify, start.** Pin both digests before the window
+(`RESOLVER_IMAGE`, `SYNC_IMAGE`, `APP_VERSION=0.8.7`) and start `resolver` and `sync` together.
+
+**Rolling back to 0.8.6 needs no restore.** Both releases are `0052`, so stopping 0.8.7 and starting
+the pinned 0.8.6 digests is a supported rollback with nothing lost. The only asymmetry: 0.8.6 does
+not cancel a pending first-block download on early client disconnect, so a rollback reverts to the
+0.8.6 behaviour where abandoned pre-header streams hold their queue slot until the first block
+completes. No data is affected.
 
 ### Schema History, Rollback and Recovery
 

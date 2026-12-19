@@ -365,3 +365,13 @@ This release changes no playback setting: the 16 MiB read-ahead and the playback
 switches are as 0.8.5 left them, the face-analysis and automatic cast flags stay off by default,
 and no measurement here claims smoother playback on a real link or a real set — the quality
 counters are what a client measured, not a verdict on the stream.
+
+0.8.7 adds no migration: the database stays at `0052`, `0001`–`0052` are unchanged, and an
+upgrade is a version and image change. It fixes seek cancellation in the resolver's Telegram
+proxy: a client that abandons a stream before the first block arrives now has its pending
+provider download cancelled instead of holding a queue slot until the first block completes,
+and a download job that loses its last consumer is dropped instead of fetching bytes nobody
+will read. No API endpoint, request or response shape changes, and no playback setting
+(read-ahead, priority switches, buffer sizes) changes. Rolling back to 0.8.6 is schema-safe
+with one asymmetry: 0.8.6 does not cancel a pending first-block download on early disconnect.
+`INSTALL.md` has the 0.8.7 upgrade and rollback note.

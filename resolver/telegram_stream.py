@@ -385,7 +385,14 @@ class ParallelTelegramStreamManager:
                 self._maybe_start_workers()
 
     def _release_preempted_job_locked(self, job: _Job) -> None:
-        """Return a preempted prefetch job to the queue without losing consumers."""
+        """Return a preempted prefetch job to the queue without losing consumers.
+
+        If the last consumer was released while the preemption cancellation
+        was still in flight (``_release_consumer_locked`` saw ``started=True``
+        and kept the job), the job would otherwise stay in ``_jobs`` forever
+        with zero consumers — a zombie entry leaking ``fetch_fn`` and queue
+        state on every repeated seek+preempt cycle.  Drop it here instead.
+        """
         if job.key in self._running_jobs_by_key:
             self._running_jobs_by_key[job.key] -= 1
             if self._running_jobs_by_key[job.key] <= 0:
@@ -399,6 +406,12 @@ class ParallelTelegramStreamManager:
             job.reserved_bytes = 0
         job.started = False
         job.preempted = False
+        if len(job.consumers) == 0:
+            # No consumer survived the preemption window: remove the job
+            # entirely rather than parking a zombie in the queue.
+            self._jobs.pop((job.key, job.block_index), None)
+            if not job.future.done():
+                job.future.cancel()
 
     def _release_job_locked(self, job: _Job) -> None:
         if job.key in self._running_jobs_by_key:
