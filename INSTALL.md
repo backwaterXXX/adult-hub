@@ -36,6 +36,7 @@ For a fast three-command setup on a new system, see the [Quick Start in README.m
    - [Upgrading to and Rolling Back 0.8.6 (Client pHash and Partial Playback Metrics)](#upgrading-to-and-rolling-back-086-client-phash-and-partial-playback-metrics)
    - [Upgrading to and Rolling Back 0.8.7 (Seek Cancellation)](#upgrading-to-and-rolling-back-087-seek-cancellation)
    - [Upgrading to and Rolling Back 0.8.8 (Transfer Metrics and Idle Measurement)](#upgrading-to-and-rolling-back-088-transfer-metrics-and-idle-measurement)
+   - [Upgrading to and Rolling Back 0.8.9 (Disconnect Classification and ContextVar Fix)](#upgrading-to-and-rolling-back-089-disconnect-classification-and-contextvar-fix)
    - [Schema History, Rollback and Recovery](#schema-history-rollback-and-recovery)
 6. [Storage, Volumes, and Data Persistence](#6-storage-volumes-and-data-persistence)
 7. [Backup and Database Restoration](#7-backup-and-database-restoration)
@@ -891,6 +892,33 @@ per-window idle data. No API endpoint, request or response shape changes; no pla
 starting the pinned 0.8.7 digests is a supported rollback with nothing lost. The only asymmetry:
 0.8.7 does not emit periodic transfer-metrics log lines, so a rollback silences the diagnostics
 introduced in 0.8.8. No data is affected.
+
+### Upgrading to and Rolling Back 0.8.9 (Disconnect Classification and ContextVar Fix)
+
+0.8.9 adds **no migration**. The schema stays at `0052`, steps `0001`–`0052` are byte-identical to
+0.8.8, and nothing is created, altered or dropped. An upgrade from 0.8.8 is a version and image
+change only: no `CONFIRM_SCHEMA_UPGRADE`, no `migrate_db.py apply`.
+
+0.8.9 fixes two defects found in 0.8.8 production logs. First, the sequential streaming path held
+a `ContextVar` token across an `await` boundary between asyncio tasks, causing
+`ValueError: Token was created in a different Context` on stream completion, source error,
+cancellation and close — masking real provider errors and losing dropped-byte accounting. The
+provider-attempt token is now scoped to a single `__anext__` call and ended before the chunk is
+yielded. Second, confirmed client disconnects (observed via the shared `http.disconnect` watcher)
+were logged as ASGI error tracebacks; they are now classified as expected client behavior —
+499 before response headers, clean stream termination mid-response — while unconfirmed
+disconnects and real provider failures remain visible. Generator cleanup (`aclose`), background
+tasks and playback lease release are now deterministic in `finally` blocks and do not rely on
+garbage collection. No API endpoint, request or response shape changes; no playback setting
+(read-ahead, priority switches, buffer sizes) changes.
+
+**The order is still stop, pin, verify, start.** Pin both digests before the window
+(`RESOLVER_IMAGE`, `SYNC_IMAGE`, `APP_VERSION=0.8.9`) and start `resolver` and `sync` together.
+
+**Rolling back to 0.8.8 needs no restore.** Both releases are `0052`, so stopping 0.8.9 and
+starting the pinned 0.8.8 digests is a supported rollback with nothing lost. The only asymmetry:
+0.8.8 logs confirmed client disconnects as ASGI error tracebacks and can raise `ValueError:
+Token was created in a different Context` on the sequential path. No data is affected.
 
 ### Schema History, Rollback and Recovery
 

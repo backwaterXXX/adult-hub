@@ -21,6 +21,10 @@ _LOGGER = logging.getLogger(__name__)
 # Fire-and-forget size-recording tasks need a reference until they finish.
 _pending_size_records: set = set()
 
+# Nginx-style "client closed request": the connection went away before the
+# first response byte. It is not a provider or server failure.
+_CLIENT_CLOSED_REQUEST = 499
+
 
 @dataclass(frozen=True)
 class TelegramProxyServices:
@@ -242,7 +246,9 @@ class _DisconnectAwareStreamingResponse(StreamingResponse):
                 try:
                     await self.stream_response(send)
                 except OSError:
-                    raise ClientDisconnect()
+                    # Confirmed closed transport: expected client disconnect,
+                    # not an application failure. Cleanup still runs below.
+                    _LOGGER.debug("Client disconnected during streamed response")
             else:
                 # Race the body stream against the shared disconnect event.
                 # The watcher task (not this response) owns receive().
@@ -257,26 +263,39 @@ class _DisconnectAwareStreamingResponse(StreamingResponse):
                         stream_task.cancel()
                     await asyncio.gather(stream_task, return_exceptions=True)
                     if stream_task.cancelled():
-                        raise ClientDisconnect()
-                    exc = stream_task.exception()
-                    if exc is not None:
-                        raise exc
+                        if self._disconnect_event.is_set():
+                            # http.disconnect was observed by the single
+                            # receive reader: classify as expected client
+                            # disconnect instead of an ASGI error traceback.
+                            _LOGGER.debug("Client disconnected during streamed response")
+                        else:
+                            raise asyncio.CancelledError()
+                    else:
+                        exc = stream_task.exception()
+                        if exc is not None:
+                            raise exc
                 finally:
                     for t in (stream_task, disconnect_wait):
                         if not t.done():
                             t.cancel()
                     await asyncio.gather(stream_task, disconnect_wait,
                                          return_exceptions=True)
-            if self.background is not None:
-                await self.background()
         finally:
-            # Guarantee the download iterator is closed even when the body
-            # generator never started (disconnect before the first byte was
-            # sent), releasing its queue tokens without waiting for cache TTL.
-            await _close_stream_iterator(self._raw_iterator)
-            if self._disconnect_task is not None and not self._disconnect_task.done():
-                self._disconnect_task.cancel()
-                await asyncio.gather(self._disconnect_task, return_exceptions=True)
+            # Release both generators and the playback lease deterministically
+            # even when the client disconnected while the response was blocked
+            # in send() or the provider failed mid-stream. Do not rely on GC
+            # finalizers of the response/body generator for cleanup.
+            try:
+                await _close_stream_iterator(self.body_iterator)
+                await _close_stream_iterator(self._raw_iterator)
+            finally:
+                try:
+                    if self.background is not None:
+                        await self.background()
+                finally:
+                    if self._disconnect_task is not None and not self._disconnect_task.done():
+                        self._disconnect_task.cancel()
+                        await asyncio.gather(self._disconnect_task, return_exceptions=True)
 
 
 async def _finish_stream(services: TelegramProxyServices, iterator, playback_handle) -> None:
@@ -571,7 +590,7 @@ async def proxy_telegram_response(  # noqa: C901 - lease lifecycle and truthfuln
             response.background = BackgroundTask(_cleanup_lease)
         lease_transferred = True
         return response
-    except BaseException:
+    except BaseException as exc:
         await _cancel_task(services, heartbeat_task)
         await _cancel_task(services, disconnect_watcher_task)
         if playback_handle and not lease_transferred:
@@ -580,4 +599,14 @@ async def proxy_telegram_response(  # noqa: C901 - lease lifecycle and truthfuln
                     telegram_playback_activity.end_playback, playback_handle)
             except Exception:
                 pass
+        if (isinstance(exc, ClientDisconnect)
+                and disconnect_event is not None
+                and disconnect_event.is_set()):
+            # Only the shared receive watcher observed http.disconnect can
+            # confirm this; a ClientDisconnect without that event stays loud.
+            _LOGGER.debug("Client disconnected before stream headers")
+            return Response(
+                status_code=_CLIENT_CLOSED_REQUEST,
+                headers={"Cache-Control": "private, no-store"},
+            )
         raise

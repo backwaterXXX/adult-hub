@@ -386,3 +386,15 @@ modes. No API endpoint, request or response shape changes, and no playback setti
 The logger can be disabled with `TRANSFER_METRICS_LOG_ENABLED=false`. Rolling back to 0.8.7
 is schema-safe; the only asymmetry is that 0.8.7 does not emit the diagnostics lines.
 `INSTALL.md` has the 0.8.8 upgrade and rollback note.
+
+0.8.9 adds no migration: the database stays at `0052`, `0001`–`0052` are unchanged, and an
+upgrade is a version and image change. It fixes two defects found in 0.8.8 production logs:
+the sequential streaming path held a `ContextVar` token across an asyncio task boundary,
+causing `ValueError: Token was created in a different Context` that masked real provider
+errors; and confirmed client disconnects were logged as ASGI error tracebacks instead of
+expected behavior. The provider-attempt token is now scoped to a single fetch step, confirmed
+disconnects are classified as 499 (before headers) or clean stream termination (mid-response),
+and generator/lease cleanup is deterministic in `finally` blocks. No API endpoint, request or
+response shape changes, and no playback setting changes. Rolling back to 0.8.8 is schema-safe;
+0.8.8 restores the noisy disconnect logging and the ContextVar defect. `INSTALL.md` has the
+0.8.9 upgrade and rollback note.
