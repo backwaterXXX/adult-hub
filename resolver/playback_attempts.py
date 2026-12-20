@@ -17,6 +17,7 @@ _FAILURES = {
     404: "Video or source is unavailable",
     416: "Requested byte range is outside the file",
     429: "Source rate limit reached",
+    499: "Client disconnected before playback started",
     500: "Playback lookup failed",
     503: "Playback service is unavailable",
     504: "Source timed out",

@@ -428,38 +428,42 @@ async def _stream_sequential_metered(client, download_target, *, offset: int, le
 
     role = current_transfer_role()
     metrics = get_transfer_metrics()
-    token = begin_provider_attempt()
-    delivered = 0
+    metrics.note_playback_stream_open(mode="sequential")
+    gen = _download_sequential(
+        client, download_target, offset=offset, length=length
+    )
     try:
-        # SEEK79 B2: register sequential stream for idle measurement.
-        metrics.note_playback_stream_open(mode="sequential")
-        gen = _download_sequential(
-            client, download_target, offset=offset, length=length
-        )
         while True:
             # SEEK79 B3: mark demand_in_flight before fetching.
             metrics.note_playback_fetch_start()
+            # Scope the provider-attempt ContextVar to one await. The first
+            # chunk is peeked in a separate asyncio task (_open_first_chunk)
+            # while the body is consumed by another task; a token held across
+            # a yield cannot be reset in a different Context.
+            token = begin_provider_attempt()
             try:
                 chunk = await gen.__anext__()
             except StopAsyncIteration:
+                end_provider_attempt(token)  # success: payload not dropped
                 break
-            delivered += len(chunk)
+            except BaseException:
+                dropped = end_provider_attempt(token)
+                if dropped > 0:
+                    metrics.add_provider_dropped(dropped, role)
+                raise
+            else:
+                # Success: bytes fetched in this step are delivered below.
+                end_provider_attempt(token)
             metrics.add_client_bytes(len(chunk), role)
             metrics.note_playback_yield()
             yield chunk
-    except BaseException:
-        attempt_payload = end_provider_attempt(token)
-        # R1: only undelivered bytes are dropped — bytes already yielded to
-        # the client must not inflate provider_dropped_bytes.
-        dropped = max(0, attempt_payload - delivered)
-        if dropped > 0:
-            metrics.add_provider_dropped(dropped, role)
-        raise
-    else:
-        end_provider_attempt(token)  # success: payload not dropped
     finally:
         # SEEK79 B2: unregister sequential stream.
         metrics.note_playback_stream_close(mode="sequential")
+        try:
+            await gen.aclose()
+        except Exception:
+            pass
 
 
 def _make_metered_fetch(client, download_target):
