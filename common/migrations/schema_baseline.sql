@@ -819,7 +819,8 @@ CREATE TABLE public.resolver_usage_events (
     bytes_sent bigint DEFAULT 0 NOT NULL,
     detail text,
     device_id text DEFAULT ''::text NOT NULL,
-    start_ms integer
+    start_ms integer,
+    playback_session_id text
 );
 
 CREATE TABLE public.resolver_playback_quality_events (
@@ -837,6 +838,13 @@ CREATE TABLE public.resolver_playback_quality_events (
     seek_instant_count integer DEFAULT 0 NOT NULL,
     dropped_frames integer DEFAULT 0 NOT NULL,
     retry_count integer DEFAULT 0 NOT NULL,
+    video_id text,
+    client_platform text,
+    playback_duration_ms bigint,
+    post_cancel_bytes bigint,
+    error_category text,
+    buffer_profile text,
+    bitrate_bps bigint,
     CONSTRAINT resolver_playback_quality_events_pkey PRIMARY KEY (device_id, session_id)
 );
 
@@ -1927,7 +1935,9 @@ CREATE TRIGGER video_metadata_overrides_refresh_title_sort
 CREATE INDEX resolver_usage_events_ts_idx ON public.resolver_usage_events USING btree (ts);
 
 CREATE INDEX resolver_usage_events_kind_ts_idx ON public.resolver_usage_events USING btree (kind, ts);
+CREATE INDEX resolver_usage_events_session_idx ON public.resolver_usage_events USING btree (playback_session_id) WHERE (playback_session_id IS NOT NULL);
 CREATE INDEX resolver_playback_quality_events_ts_idx ON public.resolver_playback_quality_events USING btree (ts);
+CREATE INDEX resolver_playback_quality_events_video_ts_idx ON public.resolver_playback_quality_events USING btree (video_id, ts DESC);
 CREATE UNIQUE INDEX uq_video_cast_proposals_evidence ON public.video_cast_proposals USING btree (video_id, source, COALESCE(performer_id, ''::text), lower(performer_name));
 
 CREATE INDEX idx_video_cast_proposals_source ON public.video_cast_proposals USING btree (source, status, created_at DESC);

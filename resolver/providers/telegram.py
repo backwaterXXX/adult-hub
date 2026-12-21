@@ -89,7 +89,7 @@ from resolver.providers.telegram_thumbnails import (
 
 from resolver.providers.telegram_messages import (
     _caption_of,  # noqa: F401 - compatibility export
-    _duration_of,  # noqa: F401 - compatibility export
+    _duration_of,
     _filter_caption_for_title,  # noqa: F401 - compatibility export
     _filename_to_title,  # noqa: F401 - compatibility export
     _nested_unique_id as _nested_unique_id,
@@ -1141,12 +1141,16 @@ class TelegramProvider(BaseProvider):
             if target_doc is None:
                 raise ValueError(f"Telegram media id mismatch: expected {unique_id!r}, not found in original or alt_documents")
 
-            # Obtain total from document metadata
+            # Obtain total and bitrate hint from document metadata
+            msg_dict = None
             total = getattr(target_doc, "size", None)
             if total is None:
                 msg_dict = _message_to_dict(message, channel_ref)
                 total = _size_of(msg_dict)
             set_cached_file_size(ref, total)
+            bitrate_bps = self._estimate_bitrate_bps(
+                total, target_doc, message, channel_ref, msg_dict=msg_dict
+            )
 
             doc_orig = getattr(media, "document", None) or (media if hasattr(media, "id") else None)
             download_target = media if (target_doc == doc_orig and media is not None) else target_doc
@@ -1182,17 +1186,59 @@ class TelegramProvider(BaseProvider):
             background = (
                 transfer_priority.current_transfer_role() != "playback"
             )
+            stream_kwargs = self._build_parallel_stream_kwargs(
+                manager, _account_id, background, bitrate_bps
+            )
             async for chunk in manager.stream(
                 key=canonical_cache_key,
                 offset=offset or 0,
                 length=length,
                 total=int(total),
                 fetch=_fetch,
-                job_key=_account_id,
-                account_id=_account_id,
-                background=background,
+                **stream_kwargs,
             ):
                 yield chunk
+
+    @staticmethod
+    def _build_parallel_stream_kwargs(
+        manager: Any,
+        account_id: str,
+        background: bool,
+        bitrate_bps: Optional[int],
+    ) -> dict[str, Any]:
+        from common import transfer_priority
+
+        kwargs: dict[str, Any] = {
+            "job_key": account_id,
+            "account_id": account_id,
+            "background": background,
+        }
+        if hasattr(manager, "compute_stream_buffer_plan"):
+            if bitrate_bps is not None:
+                kwargs["bitrate_bps"] = bitrate_bps
+            playback_session_id = transfer_priority.current_playback_session_id()
+            if playback_session_id:
+                kwargs["playback_session_id"] = playback_session_id
+        return kwargs
+
+    @staticmethod
+    def _estimate_bitrate_bps(
+        total: Optional[int],
+        target_doc: Any,
+        message: Any,
+        channel_ref: str,
+        *,
+        msg_dict: Optional[dict] = None,
+    ) -> Optional[int]:
+        if total is None or total <= 0:
+            return None
+        doc_dur = getattr(target_doc, "duration", None)
+        if not doc_dur:
+            parsed = msg_dict if msg_dict is not None else _message_to_dict(message, channel_ref)
+            doc_dur = _duration_of(parsed)
+        if doc_dur and float(doc_dur) > 0:
+            return int((float(total) * 8.0) / float(doc_dur))
+        return None
 
     async def close(self):
         """Close provider resources including shared parallel stream manager and router pool."""

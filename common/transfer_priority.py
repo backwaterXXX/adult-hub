@@ -272,10 +272,17 @@ async def async_wait_for_playback_end(*, stop=None, max_wait: float | None = Non
 _TRANSFER_ROLE: contextvars.ContextVar[str] = contextvars.ContextVar(
     "adult_hub_transfer_role", default="playback"
 )
+_PLAYBACK_SESSION_ID: contextvars.ContextVar[str | None] = contextvars.ContextVar(
+    "adult_hub_playback_session_id", default=None
+)
 
 
 def current_transfer_role() -> str:
     return _TRANSFER_ROLE.get()
+
+
+def current_playback_session_id() -> str | None:
+    return _PLAYBACK_SESSION_ID.get()
 
 
 @contextmanager
@@ -285,3 +292,12 @@ def transfer_role(role: str):
         yield
     finally:
         _TRANSFER_ROLE.reset(token)
+
+
+@contextmanager
+def playback_session_id_context(session_id: str | None):
+    token = _PLAYBACK_SESSION_ID.set(session_id)
+    try:
+        yield
+    finally:
+        _PLAYBACK_SESSION_ID.reset(token)

@@ -36,19 +36,26 @@ def record_playback_quality_event(conn, *, session_id, device_id, client_ip, use
                                   started, first_frame_ms, rebuffer_count,
                                   rebuffer_duration_ms, seek_resume_count,
                                   seek_resume_avg_ms, seek_instant_count,
-                                  dropped_frames, retry_count) -> None:
+                                  dropped_frames, retry_count,
+                                  video_id=None, client_platform=None,
+                                  playback_duration_ms=None, post_cancel_bytes=None,
+                                  error_category=None, buffer_profile=None,
+                                  bitrate_bps=None) -> None:
     """Store one bounded client quality summary; duplicate reports are idempotent."""
     global _quality_events_since_prune
     conn.execute(
         "INSERT INTO resolver_playback_quality_events "
         "(session_id, device_id, client_ip, user_agent, started, first_frame_ms, "
         "rebuffer_count, rebuffer_duration_ms, seek_resume_count, seek_resume_avg_ms, "
-        "seek_instant_count, dropped_frames, retry_count) "
-        "VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s) "
+        "seek_instant_count, dropped_frames, retry_count, video_id, client_platform, "
+        "playback_duration_ms, post_cancel_bytes, error_category, buffer_profile, bitrate_bps) "
+        "VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s) "
         "ON CONFLICT (device_id, session_id) DO NOTHING",
         (session_id, device_id or "", client_ip, user_agent, bool(started),
          first_frame_ms, rebuffer_count, rebuffer_duration_ms, seek_resume_count,
-         seek_resume_avg_ms, seek_instant_count, dropped_frames, retry_count),
+         seek_resume_avg_ms, seek_instant_count, dropped_frames, retry_count,
+         video_id, client_platform, playback_duration_ms, post_cancel_bytes,
+         error_category, buffer_profile, bitrate_bps),
     )
     _quality_events_since_prune += 1
     if _quality_events_since_prune >= _PRUNE_EVERY_EVENTS:
@@ -61,19 +68,21 @@ def record_playback_quality_event(conn, *, session_id, device_id, client_ip, use
 
 
 def _insert_event(kind, video_id, status, *, client_ip=None, user_agent=None,
-                  bytes_sent=0, detail=None, device_id=None, start_ms=None) -> None:
+                  bytes_sent=0, detail=None, device_id=None, start_ms=None,
+                  playback_session_id=None) -> None:
     global _events_since_prune
     conn = None
     try:
         conn = db.connect()
         conn.execute(
             "INSERT INTO resolver_usage_events "
-            "(kind, video_id, client_ip, user_agent, status, bytes_sent, detail, device_id, start_ms) "
-            "VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s)",
+            "(kind, video_id, client_ip, user_agent, status, bytes_sent, detail, device_id, start_ms, playback_session_id) "
+            "VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s)",
             (str(kind), str(video_id), client_ip, user_agent,
              int(status), int(bytes_sent),
              str(detail)[:240] if detail else detail, device_id or "",
-             int(start_ms) if start_ms is not None else None),
+             int(start_ms) if start_ms is not None else None,
+             playback_session_id),
         )
         _events_since_prune += 1
         if _events_since_prune >= _PRUNE_EVERY_EVENTS:
@@ -107,20 +116,21 @@ def _insert_event(kind, video_id, status, *, client_ip=None, user_agent=None,
 
 
 def record_usage_event(kind, video_id, status, *, client_ip=None, user_agent=None,
-                       bytes_sent=0, detail=None, device_id=None, start_ms=None) -> None:
+                       bytes_sent=0, detail=None, device_id=None, start_ms=None,
+                       playback_session_id=None) -> None:
     """Fire-and-forget event insert; safe to call from request handlers."""
     try:
         asyncio.get_running_loop()
     except RuntimeError:
         _insert_event(kind, video_id, status, client_ip=client_ip, user_agent=user_agent,
                       bytes_sent=bytes_sent, detail=detail, device_id=device_id,
-                      start_ms=start_ms)
+                      start_ms=start_ms, playback_session_id=playback_session_id)
         return
     # A dangling task is fine: _insert_event swallows its own failures.
     asyncio.create_task(asyncio.to_thread(
         _insert_event, kind, video_id, status, client_ip=client_ip,
         user_agent=user_agent, bytes_sent=bytes_sent, detail=detail, device_id=device_id,
-        start_ms=start_ms,
+        start_ms=start_ms, playback_session_id=playback_session_id,
     ))
 
 
@@ -153,6 +163,7 @@ def record_stream_usage(request, response, *, kind, video_id, status=None, detai
     """Record one response, counting the bytes a streaming body actually serves."""
     client_ip, user_agent = client_from_request(request)
     device_id = getattr(getattr(request, "state", None), "usage_device_id", None)
+    playback_session_id = getattr(getattr(request, "state", None), "playback_session_id", None)
     status = response.status_code if status is None else int(status)
     body = getattr(response, "body_iterator", None)
     if body is None:
@@ -161,7 +172,8 @@ def record_stream_usage(request, response, *, kind, video_id, status=None, detai
                            user_agent=user_agent,
                            bytes_sent=len(body_bytes) if isinstance(body_bytes, (bytes, bytearray)) else 0,
                            detail=detail, device_id=device_id,
-                           start_ms=_elapsed_ms(request))
+                           start_ms=_elapsed_ms(request),
+                           playback_session_id=playback_session_id)
         return
 
     async def _counting(iterator):
@@ -176,7 +188,8 @@ def record_stream_usage(request, response, *, kind, video_id, status=None, detai
         finally:
             record_usage_event(kind, video_id, status, client_ip=client_ip,
                                user_agent=user_agent, bytes_sent=served, detail=detail,
-                               device_id=device_id, start_ms=first_ms)
+                               device_id=device_id, start_ms=first_ms,
+                               playback_session_id=playback_session_id)
 
     response.body_iterator = _counting(body)
 

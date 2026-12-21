@@ -1,0 +1,302 @@
+"""Correlated client + server playback session diagnostics for Admin V2 (Stage 4)."""
+
+from __future__ import annotations
+
+from datetime import datetime, timezone
+import logging
+from typing import Any, Optional
+
+logger = logging.getLogger(__name__)
+
+VALID_ROOT_CAUSES = frozenset({
+    "healthy",
+    "source_delay",
+    "server_overload",
+    "network_issue",
+    "decoding_issue",
+    "unknown",
+})
+
+_UPSTREAM_FAILURE_STATUSES = frozenset({429, 502, 504})
+_SERVER_OVERLOAD_STATUSES = frozenset({425, 503})
+
+
+def infer_client_platform(explicit: Optional[str], user_agent: Optional[str]) -> str:
+    """Normalize client platform from explicit tag or User-Agent without exposing IPs."""
+    clean = str(explicit or "").strip().lower()
+    if clean in {"web", "desktop", "android_tv", "android"}:
+        return clean
+    ua = str(user_agent or "").lower()
+    if not ua:
+        return "unknown"
+    if "androidtv" in ua or "google tv" in ua or "exoplayer" in ua or "adulthub-tv" in ua or "okhttp" in ua:
+        return "android_tv"
+    if "android" in ua:
+        return "android"
+    if "adulthub-desktop" in ua or "mpv" in ua or "rust" in ua or "tauri" in ua or "reqwest" in ua:
+        return "desktop"
+    if "mozilla/" in ua or "chrome/" in ua or "firefox/" in ua or "safari/" in ua:
+        return "web"
+    return "unknown"
+
+
+def compute_stalls_per_hour(rebuffer_count: int, playback_duration_ms: Optional[int]) -> Optional[float]:
+    if playback_duration_ms is None or playback_duration_ms < 1000:
+        return None
+    return round((max(0, int(rebuffer_count)) * 3_600_000.0) / float(playback_duration_ms), 2)
+
+
+def classify_session_root_cause(
+    session: dict[str, Any],
+    server_events: list[dict[str, Any]],
+    server_snapshot: Optional[dict[str, Any]] = None,
+) -> tuple[str, str]:
+    """Classify the primary bottleneck cleanly, defaulting to 'unknown' without evidence."""
+    started = bool(session.get("started", False))
+    rebuffer_count = int(session.get("rebuffer_count") or 0)
+    retry_count = int(session.get("retry_count") or 0)
+    dropped_frames = int(session.get("dropped_frames") or 0)
+    first_frame_ms = session.get("first_frame_ms")
+    error_cat = str(session.get("error_category") or "").strip().lower()
+
+    statuses = [int(ev.get("status") or 0) for ev in server_events]
+    start_times = [int(ev["start_ms"]) for ev in server_events if ev.get("start_ms") is not None]
+    max_start_ms = max(start_times) if start_times else None
+
+    snap = server_snapshot or {}
+    gov_level = int(snap.get("level") or 0)
+    cpu_util = snap.get("cpu_utilization")
+    mem_util = snap.get("memory_utilization")
+    server_saturated = (
+        gov_level >= 2
+        or (cpu_util is not None and float(cpu_util) >= 0.85)
+        or (mem_util is not None and float(mem_util) >= 0.85)
+        or any(s in _SERVER_OVERLOAD_STATUSES for s in statuses)
+    )
+
+    # 1. Client decoding failure or heavy frame drops without upstream/server stall
+    if error_cat == "decoder" or (dropped_frames >= 30 and rebuffer_count == 0 and retry_count == 0):
+        return "decoding_issue", "Client decoder error or excessive dropped frames"
+
+    # 2. Server overload (CPU/RAM saturation or 425/503 throttling)
+    if server_saturated and (not started or rebuffer_count > 0 or retry_count > 0 or (max_start_ms or 0) >= 1500):
+        return "server_overload", "Resolver CPU/memory saturation or 425/503 throttling during session"
+
+    # 3. Upstream source delay (502/504/429 or slow upstream TTFB)
+    upstream_fail = any(s in _UPSTREAM_FAILURE_STATUSES for s in statuses)
+    if upstream_fail or (max_start_ms is not None and max_start_ms >= 2500):
+        return "source_delay", "Upstream Telegram latency, timeout, or FloodWait during session"
+
+    # 4. Network delivery issue between resolver and client
+    has_degradation = (
+        rebuffer_count > 0
+        or retry_count > 0
+        or error_cat in {"network", "http"}
+        or any(s == 499 for s in statuses)
+    )
+    if has_degradation:
+        fast_server = bool(server_events) and (max_start_ms is None or max_start_ms < 1000) and not upstream_fail
+        if fast_server or error_cat in {"network", "http"}:
+            return "network_issue", "Client rebuffering, retries, or network error while server delivery was healthy"
+        return "unknown", "Stalls or retries occurred without correlated server delivery telemetry"
+
+    # 5. Clean started session
+    if started and first_frame_ms is not None:
+        return "healthy", "Playback started cleanly with no stalls or upstream errors"
+
+    return "unknown", "Insufficient telemetry to attribute playback outcome"
+
+
+def _correlate_usage_rows(
+    usage_rows: list[dict[str, Any]],
+    *,
+    session_id: str,
+    device_id: str,
+    video_id: Optional[str],
+    ended_epoch: float,
+    duration_ms: Optional[int],
+) -> list[dict[str, Any]]:
+    matched = [r for r in usage_rows if r.get("playback_session_id") == session_id]
+    if matched:
+        return matched
+    window_s = max(120.0, min(14400.0, float(duration_ms or 0) / 1000.0 + 30.0))
+    win_start = ended_epoch - window_s
+    win_end = ended_epoch + 15.0
+    out = []
+    for row in usage_rows:
+        ts_val = row.get("ts_epoch")
+        if ts_val is None or ts_val < win_start or ts_val > win_end:
+            continue
+        if device_id and row.get("device_id") and row.get("device_id") != device_id:
+            continue
+        if video_id and row.get("video_id") and row.get("video_id") != video_id:
+            continue
+        if device_id or video_id:
+            out.append(row)
+    return out
+
+
+def _iso_timestamp(value: Any) -> Optional[str]:
+    if value is None:
+        return None
+    if isinstance(value, datetime):
+        return value.isoformat()
+    if isinstance(value, (int, float)):
+        return datetime.fromtimestamp(float(value), tz=timezone.utc).isoformat().replace("+00:00", "Z")
+    return str(value)
+
+
+def _percentile(values: list[int], pct: float) -> Optional[int]:
+    if not values:
+        return None
+    ordered = sorted(values)
+    idx = min(len(ordered) - 1, max(0, round((len(ordered) - 1) * pct)))
+    return int(ordered[idx])
+
+
+def _current_server_snapshot() -> dict[str, Any]:
+    snap: dict[str, Any] = {}
+    try:
+        from common.adaptive_throttle import get_default_governor
+        snap = dict(get_default_governor().snapshot())
+    except Exception:
+        snap = {}
+    try:
+        from resolver.providers.telegram_download import _global_stream_manager
+        if _global_stream_manager is not None and hasattr(_global_stream_manager, "get_adaptive_advice"):
+            snap["stream_advice"] = _global_stream_manager.get_adaptive_advice()
+    except Exception:
+        pass
+    return snap
+
+
+def read_playback_sessions(
+    conn: Any,
+    *,
+    limit: int = 50,
+    offset: int = 0,
+    root_cause: Optional[str] = None,
+    client_platform: Optional[str] = None,
+    server_snapshot: Optional[dict[str, Any]] = None,
+) -> dict[str, Any]:
+    """Read correlated client+server playback session history from PostgreSQL."""
+    bounded_limit = max(1, min(int(limit), 100))
+    bounded_offset = max(0, int(offset))
+    snap = server_snapshot if server_snapshot is not None else _current_server_snapshot()
+
+    quality_rows = conn.execute(
+        "SELECT q.ts, EXTRACT(EPOCH FROM q.ts), q.session_id, q.device_id, q.user_agent, "
+        "q.started, q.first_frame_ms, q.rebuffer_count, q.rebuffer_duration_ms, "
+        "q.seek_resume_count, q.seek_resume_avg_ms, q.seek_instant_count, "
+        "q.dropped_frames, q.retry_count, q.video_id, q.client_platform, "
+        "q.playback_duration_ms, q.post_cancel_bytes, q.error_category, "
+        "q.buffer_profile, q.bitrate_bps, COALESCE(v.title, '') "
+        "FROM resolver_playback_quality_events q "
+        "LEFT JOIN videos v ON v.id = q.video_id "
+        "WHERE q.ts >= NOW() - interval '14 days' "
+        "ORDER BY q.ts DESC LIMIT 250"
+    ).fetchall()
+
+    usage_rows_raw = conn.execute(
+        "SELECT EXTRACT(EPOCH FROM ts), kind, video_id, status, bytes_sent, "
+        "start_ms, device_id, playback_session_id, detail "
+        "FROM resolver_usage_events "
+        "WHERE kind IN ('playback', 'prewarm') AND ts >= NOW() - interval '14 days' "
+        "ORDER BY ts DESC LIMIT 1000"
+    ).fetchall()
+
+    usage_rows = [
+        {
+            "ts_epoch": float(r[0]) if r[0] is not None else None,
+            "kind": r[1],
+            "video_id": r[2],
+            "status": int(r[3]) if r[3] is not None else 0,
+            "bytes_sent": int(r[4] or 0),
+            "start_ms": int(r[5]) if r[5] is not None else None,
+            "device_id": r[6] or "",
+            "playback_session_id": r[7],
+            "detail": r[8],
+        }
+        for r in usage_rows_raw
+    ]
+
+    enriched: list[dict[str, Any]] = []
+    cause_counts: dict[str, int] = dict.fromkeys(VALID_ROOT_CAUSES, 0)
+    for row in quality_rows:
+        session_dict = {
+            "recorded_at": _iso_timestamp(row[0]),
+            "session_id": row[2],
+            "device_label": (str(row[4] or "")[:80] or (str(row[3] or "")[:24] or "Unknown device")),
+            "started": bool(row[5]),
+            "first_frame_ms": int(row[6]) if row[6] is not None else None,
+            "rebuffer_count": int(row[7] or 0),
+            "rebuffer_duration_ms": int(row[8] or 0),
+            "seek_resume_count": int(row[9] or 0),
+            "seek_resume_avg_ms": int(row[10]) if row[10] is not None else None,
+            "seek_instant_count": int(row[11] or 0),
+            "dropped_frames": int(row[12] or 0),
+            "retry_count": int(row[13] or 0),
+            "video_id": row[14],
+            "video_title": row[21] or row[14] or None,
+            "client_platform": infer_client_platform(row[15], row[4]),
+            "playback_duration_ms": int(row[16]) if row[16] is not None else None,
+            "post_cancel_bytes": int(row[17]) if row[17] is not None else None,
+            "error_category": row[18],
+            "buffer_profile": row[19],
+            "bitrate_bps": int(row[20]) if row[20] is not None else None,
+        }
+        matched_server = _correlate_usage_rows(
+            usage_rows,
+            session_id=row[2],
+            device_id=row[3] or "",
+            video_id=row[14],
+            ended_epoch=float(row[1] or 0.0),
+            duration_ms=session_dict["playback_duration_ms"],
+        )
+        cause, reason = classify_session_root_cause(session_dict, matched_server, snap)
+        stalls_h = compute_stalls_per_hour(session_dict["rebuffer_count"], session_dict["playback_duration_ms"])
+        server_start_ms = [ev["start_ms"] for ev in matched_server if ev.get("start_ms") is not None]
+        session_dict.update({
+            "root_cause": cause,
+            "root_cause_reason": reason,
+            "stalls_per_hour": stalls_h,
+            "server_events_count": len(matched_server),
+            "server_bytes_sent": sum(ev["bytes_sent"] for ev in matched_server),
+            "server_ttfb_max_ms": max(server_start_ms) if server_start_ms else None,
+            "server_statuses": sorted({ev["status"] for ev in matched_server if ev["status"] >= 400}),
+        })
+        cause_counts[cause] = cause_counts.get(cause, 0) + 1
+        enriched.append(session_dict)
+
+    filtered = enriched
+    if root_cause and root_cause in VALID_ROOT_CAUSES:
+        filtered = [s for s in filtered if s["root_cause"] == root_cause]
+    if client_platform and client_platform in {"web", "desktop", "android_tv", "android", "unknown"}:
+        filtered = [s for s in filtered if s["client_platform"] == client_platform]
+
+    ff_vals = [s["first_frame_ms"] for s in filtered if s["first_frame_ms"] is not None]
+    seek_vals = [s["seek_resume_avg_ms"] for s in filtered if s["seek_resume_avg_ms"] is not None]
+    total_dur_ms = sum(s["playback_duration_ms"] or 0 for s in filtered)
+    total_rebuffers = sum(s["rebuffer_count"] for s in filtered)
+    total_rebuffer_ms = sum(s["rebuffer_duration_ms"] for s in filtered)
+    total_post_cancel = sum(s["post_cancel_bytes"] or 0 for s in filtered)
+
+    return {
+        "ok": True,
+        "total": len(filtered),
+        "limit": bounded_limit,
+        "offset": bounded_offset,
+        "summary": {
+            "sessions": len(filtered),
+            "first_frame_p50_ms": _percentile(ff_vals, 0.5),
+            "first_frame_p95_ms": _percentile(ff_vals, 0.95),
+            "seek_resume_avg_ms": int(round(sum(seek_vals) / len(seek_vals))) if seek_vals else None,
+            "stalls_per_hour": compute_stalls_per_hour(total_rebuffers, total_dur_ms),
+            "rebuffer_count": total_rebuffers,
+            "rebuffer_duration_ms": total_rebuffer_ms,
+            "post_cancel_bytes": total_post_cancel,
+            "cause_counts": cause_counts,
+        },
+        "server_buffer_advice": snap.get("stream_advice"),
+        "sessions": filtered[bounded_offset:bounded_offset + bounded_limit],
+    }

@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import asyncio
 from collections import OrderedDict, defaultdict
+from dataclasses import dataclass
 import logging
 import time
 from typing import (
@@ -25,6 +26,16 @@ from common.transfer_priority import transfer_role
 from resolver.transfer_metrics import begin_provider_attempt, end_provider_attempt, get_transfer_metrics
 
 logger = logging.getLogger(__name__)
+
+
+@dataclass(frozen=True)
+class StreamBufferPlan:
+    """Adaptive per-stream buffer sizing computed from bitrate, link stability, and memory."""
+
+    buffer_seconds: float
+    read_ahead_blocks: int
+    stream_workers: int
+    reason: str
 
 
 class _CacheEntry:
@@ -234,6 +245,16 @@ class ParallelTelegramStreamManager:
         self._active_workers: int = 0
         self._worker_tasks: Set[asyncio.Task] = set()
         self._closed: bool = False
+        self._ewma_throughput_bps: Optional[float] = None
+        self._key_throughput_bps: OrderedDict[str, float] = OrderedDict()
+        self._key_instability: OrderedDict[str, float] = OrderedDict()
+        self._key_worker_limits: Dict[str, int] = {}
+        self._active_streams_by_key: Dict[str, int] = defaultdict(int)
+        self._session_streams: Dict[
+            Tuple[str, str], Tuple[object, Dict[Tuple[str, int], _Job], int, int]
+        ] = {}
+        self._cancelled_post_seek_jobs: int = 0
+        self._cancelled_post_seek_bytes: int = 0
 
     def _evict_unpinned_locked(self, needed_bytes: int) -> None:
         """Evict unpinned entries until we can accommodate needed_bytes."""
@@ -278,7 +299,8 @@ class ParallelTelegramStreamManager:
         return sum(1 for j in self._jobs.values() if j.started and j.background)
 
     def _can_start_job_locked(self, j: _Job) -> bool:
-        if self._running_jobs_by_key[j.key] >= self.workers:
+        key_limit = min(self.workers, self._key_worker_limits.get(j.key, self.workers))
+        if self._running_jobs_by_key[j.key] >= key_limit:
             return False
         if (self.account_workers is not None and j.account_id
                 and self._running_jobs_by_account[j.account_id] >= self.account_workers):
@@ -422,7 +444,10 @@ class ParallelTelegramStreamManager:
                     break
                 except asyncio.TimeoutError:
                     exc = asyncio.TimeoutError(f"Block fetch timed out after {timeout_seconds}s")
-                    metrics.add_provider_dropped(end_provider_attempt(attempt_token), role)
+                    dropped = end_provider_attempt(attempt_token)
+                    metrics.add_provider_dropped(dropped, role)
+                    async with self._lock:
+                        self._bump_instability_locked(job.cache_key, 1.0)
                     if attempt < attempts:
                         logger.warning(
                             "Block fetch for %s block %s timed out after %ss "
@@ -430,10 +455,14 @@ class ParallelTelegramStreamManager:
                             job.key, job.block_index, timeout_seconds, attempt, attempts,
                         )
                 except asyncio.CancelledError:
-                    metrics.add_provider_dropped(end_provider_attempt(attempt_token), role)
+                    dropped = end_provider_attempt(attempt_token)
+                    metrics.add_provider_dropped(dropped, role)
                     if job.preempted:
                         preempted = True
                     else:
+                        if dropped > 0:
+                            async with self._lock:
+                                self._cancelled_post_seek_bytes += dropped
                         exc = asyncio.CancelledError()
                     break
                 except BaseException as e:
@@ -504,7 +533,180 @@ class ParallelTelegramStreamManager:
 
         self._jobs.pop((job.key, job.block_index), None)
 
+    def _bump_instability_locked(self, key: str, delta: float) -> None:
+        cur = self._key_instability.get(key, 0.0)
+        self._key_instability[key] = min(10.0, cur + delta)
+        self._key_instability.move_to_end(key)
+        while len(self._key_instability) > 128:
+            self._key_instability.popitem(last=False)
+
+    def _record_block_rate_locked(self, key: str, size: int, elapsed_s: float) -> None:
+        if size <= 0:
+            return
+        rate_bps = (float(size) * 8.0) / max(0.005, float(elapsed_s))
+        if self._ewma_throughput_bps is None:
+            self._ewma_throughput_bps = rate_bps
+        else:
+            self._ewma_throughput_bps = 0.35 * rate_bps + 0.65 * self._ewma_throughput_bps
+        prev = self._key_throughput_bps.get(key)
+        self._key_throughput_bps[key] = (
+            rate_bps if prev is None else (0.4 * rate_bps + 0.6 * prev)
+        )
+        self._key_throughput_bps.move_to_end(key)
+        while len(self._key_throughput_bps) > 128:
+            self._key_throughput_bps.popitem(last=False)
+        if key in self._key_instability:
+            decayed = self._key_instability[key] * 0.8
+            if decayed < 0.05:
+                self._key_instability.pop(key, None)
+            else:
+                self._key_instability[key] = decayed
+
+    def _governor_snapshot_safe(self) -> Optional[dict]:
+        if self.resource_governor is None:
+            return None
+        try:
+            snap = self.resource_governor.snapshot()
+            return snap if isinstance(snap, dict) else None
+        except Exception:
+            return None
+
+    def _target_buffer_params(
+        self,
+        eff_bitrate: int,
+        tp_bps: Optional[float],
+        instability: float,
+    ) -> Tuple[float, int, str]:
+        if instability >= 0.8:
+            return 40.0, self.workers, "unstable_link"
+        if tp_bps is not None and tp_bps > 0:
+            headroom = tp_bps / float(eff_bitrate)
+            if headroom < 1.6:
+                return 36.0, self.workers, "low_headroom"
+            if headroom >= 4.0 and instability < 0.2:
+                return 12.0, min(self.workers, 1), "fast_stable_link"
+            if headroom >= 2.5 and instability < 0.4:
+                return 16.0, min(self.workers, 2), "stable_link"
+        return 20.0, self.workers, "balanced"
+
+    def compute_stream_buffer_plan(
+        self,
+        *,
+        key: str = "",
+        bitrate_bps: Optional[int] = None,
+        background: bool = False,
+        gov_snapshot: Optional[dict] = None,
+    ) -> StreamBufferPlan:
+        """Select buffer seconds, read-ahead blocks, and workers dynamically."""
+        default_blocks = self.read_ahead_bytes // self.block_size
+        if background or default_blocks <= 0:
+            return StreamBufferPlan(12.0, default_blocks, self.workers, "background" if background else "disabled")
+
+        snap = gov_snapshot if gov_snapshot is not None else self._governor_snapshot_safe()
+        mem_util = snap.get("memory_utilization") if isinstance(snap, dict) else None
+        cache_util = (
+            float(self._current_cache_bytes + self._reserved_inflight_bytes)
+            / float(max(1, self.max_cache_bytes))
+        )
+        instability = self._key_instability.get(key, 0.0) if key else 0.0
+        tp_bps = (self._key_throughput_bps.get(key) if key else None) or self._ewma_throughput_bps
+
+        high_mem = (mem_util is not None and mem_util >= 0.85) or cache_util >= 0.85
+        medium_mem = (mem_util is not None and mem_util >= 0.65) or cache_util >= 0.65
+
+        # Preserve exact defaults when no adaptive signals are present.
+        if bitrate_bps is None and not high_mem and not medium_mem and instability <= 0.2:
+            return StreamBufferPlan(16.0, default_blocks, self.workers, "default")
+
+        eff_bitrate = max(500_000, int(bitrate_bps or 4_000_000))
+        target_seconds, stream_workers, reason = self._target_buffer_params(
+            eff_bitrate, tp_bps, instability
+        )
+
+        if high_mem:
+            target_seconds = min(target_seconds, 8.0)
+            stream_workers = min(stream_workers, 1 if cache_util >= 0.9 else 2)
+            max_blocks = max(1, min(default_blocks, 4))
+            reason = "memory_pressure"
+        elif medium_mem:
+            target_seconds = min(target_seconds, 20.0)
+            avail = max(self.block_size, int((self.max_cache_bytes - self._current_cache_bytes) * 0.5))
+            max_blocks = max(1, min(default_blocks, avail // self.block_size))
+            reason = "balanced_memory"
+        else:
+            max_blocks = default_blocks
+
+        target_bytes = int((float(eff_bitrate) / 8.0) * target_seconds)
+        blocks = max(1, min(max_blocks, (target_bytes + self.block_size - 1) // self.block_size))
+        return StreamBufferPlan(
+            buffer_seconds=round(target_seconds, 1),
+            read_ahead_blocks=blocks,
+            stream_workers=max(1, min(self.workers, stream_workers)),
+            reason=reason,
+        )
+
+    def get_adaptive_advice(self, *, bitrate_bps: Optional[int] = None) -> Dict[str, Any]:
+        """Return client buffering recommendations aligned with server telemetry."""
+        plan = self.compute_stream_buffer_plan(bitrate_bps=bitrate_bps)
+        snap = self._governor_snapshot_safe() or {}
+        if plan.reason == "memory_pressure":
+            profile = "low_memory"
+            min_ms, max_ms, rebuf_ms = 5_000, 15_000, 2_500
+        elif plan.buffer_seconds >= 30.0:
+            profile = "large"
+            min_ms, max_ms, rebuf_ms = 12_000, 60_000, 3_500
+        elif plan.buffer_seconds <= 12.0:
+            profile = "fast_start"
+            min_ms, max_ms, rebuf_ms = 3_000, 20_000, 1_200
+        else:
+            profile = "standard"
+            min_ms, max_ms, rebuf_ms = 6_000, 40_000, 2_000
+        return {
+            "recommended_profile": profile,
+            "target_buffer_seconds": plan.buffer_seconds,
+            "min_buffer_ms": min_ms,
+            "max_buffer_ms": max_ms,
+            "rebuffer_ms": rebuf_ms,
+            "parallel_downloads": plan.stream_workers,
+            "reason": plan.reason,
+            "memory_pressure": snap.get("memory_utilization"),
+            "ewma_throughput_mbps": (
+                round(self._ewma_throughput_bps / 1_000_000.0, 2)
+                if self._ewma_throughput_bps is not None else None
+            ),
+            "cancelled_post_seek_jobs": self._cancelled_post_seek_jobs,
+            "cancelled_post_seek_bytes": self._cancelled_post_seek_bytes,
+        }
+
+    def _cancel_superseded_session_locked(
+        self,
+        key: str,
+        playback_session_id: str,
+        keep_start_blk: int,
+        keep_end_blk: int,
+    ) -> int:
+        prev = self._session_streams.get((key, playback_session_id))
+        if not prev:
+            return 0
+        old_token, old_jobs, old_start, old_end = prev
+        # If the new request is inside or right at the edge of the existing window, keep prefetches warm.
+        if keep_start_blk >= old_start and keep_start_blk <= old_end + 1:
+            return 0
+        cancelled = 0
+        for job_map_key, job in list(old_jobs.items()):
+            if keep_start_blk <= job.block_index <= keep_end_blk:
+                continue
+            had_consumers = bool(job.consumers)
+            self._release_consumer_locked(job, old_token)
+            old_jobs.pop(job_map_key, None)
+            if had_consumers and len(job.consumers) == 0:
+                cancelled += 1
+        if cancelled:
+            self._cancelled_post_seek_jobs += cancelled
+        return cancelled
+
     def _store_fetched_block_locked(self, job: _Job, data: bytes, start_time: float) -> None:
+        self._record_block_rate_locked(job.cache_key, len(data), time.monotonic() - start_time)
         cache_key = (job.cache_key, job.block_index)
         now = time.monotonic()
         expires_at = now + self.cache_ttl_seconds
@@ -550,6 +752,76 @@ class ParallelTelegramStreamManager:
                     exc or RuntimeError("Block fetch failed")
                 )
 
+    async def _register_active_stream(
+        self,
+        key: str,
+        effective_job_key: str,
+        plan: StreamBufferPlan,
+        consumer_token: object,
+        registered_jobs: Dict[Tuple[str, int], _Job],
+        start_block: int,
+        last_block: int,
+        background: bool,
+        playback_session_id: Optional[str],
+    ) -> None:
+        window_end = min(last_block, start_block + plan.read_ahead_blocks)
+        async with self._lock:
+            self._active_streams_by_key[effective_job_key] += 1
+            self._key_worker_limits[effective_job_key] = plan.stream_workers
+            if playback_session_id and not background:
+                self._cancel_superseded_session_locked(
+                    key, playback_session_id, start_block, window_end
+                )
+                self._session_streams[(key, playback_session_id)] = (
+                    consumer_token, registered_jobs, start_block, window_end
+                )
+
+    async def _unregister_active_stream(
+        self,
+        key: str,
+        effective_job_key: str,
+        consumer_token: object,
+        background: bool,
+        playback_session_id: Optional[str],
+    ) -> None:
+        async with self._lock:
+            if playback_session_id and not background:
+                cur = self._session_streams.get((key, playback_session_id))
+                if cur and cur[0] is consumer_token:
+                    self._session_streams.pop((key, playback_session_id), None)
+            remaining = self._active_streams_by_key.get(effective_job_key, 1) - 1
+            if remaining <= 0:
+                self._active_streams_by_key.pop(effective_job_key, None)
+                self._key_worker_limits.pop(effective_job_key, None)
+            else:
+                self._active_streams_by_key[effective_job_key] = remaining
+
+    async def _maybe_refresh_adaptive_plan(
+        self,
+        key: str,
+        effective_job_key: str,
+        bitrate_bps: Optional[int],
+        background: bool,
+    ) -> int:
+        plan = self.compute_stream_buffer_plan(
+            key=key, bitrate_bps=bitrate_bps, background=background,
+        )
+        async with self._lock:
+            self._key_worker_limits[effective_job_key] = plan.stream_workers
+        return plan.read_ahead_blocks
+
+    async def _unpin_safe(self, entry: Optional[_CacheEntry]) -> None:
+        if entry is not None:
+            await self._unpin(entry)
+
+    def _slice_block_chunk(
+        self, entry: _CacheEntry, cur_blk: int, start_offset: int, end_offset: int
+    ) -> bytes:
+        blk_start = cur_blk * self.block_size
+        s_start = max(0, start_offset - blk_start)
+        s_end = min(len(entry.data), end_offset - blk_start)
+        return entry.data[s_start:s_end]
+
     async def stream(
         self,
         key: str,
@@ -560,8 +832,10 @@ class ParallelTelegramStreamManager:
         job_key: Optional[str] = None,
         account_id: Optional[str] = None,
         background: bool = False,
+        bitrate_bps: Optional[int] = None,
+        playback_session_id: Optional[str] = None,
     ) -> AsyncIterator[bytes]:
-        """Stream byte range with bounded parallel fetching and prefetching."""
+        """Stream byte range with adaptive parallel fetching and prefetching."""
         if self._closed:
             raise RuntimeError("ParallelTelegramStreamManager is closed")
         _validate_stream_request(key, offset, length, total)
@@ -579,17 +853,31 @@ class ParallelTelegramStreamManager:
         B = self.block_size
         start_block = start_offset // B
         last_block = (end_offset - 1) // B
-        read_ahead_blocks = self.read_ahead_bytes // B
+        gov_snap = self._governor_snapshot_safe()
+        plan = self.compute_stream_buffer_plan(
+            key=key, bitrate_bps=bitrate_bps, background=background, gov_snapshot=gov_snap,
+        )
+        read_ahead_blocks = plan.read_ahead_blocks
 
         consumer_token = object()
         registered_jobs: Dict[Tuple[str, int], _Job] = {}
         current_pinned: Optional[_CacheEntry] = None
         idle = _IdleTracker(get_transfer_metrics(), background)
 
+        await self._register_active_stream(
+            key, effective_job_key, plan, consumer_token, registered_jobs,
+            start_block, last_block, background, playback_session_id,
+        )
+
         try:
             for cur_blk in range(start_block, last_block + 1):
                 if self._closed:
                     raise RuntimeError("ParallelTelegramStreamManager is closed")
+
+                if cur_blk > start_block and cur_blk % 4 == 0:
+                    read_ahead_blocks = await self._maybe_refresh_adaptive_plan(
+                        key, effective_job_key, bitrate_bps, background,
+                    )
 
                 # SEEK79 B3: mark demand_in_flight before acquiring the block.
                 # Bytes fetched during acquisition are demand-driven, not idle.
@@ -609,10 +897,7 @@ class ParallelTelegramStreamManager:
                     registered_jobs.pop((effective_job_key, cur_blk), None)
 
                 # Slice chunk
-                blk_start = cur_blk * B
-                s_start = max(0, start_offset - blk_start)
-                s_end = min(len(entry.data), end_offset - blk_start)
-                chunk = entry.data[s_start:s_end]
+                chunk = self._slice_block_chunk(entry, cur_blk, start_offset, end_offset)
 
                 try:
                     if chunk:
@@ -621,15 +906,17 @@ class ParallelTelegramStreamManager:
                         yield chunk
                 finally:
                     # On resume from yield release previous pin BEFORE acquiring next block
-                    if current_pinned is not None:
-                        await self._unpin(current_pinned)
-                        current_pinned = None
+                    await self._unpin_safe(current_pinned)
+                    current_pinned = None
 
         finally:
             idle.close()
-            if current_pinned is not None:
-                await self._unpin(current_pinned)
-                current_pinned = None
+            await self._unpin_safe(current_pinned)
+            current_pinned = None
+
+            await self._unregister_active_stream(
+                key, effective_job_key, consumer_token, background, playback_session_id
+            )
 
             await self._release_registered_jobs(registered_jobs, consumer_token)
 

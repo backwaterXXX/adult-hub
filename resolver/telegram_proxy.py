@@ -4,6 +4,7 @@ from __future__ import annotations
 import logging
 import asyncio
 from dataclasses import dataclass
+import re
 from typing import Any, Callable, Optional
 import os
 
@@ -24,6 +25,18 @@ _pending_size_records: set = set()
 # Nginx-style "client closed request": the connection went away before the
 # first response byte. It is not a provider or server failure.
 _CLIENT_CLOSED_REQUEST = 499
+_PLAYBACK_SESSION_RE = re.compile(r"^[A-Za-z0-9_-]{8,64}$")
+
+
+def _extract_playback_session_id(request: Request) -> Optional[str]:
+    try:
+        headers = getattr(request, "headers", None)
+        raw = (headers.get("x-playback-session-id") or "").strip() if headers else ""
+    except Exception:
+        return None
+    if raw and _PLAYBACK_SESSION_RE.fullmatch(raw):
+        return raw
+    return None
 
 
 @dataclass(frozen=True)
@@ -530,7 +543,15 @@ async def proxy_telegram_response(  # noqa: C901 - lease lifecycle and truthfuln
             disconnect_watcher_task = services.asyncio.create_task(
                 _watch_for_disconnect(receive, disconnect_event))
 
-        with transfer_priority.transfer_role("background" if role in {"background", "probe"} else "playback"):
+        playback_session_id = _extract_playback_session_id(request)
+        if playback_session_id and hasattr(request, "state"):
+            try:
+                request.state.playback_session_id = playback_session_id
+            except Exception:
+                pass
+
+        with transfer_priority.transfer_role("background" if role in {"background", "probe"} else "playback"), \
+             transfer_priority.playback_session_id_context(playback_session_id):
             stream = await _open_download(services, prov, ref, offset, length)
             # The first chunk decides whether the response can carry bytes at all: a message that no
             # longer exists must answer 404 here, before the status line and headers are sent.

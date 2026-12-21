@@ -505,6 +505,8 @@ async def get_version_discovery() -> JSONResponse:
             # before it sends metrics_version=2 or the v1 pHash routes.
             "video_phash": _client_phash_enabled(),
             "playback_quality_metrics_version": PLAYBACK_QUALITY_METRICS_VERSION,
+            "adaptive_buffering": True,
+            "session_diagnostics": True,
         },
         "endpoints": {
             "auth": "/api/v1/auth",
@@ -1786,6 +1788,59 @@ def _playback_quality_metrics(payload: dict[str, Any], version: int) -> dict[str
     return metrics
 
 
+_PLAYBACK_QUALITY_OPTIONAL_TEXT = {
+    "video_id": 160,
+    "buffer_profile": 32,
+}
+_PLAYBACK_QUALITY_PLATFORMS = frozenset({"web", "desktop", "android_tv", "android", "unknown"})
+_PLAYBACK_QUALITY_ERROR_CATEGORIES = frozenset({"decoder", "network", "http", "none", "unknown"})
+
+
+def _validated_optional_enum(raw: Any, name: str, allowed: frozenset[str]) -> str | None:
+    if raw is None:
+        return None
+    if not isinstance(raw, str) or raw.strip().lower() not in allowed:
+        raise BoundedValidationError(f"{name} is invalid")
+    return raw.strip().lower()
+
+
+def _playback_quality_diagnostics(payload: dict[str, Any]) -> dict[str, Any]:
+    """Validate additive Stage 4 session fields without altering omitted v1/v2 dicts."""
+    out: dict[str, Any] = {}
+    int_limits = {
+        "playback_duration_ms": 86_400_000,
+        "post_cancel_bytes": 10_000_000_000,
+        "bitrate_bps": 500_000_000,
+    }
+    for name, maximum in int_limits.items():
+        val = payload.get(name)
+        if val is not None:
+            if type(val) is not int or val < 0 or val > maximum:
+                raise BoundedValidationError(f"{name} must be an integer between 0 and {maximum}")
+            out[name] = val
+
+    for name, max_len in _PLAYBACK_QUALITY_OPTIONAL_TEXT.items():
+        val = payload.get(name)
+        if val is not None:
+            if not isinstance(val, str):
+                raise BoundedValidationError(f"{name} must be a string")
+            cleaned = val.strip()[:max_len] or None
+            if cleaned is not None:
+                out[name] = cleaned
+
+    plat = _validated_optional_enum(
+        payload.get("client_platform"), "client_platform", _PLAYBACK_QUALITY_PLATFORMS
+    )
+    if plat is not None:
+        out["client_platform"] = plat
+    err_cat = _validated_optional_enum(
+        payload.get("error_category"), "error_category", _PLAYBACK_QUALITY_ERROR_CATEGORIES
+    )
+    if err_cat is not None:
+        out["error_category"] = err_cat
+    return out
+
+
 def _validate_playback_quality_payload(payload: dict[str, Any]) -> tuple[str, dict[str, Any]]:
     """Validate a v1 (complete) or v2 (partial) playback quality report.
 
@@ -1820,6 +1875,7 @@ def _validate_playback_quality_payload(payload: dict[str, Any]) -> tuple[str, di
 
     metrics: dict[str, Any] = {"started": started}
     metrics.update(_playback_quality_metrics(payload, version))
+    metrics.update(_playback_quality_diagnostics(payload))
     return session_id, metrics
 
 
@@ -1938,6 +1994,25 @@ async def get_playback_capabilities(request: Request) -> JSONResponse:
         "pinned_representation_required": True,
         "supports_head_requests": True,
     }
+    try:
+        from resolver.providers.telegram_download import _global_stream_manager
+        if _global_stream_manager is not None and hasattr(_global_stream_manager, "get_adaptive_advice"):
+            capabilities["adaptive_buffering"] = _global_stream_manager.get_adaptive_advice()
+        else:
+            from common.adaptive_throttle import get_default_governor
+            mem_util = get_default_governor().snapshot().get("memory_utilization")
+            capabilities["adaptive_buffering"] = {
+                "recommended_profile": "low_memory" if (mem_util is not None and mem_util >= 0.85) else "standard",
+                "target_buffer_seconds": 8.0 if (mem_util is not None and mem_util >= 0.85) else 20.0,
+                "min_buffer_ms": 5_000 if (mem_util is not None and mem_util >= 0.85) else 6_000,
+                "max_buffer_ms": 15_000 if (mem_util is not None and mem_util >= 0.85) else 40_000,
+                "rebuffer_ms": 2_500 if (mem_util is not None and mem_util >= 0.85) else 2_000,
+                "parallel_downloads": 1 if (mem_util is not None and mem_util >= 0.85) else 3,
+                "reason": "memory_pressure" if (mem_util is not None and mem_util >= 0.85) else "default",
+                "memory_pressure": mem_util,
+            }
+    except Exception:
+        logger.debug("Adaptive buffering advice unavailable", exc_info=True)
     return _api_response(capabilities, status_code=200, cache_control="private, no-store")
 
 

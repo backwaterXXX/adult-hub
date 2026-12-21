@@ -88,6 +88,9 @@ from common.migrations.m0051_backup_recovery_history import (
 from common.migrations.m0052_legacy_proposal_policy import (
     migration as legacy_proposal_policy,
 )
+from common.migrations.m0053_playback_session_diagnostics import (
+    migration as playback_session_diagnostics,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -146,6 +149,7 @@ MIGRATIONS: tuple[Migration, ...] = (
     face_decision_auto_gate,
     backup_recovery_history,
     legacy_proposal_policy,
+    playback_session_diagnostics,
 )
 
 

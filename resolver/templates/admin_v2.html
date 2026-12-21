@@ -356,6 +356,28 @@
           <h3 class="diagnostics-subheading">Catalog coverage</h3>
           <p class="page-intro">How much of the catalog has the extra data. Missing data and a zero are different things: “no data” means the count could not be read.</p>
           <div class="status-grid" id="systemCoverage"></div>
+          <section class="system-playback-sessions" id="systemPlaybackSection" aria-labelledby="systemPlaybackTitle">
+            <div class="panel-heading">
+              <div>
+                <p class="eyebrow">PLAYBACK &amp; BUFFERING</p>
+                <h3 id="systemPlaybackTitle">Correlated playback sessions</h3>
+                <p class="page-intro">Combines player metrics with server delivery to separate source delays, server overload, network issues, and decoding failures.</p>
+              </div>
+              <div>
+                <select id="systemPlaybackCauseFilter" aria-label="Filter playback sessions by cause">
+                  <option value="">All causes</option>
+                  <option value="healthy">Healthy</option>
+                  <option value="source_delay">Source delay</option>
+                  <option value="server_overload">Server overload</option>
+                  <option value="network_issue">Network issue</option>
+                  <option value="decoding_issue">Decoding issue</option>
+                  <option value="unknown">Unknown</option>
+                </select>
+              </div>
+            </div>
+            <div class="status-grid" id="systemPlaybackSummary"></div>
+            <div id="systemPlaybackRows" class="operation-history-list" aria-live="polite"></div>
+          </section>
           <section class="system-failures" aria-labelledby="systemFailuresTitle"><div class="panel-heading"><div><p class="eyebrow">RECENT TASK ERRORS</p><h3 id="systemFailuresTitle">Unresolved failures</h3><p class="page-intro">The ten latest failed tasks, when available.</p></div></div><div id="systemRecentFailures" class="operation-history-list" aria-live="polite"></div></section>
         </section>
           </div>

@@ -23,6 +23,26 @@
   const states = new Map([
     ['healthy', 'Healthy'], ['unavailable', 'Unavailable'], ['not_configured', 'Not configured'], ['unknown', 'Unknown'],
   ]);
+  const causeLabels = new Map([
+    ['healthy', ['Healthy', 'pill-success']],
+    ['source_delay', ['Source delay', 'pill-warning']],
+    ['server_overload', ['Server overload', 'pill-warning']],
+    ['network_issue', ['Network issue', 'pill-warning']],
+    ['decoding_issue', ['Decoding issue', 'pill-warning']],
+    ['unknown', ['Unknown', 'pill-neutral']],
+  ]);
+  const formatPostCancel = bytes => {
+    if (typeof bytes !== 'number' || !Number.isFinite(bytes) || bytes < 0) return 'Unknown';
+    if (bytes >= 1024 * 1024) return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+    if (bytes >= 1024) return `${Math.round(bytes / 1024)} KB`;
+    return `${bytes} B`;
+  };
+  const kpiCard = (label, value, caption) => {
+    const card = el('article', 'metric-card');
+    card.append(el('span', '', label), el('strong', 'metric-value', value));
+    if (caption) card.append(el('span', 'metric-caption', caption));
+    return card;
+  };
   const el = (tag, className, text) => {
     const node = document.createElement(tag);
     if (className) node.className = className;
@@ -34,17 +54,67 @@
     const parsed = value === null || value === undefined ? null : new Date(numeric);
     return parsed && !Number.isNaN(parsed.getTime()) ? parsed.toLocaleString('en-US') : 'Unavailable';
   };
+  function renderPlaybackSessions(payload, failed) {
+    const summaryHost = $('#systemPlaybackSummary');
+    const rowsHost = $('#systemPlaybackRows');
+    if (!summaryHost || !rowsHost) return;
+    summaryHost.replaceChildren();
+    rowsHost.replaceChildren();
+    if (failed || !payload || payload.ok === false || !Array.isArray(payload.sessions)) {
+      rowsHost.append(el('p', 'catalog-state', 'Playback session history is unavailable.'));
+      return;
+    }
+    const s = payload.summary || {};
+    const ffP50 = typeof s.first_frame_p50_ms === 'number' ? `${s.first_frame_p50_ms} ms` : '—';
+    const ffP95 = typeof s.first_frame_p95_ms === 'number' ? `${s.first_frame_p95_ms} ms` : '—';
+    const seekAvg = typeof s.seek_resume_avg_ms === 'number' ? `${s.seek_resume_avg_ms} ms` : '—';
+    const stallsH = typeof s.stalls_per_hour === 'number' ? `${s.stalls_per_hour}/h` : '—';
+    summaryHost.append(
+      kpiCard('First frame (p50 / p95)', `${ffP50} / ${ffP95}`, `${s.sessions ?? 0} session(s)`),
+      kpiCard('Seek resume avg', seekAvg, `Rebuffers: ${s.rebuffer_count ?? 0}`),
+      kpiCard('Stalls per hour', stallsH, `Stall time: ${Math.round((s.rebuffer_duration_ms || 0) / 1000)}s`),
+      kpiCard('Post-cancel transfer', formatPostCancel(s.post_cancel_bytes), payload.server_buffer_advice ? `Buffer: ${payload.server_buffer_advice.target_buffer_seconds}s (${payload.server_buffer_advice.reason})` : 'Adaptive buffer')
+    );
+    if (!payload.sessions.length) {
+      rowsHost.append(el('p', 'catalog-empty', 'No playback sessions recorded for the selected filter.'));
+      return;
+    }
+    for (const item of payload.sessions.slice(0, 15)) {
+      const [causeText, pillClass] = causeLabels.get(item.root_cause) || ['Unknown', 'pill-neutral'];
+      const row = el('div', 'operation-history-row');
+      const copy = el('div');
+      const title = item.video_title || item.session_id || 'Playback session';
+      const platform = item.client_platform || 'unknown';
+      copy.append(el('strong', '', `${title} (${platform})`));
+      const parts = [
+        item.root_cause_reason || causeText,
+        `TTFF: ${typeof item.first_frame_ms === 'number' ? `${item.first_frame_ms} ms` : '—'}`,
+        `Seek: ${typeof item.seek_resume_avg_ms === 'number' ? `${item.seek_resume_avg_ms} ms` : '—'}`,
+        `Stalls: ${item.rebuffer_count ?? 0}`,
+      ];
+      if (typeof item.stalls_per_hour === 'number') parts.push(`${item.stalls_per_hour}/h`);
+      if (typeof item.post_cancel_bytes === 'number') parts.push(`Cancel waste: ${formatPostCancel(item.post_cancel_bytes)}`);
+      parts.push(date(item.recorded_at));
+      copy.append(el('p', '', parts.join(' · ')));
+      row.append(copy, el('span', `status-pill ${pillClass}`, causeText));
+      rowsHost.append(row);
+    }
+  }
   async function loadSystemStatus() {
     const seq = ++requestSeq;
     const host = $('#systemProbeRows');
     if (!host) return;
     host.replaceChildren(el('p', 'catalog-feedback', 'Checking services…'));
+    const causeFilter = ($('#systemPlaybackCauseFilter')?.value || '').trim();
+    const sessionsUrl = `/admin/api/v2/playback/sessions?limit=15${causeFilter ? `&root_cause=${encodeURIComponent(causeFilter)}` : ''}`;
     try {
-      const [payload, taskResult] = await Promise.all([
+      const [payload, taskResult, sessionsResult] = await Promise.all([
         window.AdminV2.getJson('/admin/api/v2/diagnostics/probes').then(value => ({ value }), error => ({ error })),
         window.AdminV2.getJson('/admin/api/v2/tasks?queue=all&state=failed&limit=10&offset=0').then(value => ({ value }), error => ({ error })),
+        window.AdminV2.getJson(sessionsUrl).then(value => ({ value }), error => ({ error })),
       ]);
       if (seq !== requestSeq || !$('#systemStatusView') || $('#systemStatusView').hidden) return;
+      renderPlaybackSessions(sessionsResult.value, Boolean(sessionsResult.error));
       host.replaceChildren();
       if (payload.error || !Array.isArray(payload.value?.services)) {
         host.append(el('p', 'catalog-state', 'Service status is unknown. The latest check could not be completed.'));
@@ -93,8 +163,20 @@
     return route.route === 'maintenance' && route.maintenanceTab === 'status';
   };
   document.addEventListener('adminv2:navigate', () => {
-    if (statusActive()) void loadSystemStatus();
+    const causeSelect = $('#systemPlaybackCauseFilter');
+  if (causeSelect) {
+    causeSelect.addEventListener('change', () => {
+      if (statusActive()) void loadSystemStatus();
+    });
+  }
+  if (statusActive()) void loadSystemStatus();
     else requestSeq += 1;
   });
+  const causeSelect = $('#systemPlaybackCauseFilter');
+  if (causeSelect) {
+    causeSelect.addEventListener('change', () => {
+      if (statusActive()) void loadSystemStatus();
+    });
+  }
   if (statusActive()) void loadSystemStatus();
 })();
