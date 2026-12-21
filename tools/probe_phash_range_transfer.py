@@ -403,7 +403,7 @@ def _fmt_bytes(value: Optional[int]) -> str:
 
 
 def print_windows(results: list[dict]) -> None:
-    print("| profil | pozycja | okno | ffmpeg | bajty | żądania Range | czas | uwaga | zakresy |")
+    print("| profile | position | window | ffmpeg | bytes | range requests | time | note | ranges |")
     print("| --- | --- | --- | --- | --- | --- | --- | --- | --- |")
     for item in results:
         for attempt in item["attempts"]:
@@ -417,18 +417,18 @@ def print_windows(results: list[dict]) -> None:
 
 
 def print_splits(results: list[dict]) -> None:
-    print("| profil | pozycja | bez okna | min. okno nagłówka | min. okno seek |")
+    print("| profile | position | uncapped | min probe window | min seek window |")
     print("| --- | --- | --- | --- | --- |")
     for item in results:
         uncapped = item["uncapped"]
         print(f"| {item['profile']} | {item['timestamp']:.0f}s | "
-              f"{_fmt_bytes(uncapped['bytes'])} / {uncapped['requests']} żądań | "
+              f"{_fmt_bytes(uncapped['bytes'])} / {uncapped['requests']} requests | "
               f"{'-' if item['probe_window'] is None else _fmt_bytes(item['probe_window'])} | "
               f"{'-' if item['seek_window'] is None else _fmt_bytes(item['seek_window'])} |")
 
 
 def print_films(results: list[dict]) -> None:
-    print("| profil | okno | klatki | błędy | EOF | bajty | żądania Range | ffmpeg | czas | pHash |")
+    print("| profile | window | frames | errors | EOF | bytes | range requests | ffmpeg | time | pHash |")
     print("| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |")
     for item in results:
         print(f"| {item['profile']} | {'-' if item['window'] is None else _fmt_bytes(item['window'])} | "
@@ -551,7 +551,7 @@ def profile_results(mode: str, name: str, path: str, duration: float, ffmpeg: st
 
 
 def print_phash(results: list[dict]) -> None:
-    print("| profil | pHash | bajty | żądania do resolvera | czas |")
+    print("| profile | pHash | bytes | resolver requests | time |")
     print("| --- | --- | --- | --- | --- |")
     for item in results:
         print(f"| {item['profile']} | {item['phash']} | {_fmt_bytes(item['bytes'])} | "

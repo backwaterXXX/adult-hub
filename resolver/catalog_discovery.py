@@ -233,7 +233,7 @@ def query_discovery_sections(  # noqa: C901 - curated section pipeline kept in o
     if user_id:
         _fetch(
             section_id="continue_watching",
-            title="Kontynuuj oglądanie",
+            title="Continue watching",
             kind="continue_watching",
             more_params={"sort": "last_watched", "direction": "desc"},
             sort="last_watched",
@@ -244,7 +244,7 @@ def query_discovery_sections(  # noqa: C901 - curated section pipeline kept in o
     # 2. Recently added
     _fetch(
         section_id="recently_added",
-        title="Ostatnio dodane",
+        title="Recently added",
         kind="recently_added",
         more_params={"sort": "latest", "direction": "desc"},
         sort="latest",
@@ -255,7 +255,7 @@ def query_discovery_sections(  # noqa: C901 - curated section pipeline kept in o
     discover_seed = _section_seed(active_seed, "discover")
     _fetch(
         section_id="discover_new",
-        title="Odkryj coś nowego",
+        title="Discover something new",
         kind="discover_new",
         more_params={"sort": "random", "unwatched_only": bool(user_id), "seed": discover_seed},
         sort="random",
@@ -266,7 +266,7 @@ def query_discovery_sections(  # noqa: C901 - curated section pipeline kept in o
     # 4. From your library (surfaces older / less-seen catalog entries without extra full-table md5 sort)
     _fetch(
         section_id="from_library",
-        title="Z Twojej biblioteki",
+        title="From your library",
         kind="from_library",
         more_params={"sort": "latest", "direction": "asc"},
         sort="latest",
@@ -277,7 +277,7 @@ def query_discovery_sections(  # noqa: C901 - curated section pipeline kept in o
     if user_id:
         _fetch(
             section_id="favorites",
-            title="Powróć do ulubionych",
+            title="Return to favorites",
             kind="favorites",
             more_params={"is_favorite": True},
             sort="latest",
@@ -288,7 +288,7 @@ def query_discovery_sections(  # noqa: C901 - curated section pipeline kept in o
     # 6. Short films (<= 20 min, using duration index)
     _fetch(
         section_id="short_films",
-        title="Krótsze filmy",
+        title="Shorter films",
         kind="short_films",
         more_params={"max_duration": 1200, "sort": "latest", "direction": "desc"},
         sort="latest",
@@ -299,7 +299,7 @@ def query_discovery_sections(  # noqa: C901 - curated section pipeline kept in o
     # 7. Long films (>= 40 min, using duration index)
     _fetch(
         section_id="long_films",
-        title="Dłuższe filmy",
+        title="Longer films",
         kind="long_films",
         more_params={"min_duration": 2400, "sort": "latest", "direction": "desc"},
         sort="latest",

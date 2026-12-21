@@ -366,8 +366,7 @@ def _backfill_from_row(video: Dict[str, Any], _row, studio_val: str) -> str:
 
 
 def _apply_scene_match_provenance(video: Dict[str, Any], _row) -> None:
-    # Zachowaj proweniencje dopasowania sceny, aby przebieg zapisu nie
-    # usuwal identyfikatora katalogowego.
+    # Preserve scene-match provenance so sync writes never drop catalog IDs.
     if _row and len(_row) > 9 and _row[9]:
         video["scene_match_source"] = _row[8]
         video["scene_match_external_id"] = _row[9]
@@ -376,11 +375,10 @@ def _apply_scene_match_provenance(video: Dict[str, Any], _row) -> None:
 
 
 def _apply_catalog_title(video: Dict[str, Any], title: str, provider: str, _row) -> str:
-    # Tytul: potwierdzone dopasowanie sceny StashDB/ThePornDB jest kanonicznym
-    # zrodlem tytulu (jak w _apply_matched_scene). Swiezy listing z Telegrama
-    # nie moze go cofnac do podpisu kanalu — inaczej klient traci tytul
-    # katalogowy przy kazdym przebiegu.
-    # Jawne nadpisanie operatora ma pierwszenstwo.
+    # Title: a confirmed StashDB/ThePornDB scene match is the canonical title
+    # source (matching _apply_matched_scene). A fresh Telegram listing must not
+    # revert it to the channel caption, otherwise clients lose the catalog
+    # title on every sync pass. Explicit operator overrides take precedence.
     provider_title = title
     catalog_title = ""
     if _row and len(_row) > 7 and _row[7]:
@@ -562,14 +560,14 @@ def sync_unique_video(
 
     mapped_genres = services.map_categories(genres, title=title)
 
-    # Studio (per-source override); starsze wiersze bez studia są backfillowane.
+    # Studio (per-source override); older rows without a studio are backfilled.
     _row = _load_existing_video_row(conn, comp_id, _existing_rows)
     studio_val = (video.get("studio") or "").strip()
     studio_val = _backfill_from_row(video, _row, studio_val)
     title = _apply_catalog_title(video, title, provider, _row)
 
-    # Obsada: swiezy listing wygrywa, ale pusty NIE kasuje tego, co juz mamy
-    # w DB (backfill/matcher) — inaczej obsada ginalaby do kolejnego backfillu.
+    # Cast: fresh listings win, while empty listings never clear DB cast
+    # (backfill/matcher) so cast is not lost until the next backfill.
     _fresh_perfs, effective_resolution = _resolve_fresh_performers(video, _row, services)
 
     # Normalize performers once so the published metadata stays consistent (deduped order).

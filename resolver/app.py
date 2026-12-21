@@ -273,10 +273,10 @@ except Exception as e:
     logger.critical("FATAL CONFIG ERROR: configuration loader failed unexpectedly: %s", e)
     raise SystemExit(1)
 
-# Wszystkie endpointy resolvera mieszkaja pod /admin (panel, api, play, px).
-# Caddy kieruje /admin* wprost tutaj (bez stripowania), a bezposredni
-# dostep :8090 dziala tak samo. Stare sciezki (/health, /api/*, /play/*, /px)
-# odpowiadaja 307 -> /admin/* dla starszych klientów.
+# All resolver endpoints live under /admin (panel, api, play, px).
+# Caddy forwards /admin* directly here (without stripping), and direct access
+# on :8090 works identically. Legacy paths (/health, /api/*, /play/*, /px)
+# return 307 -> /admin/* for older clients.
 api = APIRouter(prefix="/admin")
 api.include_router(catalog_api_router)
 

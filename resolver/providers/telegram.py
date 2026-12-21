@@ -425,12 +425,12 @@ async def _fetch_history(client, entity, page: int = 1, max_pages: Optional[int]
 
 async def login(phone: str, code: Optional[str] = None,
                 password: Optional[str] = None) -> str:
-    """Logowanie sesji userbota (dwuetapowe, kod z SMS).
+    """Two-step userbot session login (SMS/Telegram verification code).
 
-    Krok 1: ``await login("+48123456789")`` -> wysyla kod, zwraca
-    ``"code_sent:<phone>"``. Krok 2: ``await login("+48123456789",
-    code="12345")`` (+ opcjonalne ``password`` przy 2FA) -> zwraca
-    ``"authorized"``. Gdy sesja juz zalogowana, zwraca ``"already_authorized"``.
+    Step 1: ``await login("+48123456789")`` -> sends code and returns
+    ``"code_sent:<phone>"``. Step 2: ``await login("+48123456789",
+    code="12345")`` (+ optional ``password`` for 2FA) -> returns
+    ``"authorized"``. If already logged in, returns ``"already_authorized"``.
     """
     return await _login_impl(
         phone,
@@ -1250,7 +1250,7 @@ class TelegramProvider(BaseProvider):
             logger.warning("Could not reset Telegram router during provider close", exc_info=True)
 
     async def file_size(self, ref: str) -> Optional[int]:
-        """Rozmiar pliku z cache, bazy albo metadanych wiadomosci (None gdy nieznany)."""
+        """Resolve file size from cache, database, or message metadata (None if unknown)."""
         return await file_size_impl(
             self,
             ref,

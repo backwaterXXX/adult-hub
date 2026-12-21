@@ -100,13 +100,13 @@ def _score_text_signals(
         jaccard = len(shared_title) / len(union_title) if union_title else 0.0
         if len(shared_title) >= 2 or (len(shared_title) == 1 and jaccard >= 0.34):
             score += 6 if jaccard >= 0.45 else 3
-            reasons.append("Podobny tytuł")
+            reasons.append("Similar title")
 
     shared_plot = target["plot_tokens"] & candidate["plot_tokens"]
     if len(shared_plot) >= 2:
         score += min(4, len(shared_plot))
-        if "Podobny tytuł" not in reasons:
-            reasons.append("Podobny opis")
+        if "Similar title" not in reasons:
+            reasons.append("Similar description")
     return score
 
 
@@ -119,7 +119,7 @@ def _score_catalog_signals(
     shared_perf = target["performers"] & candidate["performers"]
     if shared_perf:
         score += min(28, 14 * len(shared_perf))
-        reasons.append("Ten sam wykonawca")
+        reasons.append("Same performer")
 
     same_series = bool(
         (target["series"] and target["series"] == candidate["series"])
@@ -127,21 +127,21 @@ def _score_catalog_signals(
     )
     if same_series:
         score += 12
-        reasons.append("Ta sama seria")
+        reasons.append("Same series")
 
     if target["studio"] and target["studio"] == candidate["studio"]:
         score += 8
-        reasons.append("To samo studio")
+        reasons.append("Same studio")
 
     shared_cats = target["categories"] & candidate["categories"]
     if shared_cats:
         score += min(8, 4 * len(shared_cats))
-        reasons.append("Ta sama kategoria")
+        reasons.append("Same category")
 
     shared_tags = target["tags"] & candidate["tags"]
     if shared_tags:
         score += min(9, 3 * len(shared_tags))
-        reasons.append("Podobne tagi")
+        reasons.append("Similar tags")
     return score
 
 
@@ -164,7 +164,7 @@ def score_related_candidate(
     if target["channel"] and target["channel"] == candidate["channel"]:
         score += 3
         if not reasons:
-            reasons.append("Ten sam kanał")
+            reasons.append("Same channel")
 
     if score <= 0:
         return 0, []

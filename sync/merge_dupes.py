@@ -156,7 +156,7 @@ def _write_keeper_tags(conn, S, idx, keeper, tag_set) -> None:
 
 def _merge_one_cluster(conn, S, idx, keeper, dropped, media_dir) -> int:
     """Tag the keeper, purge the dropped items, and return how many were removed."""
-    # 1. Tagi dubletu na keeperze.
+    # 1. Record duplicate tags on the keeper.
     try:
         row = conn.execute("SELECT tags FROM videos WHERE id = %s", (keeper,)).fetchone()
     except Exception as e:

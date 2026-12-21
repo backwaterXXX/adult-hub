@@ -159,7 +159,7 @@ class RelatedMoviesRankingTest(unittest.TestCase):
 
         score_series, reasons_series = score_related_candidate(target, same_series)
         self.assertGreater(score_series, 0)
-        self.assertIn("Ta sama seria", reasons_series)
+        self.assertIn("Same series", reasons_series)
         for reason in reasons_series:
             self.assertNotIn("%", reason)
 
@@ -207,7 +207,7 @@ class RelatedMoviesRankingTest(unittest.TestCase):
             limit=5,
         )
         self.assertEqual([vid for vid, _ in ranked], ["c1"])
-        self.assertIn("Ten sam wykonawca", ranked[0][1])
+        self.assertIn("Same performer", ranked[0][1])
 
 
 class DiscoveryAndSeededRandomTest(unittest.TestCase):
@@ -388,7 +388,7 @@ class DiscoveryAndSeededRandomTest(unittest.TestCase):
 
         self.assertIsNotNone(result)
         self.assertEqual(result[0].id, "v-old-performer-match")
-        self.assertIn("Ten sam wykonawca", result[0].reasons or [])
+        self.assertIn("Same performer", result[0].reasons or [])
 
     def test_discover_does_not_cache_partial_response_when_section_fails(self):
         clear_discovery_cache()

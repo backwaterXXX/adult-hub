@@ -177,7 +177,7 @@ def db_stats(db_url: str | None, config_path: Path | str,
         try:
             conn = db.connect(db_url)
         except Exception as exc:
-            out["error"] = f"brak połączenia z PostgreSQL: {exc}"[:200]
+            out["error"] = f"PostgreSQL connection unavailable: {exc}"[:200]
             return out
         try:
             _collect_db_stats(conn, out, config_path, media_dir)
