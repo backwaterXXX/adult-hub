@@ -406,3 +406,12 @@ probes, `/variants`, `/api/thumb`, and catalog republication (`425 source_unavai
 sync cursors on transient denials, and prevents shared-queue starvation. Optimization can be disabled
 via `BACKGROUND_RESOURCE_OPTIMIZATION_ENABLED=false` or `sync.background_resource_optimization_enabled: false`.
 Rolling back to 0.8.9 is schema-safe. `INSTALL.md` has the 0.8.10 upgrade and rollback note.
+
+0.8.11 adds no migration: the database stays at `0052`, `0001`–`0052` are unchanged, and an
+upgrade is a version and image change. It enhances multi-account Telegram routing and telemetry:
+per-account metrics now track active playback vs background leases, MTProto metadata/history
+operation latency, and cumulative/latest `FloodWait` durations; task scheduling considers channel
+access tier, active workload/playback priority, latency tier, and recent throughput while strictly
+honoring `FloodWait` and per-account limits; and metadata/history operations fail over cleanly to an
+alternate eligible account on shared channels without interrupting synchronization or causing cursor
+gaps. Rolling back to 0.8.10 is schema-safe. `INSTALL.md` has the 0.8.11 upgrade and rollback note.

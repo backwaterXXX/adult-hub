@@ -38,6 +38,7 @@ For a fast three-command setup on a new system, see the [Quick Start in README.m
    - [Upgrading to and Rolling Back 0.8.8 (Transfer Metrics and Idle Measurement)](#upgrading-to-and-rolling-back-088-transfer-metrics-and-idle-measurement)
    - [Upgrading to and Rolling Back 0.8.9 (Disconnect Classification and ContextVar Fix)](#upgrading-to-and-rolling-back-089-disconnect-classification-and-contextvar-fix)
    - [Upgrading to and Rolling Back 0.8.10 (Adaptive Background Resource Control & Channel Access Guards)](#upgrading-to-and-rolling-back-0810-adaptive-background-resource-control--channel-access-guards)
+   - [Upgrading to and Rolling Back 0.8.11 (Multi-Account Telegram Telemetry, Routing & Failover)](#upgrading-to-and-rolling-back-0811-multi-account-telegram-telemetry-routing--failover)
    - [Schema History, Rollback and Recovery](#schema-history-rollback-and-recovery)
 6. [Storage, Volumes, and Data Persistence](#6-storage-volumes-and-data-persistence)
 7. [Backup and Database Restoration](#7-backup-and-database-restoration)
@@ -941,6 +942,25 @@ can be disabled without rollback via `BACKGROUND_RESOURCE_OPTIMIZATION_ENABLED=f
 
 **Rolling back to 0.8.9 needs no restore.** Both releases are `0052`, so stopping 0.8.10 and
 starting the pinned 0.8.9 digests is a supported rollback with nothing lost. No data is affected.
+
+### Upgrading to and Rolling Back 0.8.11 (Multi-Account Telegram Telemetry, Routing & Failover)
+
+0.8.11 adds **no migration**. The schema stays at `0052`, steps `0001`–`0052` are byte-identical to
+0.8.10, and nothing is created, altered or dropped. An upgrade from 0.8.10 is a version and image
+change only: no `CONFIRM_SCHEMA_UPGRADE`, no `migrate_db.py apply`.
+
+0.8.11 expands multi-account Telegram telemetry (`active_playback_ops`, `active_background_ops`,
+`operation_latency_ms`, `flood_wait_seconds_total`, and `last_flood_wait_seconds` in Admin V2 and
+`/api/v2/telegram/accounts`), routes shared-channel tasks by access tier, role/playback priority,
+operation/stream latency, and throughput within concurrency and `FloodWait` limits, and adds single
+bounded failover across eligible accounts for metadata, thumbnail, file-size, and history fetches
+so single-account channel loss never interrupts sync or drops cursor continuity.
+
+**The order is still stop, pin, verify, start.** Pin both digests before the window
+(`RESOLVER_IMAGE`, `SYNC_IMAGE`, `APP_VERSION=0.8.11`) and start `resolver` and `sync` together.
+
+**Rolling back to 0.8.10 needs no restore.** Both releases are `0052`, so stopping 0.8.11 and
+starting the pinned 0.8.10 digests is a supported rollback with nothing lost. No data is affected.
 
 ### Schema History, Rollback and Recovery
 
