@@ -933,6 +933,7 @@ class BackgroundGateTests(unittest.TestCase):
 
             provider = Provider()
             with patch.dict(os.environ, {"TELEGRAM_PARALLEL_STREAM_ENABLED": "true"}), \
+                 patch.object(playback_prewarm, "_assert_raw_id_read_allowed"), \
                  patch.object(transfer_priority, "priority_enabled", return_value=True), \
                  patch.object(transfer_priority, "playback_active", return_value=True), \
                  patch.object(transfer_priority, "async_wait_for_playback_end",

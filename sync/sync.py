@@ -4,13 +4,16 @@ import argparse
 import hashlib
 import time
 import json
+import random
 from common import db
 from common.performers import is_performer_segment
 import fcntl
 import logging
 from pathlib import Path
-from typing import List, Dict, Any, Optional, Set, Tuple, Iterable
+from typing import List, Dict, Any, Optional, Set, Tuple, Iterable, Callable
 
+from common.adaptive_throttle import AdaptiveResourceGovernor
+from common.telegram_access_guard import TelegramAccessDeferred, assert_telegram_channel_read_allowed
 from sync.category_mapping import map_category, map_categories
 from sync.sync_shutdown import install_signal_handlers, stop_requested
 from sync.db_schema import init_db as _init_db_impl
@@ -21,6 +24,7 @@ from sync.http_client import (
     is_retryable_error as _is_retryable_error_impl,
     parse_retry_after as _parse_retry_after,
     retry_after_from_error as _retry_after_from_error_impl,
+    SyncStopRequested,
 )
 from sync.sync_metrics import (
     observe_http_error as _observe_http_error_impl,
@@ -393,17 +397,23 @@ def init_db(db_url: str | None = None) -> db.Connection:
 _ACTIVE_SYNC_METRICS = None
 
 
-def _observe_sync_stage(name: str, elapsed: float, failed: bool = False) -> None:
-    _observe_sync_stage_impl(_ACTIVE_SYNC_METRICS, name, elapsed, failed)
+def _observe_sync_stage(
+    name: str, elapsed: float, failed: bool = False, *, deferred: bool = False,
+) -> None:
+    _observe_sync_stage_impl(_ACTIVE_SYNC_METRICS, name, elapsed, failed, deferred=deferred)
 
 
 def _observe_http_error(url: str, error: Exception, retrying: bool) -> None:
     _observe_http_error_impl(_ACTIVE_SYNC_METRICS, url, error, retrying)
 
 
-def fetch_json_with_retry(url: str, timeout: float = 20.0, max_retries: int = 3, desc: str = "request") -> Any:
+def fetch_json_with_retry(
+    url: str, timeout: float = 20.0, max_retries: int = 3, desc: str = "request",
+    *, before_attempt: Optional[Callable[[], None]] = None,
+) -> Any:
     started = time.monotonic()
     failed = False
+    deferred = False
     try:
         return _fetch_json_with_retry(
             url, timeout=timeout, max_retries=max_retries, desc=desc,
@@ -411,12 +421,24 @@ def fetch_json_with_retry(url: str, timeout: float = 20.0, max_retries: int = 3,
             is_retryable_fn=_is_retryable_error,
             on_error=lambda error, attempt, retrying, backoff: _observe_http_error(url, error, retrying),
             retry_after_fn=_retry_after_from_error,
+            before_attempt=before_attempt,
+            should_stop=stop_requested,
+            random_fn=random.uniform,
+            # Per-fetch retries keep their historical 3 s/30 s policy.  The
+            # configurable 30 s/1800 s knobs belong to the runner between passes.
+            backoff_base_seconds=3.0,
+            backoff_max_seconds=30.0,
         )
+    except (SyncStopRequested, TelegramAccessDeferred):
+        deferred = True
+        raise
     except Exception:
         failed = True
         raise
     finally:
-        _observe_sync_stage("http_request", time.monotonic() - started, failed)
+        _observe_sync_stage(
+            "http_request", time.monotonic() - started, failed, deferred=deferred,
+        )
 
 def fetch_provider_categories(provider: str) -> List[Dict[str, str]]:
     return _fetch_provider_categories_impl(
@@ -671,6 +693,7 @@ def safe_process_duplicate_jobs_checkpoint(
     conn: db.Connection,
     media_dir: Path,
     collected: Optional[Dict[str, Any]] = None,
+    resource_governor: Any = None,
 ) -> int:
     """Safe checkpoint for processing duplicate/merge jobs during full sync.
 
@@ -693,7 +716,8 @@ def safe_process_duplicate_jobs_checkpoint(
         ).fetchone()
         if not has_jobs:
             return 0
-        completed = process_video_duplicate_jobs(conn, media_dir)
+        options = {} if resource_governor is None else {"resource_governor": resource_governor}
+        completed = process_video_duplicate_jobs(conn, media_dir, **options)
         if completed > 0:
             logger.info("Safe checkpoint processed %d queued decision(s).", completed)
             try:
@@ -710,7 +734,7 @@ def safe_process_duplicate_jobs_checkpoint(
         return 0
 
 
-def run_jobs_only() -> int:
+def run_jobs_only(resource_governor: Any = None) -> int:
     """Process queued duplicate decisions and performer merges without full sync.
 
     Initializes only the minimal database connection and media directory required
@@ -728,7 +752,10 @@ def run_jobs_only() -> int:
         try:
             conn = init_db()
             try:
-                completed = process_video_duplicate_jobs(conn, MEDIA_DIR, include_long_running=True)
+                options = {} if resource_governor is None else {"resource_governor": resource_governor}
+                completed = process_video_duplicate_jobs(
+                    conn, MEDIA_DIR, include_long_running=True, **options,
+                )
                 if completed > 0:
                     logger.info("Jobs worker completed %d queued decision(s).", completed)
                 return completed
@@ -747,6 +774,7 @@ def process_video_duplicate_jobs(
     media_dir: Path,
     *,
     include_long_running: bool = False,
+    resource_governor: Any = None,
 ) -> int:
     """Serialize queue consumers; an OS lock makes restart recovery safe."""
     lock_root = _jobs_lock_root(conn, media_dir)
@@ -759,8 +787,9 @@ def process_video_duplicate_jobs(
             logger.info("Another sync worker owns the durable job queue")
             return 0
         try:
+            options = {} if resource_governor is None else {"resource_governor": resource_governor}
             return _process_video_duplicate_jobs_locked(
-                conn, media_dir, include_long_running=include_long_running
+                conn, media_dir, include_long_running=include_long_running, **options,
             )
         finally:
             fcntl.flock(lock_file.fileno(), fcntl.LOCK_UN)
@@ -788,7 +817,7 @@ def _run_telegram_fingerprint_scan(conn: db.Connection, media_dir: Path, video_i
     )
 
 
-def _duplicate_job_services() -> DuplicateJobServices:
+def _duplicate_job_services(resource_governor: Any = None) -> DuplicateJobServices:
     """Build current dependencies so the sync facade stays patchable."""
     return DuplicateJobServices(
         jobs_lock_root=_jobs_lock_root,
@@ -804,6 +833,7 @@ def _duplicate_job_services() -> DuplicateJobServices:
         download_image_if_missing=download_image_if_missing,
         external_metadata_backfill=_run_external_metadata_backfill,
         telegram_fingerprint_scan=_run_telegram_fingerprint_scan,
+        resource_governor=resource_governor,
     )
 
 
@@ -812,9 +842,11 @@ def _process_video_duplicate_jobs_locked(
     media_dir: Path,
     *,
     include_long_running: bool = False,
+    resource_governor: Any = None,
 ) -> int:
     return _process_video_duplicate_jobs_impl(
-        conn, media_dir, services=_duplicate_job_services(), include_long_running=include_long_running
+        conn, media_dir, services=_duplicate_job_services(resource_governor),
+        include_long_running=include_long_running,
     )
 
 
@@ -845,8 +877,14 @@ def backfill_performers_from_titles(conn: db.Connection, media_dir: Path) -> int
     )
 
 
-def _telegram_sync_services() -> TelegramSyncServices:
+def _telegram_sync_services(
+    conn: Optional[db.Connection] = None, resource_governor: Any = None,
+) -> TelegramSyncServices:
     """Build dynamic dependencies so the long-standing sync facade remains patchable."""
+    def check_access(channel_id: str) -> None:
+        config = CONFIG if CONFIG and CONFIG.get_source("telegram") else None
+        assert_telegram_channel_read_allowed(conn, channel_id, config=config)
+
     return TelegramSyncServices(
         resolver_public_url=RESOLVER_PUBLIC_URL,
         resolver_api_url=RESOLVER_API_URL,
@@ -859,6 +897,9 @@ def _telegram_sync_services() -> TelegramSyncServices:
         time=time,
         observe_stage=_observe_sync_stage,
         category_fetch_delay_seconds=(CONFIG.sync.category_fetch_delay_seconds if CONFIG else 2.5),
+        check_channel_access=(check_access if conn is not None else None),
+        stop_requested=(stop_requested if conn is not None else None),
+        resource_governor=resource_governor,
     )
 
 
@@ -877,11 +918,12 @@ def _video_is_disabled(video_id: str, provider: Optional[str] = None) -> bool:
 def sync_telegram_channel_pipeline(
     channel_id: str, channel_cfg: Any, conn: db.Connection,
     media_dir: Path, collected: Dict[str, Dict[str, Any]], *, sync_mode: str = "scheduled",
+    resource_governor: Any = None,
 ):
     """Apply channel filters and consume one resumable raw history batch per run."""
     return _sync_telegram_channel_pipeline_impl(
         channel_id, channel_cfg, conn, media_dir, collected,
-        services=_telegram_sync_services(), sync_mode=sync_mode,
+        services=_telegram_sync_services(conn, resource_governor), sync_mode=sync_mode,
     )
 
 
@@ -914,23 +956,29 @@ def _write_sync_history(report: dict) -> None:
 
 
 def run_sync(source_filter: Optional[str] = None, sync_mode: str = "scheduled",
-             *, skip_telegram_channels: bool = False):
+             *, skip_telegram_channels: bool = False, resource_governor: Any = None):
     """Serialize sync runs so duplicate jobs and catalog writes have one owner."""
     lock_path = DATA_DIR / ".adult-hub-sync.lock"
     lock_path.parent.mkdir(parents=True, exist_ok=True)
     with lock_path.open("a") as lock_file:
         fcntl.flock(lock_file.fileno(), fcntl.LOCK_EX)
         try:
-            return _run_sync_locked(source_filter, sync_mode, skip_telegram_channels)
+            if resource_governor is None:
+                return _run_sync_locked(source_filter, sync_mode, skip_telegram_channels)
+            return _run_sync_locked(
+                source_filter, sync_mode, skip_telegram_channels,
+                resource_governor=resource_governor,
+            )
         finally:
             fcntl.flock(lock_file.fileno(), fcntl.LOCK_UN)
 
 
 def _run_sync_locked(source_filter: Optional[str] = None, sync_mode: str = "scheduled",
-                     skip_telegram_channels: bool = False):
+                     skip_telegram_channels: bool = False, resource_governor: Any = None):
     """Run one sync pass (compatibility facade)."""
     from sync.sync_orchestration import _run_sync_locked as implementation
-    return implementation(source_filter, sync_mode, skip_telegram_channels)
+    options = {} if resource_governor is None else {"resource_governor": resource_governor}
+    return implementation(source_filter, sync_mode, skip_telegram_channels, **options)
 
 
 if __name__ == "__main__":
@@ -943,7 +991,7 @@ if __name__ == "__main__":
     parser.add_argument("--jobs-only", action="store_true", help="Process queued duplicate decisions / performer merges and exit immediately")
     args = parser.parse_args()
     if args.jobs_only:
-        run_jobs_only()
+        run_jobs_only(AdaptiveResourceGovernor(logger=logger))
         raise SystemExit(0)
     # A deploy stops the container, and Docker's SIGTERM used to kill this
     # process mid-channel. Record the request instead so the pass can finish the
@@ -954,4 +1002,5 @@ if __name__ == "__main__":
     raise SystemExit(0 if run_sync(
         args.source, args.sync_mode,
         skip_telegram_channels=args.skip_telegram_channels,
+        resource_governor=AdaptiveResourceGovernor(logger=logger),
     ) else 1)

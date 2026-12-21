@@ -14,6 +14,7 @@ import logging
 import os
 import socket as socket_module
 import sys
+import tempfile
 import types
 import unittest
 import warnings
@@ -449,7 +450,16 @@ class ResolverHarness(unittest.TestCase):
         self.stack = contextlib.ExitStack()
         self.addCleanup(self.stack.close)
         self.stack.enter_context(quiet_logging())
-        self.stack.enter_context(patch.dict(os.environ, {"DATABASE_URL": ""}))
+        playback_tmp = self.stack.enter_context(tempfile.TemporaryDirectory())
+        self.stack.enter_context(
+            patch.dict(
+                os.environ,
+                {
+                    "DATABASE_URL": "",
+                    "TELEGRAM_PLAYBACK_ACTIVITY_PATH": str(Path(playback_tmp) / "playback.json"),
+                },
+            )
+        )
         self.logs = LogCapture()
 
     def load(self, *, env=None, config=_UNSET, config_error=None, get_provider=_UNSET,
@@ -477,6 +487,15 @@ class ResolverHarness(unittest.TestCase):
             spec.loader.exec_module(module)
         module.socket = FakeSocket()
         module._stream_semaphore = BoundStreams()
+        # Most resolver harnesses model playback/provider behavior without a
+        # catalog DB.  Keep the production recheck available for the dedicated
+        # access-guard tests, but do not require Postgres in unrelated routes.
+        module._real_background_candidate_allowed = module._background_candidate_allowed
+
+        async def allow_background_candidate(_candidate):
+            return True
+
+        module._background_candidate_allowed = allow_background_candidate
         return module
 
     def client(self, module, *, raise_server_exceptions=True):

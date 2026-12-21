@@ -63,6 +63,9 @@ class Provider:
 provider = Provider()
 appmod.get_provider = lambda name: provider
 appmod._get_stream_candidate_ids = lambda video_id: [video_id]
+async def allow_background_candidate(_candidate):
+    return True
+appmod._background_candidate_allowed = allow_background_candidate
 appmod._telegram_channel_unauthorized = lambda raw_id: False
 appmod.record_usage_event = lambda *a, **k: None
 appmod.record_playback_attempt = lambda *a, **k: None

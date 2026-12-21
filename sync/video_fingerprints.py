@@ -21,7 +21,7 @@ import logging
 
 import httpx
 from common import transfer_priority
-from common.transfer_priority import PlaybackDeferred
+from common.transfer_priority import PlaybackDeferred, SourceUnavailableDeferred
 from common.telegram_transfer_budget import (
     DailyTelegramTransferBudgetExceeded,
     DailyTelegramTransferBudgetUnavailable,
@@ -298,7 +298,14 @@ class FingerprintBudget:
         if self.total_size is not None:
             return self.total_size
         self._check_playback_gate()
-        with self.http_client.stream("HEAD", self.stream_url, timeout=15.0) as response:
+        headers = transfer_priority.background_request_headers("phash")
+        with self.http_client.stream("HEAD", self.stream_url, headers=headers, timeout=15.0) as response:
+            status = int(getattr(response, "status_code", 0) or 0)
+            reason = transfer_priority.deferred_reason(status, getattr(response, "headers", {}) or {})
+            if reason == "playback":
+                raise PlaybackDeferred("Resolver deferred pHash size probe during playback")
+            if reason == "source_unavailable":
+                raise SourceUnavailableDeferred("Resolver deferred pHash size probe because source is unavailable")
             response.raise_for_status()
             raw = response.headers.get("content-length")
             if not raw or not raw.isdigit():
@@ -387,7 +394,7 @@ class FingerprintBudget:
         for attempt in range(1, attempts + 1):
             try:
                 return self._stream_block(fetch_start, end, length)
-            except PlaybackDeferred:
+            except (PlaybackDeferred, SourceUnavailableDeferred):
                 # The deferred 425 carried no bytes: release the pre-charge
                 # before yielding so resuming does not pay for this block twice.
                 self._refund_reservation(length)
@@ -415,9 +422,13 @@ class FingerprintBudget:
             timeout=block_timeout_seconds(),
         ) as response:
             status = int(getattr(response, "status_code", 0) or 0)
-            if transfer_priority.is_deferred_response(
-                    status, getattr(response, "headers", {}) or {}):
+            reason = transfer_priority.deferred_reason(
+                status, getattr(response, "headers", {}) or {},
+            )
+            if reason == "playback":
                 raise PlaybackDeferred("Resolver deferred pHash range during playback")
+            if reason == "source_unavailable":
+                raise SourceUnavailableDeferred("Resolver deferred pHash range because source is unavailable")
             if status != 206:
                 message = f"Resolver answered {status} for bytes {fetch_start}-{end}"
                 if status in (408, 429) or status >= 500:
@@ -559,6 +570,9 @@ def _raise_frame_failure(server, budget: FingerprintBudget, result) -> None:
     if ("playback deferred" in transfer_error
             or "deferred for active playback" in transfer_error):
         raise PlaybackDeferred("pHash transfer deferred for active playback")
+    if ("source unavailable" in transfer_error
+            or "source_unavailable" in transfer_error):
+        raise SourceUnavailableDeferred("pHash transfer skipped because source is unavailable")
     if "fingerprint transfer ledger" in transfer_error:
         raise DailyTelegramTransferBudgetUnavailable(transfer_error)
     if "telegram fingerprint daily transfer" in transfer_error:

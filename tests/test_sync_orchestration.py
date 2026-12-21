@@ -4,6 +4,7 @@ import contextlib
 import importlib.util
 import sys
 import types
+from types import SimpleNamespace
 import unittest
 from pathlib import Path
 from unittest.mock import patch
@@ -33,6 +34,14 @@ class _Connection:
 
     def __exit__(self, *exc_info):
         return False
+
+    def execute(self, sql, params=None):
+        # The production access guard is fail-closed on database errors.  This
+        # harness has no catalog, so model an empty access table explicitly
+        # instead of letting the old stand-in's missing method skip every channel.
+        if "FROM telegram_channel_access" in sql:
+            return SimpleNamespace(fetchone=lambda: None)
+        raise AssertionError(f"Unexpected SQL in orchestration harness: {sql}")
 
 
 CONN = _Connection()
@@ -259,9 +268,9 @@ class CoreDouble:
         metrics["http"]["retries"] += 1
         metrics["http_hosts"].setdefault("example.org", {"failures": 1, "retries": 1, "rate_limited": 0})
 
-    def _observe_sync_stage(self, name, elapsed, failed=False):
+    def _observe_sync_stage(self, name, elapsed, failed=False, *, deferred=False):
         self.stages.append((name, elapsed, failed))
-        observe_sync_stage(self._ACTIVE_SYNC_METRICS, name, elapsed, failed)
+        observe_sync_stage(self._ACTIVE_SYNC_METRICS, name, elapsed, failed, deferred=deferred)
 
     def _write_sync_history(self, report):
         self.history_reports.append(report)
@@ -378,6 +387,65 @@ class TestPassOpeningAndClosing(SyncPassHarness):
         self.sink("sync_telegram_channel_pipeline").side_effect = scan
         self.assertTrue(self.sync())
         self.assertIn("history batch:", self.rows()["telegram:chan-one"]["warnings"][0])
+        retention_sources = self.sink("cleanup_retention").args()[3]
+        self.assertNotIn("telegram:chan-one", retention_sources)
+        self.assertIn("telegram:chan-two", retention_sources)
+
+    def test_access_recheck_error_excludes_source_without_aborting_other_channels(self):
+        answers = iter((None, RuntimeError("down"), None, None))
+
+        def access(_conn, _channel):
+            value = next(answers)
+            if isinstance(value, Exception):
+                raise value
+            return value
+
+        with patch.object(sync_orchestration, "_channel_access_row", side_effect=access):
+            self.assertTrue(self.sync())
+        self.assertEqual(self.scanned_channels(), ["chan-one", "chan-two"])
+        self.assertEqual(self.rows()["telegram:chan-one"]["warnings"], ["access_state_unavailable"])
+        retention_sources = self.sink("cleanup_retention").args()[3]
+        self.assertNotIn("telegram:chan-one", retention_sources)
+        self.assertIn("telegram:chan-two", retention_sources)
+
+    def test_access_error_in_failure_handler_does_not_abort_remaining_channels(self):
+        original = self.sink("sync_telegram_channel_pipeline").side_effect
+
+        def scan(channel, *args, **kwargs):
+            if channel == "chan-one":
+                raise TimeoutError("first channel failed")
+            return original(channel, *args, **kwargs)
+
+        self.sink("sync_telegram_channel_pipeline").side_effect = scan
+        calls = {"count": 0}
+
+        def access(_conn, _channel):
+            calls["count"] += 1
+            if calls["count"] == 2:
+                raise RuntimeError("access DB down")
+            return None
+
+        with (
+            patch.object(sync_orchestration, "_channel_access_row", side_effect=access),
+            patch.object(sync_orchestration, "_probe_channel_via_resolver", return_value={"status": "accessible"}) as probe,
+        ):
+            self.assertFalse(self.sync())
+        self.assertEqual(self.scanned_channels(), ["chan-one", "chan-two"])
+        probe.assert_not_called()
+        self.assertTrue(self.rows()["telegram:chan-two"]["success"])
+        self.assertIn("probe skipped", self.rows()["telegram:chan-one"]["detail"])
+
+    def test_withdrawn_postcheck_never_marks_source_successful(self):
+        answers = iter((
+            None,
+            ("withdrawn", "channel_restricted", "detail", None, None),
+            None,
+            None,
+        ))
+        with patch.object(sync_orchestration, "_channel_access_row", side_effect=lambda *_args: next(answers)):
+            self.assertTrue(self.sync())
+        self.assertEqual(self.scanned_channels(), ["chan-one", "chan-two"])
+        self.assertIn("withdrawn", self.rows()["telegram:chan-one"]["warnings"][0])
         retention_sources = self.sink("cleanup_retention").args()[3]
         self.assertNotIn("telegram:chan-one", retention_sources)
         self.assertIn("telegram:chan-two", retention_sources)

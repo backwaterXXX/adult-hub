@@ -24,6 +24,7 @@ import time
 from typing import Any
 
 from common import db
+from common.adaptive_throttle import AdaptiveResourceGovernor
 from common.face_analysis_jobs import (
     abandon,
     claim_next,
@@ -194,12 +195,16 @@ def _purge_stale(conn) -> int:
     return removed
 
 
-def run_cycle(conn) -> dict[str, Any] | None:
-    """Claim and finish one analysis, or return None when the queue is empty."""
+def run_cycle(conn, resource_governor=None) -> dict[str, Any] | None:
+    """Claim and finish one analysis, or return None when deferred/empty."""
+    if resource_governor is not None and resource_governor.should_defer("face"):
+        return None
     job = claim_next(conn)
     if job is None:
         return None
     conn.commit()
+    if resource_governor is not None:
+        resource_governor.note_started("face")
     try:
         return process_one(conn, job)
     except Exception as exc:
@@ -266,6 +271,7 @@ def main() -> int:
     last_job_at: float | None = None
     conn = None
     _recover_lost_jobs_at_startup()
+    resource_governor = AdaptiveResourceGovernor(logger=LOGGER)
     while not _stop.is_set():
         try:
             conn = conn or db.connect(DB_URL)
@@ -276,7 +282,7 @@ def main() -> int:
                 last_recovery = time.monotonic()
                 _recover_lost_jobs(conn)
             publish_face_worker_status(conn, running=True, last_job_at=last_job_at)
-            outcome = run_cycle(conn)
+            outcome = run_cycle(conn, resource_governor)
             if outcome is not None:
                 last_job_at = time.time()
                 publish_face_worker_status(conn, running=True, last_job_at=last_job_at)

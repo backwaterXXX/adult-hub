@@ -20,6 +20,12 @@ from sync.duplicate_job_dispatch import _catalog_result, _run_catalog_full_audit
 # Audit repairs are claimed by family prefix: the plan producer names the action,
 # and every name behind the prefix is routed to the same repair handler.
 _AUDIT_REPAIR_ACTION_PREFIX = 'audit_repair'
+_RESOURCE_ACTION_GROUPS = {
+    "artwork_generate": "artwork",
+    "phash_generation": "phash",
+    "scene_backfill": "metadata",
+    "telegram_fingerprint_scan": "phash",
+}
 
 
 class _JobRun:
@@ -255,11 +261,24 @@ def process_video_duplicate_jobs_locked(conn: _core.db.Connection, media_dir: _c
     # the rest of the queue. Deferred ids are skipped for the rest of this pass.
     deferred: list[str] = []
     while True:
-        excluding = ()
+        excluding = set()
         if transfer_priority.priority_enabled() and transfer_priority.playback_active():
-            excluding = tuple(sorted(transfer_priority.PLAYBACK_DEFERRED_ACTIONS))
+            excluding.update(transfer_priority.PLAYBACK_DEFERRED_ACTIONS)
+        governor = getattr(services, "resource_governor", None)
+        if governor is not None:
+            # Evaluate each resource group at most once per claim pass so an
+            # anti-starvation allowance is shared by the group rather than
+            # consumed by the first action name and starving the others.
+            group_deferred: dict[str, bool] = {}
+            for action_name, group in _RESOURCE_ACTION_GROUPS.items():
+                if action_name in excluding:
+                    continue
+                if group not in group_deferred:
+                    group_deferred[group] = governor.should_defer(group)
+                if group_deferred[group]:
+                    excluding.add(action_name)
         claimed = _claim_next_job(conn, worker_actions, deferred, services,
-                                  excluded_actions=excluding)
+                                  excluded_actions=tuple(sorted(excluding)))
         if claimed is None:
             break
         job_id, action, payload_raw, now, lease_token = claimed
@@ -279,6 +298,12 @@ def process_video_duplicate_jobs_locked(conn: _core.db.Connection, media_dir: _c
             _core._CURRENT_LEASE.reset(lease_reset)
             completed += 1
             continue
+        if governor is not None:
+            group = _RESOURCE_ACTION_GROUPS.get(action)
+            if group:
+                # Payload-less and already-completed claims do not consume the
+                # anti-starvation allowance; only real work starts here.
+                governor.note_started(group)
         heartbeat_stop = _core.threading.Event()
         heartbeat = _core.threading.Thread(target=_core._heartbeat_processing_job, args=(getattr(conn, '_url', None) or _core.os.getenv('DATABASE_URL'), job_id, heartbeat_stop, services.logger), kwargs={'lease_token': lease_token}, name=f'job-heartbeat-{job_id[:8]}', daemon=True)
         heartbeat.start()

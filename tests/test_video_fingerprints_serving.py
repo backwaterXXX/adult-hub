@@ -382,11 +382,16 @@ class TestStreamAddress(FingerprintHarness):
         self.assertEqual(prefixed.base_url, "http://gateway:8090/admin")
 
     def test_the_size_probe_asks_the_resolver_once(self):
+        from common import transfer_priority
+
         budget = self.budget()
 
         self.assertEqual(budget.load_size(), SIZE)
         self.assertEqual(budget.total_size, SIZE)
-        self.assertEqual(self.resolver.requests, [("HEAD", budget.stream_url, {}, 15.0)])
+        self.assertEqual(
+            self.resolver.requests,
+            [("HEAD", budget.stream_url, transfer_priority.background_request_headers("phash"), 15.0)],
+        )
 
     def test_a_response_without_a_usable_size_is_refused(self):
         for size in ("abc", ""):

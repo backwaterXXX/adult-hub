@@ -6,8 +6,13 @@ import time
 from typing import Callable, Dict, Optional
 import logging
 from common.http_rate_limit import parse_retry_after, wait_for_host_slot
+from common.telegram_access_guard import TelegramAccessDeferred
 
 logger = logging.getLogger(__name__)
+
+
+class SyncStopRequested(RuntimeError):
+    """Cooperative stop; never retry or account this as a successful fetch."""
 
 
 def get_http_client(httpx_module, default_headers: Dict[str, str], current_client):
@@ -58,12 +63,7 @@ def http_get(
 # and this module parse Retry-After identically; re-exported for importers.
 
 
-def retry_after_from_error(
-    error: Exception,
-    default: float,
-    *,
-    parse_retry_after_fn: Callable = parse_retry_after,
-) -> float:
+def _retry_after_value(error: Exception):
     current = error
     seen = set()
     while current is not None and id(current) not in seen:
@@ -76,14 +76,34 @@ def retry_after_from_error(
                 if value is None:
                     value = headers.get("Retry-After")
                 if value is not None:
-                    return parse_retry_after_fn(value, default)
+                    return value
         except Exception:
-            logger.debug("Ignored exception in retry_after_from_error", exc_info=True)
+            logger.debug("Ignored exception while reading Retry-After", exc_info=True)
         current = current.__cause__ or current.__context__
-    return default
+    return None
+
+
+def retry_after_from_error(
+    error: Exception,
+    default: float,
+    *,
+    parse_retry_after_fn: Callable = parse_retry_after,
+) -> float:
+    value = _retry_after_value(error)
+    if value is None:
+        return default
+    try:
+        # A server-directed FloodWait/Retry-After is a minimum wait, not a
+        # hint to be shortened by our ordinary exponential-backoff cap.
+        return parse_retry_after_fn(value, default, cap=None)
+    except TypeError:
+        # Backwards compatibility for small injected test callables.
+        return parse_retry_after_fn(value, default)
 
 
 def is_retryable_error(error: Exception) -> bool:
+    if isinstance(error, (SyncStopRequested, TelegramAccessDeferred)):
+        return False
     message = str(error)
     if any(token in message for token in (
         "429", "502", "503", "504", "Too Many Requests",
@@ -119,6 +139,49 @@ def is_retryable_error(error: Exception) -> bool:
     return False
 
 
+def _sleep_with_stop(
+    delay: float,
+    *,
+    sleep_fn: Callable,
+    should_stop: Optional[Callable[[], bool]],
+    monotonic_fn: Callable[[], float],
+) -> None:
+    if should_stop is None:
+        sleep_fn(delay)
+        return
+    deadline = monotonic_fn() + delay
+    while True:
+        if should_stop():
+            raise SyncStopRequested("sync stop requested during retry backoff")
+        remaining = deadline - monotonic_fn()
+        if remaining <= 0:
+            return
+        sleep_fn(min(1.0, remaining))
+
+
+def _compute_retry_backoff(
+    error: Exception,
+    attempt: int,
+    max_retries: int,
+    *,
+    is_retryable_fn: Callable,
+    retry_after_fn: Callable,
+    random_fn: Optional[Callable[[float, float], float]],
+    backoff_base_seconds: float,
+    backoff_max_seconds: float,
+) -> tuple[bool, float]:
+    retrying = attempt < max_retries and is_retryable_fn(error)
+    if not retrying:
+        return False, 0.0
+    backoff = min(backoff_base_seconds * (2 ** (attempt - 1)), backoff_max_seconds)
+    if _retry_after_value(error) is not None:
+        return True, retry_after_fn(error, backoff)
+    if random_fn is not None:
+        jitter = random_fn(-0.20 * backoff, 0.20 * backoff)
+        backoff = max(0.0, min(backoff_max_seconds, backoff + jitter))
+    return True, backoff
+
+
 def fetch_json_with_retry(
     url: str,
     timeout: float = 20.0,
@@ -131,18 +194,41 @@ def fetch_json_with_retry(
     is_retryable_fn: Callable = is_retryable_error,
     on_error: Optional[Callable] = None,
     retry_after_fn: Callable = retry_after_from_error,
+    before_attempt: Optional[Callable[[], None]] = None,
+    should_stop: Optional[Callable[[], bool]] = None,
+    random_fn: Optional[Callable[[float, float], float]] = None,
+    backoff_base_seconds: float = 3.0,
+    backoff_max_seconds: float = 30.0,
+    monotonic_fn: Callable[[], float] = time.monotonic,
 ):
-    """Fetch JSON and retry transient failures with exponential backoff."""
+    """Fetch JSON with bounded exponential backoff and optional full-jitter input.
+
+    Server-directed Retry-After values are not capped or jittered.  ``random_fn``
+    is injectable so tests can prove both the delay and every pre-fetch guard.
+    """
     last = None
     for attempt in range(1, max_retries + 1):
         try:
+            if should_stop is not None and should_stop():
+                raise SyncStopRequested("sync stop requested before HTTP attempt")
+            if before_attempt is not None:
+                before_attempt()
             return json.loads(http_get_fn(url, timeout=timeout).decode("utf-8"))
         except Exception as error:
+            if isinstance(error, (SyncStopRequested, TelegramAccessDeferred)):
+                # Access/stop boundaries are control flow, not failed HTTP
+                # attempts.  In particular, do not call on_error for a guard
+                # that prevented the request from being sent at all.
+                raise
             last = error
-            retrying = attempt < max_retries and is_retryable_fn(error)
-            backoff = min(3 * (2 ** (attempt - 1)), 30) if retrying else 0
-            if retrying:
-                backoff = retry_after_fn(error, backoff)
+            retrying, backoff = _compute_retry_backoff(
+                error, attempt, max_retries,
+                is_retryable_fn=is_retryable_fn,
+                retry_after_fn=retry_after_fn,
+                random_fn=random_fn,
+                backoff_base_seconds=backoff_base_seconds,
+                backoff_max_seconds=backoff_max_seconds,
+            )
             if on_error:
                 try:
                     on_error(error, attempt, retrying, backoff)
@@ -152,7 +238,9 @@ def fetch_json_with_retry(
                 logger.warning(
                     "%s: attempt %s/%s failed (%s), retrying in %ss...", desc, attempt, max_retries, error, backoff
                 )
-                sleep_fn(backoff)
+                _sleep_with_stop(
+                    backoff, sleep_fn=sleep_fn, should_stop=should_stop, monotonic_fn=monotonic_fn,
+                )
                 continue
             raise
     assert last is not None

@@ -15,8 +15,19 @@ sync:
   retention_days: 30                # Remove non-Telegram videos not seen for this many days.
                                     # Telegram rows and quarantined items are never pruned by it
                                     # (see CONFIGURATION.md, section 6).
-  retry_backoff_base_seconds: 30    # Initial retry delay after an error
-  retry_backoff_max_seconds: 1800   # Maximum retry delay
+  retry_backoff_base_seconds: 30    # Initial delay between failed sync passes (not per HTTP fetch)
+  retry_backoff_max_seconds: 1800   # Maximum delay between failed sync passes
+  # Adaptive background work. Playback lease is only a proxy, not a client buffer.
+  # Set enabled false (or BACKGROUND_RESOURCE_OPTIMIZATION_ENABLED=false) to roll back.
+  background_resource_optimization_enabled: true
+  background_cpu_high: 0.85
+  background_cpu_low: 0.60
+  background_memory_high: 0.85
+  background_memory_low: 0.65
+  background_high_dwell_seconds: 5.0
+  background_resume_stable_seconds: 15.0
+  background_max_defer_seconds: 900.0
+  background_sample_seconds: 5.0
   shutdown_grace_seconds: 180       # How long a restart waits for the running sync to reach its
                                     # next channel boundary (compose stop_grace_period must exceed it)
   stream_mode_default: redirect     # Default playback mode: redirect or proxy

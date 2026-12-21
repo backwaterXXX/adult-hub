@@ -4,6 +4,7 @@ from __future__ import annotations
 import os
 from typing import Any, Dict, Optional, Set
 from common.http_rate_limit import snapshot_host_rate_limit_stats
+from common.telegram_access_guard import parse_access_timestamp, read_telegram_channel_access
 from sync.sync_metrics import bind_active_metrics
 
 from types import SimpleNamespace
@@ -13,24 +14,43 @@ from sync import sync as _core
 from common import automation_schedule, schedule_stages
 
 _SYNC_SCHEDULE = "library-sync"
+_ACTIVE_RESOURCE_GOVERNOR = None
+_RESOURCE_STAGE_GROUPS = {
+    "performer_title_backfill": "metadata",
+    "metadata_scenes": "metadata",
+    "metadata_pbc": "metadata",
+    "metadata_tpdb": "metadata",
+    "metadata_stashdb": "metadata",
+    "metadata_fansdb": "metadata",
+    "telegram_title_cleanup": "metadata",
+}
 
 
 def _skip_stage(name: str) -> bool:
-    """True once a shutdown is pending: the stage waits for the next pass.
+    """True when shutdown or resource policy defers work to the next pass.
 
     Every enrichment and backfill stage selects its work again from scratch, so
     skipping one costs nothing but delay. Not skipping is what made a stop wait
     for a single stage longer than the container's grace period and end in SIGKILL.
     """
-    if not _core.stop_requested():
-        return False
-    _core.logger.warning("Shutdown requested; skipping the %s stage until the next pass.", name)
-    return True
+    if _core.stop_requested():
+        _core.logger.warning("Shutdown requested; skipping the %s stage until the next pass.", name)
+        return True
+    governor = _ACTIVE_RESOURCE_GOVERNOR
+    group = _RESOURCE_STAGE_GROUPS.get(name)
+    if governor is not None and group and governor.should_defer(group):
+        _core.logger.info("Background load; deferring the %s stage until the next pass.", name)
+        return True
+    return False
 
 
-def _run_timed_stage(name: str, operation):
-    if _skip_stage(name):
+def _run_timed_stage(name: str, operation, *, check_deferral: bool = True):
+    if check_deferral and _skip_stage(name):
         return None
+    governor = _ACTIVE_RESOURCE_GOVERNOR
+    group = _RESOURCE_STAGE_GROUPS.get(name)
+    if governor is not None and group:
+        governor.note_started(group)
     started = _core.time.monotonic()
     failed = False
     try:
@@ -45,7 +65,10 @@ def _run_timed_stage(name: str, operation):
 def _run_duplicate_jobs_checkpoint(conn, collected=None):
     """Upkeep only: a failed checkpoint must not cost the pass its later stages or history entry."""
     try:
-        _core.safe_process_duplicate_jobs_checkpoint(conn, _core.MEDIA_DIR, collected)
+        options = {} if _ACTIVE_RESOURCE_GOVERNOR is None else {
+            "resource_governor": _ACTIVE_RESOURCE_GOVERNOR,
+        }
+        _core.safe_process_duplicate_jobs_checkpoint(conn, _core.MEDIA_DIR, collected, **options)
     except Exception as e:
         _core.logger.warning("Could not process queued duplicate decisions: %s", e)
 
@@ -94,7 +117,7 @@ class _StageRecorder:
         problems: list = []
         try:
             if metric_name:
-                return _run_timed_stage(metric_name, operation)
+                return _run_timed_stage(metric_name, operation, check_deferral=False)
             return operation()
         except Exception as error:
             problems.append(_core._safe_error_detail(error))
@@ -117,11 +140,12 @@ class _SyncPass:
     """State shared by the stages of one scheduled sync pass."""
 
     def __init__(self, conn: Any, sync_mode: str, source_filter: Optional[str],
-                 skip_telegram_channels: bool) -> None:
+                 skip_telegram_channels: bool, resource_governor: Any = None) -> None:
         self.conn = conn
         self.sync_mode = sync_mode
         self.source_filter = source_filter
         self.skip_telegram_channels = skip_telegram_channels
+        self.resource_governor = resource_governor
         self.recorder = _StageRecorder()
         self.before_ids: dict = {}
         # Dictionary: composite_id -> {"video": dict, "genres": set(), "tags": set()}
@@ -254,16 +278,9 @@ def _record_channel_failure(sp: _SyncPass, source_key: str, label: str, error: E
 
 
 def _channel_access_row(conn, channel_id: str) -> tuple | None:
-    try:
-        from common.managed_sources import canonical_channel_id
-        canon = canonical_channel_id(channel_id)
-        return conn.execute(
-            "SELECT status, reason_code, reason_detail, next_retry_at, withdrawn_at "
-            "FROM telegram_channel_access WHERE channel_id = %s",
-            (canon,),
-        ).fetchone()
-    except Exception:
-        return None
+    # State-read errors must not turn into permission to download.  Callers
+    # either skip the source or fail the pass before any provider I/O.
+    return read_telegram_channel_access(conn, channel_id)
 
 
 def _probe_channel_via_resolver(channel_id: str) -> dict | None:
@@ -334,23 +351,40 @@ def _enqueue_unconfirmed_backup_checks(conn, channel_id: str) -> int:
 
 
 def _should_skip_channel_before_sync(sp: _SyncPass, ch) -> bool:
-    row = _channel_access_row(sp.conn, ch.id)
+    source_key = f"telegram:{ch.id}"
+    if _core.stop_requested():
+        sp.source_warnings[source_key] = ["interrupted"]
+        return True
+    try:
+        row = _channel_access_row(sp.conn, ch.id)
+    except Exception as exc:
+        source_key = f"telegram:{ch.id}"
+        sp.source_warnings[source_key] = ["access_state_unavailable"]
+        sp.source_error_details[source_key] = f"Access state unavailable ({type(exc).__name__}); source skipped"
+        _core.logger.warning(
+            "Skipping Telegram channel %s because its access state could not be read (%s)",
+            ch.id, type(exc).__name__,
+        )
+        return True
     if not row:
         return False
     status, reason_code, reason_detail, next_retry_at, _withdrawn_at = row
     source_key = f"telegram:{ch.id}"
-    if status == "withdrawn":
-        reason = reason_code or "channel_restricted"
-        sp.source_warnings[source_key] = [f"withdrawn:{reason}"]
-        sp.source_error_details[source_key] = f"Withdrawn ({reason}): {reason_detail or reason}"
-        _core.logger.info("Skipping withdrawn Telegram channel %s (%s)", ch.id, reason)
+    if status in {"withdrawn", "disabled"}:
+        reason = reason_code or ("channel_restricted" if status == "withdrawn" else "channel_disabled")
+        sp.source_warnings[source_key] = [f"{status}:{reason}"]
+        sp.source_error_details[source_key] = f"{status.capitalize()} ({reason}): {reason_detail or reason}"
+        _core.logger.info("Skipping %s Telegram channel %s (%s)", status, ch.id, reason)
         _enqueue_unconfirmed_backup_checks(sp.conn, ch.id)
         return True
 
     now_ts = _core.time.time()
-    retry_ts = next_retry_at.timestamp() if hasattr(next_retry_at, "timestamp") else None
-    if retry_ts is not None and retry_ts > now_ts:
-        reason = reason_code or ("channel_private_unknown" if status == "hidden" else "transient_error")
+    retry_ts = parse_access_timestamp(next_retry_at)
+    if (next_retry_at is not None and retry_ts is None) or (retry_ts is not None and retry_ts > now_ts):
+        reason = reason_code or (
+            "invalid_retry_window" if retry_ts is None
+            else ("channel_private_unknown" if status == "hidden" else "transient_error")
+        )
         sp.source_warnings[source_key] = [f"{status}:{reason}"]
         sp.source_error_details[source_key] = f"Deferred ({status}, {reason}) until retry window"
         _core.logger.info("Deferring Telegram channel %s until retry window (%s: %s)", ch.id, status, reason)
@@ -359,6 +393,9 @@ def _should_skip_channel_before_sync(sp: _SyncPass, ch) -> bool:
         return True
 
     if status == "hidden":
+        if _core.stop_requested():
+            sp.source_warnings[source_key] = ["interrupted"]
+            return True
         probe = _probe_channel_via_resolver(ch.id)
         if probe and probe.get("channel_status") == "accessible":
             return False
@@ -387,17 +424,34 @@ def _scan_configured_telegram_channels(sp: _SyncPass, tg_src, telegram_channel_f
                 continue
             _sync_configured_channel(sp, ch, availability_active)
         except Exception as e:
-            _record_channel_failure(sp, f"telegram:{ch.id}", ch.id, e)
-            row = _channel_access_row(sp.conn, ch.id)
-            retry_ts = row[3].timestamp() if (row and hasattr(row[3], "timestamp")) else None
-            if retry_ts is None or retry_ts <= _core.time.time():
-                probe = _probe_channel_via_resolver(ch.id)
-                if probe:
-                    reason = probe.get("reason_code") or ""
-                    if reason:
-                        sp.source_error_details[f"telegram:{ch.id}"] = f"{probe.get('channel_status', probe.get('status'))} ({reason}): {probe.get('message', '')}"
-                    if probe.get("channel_status") in ("hidden", "withdrawn"):
-                        _enqueue_unconfirmed_backup_checks(sp.conn, ch.id)
+            source_key = f"telegram:{ch.id}"
+            _record_channel_failure(sp, source_key, ch.id, e)
+            if _core.stop_requested():
+                _core.logger.info("Shutdown requested; skipping access probe for %s", ch.id)
+            else:
+                try:
+                    row = _channel_access_row(sp.conn, ch.id)
+                except Exception as access_exc:
+                    # The original failure remains a failure.  Most importantly,
+                    # do not turn a DB error into permission for another probe.
+                    previous = sp.source_error_details.get(source_key, "")
+                    sp.source_error_details[source_key] = (
+                        (previous + "; ") if previous else ""
+                    ) + f"access state unavailable ({type(access_exc).__name__}); probe skipped"
+                else:
+                    retry_ts = parse_access_timestamp(row[3]) if row else None
+                    if row and str(row[0] or "unknown") in {"withdrawn", "hidden", "disabled"}:
+                        _core.logger.info("Access state %s for %s; skipping failure probe", row[0], ch.id)
+                    elif (row and row[3] is not None and retry_ts is None) or (retry_ts is not None and retry_ts > _core.time.time()):
+                        _core.logger.info("Retry window active for %s; skipping failure probe", ch.id)
+                    elif retry_ts is None or retry_ts <= _core.time.time():
+                        probe = _probe_channel_via_resolver(ch.id)
+                        if probe:
+                            reason = probe.get("reason_code") or ""
+                            if reason:
+                                sp.source_error_details[source_key] = f"{probe.get('channel_status', probe.get('status'))} ({reason}): {probe.get('message', '')}"
+                            if probe.get("channel_status") in ("hidden", "withdrawn"):
+                                _enqueue_unconfirmed_backup_checks(sp.conn, ch.id)
         finally:
             sp.source_durations[f"telegram:{ch.id}"] = round(_core.time.monotonic() - source_started, 3)
         _run_duplicate_jobs_checkpoint(sp.conn, sp.collected)
@@ -415,31 +469,75 @@ def _scan_configured_telegram_channels(sp: _SyncPass, tg_src, telegram_channel_f
         _core.logger.warning("Channel media availability reconciliation failed: %s", exc)
 
 
+def _pipeline_options(sp: _SyncPass) -> dict:
+    options = {"sync_mode": sp.sync_mode}
+    governor = getattr(sp, "resource_governor", None)
+    if governor is not None:
+        options["resource_governor"] = governor
+    return options
+
+
+def _recheck_success_access(sp: _SyncPass, channel_id: str, key: str) -> tuple[bool, Any]:
+    """Return whether a completed channel may enter the success/retention gate."""
+    try:
+        row = _channel_access_row(sp.conn, channel_id)
+    except Exception as exc:
+        sp.source_warnings[key] = ["access_state_unavailable"]
+        sp.source_error_details[key] = f"Access state unavailable ({type(exc).__name__}); source not confirmed"
+        _core.logger.warning("Telegram %s completed but its access state could not be rechecked", channel_id)
+        return False, None
+    if row:
+        status = str(row[0] or "unknown")
+        retry_at = row[3]
+        retry_ts = parse_access_timestamp(retry_at)
+        if status in {"withdrawn", "hidden", "disabled"} or (
+            retry_at is not None and retry_ts is None
+        ) or (
+            retry_ts is not None and retry_ts > _core.time.time()
+        ):
+            reason = str(row[1] or "access_deferred")
+            sp.source_warnings[key] = [f"{status}:{reason}"]
+            sp.source_error_details[key] = f"Access state {status} ({reason}); source not confirmed"
+            return False, None
+    return True, row
+
+
 def _sync_configured_channel(sp: _SyncPass, ch, availability_active: bool) -> None:
-    synced_ids = _core.sync_telegram_channel_pipeline(ch.id, ch, sp.conn, _core.MEDIA_DIR, sp.collected, sync_mode=sp.sync_mode)
+    synced_ids = _core.sync_telegram_channel_pipeline(
+        ch.id, ch, sp.conn, _core.MEDIA_DIR, sp.collected, **_pipeline_options(sp),
+    )
     warnings = getattr(synced_ids, "warnings", [])
     if warnings:
         sp.source_warnings[f"telegram:{ch.id}"] = warnings
     else:
         head = getattr(synced_ids, "head_has_videos", None)
-        row = _channel_access_row(sp.conn, ch.id)
+        key = f"telegram:{ch.id}"
+        allowed, row = _recheck_success_access(sp, ch.id, key)
+        if not allowed:
+            return
         if (not synced_ids and head is not True) or (row and row[1] == "empty_media_confirmed"):
+            if _core.stop_requested():
+                sp.source_warnings[key] = ["interrupted"]
+                return
             report = _probe_channel_via_resolver(ch.id)
             if not report or report.get("status") != "accessible":
                 reason = (report or {}).get("reason_code") or "empty_media_probe_inconclusive"
-                key = f"telegram:{ch.id}"
                 sp.source_warnings[key] = [reason]
                 sp.source_error_details[key] = (report or {}).get("message") or reason
                 if (report or {}).get("channel_status") in ("hidden", "withdrawn"):
                     _enqueue_unconfirmed_backup_checks(sp.conn, ch.id)
                 return
-        sp.providers_succeeded.add(f"telegram:{ch.id}")
+        if _core.stop_requested():
+            sp.source_warnings[key] = ["interrupted"]
+            return
+        sp.providers_succeeded.add(key)
         try:
             from resolver.providers.telegram_account_store import mark_channel_read_confirmed
             mark_channel_read_confirmed(ch.id, conn=sp.conn)
         except Exception:
             _core.logger.debug("Could not record confirmed read for channel %s", ch.id, exc_info=True)
-    if availability_active and sp.sync_mode == "scheduled" and not warnings:
+    if (availability_active and sp.sync_mode == "scheduled" and not warnings
+            and not _core.stop_requested()):
         _reconcile_channel_availability(sp, ch, synced_ids)
 
 
@@ -493,13 +591,24 @@ def _scan_legacy_telegram_channels(sp: _SyncPass) -> None:
 
 
 def _sync_legacy_channel(sp: _SyncPass, channel_name: str) -> None:
-    synced_ids = _core.sync_telegram_channel_pipeline(channel_name, _legacy_telegram_channel(channel_name), sp.conn, _core.MEDIA_DIR, sp.collected,
-                                   sync_mode=sp.sync_mode)
+    synced_ids = _core.sync_telegram_channel_pipeline(
+        channel_name, _legacy_telegram_channel(channel_name), sp.conn, _core.MEDIA_DIR, sp.collected,
+        **_pipeline_options(sp),
+    )
     warnings = getattr(synced_ids, "warnings", [])
     if warnings:
         sp.source_warnings[f"telegram:{channel_name}"] = warnings
     else:
-        sp.providers_succeeded.add(f"telegram:{channel_name}")
+        key = f"telegram:{channel_name}"
+        allowed, _row = _recheck_success_access(sp, channel_name, key)
+        if not allowed:
+            return
+        if _core.stop_requested():
+            sp.source_warnings[key] = ["interrupted"]
+            return
+        # Legacy has no empty-catalog probe; stop is otherwise honored at the
+        # next channel boundary, just as in the configured path.
+        sp.providers_succeeded.add(key)
 
 
 def _run_dead_stream_filter(sp: _SyncPass) -> None:
@@ -862,7 +971,10 @@ def _refresh_catalog_caches(conn) -> None:
 
 
 def _run_sync_locked(source_filter: Optional[str] = None, sync_mode: str = "scheduled",
-                     skip_telegram_channels: bool = False):
+                     skip_telegram_channels: bool = False, resource_governor: Any = None):
+    global _ACTIVE_RESOURCE_GOVERNOR
+    previous_governor = _ACTIVE_RESOURCE_GOVERNOR
+    _ACTIVE_RESOURCE_GOVERNOR = resource_governor
     snapshot_host_rate_limit_stats(reset=True)
     _core._ACTIVE_SYNC_METRICS = {
         "stages": {},
@@ -878,7 +990,8 @@ def _run_sync_locked(source_filter: Optional[str] = None, sync_mode: str = "sche
     conn = _core.init_db()
     try:
         sp = _SyncPass(conn=conn, sync_mode=sync_mode, source_filter=source_filter,
-                       skip_telegram_channels=skip_telegram_channels)
+                       skip_telegram_channels=skip_telegram_channels,
+                       resource_governor=resource_governor)
         sp.recorder.target = getattr(conn, "_url", None)
         try:
             schedule_stages.mark_interrupted_stages(conn, _SYNC_SCHEDULE)
@@ -903,5 +1016,6 @@ def _run_sync_locked(source_filter: Optional[str] = None, sync_mode: str = "sche
             raise
         return _finish_sync_pass(sp, started_at)
     finally:
+        _ACTIVE_RESOURCE_GOVERNOR = previous_governor
         bind_active_metrics(None)
         conn.close()

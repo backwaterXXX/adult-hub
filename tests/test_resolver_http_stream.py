@@ -156,8 +156,8 @@ class TestPlayStream(ResolverHarness):
             return Response(content=b"fallback")
 
         module.proxy_fetch_response = open_stream
-        async def run_inline(function, *args):
-            return function(*args)
+        async def run_inline(function, *args, **kwargs):
+            return function(*args, **kwargs)
 
         with patch.object(module.asyncio, "to_thread", side_effect=run_inline):
             request = Request({"type": "http", "method": "GET"})

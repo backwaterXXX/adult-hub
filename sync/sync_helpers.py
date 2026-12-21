@@ -47,7 +47,7 @@ def _merge_video_fields(existing: Dict[str, Any], new: Dict[str, Any]):
     """Union performers/categories from a duplicate sighting (order-preserving)."""
     _merge_video_fields_impl(existing, new)
 
-def parse_retry_after(value: Any, default: float, cap: float = 60.0) -> float:
+def parse_retry_after(value: Any, default: float, cap: float | None = 60.0) -> float:
     return _parse_retry_after(value, default, cap)
 
 def _retry_after_from_error(e: Exception, default: float) -> float:

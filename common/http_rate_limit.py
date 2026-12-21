@@ -132,8 +132,8 @@ def wait_for_host_slot(
     return delay
 
 
-def parse_retry_after(value, default: float, cap: float = 60.0) -> float:
-    """Parse Retry-After delta-seconds or HTTP-date, returning a capped fallback."""
+def parse_retry_after(value, default: float, cap: float | None = 60.0) -> float:
+    """Parse Retry-After; ``cap=None`` preserves a server-directed full wait."""
     try:
         raw = str(value).strip()
         try:
@@ -145,7 +145,7 @@ def parse_retry_after(value, default: float, cap: float = 60.0) -> float:
             seconds = (retry_at - datetime.now(timezone.utc)).total_seconds()
         if seconds < 0:
             return default
-        return min(float(seconds), cap)
+        return float(seconds) if cap is None else min(float(seconds), cap)
     except (TypeError, ValueError, AttributeError, OverflowError):
         return default
 

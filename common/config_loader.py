@@ -90,6 +90,17 @@ class SyncConfig:
     catalog_automation_adaptive: bool = True
     catalog_automation_min_interval_minutes: int = 15
     catalog_automation_max_interval_minutes: int = 120
+    # Adaptive background work. Playback leases are an approximate signal; the
+    # resolver does not expose the client's real buffer level to these workers.
+    background_resource_optimization_enabled: bool = True
+    background_cpu_high: float = 0.85
+    background_cpu_low: float = 0.60
+    background_memory_high: float = 0.85
+    background_memory_low: float = 0.65
+    background_high_dwell_seconds: float = 5.0
+    background_resume_stable_seconds: float = 15.0
+    background_max_defer_seconds: float = 900.0
+    background_sample_seconds: float = 5.0
     # How long the runner waits for a sync child to reach its next channel
     # boundary after a shutdown signal, before it ends the child. Docker gives
     # the container this long plus the stop_grace_period margin in compose.
@@ -186,6 +197,15 @@ ALLOWED_SYNC_KEYS = {
     "catalog_automation_adaptive",
     "catalog_automation_min_interval_minutes",
     "catalog_automation_max_interval_minutes",
+    "background_resource_optimization_enabled",
+    "background_cpu_high",
+    "background_cpu_low",
+    "background_memory_high",
+    "background_memory_low",
+    "background_high_dwell_seconds",
+    "background_resume_stable_seconds",
+    "background_max_defer_seconds",
+    "background_sample_seconds",
     "shutdown_grace_seconds",
 }
 
@@ -246,15 +266,37 @@ def _parse_fetch_delay(k: str, v: Any) -> float:
     return delay
 
 
+def _validate_ratio(value: Any, name: str) -> float:
+    try:
+        ratio = float(value)
+    except (TypeError, ValueError):
+        raise ConfigError(f"Field '{name}' in sync must be a number between 0 and 1") from None
+    if not math.isfinite(ratio) or not 0.0 <= ratio <= 1.0:
+        raise ConfigError(f"Field '{name}' in sync must be between 0 and 1, got {value!r}")
+    return ratio
+
+
 def _apply_sync_setting(sync_cfg: SyncConfig, k: str, v: Any) -> None:
     if k == "run_on_startup":
         setattr(sync_cfg, k, _validate_bool(v, k, "sync"))
-    elif k in ("catalog_automation_enabled", "catalog_automation_independent_enabled", "catalog_automation_adaptive"):
+    elif k in (
+        "catalog_automation_enabled", "catalog_automation_independent_enabled",
+        "catalog_automation_adaptive", "background_resource_optimization_enabled",
+    ):
         setattr(sync_cfg, k, _validate_bool(v, k, "sync"))
     elif k == "daily_at":
         setattr(sync_cfg, k, _parse_sync_daily_at(v))
-    elif k in ("category_fetch_delay_seconds",):
+    elif k in (
+        "category_fetch_delay_seconds", "background_high_dwell_seconds",
+        "background_resume_stable_seconds", "background_max_defer_seconds",
+        "background_sample_seconds",
+    ):
         setattr(sync_cfg, k, _parse_fetch_delay(k, v))
+    elif k in (
+        "background_cpu_high", "background_cpu_low",
+        "background_memory_high", "background_memory_low",
+    ):
+        setattr(sync_cfg, k, _validate_ratio(v, k))
     elif k == "stream_mode_default":
         setattr(sync_cfg, k, _validate_stream_mode(v, "sync"))
     elif k in ("retention_days",):
@@ -282,6 +324,12 @@ def _parse_sync_section(sync_raw: Any) -> SyncConfig:
     sync_cfg = SyncConfig()
     for k, v in sync_raw.items():
         _apply_sync_setting(sync_cfg, k, v)
+    if sync_cfg.background_cpu_low >= sync_cfg.background_cpu_high:
+        raise ConfigError("sync.background_cpu_low must be lower than sync.background_cpu_high")
+    if sync_cfg.background_memory_low >= sync_cfg.background_memory_high:
+        raise ConfigError("sync.background_memory_low must be lower than sync.background_memory_high")
+    if sync_cfg.background_sample_seconds <= 0:
+        raise ConfigError("sync.background_sample_seconds must be greater than zero")
     return sync_cfg
 
 

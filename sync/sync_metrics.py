@@ -86,6 +86,7 @@ observe_fansdb_scene_attempt = record_fansdb_scene_attempt
 
 def observe_sync_stage(
     metrics: Optional[dict[str, Any]], name: str, elapsed: float, failed: bool = False,
+    *, deferred: bool = False,
 ) -> None:
     if metrics is None:
         return
@@ -94,6 +95,9 @@ def observe_sync_stage(
     })
     item["calls"] += 1
     item["failures"] += int(bool(failed))
+    if deferred:
+        # Add the counter only when used so existing history rows keep their shape.
+        item["deferred"] = item.get("deferred", 0) + 1
     item["total_seconds"] = round(item["total_seconds"] + max(0.0, elapsed), 3)
     item["max_seconds"] = round(max(item["max_seconds"], elapsed), 3)
 

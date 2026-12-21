@@ -6,8 +6,10 @@ channel: the durable job stayed in `processing`, the pass wrote no history, and
 the catalog kept whatever the last committed batch left behind.
 
 The handler here only records the request. Orchestration checks it between
-channels, so the channel in flight can finish, the collected batch can be
-flushed and the pass can write a history entry that says it was interrupted.
+channels and stages. HTTP retry waits are stop-aware and end at a fetch/batch
+boundary: confirmed batches stay durable, an unconfirmed batch keeps its cursor
+for the next pass, and the pass writes a history entry that says it was
+interrupted. No new resolver probe is started after the stop request.
 """
 from __future__ import annotations
 

@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import random
 import time
 from typing import Awaitable, Callable, Optional
 
@@ -54,11 +55,21 @@ def _flood_seconds(exc: BaseException) -> Optional[float]:
     return float(seconds)
 
 
-def retry_delay(exc: BaseException, attempt: int) -> float:
+def retry_delay(
+    exc: BaseException,
+    attempt: int,
+    *,
+    random_fn: Optional[Callable[[float, float], float]] = None,
+) -> float:
     flood = _flood_seconds(exc)
     if flood is not None:
+        # Telegram's full wait is never shortened or jittered.
         return flood
-    return min(BACKOFF_BASE_SECONDS * (2 ** (attempt - 1)), MAX_BACKOFF_SECONDS)
+    backoff = min(BACKOFF_BASE_SECONDS * (2 ** (attempt - 1)), MAX_BACKOFF_SECONDS)
+    if random_fn is None:
+        return backoff
+    jitter = random_fn(-0.20 * backoff, 0.20 * backoff)
+    return max(0.0, min(MAX_BACKOFF_SECONDS, backoff + jitter))
 
 
 def _gives_up(exc: BaseException, delay: float) -> bool:
@@ -68,7 +79,8 @@ def _gives_up(exc: BaseException, delay: float) -> bool:
 
 async def retry_stream(factory: Callable[[], "object"], *,
                        on_retry: Optional[Callable[[BaseException, int], None]] = None,
-                       retryable: Optional[Callable[[BaseException], bool]] = None):
+                       retryable: Optional[Callable[[BaseException], bool]] = None,
+                       random_fn: Optional[Callable[[float, float], float]] = random.uniform):
     """Yield chunks from factory(); rerun from scratch only while nothing was yielded."""
     yielded = False
     total_wait = 0.0
@@ -85,7 +97,7 @@ async def retry_stream(factory: Callable[[], "object"], *,
         except Exception as exc:
             if yielded or attempt >= MAX_ATTEMPTS or not is_allowed(exc):
                 raise
-            delay = retry_delay(exc, attempt)
+            delay = retry_delay(exc, attempt, random_fn=random_fn)
             if _gives_up(exc, delay) or total_wait + delay > MAX_TOTAL_WAIT_SECONDS:
                 raise
             # Check overall deadline
@@ -106,7 +118,8 @@ async def retry_stream(factory: Callable[[], "object"], *,
 
 async def retry_call(func: Callable[[], Awaitable], *,
                      on_retry: Optional[Callable[[BaseException, int], None]] = None,
-                     retryable: Optional[Callable[[BaseException], bool]] = None):
+                     retryable: Optional[Callable[[BaseException], bool]] = None,
+                     random_fn: Optional[Callable[[float, float], float]] = random.uniform):
     """Await func() with bounded retries for glitchy Telegram failures."""
     total_wait = 0.0
     start_time = time.monotonic()
@@ -119,7 +132,7 @@ async def retry_call(func: Callable[[], Awaitable], *,
         except Exception as exc:
             if attempt >= MAX_ATTEMPTS or not is_allowed(exc):
                 raise
-            delay = retry_delay(exc, attempt)
+            delay = retry_delay(exc, attempt, random_fn=random_fn)
             if _gives_up(exc, delay) or total_wait + delay > MAX_TOTAL_WAIT_SECONDS:
                 raise
             # Check overall deadline

@@ -8,7 +8,7 @@ from common.telegram_transfer_budget import (
     DailyTelegramTransferBudgetExceeded,
     DailyTelegramTransferBudgetUnavailable,
 )
-from common.transfer_priority import PlaybackDeferred
+from common.transfer_priority import PlaybackDeferred, SourceUnavailableDeferred
 
 from sync import scene_scrapers as _core
 
@@ -694,6 +694,11 @@ def _generate_one_telegram_phash(
             # durable job handler returns this job to the queue untouched.
             _end_read_transaction(conn)
             raise
+        except SourceUnavailableDeferred as exc:
+            _record_error_attempt(conn, video_id, "telegram_phash_gen", exc,
+                                  "Could not save pHash unavailable state for %s")
+            _core.logger.info("pHash generation skipped because source is unavailable (%s)", video_id)
+            return False, False
         except (DailyTelegramTransferBudgetExceeded, DailyTelegramTransferBudgetUnavailable) as exc:
             _record_error_attempt(conn, video_id, "telegram_phash_gen", exc,
                                   "Could not save daily Telegram transfer cap state for %s")

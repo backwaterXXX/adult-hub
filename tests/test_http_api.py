@@ -3,6 +3,7 @@
 import asyncio
 from contextlib import ExitStack
 import json
+import os
 from pathlib import Path
 import re
 import tempfile
@@ -120,6 +121,14 @@ class BaseHttpApiTestCase(unittest.TestCase):
 
 
     def setUp(self):
+        playback_tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(playback_tmp.cleanup)
+        playback_patch = patch.dict(
+            os.environ,
+            {"TELEGRAM_PLAYBACK_ACTIVITY_PATH": str(Path(playback_tmp.name) / "playback.json")},
+        )
+        playback_patch.start()
+        self.addCleanup(playback_patch.stop)
         reset_db()
         conn = db.connect(TEST_URL)
         try:

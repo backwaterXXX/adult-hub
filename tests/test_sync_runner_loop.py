@@ -218,6 +218,7 @@ class TestRunLoop(RunnerHarness):
 
     def looping(self, *, requeue=None, stop_after=1, wake_results=None, **config):
         module = self.load(**config)
+        module.random.uniform = lambda _low, _high: 0.0  # deterministic backoff assertions
         module.requeue_processing = requeue
         self.stop = self.fake_stop()
         self.pending = self.record("run_pending_sync_jobs", result=False)

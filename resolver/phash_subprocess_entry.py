@@ -17,7 +17,7 @@ from common.telegram_transfer_budget import (
     DailyTelegramTransferBudgetUnavailable,
 )
 from common.telegram_playback_activity import has_active_playback
-from common.transfer_priority import PlaybackDeferred
+from common.transfer_priority import PlaybackDeferred, SourceUnavailableDeferred
 from resolver.face_shadow import make_shadow_callback
 from sync.video_fingerprints import (
     FingerprintBudgetExceeded,
@@ -97,33 +97,38 @@ def _success_response(output: tuple, kind: str, shadow_state: dict | None) -> di
     return response
 
 
-def main() -> None:
-    signal.signal(signal.SIGTERM, _handle_sigterm)
-    payload = json.load(sys.stdin)
-
+def _run_phash_payload(payload: dict) -> dict:
     def phash_transfer_rate():
         return (payload["playback_bytes_per_second"] if has_active_playback()
                 else payload["idle_bytes_per_second"])
 
+    kind = payload["job_kind"]
+    ml_kwargs, shadow_state = _ml_kwargs(payload, kind)
+    output = telegram_phash(
+        payload["video_id"], payload["duration_us"] / 1000000,
+        byte_budget=payload["byte_budget"], timeout_seconds=payload["timeout_seconds"],
+        resolver_url="http://127.0.0.1:8090/admin",
+        max_bytes_per_second=phash_transfer_rate,
+        allow_rate_above_configured=True,
+        cache_dir=payload["cache_dir"], cache_id=payload["cache_id"],
+        include_thumbnail=(kind != "phash"), thumbnail_only=(kind == "thumbnail"),
+        **ml_kwargs)
+    return _success_response(output, kind, shadow_state)
+
+
+def main() -> None:
+    signal.signal(signal.SIGTERM, _handle_sigterm)
+    payload = json.load(sys.stdin)
     try:
-        kind = payload["job_kind"]
-        ml_kwargs, shadow_state = _ml_kwargs(payload, kind)
-        output = telegram_phash(
-            payload["video_id"], payload["duration_us"] / 1000000,
-            byte_budget=payload["byte_budget"], timeout_seconds=payload["timeout_seconds"],
-            resolver_url="http://127.0.0.1:8090/admin",
-            max_bytes_per_second=phash_transfer_rate,
-            allow_rate_above_configured=True,
-            cache_dir=payload["cache_dir"], cache_id=payload["cache_id"],
-            include_thumbnail=(kind != "phash"), thumbnail_only=(kind == "thumbnail"),
-            **ml_kwargs)
-        print(json.dumps(_success_response(output, kind, shadow_state)))
+        print(json.dumps(_run_phash_payload(payload)))
     except DailyTelegramTransferBudgetExceeded:
         print(json.dumps({"ok": False, "error_code": "daily_transfer_budget_exhausted", "retryable": False}))
     except DailyTelegramTransferBudgetUnavailable:
         print(json.dumps({"ok": False, "error_code": "transfer_budget_unavailable", "retryable": False}))
     except PlaybackDeferred:
         print(json.dumps({"ok": False, "error_code": "playback_deferred", "retryable": False}))
+    except SourceUnavailableDeferred:
+        print(json.dumps({"ok": False, "error_code": "source_unavailable", "retryable": False}))
     except FingerprintBudgetExceeded:
         print(json.dumps({"ok": False, "error_code": "byte_budget_exhausted", "retryable": False}))
     except TimeoutError:

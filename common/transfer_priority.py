@@ -42,6 +42,15 @@ class PlaybackDeferred(RuntimeError):
         super().__init__(message)
 
 
+class SourceUnavailableDeferred(RuntimeError):
+    """Background work skipped because the source is withdrawn, disabled or cooling down."""
+
+    code = "source_unavailable"
+
+    def __init__(self, message: str = "source unavailable"):
+        super().__init__(message)
+
+
 def priority_enabled() -> bool:
     raw = (os.getenv("PLAYBACK_PRIORITY_ENABLED") or "true").strip().lower()
     return raw not in {"0", "false", "no", "off"}
@@ -71,14 +80,19 @@ def action_deferred(action: str) -> bool:
             and playback_active())
 
 
-def playback_active() -> bool:
-    """True while a playback lease is active; fail closed on a broken ledger."""
-    if not priority_enabled():
-        return False
+def playback_lease_active() -> bool:
+    """Read the shared lease without applying the legacy binary-policy switch."""
     try:
         return telegram_playback_activity.has_active_playback()
     except Exception:
         return True
+
+
+def playback_active() -> bool:
+    """True while a playback lease is active; fail closed on a broken ledger."""
+    if not priority_enabled():
+        return False
+    return playback_lease_active()
 
 
 def _request_headers(request):
@@ -166,6 +180,14 @@ def request_is_trusted_background(request) -> bool:
     return _internal_token_matches(request, marker)
 
 
+def request_has_explicit_background_marker(request) -> bool:
+    """Whether the caller sent an explicit internal background transfer marker."""
+    marker = _transfer_marker(request)
+    if marker not in BACKGROUND_MARKERS:
+        return False
+    return _internal_token_matches(request, marker)
+
+
 def request_is_trusted_probe(request) -> bool:
     """Whether a legacy stream request is a non-viewer probe."""
     if (getattr(request, "method", "GET") or "GET").upper() == "HEAD":
@@ -184,17 +206,35 @@ def background_request_headers(marker: str = "phash") -> dict[str, str]:
     return headers
 
 
-def deferred_http_headers() -> dict[str, str]:
+def deferred_http_headers(reason: str = "playback") -> dict[str, str]:
+    normalized = reason.strip().lower()
+    if normalized not in {"playback", "source_unavailable"}:
+        raise ValueError("Unsupported deferral reason")
     return {
         "Retry-After": str(max(1, int(poll_seconds() + 0.999))),
-        "X-Adult-Hub-Deferred": "playback",
+        "X-Adult-Hub-Deferred": normalized,
     }
 
 
+def deferred_reason(status_code: int, headers) -> str | None:
+    """Return the deferral reason for a resolver 425 response, or None."""
+    if int(status_code or 0) != 425 or not headers:
+        return None
+    raw = headers.get("x-adult-hub-deferred")
+    if raw is None:
+        for key, value in headers.items():
+            if str(key).lower() == "x-adult-hub-deferred":
+                raw = value
+                break
+    reason = (raw or "").strip().lower()
+    if reason in {"playback", "source_unavailable"}:
+        return reason
+    return None
+
+
 def is_deferred_response(status_code: int, headers) -> bool:
-    # A plain 425 from another proxy is a real failure, not our deferral.
-    return (int(status_code or 0) == 425
-            and (headers.get("x-adult-hub-deferred") or "").strip().lower() == "playback")
+    # Only active-playback deferrals should trigger PlaybackDeferred retry/yield.
+    return deferred_reason(status_code, headers) == "playback"
 
 
 def wait_for_playback_end(*, stop=None, sleep=time.sleep, max_wait: float | None = None) -> bool:

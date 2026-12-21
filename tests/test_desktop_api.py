@@ -69,6 +69,16 @@ def get_all_routes(router):
 class TestDesktopApiOffline(unittest.TestCase):
     """Offline unit tests executable in hermetic sandboxes without database access."""
 
+    def setUp(self):
+        playback_tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(playback_tmp.cleanup)
+        playback_patch = patch.dict(
+            os.environ,
+            {"TELEGRAM_PLAYBACK_ACTIVITY_PATH": os.path.join(playback_tmp.name, "playback.json")},
+        )
+        playback_patch.start()
+        self.addCleanup(playback_patch.stop)
+
     def test_desktop_version_discovery_advertises_honest_capabilities(self):
         """GET /api/v1/version advertises the desktop capabilities the service serves."""
         client = TestClient(desktop_test_app)

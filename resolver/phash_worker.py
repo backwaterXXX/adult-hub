@@ -18,6 +18,7 @@ import urllib.request
 from types import SimpleNamespace
 
 from common import db, phash_jobs, phash_range_cache, transfer_priority
+from common.adaptive_throttle import AdaptiveResourceGovernor
 from common.app_version import __version__
 from common.logging_setup import configure_logging
 from common.worker_capabilities import publish_worker_capabilities
@@ -496,11 +497,14 @@ def _acquire_leader(last_recovery: float) -> tuple:
     return leader, last_recovery
 
 
-def _run_cycle(leader, last_recovery: float) -> float:
+def _run_cycle(leader, last_recovery: float, resource_governor=None) -> float:
     """Run one claim cycle as leader. Returns the updated recovery timestamp."""
     if transfer_priority.priority_enabled() and transfer_priority.playback_active():
         # No database probe or claim while a viewer is active: avoid wakeups
         # and keep the queue untouched.  Resume automatically within one poll.
+        _stop.wait(max(POLL_SECONDS, transfer_priority.worker_poll_seconds()))
+        return last_recovery
+    if resource_governor is not None and resource_governor.should_defer("phash"):
         _stop.wait(max(POLL_SECONDS, transfer_priority.worker_poll_seconds()))
         return last_recovery
     leader.execute("SELECT 1")
@@ -519,6 +523,8 @@ def _run_cycle(leader, last_recovery: float) -> float:
     if job is None:
         _stop.wait(POLL_SECONDS)
         return last_recovery
+    if resource_governor is not None:
+        resource_governor.note_started("phash")
     LOGGER.info("Claimed pHash job %s (attempt %s)", job["id"], job["attempts"])
     _process(job, leader)
     return last_recovery
@@ -532,6 +538,7 @@ def main() -> int:
     last_recovery = 0.0
     last_cache_purge = 0.0
     last_orphan_sweep = 0.0
+    resource_governor = AdaptiveResourceGovernor(logger=LOGGER)
     while not _stop.is_set():
         if time.monotonic() - last_publish >= 5:
             _publish(True)
@@ -556,7 +563,7 @@ def main() -> int:
                 _stop.wait(POLL_SECONDS)
                 continue
         try:
-            last_recovery = _run_cycle(leader, last_recovery)
+            last_recovery = _run_cycle(leader, last_recovery, resource_governor)
         except Exception as exc:
             LOGGER.error("pHash worker cycle failed (%s)", type(exc).__name__)
             _close_quietly(leader)

@@ -8,7 +8,7 @@ import math
 import logging
 from pathlib import Path
 from common import schedule_stages, transfer_priority
-from common.transfer_priority import PlaybackDeferred
+from common.transfer_priority import PlaybackDeferred, SourceUnavailableDeferred
 
 logger = logging.getLogger(__name__)
 
@@ -437,6 +437,8 @@ def _extract_artwork_frame(extract, stream_url, dest, *, offset, timeout):
         success, error = extract(stream_url, dest, offset_seconds=offset, timeout=timeout)
         if success:
             return True, ""
+        if _is_deferred_artwork_error(error):
+            return False, error
         if attempt + 1 < ARTWORK_EXTRACTION_ATTEMPTS:
             logger.info("Artwork extraction failed for %s (%s); retrying in %ss",
                         stream_url, error, delay)
@@ -448,8 +450,9 @@ def _thumbnail_http_get(url: str, timeout: float = 15.0, **_kwargs) -> bytes:
     """Fetch one preview image; the resolver proxy is always plain HTTP here."""
     import httpx
 
+    headers = transfer_priority.background_request_headers("thumbnail")
     with httpx.Client(timeout=timeout, follow_redirects=True) as client:
-        response = client.get(url)
+        response = client.get(url, headers=headers)
         response.raise_for_status()
         return response.content
 
@@ -561,7 +564,7 @@ def _action_artwork_generate(conn, job_id, payload, media_dir, services):  # noq
         extract_video_frame, stream_url, dest, offset=offset, timeout=timeout,
     )
     if not success and _is_deferred_artwork_error(error):
-        raise PlaybackDeferred("artwork generation deferred for active playback")
+        _raise_artwork_deferral(stream_url)
     if not success:
         preview = _artwork_thumbnail_fallback(conn, video_id, dest)
         if preview == "stored":
@@ -699,6 +702,26 @@ def _is_deferred_artwork_error(error) -> bool:
     return "deferred" in text or " 425" in f" {text}" or "http 425" in text
 
 
+def _raise_artwork_deferral(stream_url: str) -> None:
+    """Distinguish a withdrawn/disabled 425 from active-playback deferral."""
+    try:
+        import httpx
+
+        resp = httpx.head(
+            stream_url,
+            headers=transfer_priority.background_request_headers("thumbnail"),
+            timeout=3.0,
+            follow_redirects=False,
+        )
+        if transfer_priority.deferred_reason(resp.status_code, resp.headers) == "source_unavailable":
+            raise SourceUnavailableDeferred("artwork generation skipped: source unavailable")
+    except SourceUnavailableDeferred:
+        raise
+    except Exception:
+        pass
+    raise PlaybackDeferred("artwork generation deferred for active playback")
+
+
 def _retry_beyond_the_intro(conn, video_id, dest, stream_url, extract, *, offset, timeout) -> None:
     """Extract deeper frames until one of them leaves the channel's start screen."""
     ladder = _artwork_offset_ladder(conn, video_id, offset)
@@ -709,7 +732,7 @@ def _retry_beyond_the_intro(conn, video_id, dest, stream_url, extract, *, offset
         success, error = _extract_artwork_frame(extract, stream_url, dest,
                                                 offset=candidate, timeout=timeout)
         if not success and _is_deferred_artwork_error(error):
-            raise PlaybackDeferred("artwork generation deferred for active playback")
+            _raise_artwork_deferral(stream_url)
         if not success:
             raise RuntimeError(f"Failed to generate artwork: {error or 'the frame could not be extracted'}")
         if not _artwork_repeats_start_screen(dest):
@@ -746,7 +769,7 @@ def _retry_better_exposure(conn, video_id, dest, stream_url, extract, *, offset,
                                                  offset=candidate, timeout=timeout)
         if not success:
             if _is_deferred_artwork_error(_error):
-                raise PlaybackDeferred("artwork generation deferred for active playback")
+                _raise_artwork_deferral(stream_url)
             continue
         if _artwork_repeats_start_screen(dest):
             continue

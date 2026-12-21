@@ -6,8 +6,10 @@ between tests. Every DB-touching test module should use this.
 """
 
 import os
+import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 from common import db
 
@@ -136,6 +138,14 @@ class PgTestCase(unittest.TestCase):
             raise unittest.SkipTest(f"PostgreSQL test database not available: {exc}")
 
     def setUp(self):
+        playback_tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(playback_tmp.cleanup)
+        playback_patch = patch.dict(
+            os.environ,
+            {"TELEGRAM_PLAYBACK_ACTIVITY_PATH": str(Path(playback_tmp.name) / "playback.json")},
+        )
+        playback_patch.start()
+        self.addCleanup(playback_patch.stop)
         reset_db(self.db_url)
         # The catalog list caches exact totals per filter set; a fresh database
         # per test must not inherit a total counted for the previous fixture.

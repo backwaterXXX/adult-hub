@@ -96,9 +96,12 @@ _global_stream_manager = None
 def _get_global_stream_manager():
     global _global_stream_manager
     if _global_stream_manager is None:
+        from common.adaptive_throttle import get_default_governor
         from resolver.telegram_stream import ParallelTelegramStreamManager
         cfg = _get_stream_manager_config()
-        _global_stream_manager = ParallelTelegramStreamManager(**cfg)
+        _global_stream_manager = ParallelTelegramStreamManager(
+            **cfg, resource_governor=get_default_governor(),
+        )
     return _global_stream_manager
 
 

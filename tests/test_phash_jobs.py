@@ -220,3 +220,29 @@ class TestPhashJobs(PgTestCase):
         self.assertEqual(after_reset["job"]["state"], "queued")
         self.assertEqual(after_reset["job"]["attempts"], 0)
         self.assertIsNone(after_reset["job"]["error_code"])
+
+    def test_source_unavailable_terminal_failure_does_not_requeue_loop(self):
+        video_id = "telegram:-100:1:55"
+        self.add_video(video_id)
+        enqueued = self.enqueue(video_id)
+        phash_job = enqueued["phash_job"]
+        thumb_job = enqueued["thumbnail_job"]
+
+        first = phash_jobs.claim_next(self.db_url)
+        self.assertEqual(first["id"], phash_job["id"])
+        self.assertTrue(phash_jobs.finish_failure(
+            self.db_url, first, "source_unavailable", retryable=False,
+        ))
+        second = phash_jobs.claim_next(self.db_url)
+        self.assertEqual(second["id"], thumb_job["id"])
+        self.assertTrue(phash_jobs.finish_failure(
+            self.db_url, second, "source_unavailable", retryable=False,
+        ))
+        # Neither job re-enters the queue after terminal source_unavailable failure.
+        self.assertIsNone(phash_jobs.claim_next(self.db_url))
+        for jid in (phash_job["id"], thumb_job["id"]):
+            row = self.conn.execute(
+                "SELECT state, error_code, attempts, lease_token FROM video_phash_jobs WHERE id=%s",
+                (jid,),
+            ).fetchone()
+            self.assertEqual(tuple(row), ("failed", "source_unavailable", 1, None))

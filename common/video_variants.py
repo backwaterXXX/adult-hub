@@ -119,7 +119,7 @@ def fetch_and_select_best_variant_with_meta(
     If variants are unavailable, disabled, processing, or fail, returns (None, None).
     """
     base = base_url.rstrip("/")
-    url = f"{base}/play/{quote(video_id, safe=':-_')}/variants"
+    url = f"{base}/play/{quote(video_id, safe=':-_')}/variants?usage=background"
     client = http_client or httpx
 
     try:

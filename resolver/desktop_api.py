@@ -275,13 +275,9 @@ def _canonical_production_db_url() -> str | None:
     )
 
 
-def _db_connection(request: Request) -> db.Connection:
-    """Acquire a database connection via explicit scoped test injection or canonical production selector.
-
-    Isolated test apps without an explicitly configured db_url are strictly prevented
-    from implicitly falling back to production connections.
-    """
-    app_state = getattr(getattr(request, "app", None), "state", None)
+def _db_connection_for_app(app: Any) -> db.Connection:
+    """Acquire a connection without crossing an isolated app's DB scope."""
+    app_state = getattr(app, "state", None)
     if app_state is not None:
         if hasattr(app_state, "db_url"):
             explicit_url = app_state.db_url
@@ -297,6 +293,15 @@ def _db_connection(request: Request) -> db.Connection:
         # plain connection so a test database can be dropped between cases.
         return db.pooled_connect(url)
     raise RuntimeError("Canonical database URL is not configured")
+
+
+def _db_connection(request: Request) -> db.Connection:
+    """Acquire a database connection via explicit scoped test injection or canonical production selector.
+
+    Isolated test apps without an explicitly configured db_url are strictly prevented
+    from implicitly falling back to production connections.
+    """
+    return _db_connection_for_app(getattr(request, "app", None))
 
 
 async def _run_in_thread(func, *args, **kwargs):
@@ -2306,6 +2311,47 @@ async def play_stream_direct(
     return response
 
 
+def _prewarm_source_unavailable_response(request: Request, canonical_id: str) -> JSONResponse:
+    from common import transfer_priority
+
+    client_ip, user_agent = client_from_request(request)
+    record_usage_event(
+        KIND_PREWARM, canonical_id, 425, client_ip=client_ip, user_agent=user_agent,
+        device_id=getattr(request.state, "usage_device_id", None),
+        detail="source_unavailable",
+    )
+    response = _api_response(
+        {"status": "deferred", "video_id": canonical_id},
+        status_code=425,
+        cache_control="private, no-store",
+    )
+    for name, value in transfer_priority.deferred_http_headers("source_unavailable").items():
+        response.headers[name] = value
+    return response
+
+
+async def _filter_prewarm_candidates(
+    request: Request, canonical_id: str, candidates: list[str], connection_factory,
+) -> list[str] | JSONResponse:
+    from resolver.playback_prewarm import filter_background_candidates
+
+    had_candidates = bool(candidates)
+    try:
+        filtered = await asyncio.to_thread(
+            filter_background_candidates, candidates, connection_factory=connection_factory,
+        )
+    except Exception as exc:
+        logger.warning("Prewarm source recheck failed (%s)", type(exc).__name__)
+        return _api_response(
+            {"error": "Playback catalog unavailable"},
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            cache_control="private, no-store",
+        )
+    if had_candidates and not filtered:
+        return _prewarm_source_unavailable_response(request, canonical_id)
+    return filtered
+
+
 @router.post("/api/v1/playback/prewarm/{video_id:path}")
 async def prewarm_playback_stream(request: Request, video_id: str) -> JSONResponse:
     """Warm the Telegram resolve chain for a video before the user presses play.
@@ -2352,6 +2398,20 @@ async def prewarm_playback_stream(request: Request, video_id: str) -> JSONRespon
             cache_control="private, no-store",
         )
 
+    from resolver.playback_prewarm import start_prewarm
+
+    # Carry the request app's explicit DB scope into the fire-and-forget task;
+    # an isolated app must never fall back to the canonical production DB.
+    app = request.app
+
+    def connection_factory():
+        return _db_connection_for_app(app)
+
+    filtered = await _filter_prewarm_candidates(request, canonical_id, candidates, connection_factory)
+    if isinstance(filtered, Response):
+        return filtered
+    candidates = filtered
+
     stream_url, _cache_key, _resolved_source_id, _last_error = await _pre_play_telegram_stream(candidates, None)
     if not stream_url or not stream_url.startswith("tg://"):
         # Nothing Telegram-backed to warm; not an error from the client's view.
@@ -2361,9 +2421,10 @@ async def prewarm_playback_stream(request: Request, video_id: str) -> JSONRespon
             cache_control="private, no-store",
         )
 
-    from resolver.playback_prewarm import start_prewarm
-
-    prewarm_state = start_prewarm(stream_url[len("tg://"):], canonical_id)
+    prewarm_state = start_prewarm(
+        stream_url[len("tg://"):], canonical_id, source_id=_resolved_source_id,
+        connection_factory=connection_factory,
+    )
     client_ip, user_agent = client_from_request(request)
     record_usage_event(KIND_PREWARM, canonical_id, status.HTTP_202_ACCEPTED,
                        client_ip=client_ip, user_agent=user_agent,

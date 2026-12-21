@@ -92,8 +92,13 @@ def check_one(client: "httpx.Client", video_id: str) -> Tuple[Optional[bool], st
     if status_code in (200, 206):
         return True, _describe_direct_stream(resp_headers, chunk)
 
-    if transfer_priority.is_deferred_response(status_code, resp_headers):
-        return None, "deferred while playback is active"
+    reason = transfer_priority.deferred_reason(status_code, resp_headers)
+    if reason is not None:
+        return None, (
+            "deferred while playback is active"
+            if reason == "playback"
+            else "deferred: source unavailable"
+        )
 
     if status_code == 302 and resp_headers.get("location"):
         playlist_url = resp_headers["location"]

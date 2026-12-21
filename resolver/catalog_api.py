@@ -3,9 +3,10 @@ import asyncio
 import logging
 from typing import Optional
 
-from fastapi import APIRouter, HTTPException, Query
+from fastapi import APIRouter, HTTPException, Query, Request
 from fastapi.responses import Response
 
+from common import transfer_priority
 from common.performers import normalize_performers
 from resolver.providers import get_provider
 
@@ -171,7 +172,12 @@ async def video_performers(provider: str, pid: str, slug: str = ""):
 
 
 @router.get("/api/thumb")
-async def api_thumb(provider: str = Query(...), ref: str = Query(...)):
+async def api_thumb(
+    request: Request,
+    provider: str = Query(...),
+    ref: str = Query(...),
+    usage: Optional[str] = Query(None, pattern="^(playback|background|probe)$"),
+):
     """Message preview thumbnail (opcja C: tylko podglad, nigdy pelny plik).
 
     Obecnie obslugiwany provider: telegram (ref = {channel}:{msg}:{unique}).
@@ -183,6 +189,16 @@ async def api_thumb(provider: str = Query(...), ref: str = Query(...)):
         raise HTTPException(status_code=404, detail=f"Provider '{provider}' not found")
     if provider == "telegram":
         _require_authorized_thumb_channel(prov, ref)
+        internal_peer = transfer_priority.request_is_internal(request)
+        if (usage in {"background", "probe"} and internal_peer) or transfer_priority.request_has_explicit_background_marker(request):
+            from resolver.app import _background_candidate_allowed
+
+            if not await _background_candidate_allowed(f"telegram:{ref}"):
+                raise HTTPException(
+                    status_code=425,
+                    detail="Background source is withdrawn, disabled or cooling down",
+                    headers=transfer_priority.deferred_http_headers("source_unavailable"),
+                )
         local_response = await _local_artwork_response(ref)
         if local_response is not None:
             return local_response

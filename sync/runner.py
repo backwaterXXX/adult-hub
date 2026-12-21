@@ -1,5 +1,6 @@
 import json
 import os
+import random
 import sys
 import time
 import signal
@@ -1099,13 +1100,17 @@ def _wait_after_failure(was_schedule_run: bool) -> None:
     global consecutive_errors
     consecutive_errors += 1
     backoff = min(BASE_BACKOFF_SECONDS * (2 ** (consecutive_errors - 1)), MAX_BACKOFF_SECONDS)
+    backoff = max(0.0, min(
+        MAX_BACKOFF_SECONDS,
+        backoff + random.uniform(-0.20 * backoff, 0.20 * backoff),
+    ))
     if consecutive_errors <= 3:
-        LOGGER.warning("[sync-daemon] Sync failed (attempt %s). Retrying with backoff in %ss...",
+        LOGGER.warning("[sync-daemon] Sync failed (attempt %s). Retrying with backoff in %gs...",
                        consecutive_errors, backoff)
     else:
         # Suppress noisy repetitive logs on persistent errors
         LOGGER.warning("[sync-daemon] Consecutive sync failures (%s). Suppressed repetitive logs. "
-                       "Retrying with backoff in %ss...", consecutive_errors, backoff)
+                       "Retrying with backoff in %gs...", consecutive_errors, backoff)
     triggered = wait_with_trigger(backoff, allow_schedule=False)
     if was_schedule_run and not triggered and not stop_event.is_set():
         wait_with_trigger(float("inf"))

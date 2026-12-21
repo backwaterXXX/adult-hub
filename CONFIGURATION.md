@@ -67,6 +67,18 @@ Configure these settings in `.env` or Compose only when tuning specific performa
 | `TELEGRAM_PLAYBACK_GRACE_SECONDS` | `5` | Short protection kept after a stream ends so a seek/next Range has no unprotected gap. |
 | `TELEGRAM_PLAYBACK_ERROR_GRACE_SECONDS` | `30` | Bounded fail-closed window when the shared lease file/lock is unreadable; afterwards background resumes. |
 
+#### Adaptive background resource policy
+
+The `sync:` YAML section accepts `background_resource_optimization_enabled` (default `true`), `background_cpu_high`/`background_cpu_low` (`0.85`/`0.60`), `background_memory_high`/`background_memory_low` (`0.85`/`0.65`), `background_high_dwell_seconds` (`5`), `background_resume_stable_seconds` (`15`), `background_max_defer_seconds` (`900`) and `background_sample_seconds` (`5`). Low thresholds must be lower than high thresholds; the sample interval must be positive.
+
+Level 1 halves new background concurrency and batch sizes and defers face analysis first. Level 2 quarters them and also defers pHash, artwork and metadata backfills. Level 3 permits only one background unit. High load must persist through the dwell window; recovery uses the lower thresholds and lowers one level per stable window. A started unit is never cancelled. After `background_max_defer_seconds`, one queued unit is allowed so a long session cannot starve the queue permanently.
+
+The playback lease is only an **approximate activity signal**, not the player's buffer level. CPU and memory are read from the container cgroup and describe the whole container, not an individual film. If no CPU quota is readable, CPU falls back to explicitly shared process-plus-reaped-children counters; without a memory limit, memory utilization remains unavailable rather than being guessed from host RAM. The standalone compose examples do not add resource limits, so an operator must provide container CPU/memory limits for cgroup-based thresholding. Limit changes and reasons are logged without video, channel, stream or biometric identifiers.
+
+Set `sync.background_resource_optimization_enabled: false` or `BACKGROUND_RESOURCE_OPTIMIZATION_ENABLED=false` to restore the previous adaptive policy. The switches are independent: `PLAYBACK_PRIORITY_ENABLED=false` disables the older binary playback deferral but does not disable this governor, and disabling this governor does not disable that older behavior. The governor reads the shared playback lease directly as its approximate activity signal. Apply configuration through the normal operator restart process; no restart is performed by the optimization code itself.
+
+Telegram access-state lookup normalizes numeric `-100`/canonical forms and `@name`/`name` aliases, but it does **not** map a `@username` to a numeric Telegram ID (or the reverse) without an explicit mapping. Store the restriction under the same channel form used by the caller, or provide that mapping separately. A missing row means only that no restriction was recorded; it is not proof that Telegram grants access. Database errors and conflicting alias rows fail closed in favor of the most restrictive state. Background prewarm applies this check before scheduling and again before each direct provider read; manual playback does not use the background candidate filter.
+
 ### 2.3 Fingerprinting & Video pHash Budgets
 
 | Variable | Default | Description |

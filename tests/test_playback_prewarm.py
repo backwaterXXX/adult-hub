@@ -14,11 +14,13 @@ from __future__ import annotations
 
 import asyncio
 import os
+from types import SimpleNamespace
 import unittest
-from unittest.mock import patch
+from unittest.mock import ANY, MagicMock, patch
 
 from starlette.testclient import TestClient
 
+from common.telegram_access_guard import TelegramAccessDeferred
 from resolver.desktop_api import create_desktop_integration_app
 from resolver.playback_prewarm import (
     PREWARM_PROBE_BYTES,
@@ -57,6 +59,9 @@ class FakeRangeProvider:
 class TestPrewarmStreamChain(unittest.IsolatedAsyncioTestCase):
     def setUp(self):
         reset_prewarm_state()
+        guard = patch("resolver.playback_prewarm._assert_raw_id_read_allowed")
+        self.access_guard = guard.start()
+        self.addCleanup(guard.stop)
 
     async def test_sequential_mode_reads_a_probe_and_no_tail(self):
         """With the parallel manager disabled a 4 KiB probe warms the chain at minimal traffic."""
@@ -67,6 +72,7 @@ class TestPrewarmStreamChain(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("file_size", result)
         self.assertNotIn("tail_bytes", result)
         self.assertEqual(result["head_bytes"], PREWARM_PROBE_BYTES)
+        self.assertEqual(self.access_guard.call_count, 1)
 
     async def test_parallel_mode_reads_a_full_block(self):
         """With the parallel manager enabled the head read is one full block."""
@@ -78,6 +84,8 @@ class TestPrewarmStreamChain(unittest.IsolatedAsyncioTestCase):
             result = await prewarm_stream_chain(prov, "-100:5:6")
         self.assertEqual(prov.calls, [(0, 524288)])
         self.assertEqual(prov.file_size_calls, 1)
+        # One recheck before the head and another before direct file_size I/O.
+        self.assertEqual(self.access_guard.call_count, 2)
         # Faststart: moov is in the head, no tail fetch.
         self.assertNotIn("tail_bytes", result)
 
@@ -95,6 +103,7 @@ class TestPrewarmStreamChain(unittest.IsolatedAsyncioTestCase):
         expected_tail = min(prov.total, 524288)
         self.assertEqual(tail_call, (prov.total - expected_tail, expected_tail))
         self.assertEqual(result["tail_bytes"], expected_tail)
+        self.assertEqual(self.access_guard.call_count, 3)
 
     async def test_parallel_mode_skips_tail_when_size_unknown(self):
         """An unknown file size means the tail offset cannot be computed; head-only."""
@@ -116,6 +125,38 @@ class TestPrewarmStreamChain(unittest.IsolatedAsyncioTestCase):
 
 
 class TestBoundedRangeRead(unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        guard = patch("resolver.playback_prewarm._assert_raw_id_read_allowed")
+        self.access_guard = guard.start()
+        self.addCleanup(guard.stop)
+
+    async def test_withdrawn_source_is_rechecked_before_any_provider_io(self):
+        prov = FakeRangeProvider(b"data")
+        self.access_guard.side_effect = TelegramAccessDeferred(
+            "withdrawn", "channel_restricted",
+        )
+
+        with self.assertRaises(TelegramAccessDeferred):
+            await _read_range(
+                prov, "-100:5:6", 0, 4, source_id="telegram:-100:5:6",
+            )
+
+        self.access_guard.assert_called_once_with(
+            "-100:5:6", "telegram:-100:5:6", None,
+        )
+        self.assertEqual(prov.calls, [])
+
+    async def test_read_passes_the_scoped_connection_factory_to_the_recheck(self):
+        prov = FakeRangeProvider(b"data")
+        factory = MagicMock()
+
+        await _read_range(
+            prov, "-100:5:6", 0, 4, connection_factory=factory,
+        )
+
+        self.access_guard.assert_called_once_with("-100:5:6", None, factory)
+        self.assertEqual(prov.calls, [(0, 4)])
+
     async def test_read_is_capped_at_max_bytes(self):
         """An endless upstream cannot turn a prewarm into an unbounded download."""
 
@@ -153,6 +194,9 @@ class TestBoundedRangeRead(unittest.IsolatedAsyncioTestCase):
 class TestPrewarmDedup(unittest.IsolatedAsyncioTestCase):
     def setUp(self):
         reset_prewarm_state()
+        guard = patch("resolver.playback_prewarm._assert_raw_id_read_allowed")
+        self.access_guard = guard.start()
+        self.addCleanup(guard.stop)
 
     async def test_inflight_and_recent_are_free(self):
         """A second prewarm for a warming or recently warmed file does no work."""
@@ -189,6 +233,76 @@ class TestPrewarmDedup(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(start_prewarm("-100:9:9"), "recent")
 
 
+class TestPrewarmAccessFilter(unittest.TestCase):
+    def test_withdrawn_and_inactive_sources_are_skipped_before_planning(self):
+        from resolver.playback_prewarm import filter_background_candidates
+
+        conn = MagicMock()
+
+        def execute(sql, params):
+            if "FROM telegram_channel_access" in sql:
+                aliases = set(params[0])
+                rows = []
+                if aliases.intersection({"@one", "one"}):
+                    rows = [("withdrawn", "channel_restricted", None, None, None)]
+                return SimpleNamespace(
+                    fetchall=lambda: rows,
+                    fetchone=lambda: rows[0] if rows else None,
+                )
+            if "FROM video_sources" in sql:
+                source_id = params[0]
+                active = 0 if source_id.startswith("telegram:@two:") else 1
+                return SimpleNamespace(fetchone=lambda: (active,))
+            raise AssertionError(f"Unexpected SQL: {sql}")
+
+        conn.execute.side_effect = execute
+        candidates = [
+            "telegram:@one:1:a",
+            "telegram:@two:2:b",
+            "telegram:@three:3:c",
+            "web:thing",
+        ]
+        with patch("resolver.playback_prewarm._access_db_connection", return_value=conn):
+            allowed = filter_background_candidates(candidates)
+
+        self.assertEqual(allowed, ["telegram:@three:3:c", "web:thing"])
+        conn.close.assert_called_once_with()
+
+    def test_access_database_error_fails_closed(self):
+        from resolver.playback_prewarm import filter_background_candidates
+
+        conn = MagicMock()
+        conn.execute.side_effect = RuntimeError("database unavailable")
+        with patch("resolver.playback_prewarm._access_db_connection", return_value=conn):
+            with self.assertRaisesRegex(RuntimeError, "database unavailable"):
+                filter_background_candidates(["telegram:@one:1:a"])
+        conn.close.assert_called_once_with()
+
+    def test_queued_recheck_uses_the_supplied_connection_factory(self):
+        from resolver.playback_prewarm import _assert_raw_id_read_allowed
+
+        conn = MagicMock()
+        access = ("accessible", "", None, None, None)
+
+        def execute(sql, _params):
+            if "FROM telegram_channel_access" in sql:
+                return SimpleNamespace(fetchall=lambda: [access], fetchone=lambda: access)
+            if "FROM video_sources" in sql:
+                return SimpleNamespace(fetchone=lambda: (1,))
+            raise AssertionError(f"Unexpected SQL: {sql}")
+
+        conn.execute.side_effect = execute
+        factory = MagicMock(return_value=conn)
+        with patch("resolver.playback_prewarm._access_db_connection") as canonical:
+            _assert_raw_id_read_allowed(
+                "-100:5:6", "telegram:-100:5:6", factory,
+            )
+
+        factory.assert_called_once_with()
+        canonical.assert_not_called()
+        conn.close.assert_called_once_with()
+
+
 class TestPrewarmEndpoint(unittest.TestCase):
     def setUp(self):
         reset_prewarm_state()
@@ -207,6 +321,10 @@ class TestPrewarmEndpoint(unittest.TestCase):
             patch(
                 "resolver.desktop_api._is_video_visible_and_playable",
                 return_value=True,
+            ),
+            patch(
+                "resolver.playback_prewarm.filter_background_candidates",
+                side_effect=lambda candidates, *, connection_factory=None: candidates,
             ),
         ]
         if prov is not None:
@@ -259,7 +377,96 @@ class TestPrewarmEndpoint(unittest.TestCase):
             "video_id": "telegram:cand_prewarm_1",
         })
         self.assertEqual(res.headers.get("cache-control"), "private, no-store")
-        started.assert_called_once_with("cand_prewarm_1", "telegram:cand_prewarm_1")
+        started.assert_called_once_with(
+            "cand_prewarm_1", "telegram:cand_prewarm_1",
+            source_id="telegram:cand_prewarm_1", connection_factory=ANY,
+        )
+
+    def test_prewarm_defers_before_resolve_when_no_source_is_available(self):
+        client = TestClient(desktop_test_app)
+        with patch(
+            "resolver.desktop_api._load_stream_candidates_response",
+            return_value=(
+                "telegram:cand_prewarm_1", ["telegram:cand_prewarm_1"], False,
+            ),
+        ), patch(
+            "resolver.playback_prewarm.filter_background_candidates", return_value=[],
+        ), patch(
+            "resolver.playback_prewarm.start_prewarm"
+        ) as started, patch(
+            "resolver.desktop_api._pre_play_telegram_stream"
+        ) as preplay, patch(
+            "resolver.desktop_api.record_usage_event"
+        ):
+            res = client.post(
+                "/api/v1/playback/prewarm/telegram:cand_prewarm_1",
+                headers={"Authorization": "Bearer ah_tok_prewarm"},
+            )
+
+        self.assertEqual(res.status_code, 425)
+        self.assertEqual(res.headers.get("x-adult-hub-deferred"), "source_unavailable")
+        self.assertEqual(res.json()["status"], "deferred")
+        preplay.assert_not_called()
+        started.assert_not_called()
+
+    def test_prewarm_access_database_error_blocks_resolve_and_scheduling(self):
+        client = TestClient(desktop_test_app)
+        with patch(
+            "resolver.desktop_api._load_stream_candidates_response",
+            return_value=(
+                "telegram:cand_prewarm_1", ["telegram:cand_prewarm_1"], False,
+            ),
+        ), patch(
+            "resolver.playback_prewarm.filter_background_candidates",
+            side_effect=RuntimeError("database unavailable"),
+        ), patch(
+            "resolver.playback_prewarm.start_prewarm"
+        ) as started, patch(
+            "resolver.desktop_api._pre_play_telegram_stream"
+        ) as preplay:
+            res = client.post(
+                "/api/v1/playback/prewarm/telegram:cand_prewarm_1",
+                headers={"Authorization": "Bearer ah_tok_prewarm"},
+            )
+
+        self.assertEqual(res.status_code, 503)
+        self.assertEqual(res.json(), {"error": "Playback catalog unavailable"})
+        preplay.assert_not_called()
+        started.assert_not_called()
+
+    def test_prewarm_uses_the_isolated_apps_db_without_canonical_fallback(self):
+        db_url = "postgresql://isolated.invalid/prewarm_test"
+        client = TestClient(create_desktop_integration_app(db_url=db_url))
+        conn = MagicMock()
+        row = ("withdrawn", "channel_restricted", None, None, None)
+        conn.execute.return_value = SimpleNamespace(
+            fetchall=lambda: [row], fetchone=lambda: row,
+        )
+
+        with patch(
+            "resolver.desktop_api._load_stream_candidates_response",
+            return_value=(
+                "telegram:cand_prewarm_1", ["telegram:cand_prewarm_1"], False,
+            ),
+        ), patch(
+            "resolver.desktop_api.db.connect", return_value=conn,
+        ) as connect, patch(
+            "resolver.playback_prewarm._access_db_connection"
+        ) as canonical, patch(
+            "resolver.playback_prewarm.start_prewarm"
+        ) as started, patch(
+            "resolver.desktop_api.record_usage_event"
+        ):
+            res = client.post(
+                "/api/v1/playback/prewarm/telegram:cand_prewarm_1",
+                headers={"Authorization": "Bearer ah_tok_prewarm"},
+            )
+
+        self.assertEqual(res.status_code, 425)
+        connect.assert_called_once_with(db_url)
+        canonical.assert_not_called()
+        started.assert_not_called()
+        conn.close.assert_called_once_with()
 
     def test_prewarm_answers_404_for_missing_video(self):
         client = TestClient(desktop_test_app)

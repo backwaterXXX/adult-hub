@@ -779,6 +779,31 @@ def _playback_db_connect():
     return db.pooled_connect(os.getenv("DATABASE_URL"))
 
 
+def _filter_background_candidates(conn, candidates: list[str]) -> list[str]:
+    """Recheck each Telegram source without changing manual playback policy."""
+    from common.telegram_access_guard import (
+        TelegramAccessDeferred,
+        assert_telegram_channel_read_allowed,
+    )
+
+    allowed: list[str] = []
+    for candidate in candidates:
+        try:
+            provider_name, raw_id = _parse_play_id_or_400(candidate)
+        except Exception:
+            # Background work fails closed for an unparseable source; manual
+            # playback never calls this filter.
+            continue
+        if provider_name == "telegram":
+            channel_ref = (raw_id or "").split(":", 1)[0]
+            try:
+                assert_telegram_channel_read_allowed(conn, channel_ref, config=app_config)
+            except TelegramAccessDeferred:
+                continue
+        allowed.append(candidate)
+    return allowed
+
+
 def _get_stream_candidate_ids(requested_id: str) -> list[str]:
     """Look up canonical video ID and all active failover sources from the database."""
     try:
@@ -815,6 +840,39 @@ def _get_stream_candidate_ids(requested_id: str) -> list[str]:
             conn.close()
     except Exception as exc:
         logger.warning("Source candidate lookup error for %s: %s", requested_id, exc)
+        raise HTTPException(status_code=503, detail="Playback catalog unavailable") from exc
+
+
+async def _background_candidate_allowed(candidate: str) -> bool:
+    """Recheck one background source without rescanning the candidate catalog."""
+    try:
+        provider_name, _raw_id = _parse_play_id_or_400(candidate)
+    except Exception:
+        return False
+    if provider_name != "telegram":
+        return True
+
+    def check() -> bool:
+        conn = _playback_db_connect()
+        try:
+            if candidate not in _filter_background_candidates(conn, [candidate]):
+                return False
+            row = conn.execute(
+                "SELECT is_active FROM video_sources WHERE source_id=%s",
+                (candidate,),
+            ).fetchone()
+            # Canonical video IDs need not have a video_sources row.  If a row
+            # exists, however, a concurrent deactivation must win immediately.
+            return not row or bool(row[0])
+        finally:
+            conn.close()
+
+    try:
+        return await asyncio.to_thread(check)
+    except HTTPException:
+        raise
+    except Exception as exc:
+        logger.warning("Background source recheck failed (%s)", type(exc).__name__)
         raise HTTPException(status_code=503, detail="Playback catalog unavailable") from exc
 
 
@@ -861,7 +919,11 @@ async def _telegram_variants(cand_id: str, raw_id: str):
 
 
 @api.get("/play/{video_id:path}/variants")
-async def get_video_variants(video_id: str):
+async def get_video_variants(
+    request: Request,
+    video_id: str,
+    usage: Optional[str] = Query(None, pattern="^(playback|background|probe)$"),
+):
     """Get available video variants/qualities.
 
     Returns the variant contract for Android and desktop clients.
@@ -870,10 +932,28 @@ async def get_video_variants(video_id: str):
       - 'original_only': recognition finished, only original available
       - 'processing': Telegram server transcoding in progress
     """
+    internal_peer = transfer_priority.request_is_internal(request)
+    background_access_check = (
+        (usage in {"background", "probe"} and internal_peer)
+        or transfer_priority.request_has_explicit_background_marker(request)
+    )
     candidates = await asyncio.to_thread(_get_stream_candidate_ids, video_id)
     last_error = None
+    if background_access_check and not candidates:
+        last_error = HTTPException(
+            status_code=425,
+            detail="No background source is currently available",
+            headers=transfer_priority.deferred_http_headers("source_unavailable"),
+        )
 
     for cand_id in candidates:
+        if background_access_check and not await _background_candidate_allowed(cand_id):
+            last_error = HTTPException(
+                status_code=425,
+                detail="Background source is withdrawn, disabled or cooling down",
+                headers=transfer_priority.deferred_http_headers("source_unavailable"),
+            )
+            continue
         try:
             provider_name, raw_id = _parse_play_id_or_400(cand_id)
         except Exception:
@@ -1044,6 +1124,15 @@ async def play_stream(  # noqa: C901 - request classification and failover route
         # client routes pass their role explicitly and never enter this branch.
         transfer_role = "playback"
     request.state.transfer_role = transfer_role
+    method_name = (request.method or "GET").upper()
+    explicit_background_request = (
+        (usage == "background" and internal_peer)
+        or transfer_priority.request_has_explicit_background_marker(request)
+    )
+    background_access_check = (
+        explicit_background_request
+        or (transfer_role == "probe" and method_name != "HEAD")
+    )
     usage_kind = KIND_PLAYBACK if usage == "playback" and transfer_role == "playback" else KIND_SCAN
     if transfer_role == "background" and transfer_priority.priority_enabled() \
             and transfer_priority.playback_active():
@@ -1067,12 +1156,47 @@ async def play_stream(  # noqa: C901 - request classification and failover route
                            user_agent=user_agent, detail=str(exc.__cause__ or exc.detail))
         raise
     last_error = None
+    if background_access_check and not candidates:
+        last_error = HTTPException(
+            status_code=425,
+            detail="No background source is currently available",
+            headers=transfer_priority.deferred_http_headers("source_unavailable"),
+        )
+
+    async def background_allowed(cand_id: str) -> bool:
+        try:
+            return await _background_candidate_allowed(cand_id)
+        except HTTPException as exc:
+            record_playback_attempt(
+                request.method, video_id, exc.status_code, source_id=cand_id, error=exc.__cause__,
+            )
+            client_ip, user_agent = client_from_request(request)
+            record_usage_event(
+                usage_kind, video_id, exc.status_code, client_ip=client_ip,
+                user_agent=user_agent, detail=str(exc.__cause__ or exc.detail),
+            )
+            raise
 
     for cand_id in candidates:
+        if background_access_check and not await background_allowed(cand_id):
+            last_error = HTTPException(
+                status_code=425,
+                detail="Background source is withdrawn, disabled or cooling down",
+                headers=transfer_priority.deferred_http_headers("source_unavailable"),
+            )
+            continue
         cache_key, cand_stream, error = await _resolve_play_candidate(cand_id, chosen_variant)
         if error is not None:
             last_error = error
         if not cand_stream:
+            continue
+        if (background_access_check and cand_stream.startswith("tg://")
+                and not await background_allowed(cand_id)):
+            last_error = HTTPException(
+                status_code=425,
+                detail="Background source became unavailable before download",
+                headers=transfer_priority.deferred_http_headers("source_unavailable"),
+            )
             continue
         try:
             response = await _open_play_candidate(request, cand_stream, cache_key, mode)

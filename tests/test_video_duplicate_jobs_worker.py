@@ -172,14 +172,59 @@ class TestVideoDuplicateJobsWorker(BaseVideoDuplicateJobsTestCase):
             "performers": [],
         }, set(), set(), self.media, self.conn)
 
-        self.assertEqual(
-            self.conn.execute("SELECT title FROM videos WHERE id=%s", (self.loser,)).fetchone()[0],
-            "Updated source title",
-        )
+        self.assertEqual(self.conn.execute("SELECT title FROM videos WHERE id=%s", (self.loser,)).fetchone()[0], "Updated source title")
         # The override still wins for the effective catalog metadata.
         state = load_metadata_state(self.conn, self.loser)
         self.assertEqual((state["source"]["title"], state["metadata"]["title"]),
                          ("Updated source title", "Manual title"))
+
+    def test_governor_anti_starvation_runs_telegram_fingerprint_scan_when_phash_empty(self):
+        from types import SimpleNamespace
+        from common.adaptive_throttle import AdaptiveResourceGovernor, GovernorSettings
+
+        job_id = enqueue_job(self.db_url, "telegram_fingerprint_scan", {"video_ids": [self.keeper]})
+        now = [0.0]
+        sampler = MagicMock()
+        sampler.cpu_count = 1
+        sampler.sample.return_value = SimpleNamespace(
+            captured_monotonic=0.0, captured_wall=0.0,
+            process_cpu_seconds=0.0, children_cpu_seconds=0.0,
+            process_max_rss_bytes=0, children_max_rss_bytes=0,
+            process_rss_bytes=0, disk={},
+            cgroup_cpu_seconds=None, cgroup_cpu_limit=None,
+            cgroup_memory_current_bytes=None, cgroup_memory_limit_bytes=None,
+            cgroup_source="unavailable",
+        )
+        scan_calls = []
+
+        def fake_scan(_conn, _media_dir, video_ids, _report_progress):
+            scan_calls.append(list(video_ids))
+            return len(video_ids), 0
+
+        with patch("common.adaptive_throttle.memory_utilization", return_value=0.96), \
+             patch("common.transfer_priority.playback_active", return_value=False), \
+             patch.object(sync, "_run_telegram_fingerprint_scan", side_effect=fake_scan):
+            governor = AdaptiveResourceGovernor(
+                playback_active=lambda: False,
+                sampler=sampler,
+                settings=GovernorSettings(max_defer_seconds=10.0, sample_seconds=60.0),
+                clock=lambda: now[0],
+            )
+            self.assertEqual(sync.process_video_duplicate_jobs(
+                self.conn, self.media, include_long_running=True, resource_governor=governor,
+            ), 0)
+            self.assertEqual(self.conn.execute(
+                "SELECT state FROM video_duplicate_jobs WHERE id=%s", (job_id,),
+            ).fetchone()[0], "queued")
+
+            now[0] = 11.0
+            self.assertEqual(sync.process_video_duplicate_jobs(
+                self.conn, self.media, include_long_running=True, resource_governor=governor,
+            ), 1)
+            self.assertEqual(self.conn.execute(
+                "SELECT state FROM video_duplicate_jobs WHERE id=%s", (job_id,),
+            ).fetchone()[0], "done")
+            self.assertEqual(scan_calls, [[self.keeper]])
 
 
     def test_availability_check_records_evidence_and_only_changes_confirmed_results(self):

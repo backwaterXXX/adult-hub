@@ -9,6 +9,8 @@ from typing import Any, Callable, Dict, Set
 from urllib.parse import quote
 
 from common.duration import MIN_VIDEO_DURATION_SECONDS, passes_minimum_video_duration
+from common.telegram_access_guard import TelegramAccessDeferred
+from sync.http_client import SyncStopRequested
 
 
 def safe_error_detail(error: BaseException, limit: int = 600) -> str:
@@ -56,6 +58,9 @@ class TelegramSyncServices:
     time: Any = _time
     observe_stage: Callable | None = None
     category_fetch_delay_seconds: float = 0.0
+    check_channel_access: Callable[[str], None] | None = None
+    stop_requested: Callable[[], bool] | None = None
+    resource_governor: Any = None
 
 
 def telegram_tag_set(values: Any) -> Set[str]:
@@ -140,6 +145,7 @@ class _ChannelSync:
         self.blacklist = telegram_tag_set(getattr(channel_cfg, "tags_blacklist", []))
         self.failures: list = []
         self.resumable_warnings: list = []
+        self.deferred = False
         self.wl_json, self.bl_json = json.dumps(sorted(self.whitelist)), json.dumps(sorted(self.blacklist))
         self.backfill = 0
         self.cursor = None
@@ -151,6 +157,40 @@ class _ChannelSync:
         self.kept = 0
         self.synced_ids: set[str] = set()
         self.head_has_videos: bool | None = None
+
+    def _before_fetch(self) -> None:
+        stop_requested = getattr(self.services, "stop_requested", None)
+        check_channel_access = getattr(self.services, "check_channel_access", None)
+        if stop_requested is not None and stop_requested():
+            raise SyncStopRequested("sync stop requested before Telegram fetch")
+        if check_channel_access is not None:
+            check_channel_access(self.channel_id)
+
+    def _fetch_options(self) -> dict[str, Any]:
+        if (getattr(self.services, "check_channel_access", None) is None
+                and getattr(self.services, "stop_requested", None) is None):
+            return {}
+        # Recheck on every retry, not only when the queued batch was created.
+        return {"before_attempt": self._before_fetch}
+
+    def _batch_limit(self, requested: int) -> int:
+        governor = getattr(self.services, "resource_governor", None)
+        if governor is None:
+            return max(1, int(requested))
+        return governor.batch_size(requested)
+
+    def _defer_fetch(self, exc: Exception, stage: str) -> None:
+        """Record a resumable stop/access boundary without failing the source."""
+        self.deferred = True
+        collected = getattr(self, "collected", None)
+        if collected is not None:
+            # Only confirmed, already flushed batches may survive this boundary.
+            collected.clear()
+        kind = "interrupted" if isinstance(exc, SyncStopRequested) else "deferred"
+        self.resumable_warnings.append(f"{stage}: {kind}: {safe_error_detail(exc)}")
+        self.services.logger.info(
+            "Telegram %s %s before the next fetch; will resume", self.channel_id, kind,
+        )
 
     def run(self) -> TelegramSyncResult:
         self._load_channel_state()
@@ -166,23 +206,27 @@ class _ChannelSync:
         self.conn.commit()
 
         self._scan_latest_pages()
+        deferred = getattr(self, "deferred", False)
 
-        if self.sync_mode != "backfill" and self.latest_cursor is not None and not self.failures:
+        if not deferred and self.sync_mode != "backfill" and self.latest_cursor is not None and not self.failures:
             self.services.logger.info("Telegram %s latest scan incomplete; will resume at message %s", self.channel_id, self.latest_cursor)
 
-        if self.backfill and self.sync_mode != "new":
+        if not deferred and self.backfill and self.sync_mode != "new":
             self._run_history_batch()
+            deferred = getattr(self, "deferred", False)
 
-        # A publication or persistence failure must fail the channel: it is the
-        # only signal that keeps the source out of providers_succeeded, so
-        # cleanup cannot treat the unpublished entry as an ordinary orphan.
-        self._persist_collected(set(self.collected))
+        if not deferred:
+            # A publication or persistence failure must fail the channel: it is
+            # the only signal that keeps the source out of providers_succeeded,
+            # so cleanup cannot treat the unpublished entry as an ordinary orphan.
+            self._persist_collected(set(self.collected))
         if self.failures:
             raise RuntimeError(
                 "One or more Telegram fetch/history operations failed: "
                 + "; ".join(self.failures[:8])
             )
-        self._apply_filter_outcome()
+        if not deferred:
+            self._apply_filter_outcome()
         return TelegramSyncResult(self.synced_ids, self.resumable_warnings, head_has_videos=self.head_has_videos)
 
     def _load_channel_state(self) -> None:
@@ -299,42 +343,57 @@ class _ChannelSync:
             if delay:
                 self.services.time.sleep(delay)
 
+    def _apply_latest_page_batch(self, batch: Dict[str, Any], page: int) -> bool:
+        count = batch["message_count"]
+        next_id = batch["next_offset_id"]
+        head = batch["highest_id"]
+        if not count and batch["has_more"]:
+            raise ValueError("Telegram latest cursor did not advance")
+        if count and (head is None or next_id is None or head < next_id or
+                      (self.latest_cursor is not None and (head >= self.latest_cursor or next_id >= self.latest_cursor))):
+            raise ValueError("Telegram latest cursor did not advance")
+        if page == 1 and self.latest_cursor is None:
+            self.head_has_videos = bool(batch["videos"])
+        if self.latest_head is None and count:
+            self.latest_head = head
+        accepted, page_ids = self._collect(batch["videos"])
+        self.services.flush_collected(self.collected, self.conn, self.media_dir, f"Telegram: {self.studio}", raise_on_error=True)
+        self.synced_ids.update(page_ids)
+        complete = not count or not batch["has_more"] or self.watermark is None or next_id <= self.watermark
+        if complete:
+            self.watermark = max(self.watermark or 0, self.latest_head or 0) or None
+            self.latest_cursor = self.latest_head = None
+        else:
+            self.latest_cursor = next_id
+        self.conn.execute("""UPDATE telegram_channel_state SET latest_watermark=%s,
+            latest_cursor=%s, latest_head=%s, updated_at=%s WHERE channel_id=%s""",
+            (self.watermark, self.latest_cursor, self.latest_head, int(self.services.time.time()), self.channel_id))
+        self.conn.commit()
+        self.services.logger.info("Telegram %s latest batch %d: accepted=%d cursor=%s complete=%s",
+                                 self.channel_id, page, accepted, self.latest_cursor, complete)
+        return complete
+
     def _scan_latest_page(self, page: int) -> bool:
         """Fetch one latest-history page. True when the scan should stop (failed or complete)."""
         fetch_started = self.monotonic()
         url = (f"{self.services.resolver_api_url.rstrip('/')}/admin/api/telegram/history/{quote(self.channel_id)}"
-               "?limit=50")
+               f"?limit={self._batch_limit(50)}")
         if self.latest_cursor is not None:
             url += f"&offset_id={self.latest_cursor}"
         try:
             batch = self.services.fetch_json_with_retry(
-                url, timeout=20.0, desc=f"category/telegram/{self.channel_id}/p.{page}"
+                url, timeout=20.0, desc=f"category/telegram/{self.channel_id}/p.{page}",
+                **self._fetch_options(),
             )
-            count = batch["message_count"]
-            if page == 1 and self.latest_cursor is None:
-                self.head_has_videos = bool(batch["videos"])
-            next_id = batch["next_offset_id"]
-            head = batch["highest_id"]
-            if count and (head is None or next_id is None or head < next_id or
-                          (self.latest_cursor is not None and (head >= self.latest_cursor or next_id >= self.latest_cursor))):
-                raise ValueError("Telegram latest cursor did not advance")
-            if self.latest_head is None and count:
-                self.latest_head = head
-            accepted, page_ids = self._collect(batch["videos"])
-            self.services.flush_collected(self.collected, self.conn, self.media_dir, f"Telegram: {self.studio}", raise_on_error=True)
-            self.synced_ids.update(page_ids)
-            complete = not count or not batch["has_more"] or self.watermark is None or next_id <= self.watermark
-            if complete:
-                self.watermark = max(self.watermark or 0, self.latest_head or 0) or None
-                self.latest_cursor = self.latest_head = None
-            else:
-                self.latest_cursor = next_id
-            self.conn.execute("""UPDATE telegram_channel_state SET latest_watermark=%s,
-                latest_cursor=%s, latest_head=%s, updated_at=%s WHERE channel_id=%s""",
-                (self.watermark, self.latest_cursor, self.latest_head, int(self.services.time.time()), self.channel_id))
-            self.conn.commit()
-            self.services.logger.info("Telegram %s latest batch %d: accepted=%d cursor=%s complete=%s",
-                                     self.channel_id, page, accepted, self.latest_cursor, complete)
+            complete = self._apply_latest_page_batch(batch, page)
+        except (SyncStopRequested, TelegramAccessDeferred) as exc:
+            self.conn.rollback()
+            if self.services.observe_stage:
+                self.services.observe_stage(
+                    "telegram_category_fetch", self.monotonic() - fetch_started, deferred=True,
+                )
+            self._defer_fetch(exc, f"latest page {page}")
+            return True
         except Exception as exc:
             self.conn.rollback()
             if self.services.observe_stage:
@@ -352,7 +411,7 @@ class _ChannelSync:
 
     def _run_history_batch(self) -> None:
         url = (f"{self.services.resolver_api_url.rstrip('/')}/admin/api/telegram/history/{quote(self.channel_id)}"
-               f"?limit={self.batch_size}")
+               f"?limit={self._batch_limit(self.batch_size)}")
         if self.cursor is not None:
             url += f"&offset_id={self.cursor}"
         fetching_history = True
@@ -364,11 +423,14 @@ class _ChannelSync:
                 self.services.observe_stage("telegram_history_fetch", self.monotonic() - history_started)
             count = batch["message_count"]
             next_cursor = batch["next_offset_id"]
-            added, batch_ids = self._collect(batch["videos"])
-            # Persist accepted entries before advancing cursor. A failed write retries this batch.
-            self._persist_collected(batch_ids)
-            if count and (next_cursor is None or (self.cursor is not None and next_cursor >= self.cursor)):
+            if ((count and next_cursor is None)
+                    or (batch["has_more"] and (next_cursor is None or not count))
+                    or (count and self.cursor is not None and next_cursor >= self.cursor)):
                 raise ValueError("Telegram history cursor did not advance")
+            added, batch_ids = self._collect(batch["videos"])
+            # Persist accepted entries only after the cursor is proven valid,
+            # and always before advancing it. A failed write retries this batch.
+            self._persist_collected(batch_ids)
             completed = not batch["has_more"]
             self.conn.execute("""UPDATE telegram_channel_state SET backfill_in_progress = %s,
                 backfill_cursor = %s, backfill_completed_at = %s, updated_at = %s
@@ -380,7 +442,15 @@ class _ChannelSync:
                 "Telegram %s history: messages=%d accepted=%d cursor=%s complete=%s",
                 self.channel_id, count, added, next_cursor, completed,
             )
+        except (SyncStopRequested, TelegramAccessDeferred) as exc:
+            self.conn.rollback()
+            self._defer_fetch(exc, "history batch")
+            return None
         except Exception as exc:
+            # The pre-fetch access SELECT shares the pass connection.  Roll back
+            # both deferrals and errors so an aborted transaction cannot poison
+            # the next healthy channel.
+            self.conn.rollback()
             detail = safe_error_detail(exc)
             (self.resumable_warnings if fetching_history else self.failures).append(f"history batch: {detail}")
             self.services.logger.warning(
@@ -390,8 +460,15 @@ class _ChannelSync:
     def _request_history_batch(self, url: str, history_started: float):
         try:
             return self.services.fetch_json_with_retry(
-                url, timeout=120.0, desc=f"backfill/telegram/{self.channel_id}"
+                url, timeout=120.0, desc=f"backfill/telegram/{self.channel_id}",
+                **self._fetch_options(),
             )
+        except (SyncStopRequested, TelegramAccessDeferred):
+            if self.services.observe_stage:
+                self.services.observe_stage(
+                    "telegram_history_fetch", self.monotonic() - history_started, deferred=True,
+                )
+            raise
         except Exception:
             if self.services.observe_stage:
                 self.services.observe_stage("telegram_history_fetch", self.monotonic() - history_started, True)

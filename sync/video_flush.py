@@ -11,6 +11,7 @@ from typing import TYPE_CHECKING, Any, Dict, List, Optional, Tuple
 
 from common import db
 from common.duration import MIN_VIDEO_DURATION_SECONDS, passes_minimum_video_duration
+from common.telegram_access_guard import TelegramAccessDeferred, assert_telegram_channel_read_allowed
 from common.video_metadata import load_metadata_state
 
 if TYPE_CHECKING:
@@ -296,6 +297,14 @@ def republish_pending_videos(
             prepared = prepared_from_catalog(comp_id, media_dir, conn, services)
             if prepared is None:
                 continue
+            if prepared.get("provider") == "telegram":
+                raw_id = str(comp_id).split(":", 1)[1] if ":" in str(comp_id) else ""
+                channel_ref = raw_id.split(":", 1)[0]
+                if channel_ref:
+                    try:
+                        assert_telegram_channel_read_allowed(conn, channel_ref)
+                    except TelegramAccessDeferred:
+                        continue
             _persistence_module().write_media_files(services, prepared, conn)
             published += 1
         except Exception as exc:

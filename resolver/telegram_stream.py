@@ -11,6 +11,7 @@ from collections import OrderedDict, defaultdict
 import logging
 import time
 from typing import (
+    Any,
     AsyncIterator,
     Awaitable,
     Callable,
@@ -183,6 +184,7 @@ class ParallelTelegramStreamManager:
         account_workers: Optional[int] = None,
         download_timeout_seconds: float = 300.0,
         timeout_retries: int = 1,
+        resource_governor: Optional[Any] = None,
     ):
         if workers <= 0:
             raise ValueError(f"workers must be > 0, got {workers}")
@@ -217,6 +219,7 @@ class ParallelTelegramStreamManager:
         self.cache_ttl_seconds: float = float(cache_ttl_seconds)
         self.download_timeout_seconds: float = float(download_timeout_seconds)
         self.timeout_retries: int = int(timeout_retries)
+        self.resource_governor = resource_governor
 
         self._cache: OrderedDict[Tuple[str, int], _CacheEntry] = OrderedDict()
         self._current_cache_bytes: int = 0
@@ -266,7 +269,10 @@ class ParallelTelegramStreamManager:
     def _background_limit_locked(self) -> int:
         # Keep viewer slots available while background work is queued.
         reserve = min(2, max(0, self.global_workers - 1))
-        return max(1, self.global_workers - reserve)
+        base = max(1, self.global_workers - reserve)
+        if self.resource_governor is not None:
+            return self.resource_governor.background_limit(base)
+        return base
 
     def _background_running_locked(self) -> int:
         return sum(1 for j in self._jobs.values() if j.started and j.background)

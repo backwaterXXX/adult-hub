@@ -1,4 +1,6 @@
 import json
+import os
+import tempfile
 import unittest
 from unittest import mock
 
@@ -42,6 +44,15 @@ class _Connection:
 
 
 class ProbeParsingTests(unittest.TestCase):
+    def setUp(self):
+        playback_tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(playback_tmp.cleanup)
+        playback_patch = mock.patch.dict(
+            os.environ,
+            {"TELEGRAM_PLAYBACK_ACTIVITY_PATH": os.path.join(playback_tmp.name, "playback.json")},
+        )
+        playback_patch.start()
+        self.addCleanup(playback_patch.stop)
     def test_the_video_stream_codec_is_returned(self):
         payload = {"streams": [
             {"codec_type": "audio", "codec_name": "aac"},
@@ -69,6 +80,15 @@ class ProbeParsingTests(unittest.TestCase):
 
 
 class BackfillTests(unittest.TestCase):
+    def setUp(self):
+        playback_tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(playback_tmp.cleanup)
+        playback_patch = mock.patch.dict(
+            os.environ,
+            {"TELEGRAM_PLAYBACK_ACTIVITY_PATH": os.path.join(playback_tmp.name, "playback.json")},
+        )
+        playback_patch.start()
+        self.addCleanup(playback_patch.stop)
     def test_a_probed_codec_is_stored_once(self):
         conn = _Connection(["telegram:ch:1:2", "telegram:ch:3:4"])
         with mock.patch.object(backfill, "probe_video_codec", side_effect=["mpeg4", "h264"]), \

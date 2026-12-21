@@ -300,6 +300,9 @@ class WorkerLoopHarness(WorkerPatch):
         self.process = self.patch("_process", MagicMock())
         self.publish = self.patch("_publish", MagicMock())
         self.ready = self.patch("_resolver_ready", MagicMock(return_value=True))
+        self.governor = MagicMock()
+        self.governor.should_defer.return_value = False
+        self.patch("AdaptiveResourceGovernor", MagicMock(return_value=self.governor))
         self.purge = self.patch("_purge_expired_range_caches", MagicMock(return_value=0))
         self.patch("DB_URL", DB_URL)
         self.leaders = []

@@ -15,7 +15,7 @@ from common.telegram_transfer_budget import (
     reserve_telegram_fingerprint_bytes,
 )
 from common import transfer_priority
-from common.transfer_priority import PlaybackDeferred
+from common.transfer_priority import PlaybackDeferred, SourceUnavailableDeferred
 
 try:
     from sync.scene_scraper_models import TelegramOshashResult
@@ -127,6 +127,38 @@ class _TelegramRangeReader:
         self.budget = budget
         self.read = 0
 
+    def _read_range_response(self, response: Any, start: int, end: int, expected: int) -> tuple[bytes, int]:
+        reason = transfer_priority.deferred_reason(
+            int(getattr(response, "status_code", 0) or 0),
+            getattr(response, "headers", {}) or {},
+        )
+        if reason is not None:
+            try:
+                refund_telegram_fingerprint_bytes(expected)
+            except Exception:
+                pass
+            if reason == "source_unavailable":
+                raise SourceUnavailableDeferred("OSHASH transfer skipped because source is unavailable")
+            raise PlaybackDeferred("OSHASH transfer deferred for active playback")
+        if response.status_code != 206:
+            raise ValueError("Resolver did not honor the bounded byte range")
+        content_range = str(response.headers.get("content-range") or "")
+        match = re.fullmatch(r"bytes (\d+)-(\d+)/(\d+)", content_range)
+        if not match or int(match.group(1)) != start or int(match.group(2)) != end:
+            raise ValueError("Resolver returned an unexpected byte range")
+        size = int(match.group(3))
+        parts = []
+        received = 0
+        for chunk in response.iter_bytes():
+            received += len(chunk)
+            if received > expected or self.read + received > self.budget:
+                raise ValueError("Resolver exceeded the fingerprint byte budget")
+            parts.append(chunk)
+        if received != expected:
+            raise ValueError("Resolver returned an incomplete byte range")
+        self.read += received
+        return b"".join(parts), size
+
     def fetch(self, start: int, end: int) -> tuple[bytes, int]:
         expected = end - start + 1
         if expected <= 0 or self.read + expected > self.budget:
@@ -140,32 +172,7 @@ class _TelegramRangeReader:
             "GET", self.url, headers=headers, timeout=30.0,
         )
         with response_context as response:
-            if transfer_priority.is_deferred_response(
-                    int(getattr(response, "status_code", 0) or 0),
-                    getattr(response, "headers", {}) or {}):
-                try:
-                    refund_telegram_fingerprint_bytes(expected)
-                except Exception:
-                    pass
-                raise PlaybackDeferred("OSHASH transfer deferred for active playback")
-            if response.status_code != 206:
-                raise ValueError("Resolver did not honor the bounded byte range")
-            content_range = str(response.headers.get("content-range") or "")
-            match = re.fullmatch(r"bytes (\d+)-(\d+)/(\d+)", content_range)
-            if not match or int(match.group(1)) != start or int(match.group(2)) != end:
-                raise ValueError("Resolver returned an unexpected byte range")
-            size = int(match.group(3))
-            parts = []
-            received = 0
-            for chunk in response.iter_bytes():
-                received += len(chunk)
-                if received > expected or self.read + received > self.budget:
-                    raise ValueError("Resolver exceeded the fingerprint byte budget")
-                parts.append(chunk)
-            if received != expected:
-                raise ValueError("Resolver returned an incomplete byte range")
-            self.read += received
-            return b"".join(parts), size
+            return self._read_range_response(response, start, end, expected)
 
 
 def _oshash_checksum(size: int, head: bytes, tail: bytes) -> int:

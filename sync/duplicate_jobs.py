@@ -346,6 +346,7 @@ class DuplicateJobServices:
     download_image_if_missing: Callable | None = None
     external_metadata_backfill: Callable | None = None
     telegram_fingerprint_scan: Callable | None = None
+    resource_governor: object = None
 
 
 def __getattr__(name: str):

@@ -226,6 +226,23 @@ class TestEnvironmentTelegramChannels(SyncPassHarness):
                          ["telegram:chan-one", "telegram:chan-two"])
         self.assertEqual([row["success"] for row in self.history()["sources"]], [True, True])
 
+    def test_a_withdrawn_legacy_channel_is_not_confirmed_or_retention_eligible(self):
+        def access(_conn, channel):
+            if channel == "chan-one":
+                return ("withdrawn", "access_revoked", None, None, None)
+            return None
+
+        with patch.object(sync_orchestration, "_channel_access_row", side_effect=access):
+            self.assertTrue(self.sync())
+
+        self.assertEqual(self.scanned_channels(), ["chan-one", "chan-two"])
+        # Legacy environment channels have no managed expected-source row;
+        # crucially, the withdrawn channel must not appear as a success.
+        self.assertNotIn("telegram:chan-one", self.rows())
+        self.assertTrue(self.rows()["telegram:chan-two"]["success"])
+        self.assertEqual(self.sink("cleanup_retention").args()[3], {"telegram:chan-two"})
+        self.assertEqual(self.sink("expire_dead_streams").args()[1], {"telegram:chan-two"})
+
     def test_the_availability_reconciler_is_not_used_without_a_managed_config(self):
         self.sync()
 
