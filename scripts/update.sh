@@ -195,10 +195,10 @@ fi
 # `ps --format json` prints `"unhealthy"`, which a `grep healthy` matches, so
 # nothing here compares text: the container is inspected and its state read.
 UPDATE_READY_TIMEOUT_SECONDS="${UPDATE_READY_TIMEOUT_SECONDS:-180}"
-# Schema that still predates this release's migration (0052). Below or equal to
+# Schema that still predates this release's migration (0053). Below or equal to
 # it, an old image is still compatible; above it, an old image must not return.
-MAX_OLD_SCHEMA=51
-LATEST_SCHEMA=52
+MAX_OLD_SCHEMA=52
+LATEST_SCHEMA=53
 MIN_FREE_DISK_MB="${UPDATE_MIN_FREE_DISK_MB:-1024}"
 
 compose_standalone() {

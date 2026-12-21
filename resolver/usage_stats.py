@@ -164,6 +164,7 @@ def record_stream_usage(request, response, *, kind, video_id, status=None, detai
     client_ip, user_agent = client_from_request(request)
     device_id = getattr(getattr(request, "state", None), "usage_device_id", None)
     playback_session_id = getattr(getattr(request, "state", None), "playback_session_id", None)
+    session_extra = {"playback_session_id": playback_session_id} if playback_session_id else {}
     status = response.status_code if status is None else int(status)
     body = getattr(response, "body_iterator", None)
     if body is None:
@@ -172,8 +173,7 @@ def record_stream_usage(request, response, *, kind, video_id, status=None, detai
                            user_agent=user_agent,
                            bytes_sent=len(body_bytes) if isinstance(body_bytes, (bytes, bytearray)) else 0,
                            detail=detail, device_id=device_id,
-                           start_ms=_elapsed_ms(request),
-                           playback_session_id=playback_session_id)
+                           start_ms=_elapsed_ms(request), **session_extra)
         return
 
     async def _counting(iterator):
@@ -188,8 +188,7 @@ def record_stream_usage(request, response, *, kind, video_id, status=None, detai
         finally:
             record_usage_event(kind, video_id, status, client_ip=client_ip,
                                user_agent=user_agent, bytes_sent=served, detail=detail,
-                               device_id=device_id, start_ms=first_ms,
-                               playback_session_id=playback_session_id)
+                               device_id=device_id, start_ms=first_ms, **session_extra)
 
     response.body_iterator = _counting(body)
 
