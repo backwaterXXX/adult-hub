@@ -182,15 +182,24 @@
       const channelSummary = acc.channel_summary || {};
       const accessibleCount = channelSummary.accessible ?? (acc.channels || []).filter(c => c.access_status === 'accessible').length;
       const inaccessibleCount = channelSummary.inaccessible ?? (acc.channels || []).filter(c => c.access_status === 'no_access' || c.access_status === 'inaccessible').length;
-      let channelText = `Verified Channels: ${accessibleCount}`;
-      if (inaccessibleCount > 0) {
-        channelText += ` (${inaccessibleCount} inaccessible)`;
-      }
+      const floodChannelCount = channelSummary.flood_wait ?? (acc.channels || []).filter(c => c.access_status === 'flood_wait').length;
+      const channelDetails = [];
+      if (inaccessibleCount > 0) channelDetails.push(`${inaccessibleCount} inaccessible`);
+      if (floodChannelCount > 0) channelDetails.push(`${floodChannelCount} FloodWait`);
+      const channelText = channelDetails.length
+        ? `Verified Channels: ${accessibleCount} (${channelDetails.join(', ')})`
+        : `Verified Channels: ${accessibleCount}`;
       body.appendChild(create('span', 'telegram-stat', channelText));
 
       const metrics = acc.metrics || {};
       const activeOps = metrics.active_ops || 0;
-      body.appendChild(create('span', 'telegram-stat', `Active: ${activeOps} ${activeOps === 1 ? 'stream' : 'streams'}`));
+      const playbackOps = metrics.active_playback_ops || 0;
+      const backgroundOps = metrics.active_background_ops || 0;
+      let activeText = `Active: ${activeOps} ${activeOps === 1 ? 'stream' : 'streams'}`;
+      if (playbackOps > 0 || backgroundOps > 0) {
+        activeText += ` (${playbackOps} playback, ${backgroundOps} bg)`;
+      }
+      body.appendChild(create('span', 'telegram-stat', activeText));
 
       const bytesTransferred = metrics.bytes_transferred || 0;
       const formatBytes = window.AdminV2?.formatBytes || ((b) => `${(b / (1024 * 1024)).toFixed(1)} MB`);
@@ -202,13 +211,24 @@
       if (typeof metrics.buffer_init_latency_ms === 'number' && metrics.buffer_init_latency_ms > 0) {
         body.appendChild(create('span', 'telegram-stat', `TTFB: ${Math.round(metrics.buffer_init_latency_ms)} ms`));
       }
+      if (typeof metrics.operation_latency_ms === 'number' && metrics.operation_latency_ms > 0) {
+        body.appendChild(create('span', 'telegram-stat', `Op latency: ${Math.round(metrics.operation_latency_ms)} ms`));
+      }
 
       const errorsCount = metrics.errors_count || 0;
       const floodCount = metrics.flood_wait_count || 0;
-      if (errorsCount > 0 || floodCount > 0) {
-        const errText = floodCount > 0
+      const floodWaitTotal = metrics.flood_wait_seconds_total || 0;
+      const cooldownSeconds = metrics.cooldown_seconds || acc.cooldown_seconds || 0;
+      if (errorsCount > 0 || floodCount > 0 || floodWaitTotal > 0 || cooldownSeconds > 0) {
+        let errText = floodCount > 0
           ? `Errors: ${errorsCount} (${floodCount} FloodWait)`
           : `Errors: ${errorsCount}`;
+        if (floodWaitTotal > 0) {
+          errText += ` — ${floodWaitTotal}s waited`;
+        }
+        if (cooldownSeconds > 0) {
+          errText += `, cooling ${cooldownSeconds}s`;
+        }
         const errSpan = create('span', 'telegram-stat telegram-stat-warning', errText);
         body.appendChild(errSpan);
       }

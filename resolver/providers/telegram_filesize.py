@@ -229,7 +229,9 @@ async def file_size_impl(
         if not is_channel_authorized_fn(channel_ref):
             return None
         try:
-            async with acquire_lease_fn(channel_ref) as (_account_id, client):
+            from resolver.providers.telegram import _run_with_channel_failover
+
+            async def _op(_account_id: str, client: Any) -> Optional[int]:
                 message = await retry_call(
                     lambda: get_cached_message_fn(client, channel_ref, int(message_id), account_id=_account_id),
                     retryable=lambda exc: is_retryable(exc)
@@ -238,6 +240,11 @@ async def file_size_impl(
                 if message is None:
                     return None
                 return _variant_size(message, channel_ref, str(unique_id))
+
+            if getattr(acquire_lease_fn, "__module__", "") == "resolver.providers.telegram":
+                return await _run_with_channel_failover(channel_ref, _op)
+            async with acquire_lease_fn(channel_ref) as (_account_id, client):
+                return await _op(_account_id, client)
         except Exception:
             logger.debug("Ignored exception in file_size", exc_info=True)
             return None

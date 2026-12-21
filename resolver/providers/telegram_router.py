@@ -22,6 +22,34 @@ from resolver.providers.telegram_authorization import authorized_account_ids
 
 logger = logging.getLogger(__name__)
 
+
+def _normalize_lease_role(role: Optional[str]) -> str:
+    """Resolve lease role ('playback' vs 'background') from explicit arg or ContextVar."""
+    if role is None:
+        try:
+            from common.transfer_priority import current_transfer_role
+            role = current_transfer_role()
+        except Exception:
+            role = "playback"
+    cleaned = str(role or "").strip().lower()
+    return "background" if cleaned in ("background", "probe") else "playback"
+
+
+def _record_latency_sample(store: Dict[str, list[float]], account_id: str, latency_ms: float) -> None:
+    lat = max(0.0, float(latency_ms))
+    samples = store.setdefault(account_id, [])
+    samples.append(lat)
+    if len(samples) > 20:
+        samples.pop(0)
+
+
+def _avg_latency_ms(store: Dict[str, list[float]], account_id: str) -> Optional[float]:
+    samples = store.get(account_id)
+    if not samples:
+        return None
+    return round(sum(samples) / len(samples), 1)
+
+
 ACCESS_ERROR_NAMES = {
     "ChannelPrivateError",
     "ChatAdminRequiredError",
@@ -162,12 +190,17 @@ class TelegramAccountRouter:
         self._clients: Dict[str, Any] = {}
         self._client_locks: Dict[str, asyncio.Lock] = {}
         self._active_leases: Dict[str, int] = {}
+        self._active_playback_leases: Dict[str, int] = {}
+        self._active_background_leases: Dict[str, int] = {}
         self._cooldown_until: Dict[str, float] = {}
         self._bytes_transferred: Dict[str, int] = {}
         self._error_counts: Dict[str, int] = {}
         self._flood_wait_counts: Dict[str, int] = {}
+        self._flood_wait_seconds_total: Dict[str, int] = {}
+        self._last_flood_wait_seconds: Dict[str, int] = {}
         self._last_errors: Dict[str, Tuple[float, str, str]] = {}
         self._buffer_init_latencies: Dict[str, list[float]] = {}
+        self._operation_latencies: Dict[str, list[float]] = {}
         self._throughput_window: Dict[str, list[Tuple[float, int]]] = {}
         self._pool_lock = asyncio.Lock()
         self._select_lock = asyncio.Lock()
@@ -193,6 +226,10 @@ class TelegramAccountRouter:
         cooldown = self._clock() + wait_seconds
         self._cooldown_until[valid_id] = max(self._cooldown_until.get(valid_id, 0.0), cooldown)
         self._flood_wait_counts[valid_id] = self._flood_wait_counts.get(valid_id, 0) + 1
+        self._flood_wait_seconds_total[valid_id] = (
+            self._flood_wait_seconds_total.get(valid_id, 0) + wait_seconds
+        )
+        self._last_flood_wait_seconds[valid_id] = wait_seconds
         logger.warning(
             "Account %s in FloodWait cooldown for %d seconds. Honoring wait without bypass.",
             valid_id,
@@ -243,20 +280,44 @@ class TelegramAccountRouter:
 
     def record_buffer_init_latency(self, account_id: str, latency_ms: float) -> None:
         """Record TTFB / initial buffer latency in ms."""
-        valid_id = validate_account_id(account_id)
-        lat = max(0.0, float(latency_ms))
-        samples = self._buffer_init_latencies.setdefault(valid_id, [])
-        samples.append(lat)
-        if len(samples) > 20:
-            samples.pop(0)
+        _record_latency_sample(self._buffer_init_latencies, validate_account_id(account_id), latency_ms)
 
     def get_buffer_init_latency_ms(self, account_id: str) -> Optional[float]:
         """Return average buffer-init latency (TTFB) in ms across recent streams."""
-        valid_id = validate_account_id(account_id)
-        samples = self._buffer_init_latencies.get(valid_id)
-        if not samples:
-            return None
-        return round(sum(samples) / len(samples), 1)
+        return _avg_latency_ms(self._buffer_init_latencies, validate_account_id(account_id))
+
+    def record_operation_latency(self, account_id: str, latency_ms: float) -> None:
+        """Record metadata/history/request round-trip latency in ms."""
+        _record_latency_sample(self._operation_latencies, validate_account_id(account_id), latency_ms)
+
+    def get_operation_latency_ms(self, account_id: str) -> Optional[float]:
+        """Return average MTProto metadata/history latency in ms across recent operations."""
+        return _avg_latency_ms(self._operation_latencies, validate_account_id(account_id))
+
+    def _effective_latency_ms(self, account_id: str, role: str) -> float:
+        primary = (
+            self.get_operation_latency_ms(account_id)
+            if role == "background"
+            else self.get_buffer_init_latency_ms(account_id)
+        )
+        if primary is not None:
+            return float(primary)
+        fallback = (
+            self.get_buffer_init_latency_ms(account_id)
+            if role == "background"
+            else self.get_operation_latency_ms(account_id)
+        )
+        return float(fallback) if fallback is not None else 0.0
+
+    def _selection_score(self, account_id: str, role: str) -> Tuple[int, int, int, float]:
+        """Score an eligible account for selection; smaller tuples are preferred."""
+        total_ops = self._active_leases.get(account_id, 0)
+        playback_ops = self._active_playback_leases.get(account_id, 0)
+        latency_tier = int(self._effective_latency_ms(account_id, role) // 100.0)
+        throughput = self.get_recent_throughput_mb_s(account_id)
+        if role == "background":
+            return (playback_ops, total_ops, latency_tier, -throughput)
+        return (total_ops, playback_ops, latency_tier, -throughput)
 
     def record_error(self, account_id: str, exc_type: str, detail: str = "") -> None:
         """Record bounded error occurrence without sensitive data."""
@@ -272,12 +333,17 @@ class TelegramAccountRouter:
         last_err = self._last_errors.get(valid_id)
         return {
             "active_ops": self._active_leases.get(valid_id, 0),
+            "active_playback_ops": self._active_playback_leases.get(valid_id, 0),
+            "active_background_ops": self._active_background_leases.get(valid_id, 0),
             "bytes_transferred": self._bytes_transferred.get(valid_id, 0),
             "errors_count": self._error_counts.get(valid_id, 0),
             "flood_wait_count": self._flood_wait_counts.get(valid_id, 0),
+            "flood_wait_seconds_total": self._flood_wait_seconds_total.get(valid_id, 0),
+            "last_flood_wait_seconds": self._last_flood_wait_seconds.get(valid_id, 0),
             "cooldown_seconds": self.get_cooldown_remaining(valid_id),
             "throughput_mb_s": self.get_recent_throughput_mb_s(valid_id),
             "buffer_init_latency_ms": self.get_buffer_init_latency_ms(valid_id),
+            "operation_latency_ms": self.get_operation_latency_ms(valid_id),
             "last_error": {
                 "timestamp": round(last_err[0], 2),
                 "type": last_err[1],
@@ -292,6 +358,7 @@ class TelegramAccountRouter:
             | set(self._bytes_transferred.keys())
             | set(self._error_counts.keys())
             | set(self._cooldown_until.keys())
+            | set(self._flood_wait_seconds_total.keys())
         )
         return {a_id: self.get_account_metrics(a_id) for a_id in all_ids}
 
@@ -570,7 +637,11 @@ class TelegramAccountRouter:
         return True
 
     async def select_eligible_account(
-        self, channel_id: str, *, exclude_accounts: Optional[set[str]] = None
+        self,
+        channel_id: str,
+        *,
+        exclude_accounts: Optional[set[str]] = None,
+        role: Optional[str] = None,
     ) -> str:
         """Select least-loaded eligible account with access to channel_id.
 
@@ -634,10 +705,11 @@ class TelegramAccountRouter:
                 "no authorized Telegram account is available."
             )
 
+        resolved_role = _normalize_lease_role(role)
         async with self._select_lock:
             now_mono = self._clock()
             # Prefer the most reliable confirmed access tier; only within the best
-            # tier does the pair cooldown and the least-loaded rule apply.
+            # tier does the pair cooldown and role/load/throughput scoring apply.
             tiers = {
                 a_id: self._account_access_tier(a_id, clean_channel, access_map)
                 for a_id in candidates
@@ -650,7 +722,7 @@ class TelegramAccountRouter:
                 if self._pair_retry_allowed(a_id, clean_channel, now_mono)
             ]
             if ready:
-                selected = min(ready, key=lambda a_id: self._active_leases.get(a_id, 0))
+                selected = min(ready, key=lambda a_id: self._selection_score(a_id, resolved_role))
                 key = self._pair_key(selected, clean_channel)
                 failure = self._channel_failures.get(key)
                 if failure is not None and now_mono >= failure[0]:
@@ -670,19 +742,26 @@ class TelegramAccountRouter:
                     f"No eligible Telegram accounts available with access to channel {clean_channel}: "
                     "recent failures are cooling down."
                 )
-            selected = min(throttled, key=lambda a_id: self._active_leases.get(a_id, 0))
+            selected = min(throttled, key=lambda a_id: self._selection_score(a_id, resolved_role))
             self._channel_last_resort[self._pair_key(selected, clean_channel)] = now_mono
             return selected
 
-    async def select_eligible_account_general(self) -> str:
-        """Select least-loaded enabled account not in cooldown when no channel is specified."""
+    async def select_eligible_account_general(
+        self,
+        *,
+        exclude_accounts: Optional[set[str]] = None,
+        role: Optional[str] = None,
+    ) -> str:
+        """Select least-loaded eligible account not in cooldown when no channel is specified."""
         accounts = await asyncio.to_thread(list_accounts)
         if not accounts:
             raise RuntimeError("No Telegram accounts configured. Add or log in to an account.")
+        excluded = exclude_accounts or set()
         candidates = [
             acc.account_id
             for acc in accounts
-            if acc.enabled
+            if acc.account_id not in excluded
+            and acc.enabled
             and not self.is_account_cooling_down(acc.account_id)
             and (
                 self._max_leases_per_account is None
@@ -715,22 +794,29 @@ class TelegramAccountRouter:
             raise RuntimeError(
                 "No eligible Telegram accounts available: no authorized Telegram account is available."
             )
-        return min(candidates, key=lambda a_id: self._active_leases.get(a_id, 0))
+        resolved_role = _normalize_lease_role(role)
+        return min(candidates, key=lambda a_id: self._selection_score(a_id, resolved_role))
 
-    async def acquire_client_lease(
-        self, *, affinity_account: Optional[str] = None, timeout: float = 30.0
+    async def _acquire_lease_slot(
+        self,
+        account_id: str,
+        channel_scope: str,
+        timeout: float,
+        *,
+        role: str,
     ) -> Tuple[str, Any, Callable[[], None]]:
-        """Lease a client without channel scoping."""
-        if affinity_account:
-            account_id = await self._validate_affinity_account(affinity_account)
-        else:
-            account_id = await self.select_eligible_account_general()
-
         try:
             client = await self.get_client_for_account(account_id)
         except BaseException:
-            self._release_half_open_retry(account_id, "")
+            self._release_half_open_retry(account_id, channel_scope)
             raise
+
+        role_store = (
+            self._active_background_leases
+            if role == "background"
+            else self._active_playback_leases
+        )
+
         if self._max_leases_per_account is not None:
             loop = asyncio.get_running_loop()
             deadline = loop.time() + timeout
@@ -738,24 +824,26 @@ class TelegramAccountRouter:
                 async with self._pool_lock:
                     if self._active_leases.get(account_id, 0) < self._max_leases_per_account:
                         self._active_leases[account_id] = self._active_leases.get(account_id, 0) + 1
+                        role_store[account_id] = role_store.get(account_id, 0) + 1
                         break
                     wait_evt = self._lease_event
                 remaining = deadline - loop.time()
                 if remaining <= 0:
-                    self._release_half_open_retry(account_id, "")
+                    self._release_half_open_retry(account_id, channel_scope)
                     raise RuntimeError(
                         f"Affinity account '{account_id}' reached concurrency limit ({self._max_leases_per_account} operations) and wait timed out."
                     )
                 try:
                     await asyncio.wait_for(wait_evt.wait(), timeout=remaining)
                 except asyncio.TimeoutError:
-                    self._release_half_open_retry(account_id, "")
+                    self._release_half_open_retry(account_id, channel_scope)
                     raise RuntimeError(
                         f"Affinity account '{account_id}' reached concurrency limit ({self._max_leases_per_account} operations) and wait timed out."
                     )
         else:
             async with self._pool_lock:
                 self._active_leases[account_id] = self._active_leases.get(account_id, 0) + 1
+                role_store[account_id] = role_store.get(account_id, 0) + 1
 
         released = False
 
@@ -763,17 +851,43 @@ class TelegramAccountRouter:
             nonlocal released
             if not released:
                 released = True
-                self._release_lease_sync(account_id)
+                self._release_lease_sync(account_id, role=role)
 
         return account_id, client, _release
 
+    async def acquire_client_lease(
+        self,
+        *,
+        affinity_account: Optional[str] = None,
+        exclude_accounts: Optional[set[str]] = None,
+        role: Optional[str] = None,
+        timeout: float = 30.0,
+    ) -> Tuple[str, Any, Callable[[], None]]:
+        """Lease a client without channel scoping."""
+        resolved_role = _normalize_lease_role(role)
+        if affinity_account:
+            account_id = await self._validate_affinity_account(affinity_account)
+        else:
+            account_id = await self.select_eligible_account_general(
+                exclude_accounts=exclude_accounts, role=resolved_role
+            )
+        return await self._acquire_lease_slot(account_id, "", timeout, role=resolved_role)
+
     @asynccontextmanager
     async def channel_lease(
-        self, channel_id: str, *, affinity_account: Optional[str] = None
+        self,
+        channel_id: str,
+        *,
+        affinity_account: Optional[str] = None,
+        exclude_accounts: Optional[set[str]] = None,
+        role: Optional[str] = None,
     ) -> AsyncIterator[Tuple[str, Any]]:
         """Context manager leasing a client for channel_id and recording failures."""
         account_id, client, release = await self.acquire_channel_lease(
-            channel_id, affinity_account=affinity_account
+            channel_id,
+            affinity_account=affinity_account,
+            exclude_accounts=exclude_accounts,
+            role=role,
         )
         try:
             yield account_id, client
@@ -787,11 +901,17 @@ class TelegramAccountRouter:
 
     @asynccontextmanager
     async def client_lease(
-        self, *, affinity_account: Optional[str] = None
+        self,
+        *,
+        affinity_account: Optional[str] = None,
+        exclude_accounts: Optional[set[str]] = None,
+        role: Optional[str] = None,
     ) -> AsyncIterator[Tuple[str, Any]]:
         """Context manager leasing a client without channel restriction."""
         account_id, client, release = await self.acquire_client_lease(
-            affinity_account=affinity_account
+            affinity_account=affinity_account,
+            exclude_accounts=exclude_accounts,
+            role=role,
         )
         try:
             yield account_id, client
@@ -802,68 +922,45 @@ class TelegramAccountRouter:
             release()
 
     async def acquire_channel_lease(
-        self, channel_id: str, *, affinity_account: Optional[str] = None, timeout: float = 30.0
+        self,
+        channel_id: str,
+        *,
+        affinity_account: Optional[str] = None,
+        exclude_accounts: Optional[set[str]] = None,
+        role: Optional[str] = None,
+        timeout: float = 30.0,
     ) -> Tuple[str, Any, Callable[[], None]]:
-        """Lease a client with account affinity and least-loaded tracking.
+        """Lease a client with account affinity and role/load/throughput tracking.
 
         If affinity_account is provided (e.g. streaming continuation), verifies
         and pins that specific account after validating eligibility and cooldown.
         Waits safely with backpressure if the account is currently at the per-account lease cap.
         Returns: (account_id, client, release_fn)
         """
+        resolved_role = _normalize_lease_role(role)
         clean_channel = str(channel_id).strip()
         if affinity_account:
             account_id = await self._validate_affinity_account(affinity_account, channel_id=clean_channel)
         else:
-            account_id = await self.select_eligible_account(clean_channel)
+            account_id = await self.select_eligible_account(
+                clean_channel, exclude_accounts=exclude_accounts, role=resolved_role
+            )
+        return await self._acquire_lease_slot(account_id, clean_channel, timeout, role=resolved_role)
 
-        try:
-            client = await self.get_client_for_account(account_id)
-        except BaseException:
-            self._release_half_open_retry(account_id, clean_channel)
-            raise
-
-        if self._max_leases_per_account is not None:
-            loop = asyncio.get_running_loop()
-            deadline = loop.time() + timeout
-            while True:
-                async with self._pool_lock:
-                    if self._active_leases.get(account_id, 0) < self._max_leases_per_account:
-                        self._active_leases[account_id] = self._active_leases.get(account_id, 0) + 1
-                        break
-                    wait_evt = self._lease_event
-                remaining = deadline - loop.time()
-                if remaining <= 0:
-                    self._release_half_open_retry(account_id, clean_channel)
-                    raise RuntimeError(
-                        f"Affinity account '{account_id}' reached concurrency limit ({self._max_leases_per_account} operations) and wait timed out."
-                    )
-                try:
-                    await asyncio.wait_for(wait_evt.wait(), timeout=remaining)
-                except asyncio.TimeoutError:
-                    self._release_half_open_retry(account_id, clean_channel)
-                    raise RuntimeError(
-                        f"Affinity account '{account_id}' reached concurrency limit ({self._max_leases_per_account} operations) and wait timed out."
-                    )
-        else:
-            async with self._pool_lock:
-                self._active_leases[account_id] = self._active_leases.get(account_id, 0) + 1
-
-        released = False
-
-        def _release() -> None:
-            nonlocal released
-            if not released:
-                released = True
-                self._release_lease_sync(account_id)
-
-        return account_id, client, _release
-
-    def _release_lease_sync(self, account_id: str) -> None:
+    def _release_lease_sync(self, account_id: str, *, role: Optional[str] = None) -> None:
         """Synchronously release lease, decrement counter, and wake waiters."""
         current = self._active_leases.get(account_id, 0)
         if current > 0:
             self._active_leases[account_id] = current - 1
+        if role is not None:
+            role_store = (
+                self._active_background_leases
+                if role == "background"
+                else self._active_playback_leases
+            )
+            role_cur = role_store.get(account_id, 0)
+            if role_cur > 0:
+                role_store[account_id] = role_cur - 1
         evt = self._lease_event
         self._lease_event = asyncio.Event()
         evt.set()

@@ -122,11 +122,16 @@ async function run() {
       },
       metrics: {
         active_ops: 2,
+        active_playback_ops: 1,
+        active_background_ops: 1,
         bytes_transferred: 5242880,
         throughput_mb_s: 3.5,
         buffer_init_latency_ms: 85.0,
+        operation_latency_ms: 42.0,
         errors_count: 1,
         flood_wait_count: 1,
+        flood_wait_seconds_total: 15,
+        last_flood_wait_seconds: 15,
         cooldown_seconds: 0,
       },
     },
@@ -210,11 +215,12 @@ async function run() {
   const bodyText = cardBody.children.map(c => c.textContent).join(' | ');
 
   assert.ok(bodyText.includes('Verified Channels: 3 (1 inaccessible)'), `Expected channel breakdown in: ${bodyText}`);
-  assert.ok(bodyText.includes('Active: 2 streams'), `Expected active streams in: ${bodyText}`);
+  assert.ok(bodyText.includes('Active: 2 streams (1 playback, 1 bg)'), `Expected active role breakdown in: ${bodyText}`);
   assert.ok(bodyText.includes('Transferred: 5.0 MB'), `Expected transferred bytes in: ${bodyText}`);
   assert.ok(bodyText.includes('Throughput: 3.5 MB/s'), `Expected throughput in: ${bodyText}`);
   assert.ok(bodyText.includes('TTFB: 85 ms'), `Expected TTFB in: ${bodyText}`);
-  assert.ok(bodyText.includes('Errors: 1 (1 FloodWait)'), `Expected error counts in: ${bodyText}`);
+  assert.ok(bodyText.includes('Op latency: 42 ms'), `Expected Op latency in: ${bodyText}`);
+  assert.ok(bodyText.includes('Errors: 1 (1 FloodWait) — 15s waited'), `Expected error counts and wait total in: ${bodyText}`);
 
   process.stdout.write('PASS: Admin UI correctly renders Telegram account metrics and channel status summaries\n');
 }

@@ -46,12 +46,12 @@ Ref format (stable, built by extract_file_ref):
 """
 
 import asyncio
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, nullcontext
 import logging
 import threading
 import time
 from collections import OrderedDict
-from typing import Any, AsyncIterator, Callable, List, Optional, Tuple
+from typing import Any, AsyncIterator, Awaitable, Callable, List, Optional, Tuple
 
 from resolver.providers.base import BaseProvider, CategoryItem, VideoItem
 from resolver.providers.telegram_metadata import (
@@ -296,7 +296,11 @@ _CLIENT_LEASE_SEAM: Optional[Callable[..., Any]] = None
 
 @asynccontextmanager
 async def _acquire_client_lease(
-    channel_ref: Optional[str] = None, affinity_account: Optional[str] = None
+    channel_ref: Optional[str] = None,
+    affinity_account: Optional[str] = None,
+    *,
+    exclude_accounts: Optional[set[str]] = None,
+    role: Optional[str] = None,
 ) -> AsyncIterator[Tuple[str, Any]]:
     """Acquire a client lease via TelegramAccountRouter without duplicate session fallback."""
     if _CLIENT_LEASE_SEAM is not None:
@@ -307,12 +311,92 @@ async def _acquire_client_lease(
     from resolver.providers.telegram_router import get_telegram_router
 
     router = get_telegram_router()
+    lease_kwargs: dict[str, Any] = {"affinity_account": affinity_account}
+    if exclude_accounts:
+        lease_kwargs["exclude_accounts"] = exclude_accounts
+    if role is not None:
+        lease_kwargs["role"] = role
     if channel_ref:
-        async with router.channel_lease(str(channel_ref), affinity_account=affinity_account) as (aid, client):
+        async with router.channel_lease(str(channel_ref), **lease_kwargs) as (aid, client):
             yield (aid, client)
     else:
-        async with router.client_lease(affinity_account=affinity_account) as (aid, client):
+        async with router.client_lease(**lease_kwargs) as (aid, client):
             yield (aid, client)
+
+
+_DEFAULT_ACQUIRE_CLIENT_LEASE = _acquire_client_lease
+
+
+def _is_flood_wait_exception(exc: BaseException) -> bool:
+    return (
+        "floodwait" in type(exc).__name__.casefold()
+        or getattr(exc, "seconds", None) is not None
+    )
+
+
+def _is_failover_eligible_exception(exc: BaseException) -> bool:
+    """Return True when a metadata/history error on one account may retry on another."""
+    if isinstance(exc, (asyncio.CancelledError, TelegramMessageNotFound, TypeError, AttributeError)):
+        return False
+    if _is_flood_wait_exception(exc):
+        return False
+    if isinstance(exc, ValueError):
+        msg = str(exc).casefold()
+        return "input entity" in msg or "peer" in msg
+    return True
+
+
+async def _run_with_channel_failover(
+    channel_ref: str,
+    op: Callable[[str, Any], Awaitable[Any]],
+    *,
+    role: Optional[str] = None,
+    max_failovers: int = 1,
+) -> Any:
+    """Run a metadata/history operation with single bounded failover on shared channels."""
+    from common.transfer_priority import transfer_role
+    from resolver.providers.telegram_router import get_telegram_router
+
+    router = get_telegram_router()
+    excluded: set[str] = set()
+    last_exc: Optional[BaseException] = None
+    lease_fn = _acquire_client_lease
+    supports_exclude = _CLIENT_LEASE_SEAM is None and lease_fn is _DEFAULT_ACQUIRE_CLIENT_LEASE
+    attempts = max(1, int(max_failovers) + 1) if supports_exclude else 1
+
+    role_ctx = transfer_role(role) if role is not None else nullcontext()
+    with role_ctx:
+        for attempt in range(attempts):
+            acquired_id: Optional[str] = None
+            started_at = _monotonic()
+            lease_cm = (
+                lease_fn(channel_ref, exclude_accounts=excluded)
+                if excluded
+                else lease_fn(channel_ref)
+            )
+            try:
+                async with lease_cm as (aid, client):
+                    acquired_id = aid
+                    result = await op(aid, client)
+                    router.record_operation_latency(aid, (_monotonic() - started_at) * 1000.0)
+                    return result
+            except BaseException as exc:
+                if acquired_id is None:
+                    if last_exc is not None:
+                        raise last_exc from None
+                    raise
+                if not _is_failover_eligible_exception(exc) or attempt >= attempts - 1:
+                    raise
+                last_exc = exc
+                excluded.add(acquired_id)
+                logger.warning(
+                    "Telegram channel %s operation failed on account %s (%s); trying alternate eligible account",
+                    channel_ref,
+                    acquired_id,
+                    type(exc).__name__,
+                )
+    assert last_exc is not None
+    raise last_exc
 
 
 async def _channel_title(client, channel_ref, entity=None) -> str:
@@ -615,8 +699,11 @@ class TelegramProvider(BaseProvider):
         """Check one exact message using metadata only; never fetch media bytes."""
         if not is_channel_authorized(channel_ref):
             raise ValueError(f"Channel not authorized: {channel_ref!r}")
-        async with _acquire_client_lease(channel_ref) as (_account_id, client):
-            message = await _get_cached_message(client, channel_ref, int(message_id))
+
+        async def _op(_account_id: str, client: Any) -> str:
+            message = await _get_cached_message(
+                client, channel_ref, int(message_id), account_id=_account_id
+            )
             if message is None:
                 return "missing"
             media = getattr(message, "media", None) or getattr(message, "document", None)
@@ -625,6 +712,8 @@ class TelegramProvider(BaseProvider):
             target_doc = find_variant_document(media, str(unique_id))
             return "available" if target_doc is not None else "mismatch"
 
+        return await _run_with_channel_failover(channel_ref, _op, role="background")
+
     async def _fetch_category_item(self, sem: asyncio.Semaphore, channel_ref: str, cfg: Any) -> CategoryItem:
         cached_title = self._get_cached_channel_title(channel_ref, cfg=cfg)
         if cached_title is not None:
@@ -632,8 +721,10 @@ class TelegramProvider(BaseProvider):
         async with sem:
             try:
                 async def _resolve_with_lease() -> str:
-                    async with _acquire_client_lease(channel_ref) as (_account_id, client):
-                        return await _channel_title(client, channel_ref)
+                    return await _run_with_channel_failover(
+                        channel_ref,
+                        lambda _account_id, client: _channel_title(client, channel_ref),
+                    )
 
                 title = await asyncio.wait_for(
                     _resolve_with_lease(),
@@ -729,7 +820,8 @@ class TelegramProvider(BaseProvider):
                                   limit: Optional[int] = None) -> List[VideoItem]:
         if not is_channel_authorized(category_id):
             raise ValueError(f"Channel not authorized: {category_id!r}")
-        async with _acquire_client_lease(category_id) as (_account_id, client):
+
+        async def _op(_account_id: str, client: Any) -> List[VideoItem]:
             entity = await client.get_entity(_entity_ref(category_id))
             title = await _channel_title(client, category_id, entity)
             cfg = _get_config()
@@ -750,6 +842,8 @@ class TelegramProvider(BaseProvider):
                 _map_history_messages, messages, category_id, title, kp, am,
                 prepared_catalog, ch_cfg, effective_min_dur,
             )
+
+        return await _run_with_channel_failover(category_id, _op)
 
     @staticmethod
     def _copy_history_batch(batch: dict) -> dict:
@@ -786,7 +880,7 @@ class TelegramProvider(BaseProvider):
     ) -> dict:
         from resolver.providers.telegram_message_cache import _client_session_key, _resolve_channel_entity
 
-        async with _acquire_client_lease(category_id) as (_account_id, client):
+        async def _op(_account_id: str, client: Any) -> dict:
             entity = await _resolve_channel_entity(
                 client, category_id, _client_session_key(client, _account_id), force_warmup=False
             )
@@ -804,6 +898,8 @@ class TelegramProvider(BaseProvider):
             head = max((int(msg.id) for msg in messages), default=None)
             return {"videos": videos, "next_offset_id": cursor, "highest_id": head,
                     "message_count": len(messages), "has_more": len(messages) >= limit}
+
+        return await _run_with_channel_failover(category_id, _op, role="background")
 
     async def get_history_batch(self, category_id: str, *, offset_id: Optional[int] = None,
                                 limit: int = 100) -> dict:
@@ -893,7 +989,8 @@ class TelegramProvider(BaseProvider):
         channel_ref, message_id, unique_id = _parse_ref(ref)
         if not is_channel_authorized(channel_ref):
             raise ValueError(f"Channel not authorized: {channel_ref!r}")
-        async with _acquire_client_lease(channel_ref) as (_account_id, client):
+
+        async def _op(_account_id: str, client: Any) -> dict:
             message = await _get_cached_message(client, channel_ref, int(message_id), account_id=_account_id)
             if message is None:
                 raise TelegramMessageNotFound(f"Telegram message not found for ref {ref!r}")
@@ -910,6 +1007,8 @@ class TelegramProvider(BaseProvider):
             variants_data = extract_message_variants(message, ignore_alt_documents=ignore_alts)
             variants_data["video_id"] = f"telegram:{ref}"
             return variants_data
+
+        return await _run_with_channel_failover(channel_ref, _op)
 
     async def resolve_stream(self, provider_video_id: str, variant: Optional[str] = None) -> str:
         """Zwraca marker tg:// - odtwarzanie idzie przez proxy resolvera.
@@ -928,8 +1027,7 @@ class TelegramProvider(BaseProvider):
         if not chosen or chosen.lower() == "original":
             return f"tg://{provider_video_id}"
 
-        # Resolve selected variant
-        async with _acquire_client_lease(channel_ref) as (_account_id, client):
+        async def _op(_account_id: str, client: Any) -> str:
             message = await _get_cached_message(client, channel_ref, int(message_id), account_id=_account_id)
             if message is None:
                 raise TelegramMessageNotFound(f"Telegram message not found for ref {provider_video_id!r}")
@@ -949,6 +1047,8 @@ class TelegramProvider(BaseProvider):
                 raise ValueError(f"Variant '{chosen}' has no document id")
 
             return f"tg://{channel_ref}:{message_id}:{target_id}"
+
+        return await _run_with_channel_failover(channel_ref, _op)
 
     async def _resolve_download_account(self, affinity_account: Optional[str], channel_ref: str) -> str:
         if affinity_account:

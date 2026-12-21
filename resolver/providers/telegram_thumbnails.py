@@ -92,22 +92,18 @@ async def _download_thumb_uncached_impl(provider, ref: str) -> Optional[bytes]:
         tg.logger.warning("Telegram thumb rejected for unauthorized channel: %r", channel_ref)
         return None
     try:
-        async with tg._acquire_client_lease(channel_ref) as (_account_id, client):
-            try:
-                message = await tg._get_cached_message(client, channel_ref, int(message_id))
-            except Exception:
-                logger.debug("Ignored exception in _download_thumb_uncached_impl", exc_info=True)
-                return None
+        async def _op(_account_id: str, client) -> Optional[bytes]:
+            message = await tg._get_cached_message(
+                client, channel_ref, int(message_id), account_id=_account_id
+            )
             if message is None:
                 return None
-            try:
-                candidates = _thumb_candidates(message, unique_id)
-            except Exception:
-                logger.debug("Ignored exception in _download_thumb_uncached_impl", exc_info=True)
-                return None
+            candidates = _thumb_candidates(message, unique_id)
             if candidates is None:
                 return None
             return await _first_valid_thumb(client, candidates)
+
+        return await tg._run_with_channel_failover(channel_ref, _op, role="background")
     except Exception:
         logger.debug("Ignored exception in _download_thumb_uncached_impl lease", exc_info=True)
         return None
