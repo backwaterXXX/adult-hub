@@ -37,6 +37,7 @@ For a fast three-command setup on a new system, see the [Quick Start in README.m
    - [Upgrading to and Rolling Back 0.8.7 (Seek Cancellation)](#upgrading-to-and-rolling-back-087-seek-cancellation)
    - [Upgrading to and Rolling Back 0.8.8 (Transfer Metrics and Idle Measurement)](#upgrading-to-and-rolling-back-088-transfer-metrics-and-idle-measurement)
    - [Upgrading to and Rolling Back 0.8.9 (Disconnect Classification and ContextVar Fix)](#upgrading-to-and-rolling-back-089-disconnect-classification-and-contextvar-fix)
+   - [Upgrading to and Rolling Back 0.8.10 (Adaptive Background Resource Control & Channel Access Guards)](#upgrading-to-and-rolling-back-0810-adaptive-background-resource-control--channel-access-guards)
    - [Schema History, Rollback and Recovery](#schema-history-rollback-and-recovery)
 6. [Storage, Volumes, and Data Persistence](#6-storage-volumes-and-data-persistence)
 7. [Backup and Database Restoration](#7-backup-and-database-restoration)
@@ -919,6 +920,27 @@ garbage collection. No API endpoint, request or response shape changes; no playb
 starting the pinned 0.8.8 digests is a supported rollback with nothing lost. The only asymmetry:
 0.8.8 logs confirmed client disconnects as ASGI error tracebacks and can raise `ValueError:
 Token was created in a different Context` on the sequential path. No data is affected.
+
+### Upgrading to and Rolling Back 0.8.10 (Adaptive Background Resource Control & Channel Access Guards)
+
+0.8.10 adds **no migration**. The schema stays at `0052`, steps `0001`–`0052` are byte-identical to
+0.8.9, and nothing is created, altered or dropped. An upgrade from 0.8.9 is a version and image
+change only: no `CONFIRM_SCHEMA_UPGRADE`, no `migrate_db.py apply`.
+
+0.8.10 adds adaptive background resource throttling (`AdaptiveResourceGovernor` backed by cgroup
+v2 CPU/memory metrics and active playback state), enforces `telegram_channel_access` checks before
+background `HEAD`/GET stream probes, `/variants`, background `/api/thumb`, and catalog republication
+using `425 X-Adult-Hub-Deferred: source_unavailable` without aborting valid batches or looping on
+playback deferral, preserves sync cursor position and error isolation on temporary denials, and
+prevents starvation across shared duplicate-job queues. Both resolver and sync resource optimization
+can be disabled without rollback via `BACKGROUND_RESOURCE_OPTIMIZATION_ENABLED=false` or
+`sync.background_resource_optimization_enabled: false`.
+
+**The order is still stop, pin, verify, start.** Pin both digests before the window
+(`RESOLVER_IMAGE`, `SYNC_IMAGE`, `APP_VERSION=0.8.10`) and start `resolver` and `sync` together.
+
+**Rolling back to 0.8.9 needs no restore.** Both releases are `0052`, so stopping 0.8.10 and
+starting the pinned 0.8.9 digests is a supported rollback with nothing lost. No data is affected.
 
 ### Schema History, Rollback and Recovery
 

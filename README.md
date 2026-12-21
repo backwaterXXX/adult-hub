@@ -398,3 +398,11 @@ and generator/lease cleanup is deterministic in `finally` blocks. No API endpoin
 response shape changes, and no playback setting changes. Rolling back to 0.8.8 is schema-safe;
 0.8.8 restores the noisy disconnect logging and the ContextVar defect. `INSTALL.md` has the
 0.8.9 upgrade and rollback note.
+
+0.8.10 adds no migration: the database stays at `0052`, `0001`–`0052` are unchanged, and an
+upgrade is a version and image change. It adds adaptive background throttling (`AdaptiveResourceGovernor`
+with cgroup v2 CPU/memory sampling), closes withdrawn-channel bypasses across background `HEAD`/GET
+probes, `/variants`, `/api/thumb`, and catalog republication (`425 source_unavailable`), preserves
+sync cursors on transient denials, and prevents shared-queue starvation. Optimization can be disabled
+via `BACKGROUND_RESOURCE_OPTIMIZATION_ENABLED=false` or `sync.background_resource_optimization_enabled: false`.
+Rolling back to 0.8.9 is schema-safe. `INSTALL.md` has the 0.8.10 upgrade and rollback note.
