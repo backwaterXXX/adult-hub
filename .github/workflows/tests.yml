@@ -67,14 +67,14 @@ jobs:
             --build-arg APP_VERSION=ci .
           docker build --file sync/Dockerfile --tag "${SYNC_IMAGE}" \
             --build-arg APP_VERSION=ci .
-      - name: Migrate an empty database to 0052 from inside the image
+      - name: Migrate an empty database to 0053 from inside the image
         run: |
           set -euo pipefail
           docker run --rm --network host -e DATABASE_URL="${OPERATOR_DB_URL}" \
             "${RESOLVER_IMAGE}" python3 migrate_db.py apply
           docker run --rm --network host -e DATABASE_URL="${OPERATOR_DB_URL}" \
             "${RESOLVER_IMAGE}" python3 migrate_db.py status | tee status.txt
-          grep -q '^Current Version: 52$' status.txt
+          grep -q '^Current Version: 53$' status.txt
       - name: Every documented operator tool answers from the image
         run: |
           set -euo pipefail
