@@ -22,8 +22,10 @@ import argparse
 import json
 import os
 from pathlib import Path
+import resource
 import sys
 import tempfile
+import time
 from typing import Any, Callable
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
@@ -38,7 +40,7 @@ from common.video_face_observations import (  # noqa: E402
 )
 from common.performer_gallery_index import decision_inputs  # noqa: E402
 
-Fingerprint = Callable[..., tuple[Any, int, bytes]]
+Fingerprint = Callable[..., tuple[Any, ...]]
 
 
 def video_durations(conn, video_ids: list[str]) -> dict[str, float]:
@@ -108,19 +110,63 @@ def measure(conn, video_ids: list[str], *, fingerprint: Fingerprint, detector,
             collected["observations"] = collect_observations(frames, detector, settings)
 
         frames_dir = tempfile.mkdtemp(prefix="face-measure-")
+        wall_start = time.perf_counter()
+        parent_cpu_start = time.process_time()
+        child_usage_start = resource.getrusage(resource.RUSAGE_CHILDREN)
+        bytes_read = 0
         try:
-            fingerprint(video_id, int(round(durations[video_id])), callback=_callback,
-                        frames_dir=frames_dir, width=width, max_bytes=max_bytes,
-                        max_frames=max_frames, **(extra or {}))
+            fp_result = fingerprint(
+                video_id, int(round(durations[video_id])), callback=_callback,
+                frames_dir=frames_dir, width=width, max_bytes=max_bytes,
+                max_frames=max_frames, **(extra or {}),
+            )
+            raw_bytes = fp_result[1] if isinstance(fp_result, tuple) and len(fp_result) >= 2 else 0
+            bytes_read = int(raw_bytes or 0)
         except Exception as exc:
-            reports.append({"video_id": video_id, "error": type(exc).__name__})
+            wall_ms = round((time.perf_counter() - wall_start) * 1000.0, 2)
+            parent_cpu = round(max(0.0, time.process_time() - parent_cpu_start), 4)
+            child_end = resource.getrusage(resource.RUSAGE_CHILDREN)
+            child_cpu = round(max(0.0, (child_end.ru_utime + child_end.ru_stime) - (child_usage_start.ru_utime + child_usage_start.ru_stime)), 4)
+            reports.append({
+                "video_id": video_id,
+                "error": type(exc).__name__,
+                "wall_ms": wall_ms,
+                "parent_cpu_seconds": parent_cpu,
+                "child_cpu_seconds": child_cpu,
+                "total_cpu_seconds": round(parent_cpu + child_cpu, 4),
+                "bytes_read": bytes_read,
+            })
             continue
+        wall_ms = round((time.perf_counter() - wall_start) * 1000.0, 2)
+        parent_cpu = round(max(0.0, time.process_time() - parent_cpu_start), 4)
+        child_end = resource.getrusage(resource.RUSAGE_CHILDREN)
+        child_cpu = round(max(0.0, (child_end.ru_utime + child_end.ru_stime) - (child_usage_start.ru_utime + child_usage_start.ru_stime)), 4)
+        total_cpu = round(parent_cpu + child_cpu, 4)
         observations = collected.get("observations")
         if observations is None:
-            reports.append({"video_id": video_id, "skipped": "no_frames_extracted"})
+            reports.append({
+                "video_id": video_id,
+                "skipped": "no_frames_extracted",
+                "wall_ms": wall_ms,
+                "parent_cpu_seconds": parent_cpu,
+                "child_cpu_seconds": child_cpu,
+                "total_cpu_seconds": total_cpu,
+                "cpu_seconds": total_cpu,
+                "bytes_read": bytes_read,
+            })
             continue
-        report = {"video_id": video_id, "duration_seconds": round(durations[video_id], 1),
-                  "frames": observations.summary()}
+        report = {
+            "video_id": video_id,
+            "duration_seconds": round(durations[video_id], 1),
+            "wall_ms": wall_ms,
+            "parent_cpu_seconds": parent_cpu,
+            "child_cpu_seconds": child_cpu,
+            "total_cpu_seconds": total_cpu,
+            "cpu_seconds": total_cpu,
+            "bytes_read": bytes_read,
+            "cost_note": "wall_ms includes pHash extraction and I/O; do not attribute the entire pHash difference to face analysis.",
+            "frames": observations.summary(),
+        }
         if observations.observations:
             decision = decide(list(observations.observations), galleries, settings=settings,
                               excluded_performers=excluded)

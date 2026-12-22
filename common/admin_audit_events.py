@@ -8,7 +8,7 @@ from common import db
 from psycopg.types.json import Jsonb
 
 
-VIDEO_FIELDS = {"title", "plot", "studio", "performers", "tags", "date_released"}
+VIDEO_FIELDS = {"title", "plot", "studio", "performers", "tags", "categories", "date_released"}
 SOURCE_FIELDS = {
     "enabled", "studio", "max_pages", "min_duration_seconds", "stream_mode",
     "history_batch_size", "tags_whitelist", "tags_blacklist", "sections",
@@ -24,7 +24,11 @@ CHANGE_OBJECT_TYPES = {"video", "source_configuration", "operation_plan", "sched
 
 def record_metadata_change(conn, *, job_id: str, video_id: str,
                            before: dict, after: dict, before_overrides: dict,
-                           after_overrides: dict, fields) -> bool:
+                           after_overrides: dict, fields,
+                           source: str | None = None,
+                           reason: str | None = None,
+                           batch_id: str | None = None,
+                           event_key_prefix: str = "metadata") -> bool:
     """Insert one idempotent, transaction-scoped before/after record."""
     changed = {}
     for field in sorted(set(fields)):
@@ -34,16 +38,23 @@ def record_metadata_change(conn, *, job_id: str, video_id: str,
         was_overridden = field in before_overrides
         is_overridden = field in after_overrides
         if old != new or was_overridden != is_overridden:
-            changed[field] = {"before": old, "after": new,
-                              "before_overridden": was_overridden,
-                              "after_overridden": is_overridden}
+            entry = {"before": old, "after": new,
+                     "before_overridden": was_overridden,
+                     "after_overridden": is_overridden}
+            if source:
+                entry["source"] = str(source)[:120]
+            if reason:
+                entry["reason"] = str(reason)[:240]
+            if batch_id:
+                entry["batch_id"] = str(batch_id)[:120]
+            changed[field] = entry
     if not changed:
         return False
     encoded = json.dumps(changed, ensure_ascii=False, default=str)
     if len(encoded.encode("utf-8")) > 32 * 1024:
         raise ValueError("Audit changes exceed the permitted size.")
     changed = json.loads(encoded)
-    event_key = f"metadata:{job_id}:{video_id}"
+    event_key = f"{event_key_prefix}:{job_id}:{video_id}"
     cursor = conn.execute(
         "INSERT INTO admin_audit_events "
         "(event_key,event_type,object_type,object_id,job_id,changes) "
@@ -93,6 +104,9 @@ def _kept_change_keys(event_type, field):
     return None
 
 
+_OPTIONAL_VIDEO_CHANGE_KEYS = ("source", "reason", "batch_id")
+
+
 def _filter_changes(event_type, raw) -> dict:
     changes = {}
     for field, values in raw.items():
@@ -100,7 +114,12 @@ def _filter_changes(event_type, raw) -> dict:
             continue
         keys = _kept_change_keys(event_type, field)
         if keys is not None:
-            changes[field] = {key: values.get(key) for key in keys}
+            entry = {key: values.get(key) for key in keys}
+            if field in VIDEO_FIELDS:
+                for opt_key in _OPTIONAL_VIDEO_CHANGE_KEYS:
+                    if opt_key in values and values.get(opt_key) is not None:
+                        entry[opt_key] = values.get(opt_key)
+            changes[field] = entry
     return changes
 
 
