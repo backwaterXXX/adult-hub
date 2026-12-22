@@ -4,7 +4,14 @@ Lock ordering invariant (strictly identical in ``apply`` and ``rollback``):
 1. ``admin_operation_plans`` row (``FOR UPDATE``)
 2. ``videos`` rows (``ORDER BY id FOR UPDATE``) — keeper + referenced donors
 3. ``video_metadata_overrides`` rows (``ORDER BY video_id FOR UPDATE``)
-4. ``video_duplicate_decisions`` rows (``ORDER BY keeper_id, loser_id FOR UPDATE``)
+4. ``video_fingerprints`` PHASH rows (``ORDER BY video_id FOR SHARE``)
+5. ``video_duplicate_decisions`` rows (``ORDER BY keeper_id, loser_id FOR UPDATE``) + post-lock re-probe
+6. ``automation_rules`` row (``FOR SHARE``) and sorted 64-bit advisory locks per proposal ``dedupe_key``
+
+Note on ``READ COMMITTED``: post-lock re-probe closes the race window for decisions
+committed before snapshot reads, while uncoordinated external writers doing brand-new
+``INSERT INTO video_duplicate_decisions`` cannot be prevented without writer-side
+locking or ``SERIALIZABLE`` isolation.
 
 Plan state transitions (reusing ``admin_operation_plans`` CHECK states ``previewed``/``queued``/``expired``):
 - ``approve``: ``state='previewed'``, ``result.status='approved'``
@@ -61,9 +68,10 @@ MAX_DUPS_PER_KEEPER = 500
 MAX_PROPOSAL_LIMIT = 100
 
 
-def _automation_policy_enabled(conn) -> bool:
+def _automation_policy_enabled(conn, *, for_share: bool = False) -> bool:
+    suffix = " FOR SHARE" if for_share else ""
     row = conn.execute(
-        "SELECT enabled FROM automation_rules WHERE rule_id = 'auto_apply.published_metadata'"
+        f"SELECT enabled FROM automation_rules WHERE rule_id = 'auto_apply.published_metadata'{suffix}"
     ).fetchone()
     return True if row is None else bool(row[0])
 
@@ -305,10 +313,20 @@ def _load_keepers(conn, keeper_ids: list[str], *, for_update: bool = False) -> d
         (ordered_ids,),
     ).fetchall()
     overrides_by_id = {str(r[0]): (parse_json_obj(r[1]), int(r[2] or 0)) for r in override_rows}
+    phash_by_id: dict[str, str] | None = None
+    if for_update:
+        fp_rows = conn.execute(
+            "SELECT video_id, fingerprint FROM video_fingerprints "
+            "WHERE video_id = ANY(%s) AND algorithm = 'PHASH' "
+            "ORDER BY video_id FOR SHARE",
+            (ordered_ids,),
+        ).fetchall()
+        phash_by_id = {str(r[0]): str(r[1]) for r in fp_rows if r[1]}
     keepers: dict[str, dict[str, Any]] = {}
     for row in rows:
         vid = str(row[0])
         ov_fields, ov_rev = overrides_by_id.get(vid, ({}, 0))
+        phash = phash_by_id.get(vid, "") if phash_by_id is not None else (str(row[15]) if row[15] else "")
         keepers[vid] = {
             "id": vid,
             "title": row[1],
@@ -325,7 +343,7 @@ def _load_keepers(conn, keeper_ids: list[str], *, for_update: bool = False) -> d
             "scene_match_source": row[12],
             "scene_match_external_id": row[13],
             "channel_name": row[14] or "",
-            "phash": str(row[15]) if row[15] else "",
+            "phash": phash,
             "overrides": ov_fields,
             "override_revision": ov_rev,
         }
@@ -810,13 +828,41 @@ def _probe_bounded_donors(
     return by_keeper, incomplete
 
 
+def _verify_post_lock_donors(
+    conn,
+    final_keepers: list[str],
+    reprobed_by_keeper: dict[str, list[str]],
+    incomplete_keepers: set[str],
+    *,
+    max_dups_per_keeper: int,
+) -> list[str]:
+    """Catch duplicate rows committed between step 2 and step 5 before snapshot reads."""
+    post_by_keeper, post_incomplete = _probe_bounded_donors(
+        conn, final_keepers, max_dups_per_keeper=max_dups_per_keeper
+    )
+    incomplete_keepers |= post_incomplete
+    for k in final_keepers:
+        if k not in incomplete_keepers and set(post_by_keeper.get(k, ())) != set(reprobed_by_keeper.get(k, ())):
+            incomplete_keepers.add(k)
+    return [k for k in final_keepers if k not in incomplete_keepers]
+
+
+def _attach_locked_phash(entry: dict[str, Any], keepers: dict[str, dict[str, Any]]) -> None:
+    if entry["donor_origin"] == "live_video" and entry["loser_id"] in keepers:
+        locked_phash = keepers[entry["loser_id"]].get("phash") or ""
+        if locked_phash:
+            entry["video"]["phash"] = locked_phash
+        else:
+            entry["video"].pop("phash", None)
+
+
 def _lock_batch_resources(
     conn,
     keeper_ids: list[str],
     *,
     max_dups_per_keeper: int = DEFAULT_MAX_DUPS_PER_KEEPER,
 ) -> tuple[dict[str, dict[str, Any]], dict[str, list[dict[str, Any]]], set[str], set[str]]:
-    """Enforce bounded donor cap in SQL and canonical lock order: videos -> overrides -> duplicates."""
+    """Enforce bounded donor cap in SQL and canonical lock order: videos -> overrides -> fingerprints -> duplicates."""
     ordered_keepers = sorted({str(vid) for vid in keeper_ids})
     safe_cap = max(1, min(int(max_dups_per_keeper), MAX_DUPS_PER_KEEPER))
     if not ordered_keepers:
@@ -830,7 +876,7 @@ def _lock_batch_resources(
     prelocked_losers = {lid for k in eligible_keepers for lid in probed_by_keeper.get(k, ())}
     all_video_ids = sorted(set(eligible_keepers) | prelocked_losers)
 
-    # Step 2: lock ALL eligible keepers + bounded donors in sorted ID order.
+    # Step 2-4: lock ALL eligible keepers + bounded donors, overrides, and PHASH rows in sorted ID order.
     keepers = _load_keepers(conn, all_video_ids, for_update=True)
     if not eligible_keepers:
         return keepers, {}, prelocked_losers, incomplete_keepers
@@ -845,7 +891,7 @@ def _lock_batch_resources(
         return keepers, {}, prelocked_losers, incomplete_keepers
 
     target_pairs_losers = sorted({lid for k in final_keepers for lid in reprobed_by_keeper.get(k, ())})
-    # Step 4: lock ONLY bounded duplicate rows for eligible keepers in sorted order.
+    # Step 5: lock bounded duplicate rows for eligible keepers in sorted order.
     if target_pairs_losers:
         conn.execute(
             "SELECT keeper_id, loser_id FROM video_duplicate_decisions "
@@ -854,6 +900,11 @@ def _lock_batch_resources(
             "ORDER BY keeper_id, loser_id FOR UPDATE",
             (final_keepers, target_pairs_losers),
         ).fetchall()
+    final_keepers = _verify_post_lock_donors(
+        conn, final_keepers, reprobed_by_keeper, incomplete_keepers, max_dups_per_keeper=safe_cap
+    )
+    if not final_keepers:
+        return keepers, {}, prelocked_losers, incomplete_keepers
     # Read full snapshots ONLY for bounded, eligible keeper/donor pairs (probe cap protects memory).
     joined = conn.execute(
         """
@@ -889,7 +940,9 @@ def _lock_batch_resources(
             incomplete_keepers.add(kid)
             dups_by_keeper.pop(kid, None)
             continue
-        bucket.append(_build_dup_entry(row))
+        entry = _build_dup_entry(row)
+        _attach_locked_phash(entry, keepers)
+        bucket.append(entry)
     _populate_missing_snapshot_channel_names(conn, dups_by_keeper)
     return keepers, dups_by_keeper, prelocked_losers, incomplete_keepers
 
@@ -1039,18 +1092,31 @@ def _apply_one_candidate(
 def _queue_approved_conflicts(conn, conflicts: list[dict[str, Any]], *, batch_id: str, proposal_limit: int) -> int:
     if proposal_limit <= 0:
         return 0
-    from common.proposals import upsert_proposal
+    from common.proposals import dedupe_key, upsert_proposal
 
-    queued = 0
+    # Sort by proposal dedupe_key and take 64-bit xact advisory locks to serialize
+    # concurrent enrichment batches racing on the same conflict without AB-BA deadlocks.
+    prepared: list[tuple[str, str, str, str, list[Any], dict[str, Any]]] = []
     for conflict in conflicts:
-        if queued >= proposal_limit:
-            break
         video_id = str(conflict.get("video_id") or "")
         field = str(conflict.get("field") or "")
         candidates = conflict.get("candidates") or []
         if not video_id or not candidates:
             continue
         kind = "duplicate_cast" if field == "performers" else "metadata"
+        claim = {"field": field, "candidates": candidates}
+        key = dedupe_key(kind, video_id=video_id, performer_id=None, claim=claim)
+        prepared.append((key, kind, video_id, field, candidates, conflict))
+    prepared.sort(key=lambda item: item[0])
+
+    queued = 0
+    for key, kind, video_id, field, candidates, conflict in prepared:
+        if queued >= proposal_limit:
+            break
+        conn.execute(
+            "SELECT pg_advisory_xact_lock(hashtextextended(%s, 0))",
+            (f"enrichment_proposal:{key}",),
+        )
         res = upsert_proposal(
             conn,
             kind=kind,
@@ -1170,7 +1236,7 @@ def _filter_verified_conflicts(
         return [], []
     eligible: list[dict[str, Any]] = []
     skips: list[dict[str, str]] = []
-    policy_enabled = _automation_policy_enabled(conn)
+    policy_enabled = _automation_policy_enabled(conn, for_share=True)
     for conflict in planned_conflicts:
         cid = str(conflict.get("video_id") or "")
         if not cid:
@@ -1246,8 +1312,8 @@ def apply_enrichment_batch(
             if item["video_id"] in incomplete_keepers:
                 skipped.append({"video_id": item["video_id"], "reason": "deferred_incomplete_duplicate_evidence"})
                 continue
-            # Re-read automation rule per candidate so concurrent disable stops remaining items.
-            policy_enabled = _automation_policy_enabled(conn)
+            # Re-read automation rule with FOR SHARE so concurrent disable blocks or stops cleanly.
+            policy_enabled = _automation_policy_enabled(conn, for_share=True)
             did_apply, field_count, item_skips = _apply_one_candidate(
                 conn,
                 batch_id=safe_batch,

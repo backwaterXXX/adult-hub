@@ -583,6 +583,135 @@ class MetadataEnrichmentPgIntegrationTest(PgTestCase):
         self.assertIn("categories", events["items"][0]["changes"])
         self.assertEqual(events["items"][0]["changes"]["categories"]["after"], ["Action"])
 
+    def test_concurrency_hardening_proposal_race_phash_share_and_rule_lock(self) -> None:
+        # 1. Two DIFFERENT batches concurrently queuing the SAME conflict must produce exactly 1 proposal
+        self._seed_video("cr1", studio="StudioA", scene_ext="scr-1")
+        self._seed_dup("cr1", "lcr1", {
+            "id": "lcr1", "duration": 1800, "title": "Title cr1", "studio": "StudioB",
+            "scene_match_source": "stashdb", "scene_match_external_id": "scr-1",
+        })
+        ph_a = self._make_approved_batch("race-batch-a", video_limit=5)
+        ph_b = self._make_approved_batch("race-batch-b", video_limit=5)
+        barrier = threading.Barrier(2)
+        results: dict[str, object] = {}
+        errors: dict[str, BaseException] = {}
+
+        def _worker(name: str, bid: str, ph: str) -> None:
+            c = db.connect(self.db_url)
+            try:
+                barrier.wait(timeout=5)
+                results[name] = apply_enrichment_batch(
+                    c, batch_id=bid, plan_hash=ph, queue_conflicts=True, proposal_limit=5
+                )
+            except BaseException as exc:
+                errors[name] = exc
+            finally:
+                c.close()
+
+        t1 = threading.Thread(target=_worker, args=("a", "race-batch-a", ph_a))
+        t2 = threading.Thread(target=_worker, args=("b", "race-batch-b", ph_b))
+        t1.start()
+        t2.start()
+        t1.join(timeout=15)
+        t2.join(timeout=15)
+        self.assertEqual(errors, {})
+        self.assertEqual(
+            self.conn.execute("SELECT count(*) FROM video_proposals WHERE video_id = 'cr1'").fetchone()[0],
+            1,
+        )
+
+        # 2. Post-lock re-probe catches a duplicate inserted between step 2 and step 5 (READ COMMITTED)
+        self._seed_video("cp1", plot="", scene_ext="scp-1")
+        self._seed_dup("cp1", "lcp1", {
+            "id": "lcp1", "duration": 1800, "plot": "Plot1",
+            "scene_match_source": "stashdb", "scene_match_external_id": "scp-1",
+        })
+        orig_probe = me._probe_bounded_donors
+        calls = {"n": 0}
+
+        def _inject_late_dup(conn, ordered_keepers, *, max_dups_per_keeper):
+            calls["n"] += 1
+            if calls["n"] == 3 and "cp1" in ordered_keepers:
+                other = db.connect(self.db_url)
+                try:
+                    with other:
+                        other.execute(
+                            "INSERT INTO video_duplicate_decisions "
+                            "(loser_id, keeper_id, operation_id, state, created_at, snapshot, evidence) "
+                            "VALUES ('lcp2', 'cp1', 'op-late', 'active', CURRENT_TIMESTAMP, %s, 'same_scene')",
+                            (json.dumps({"video": {"id": "lcp2", "duration": 1800, "plot": "Late", "scene_match_source": "stashdb", "scene_match_external_id": "scp-1"}}),),
+                        )
+                finally:
+                    other.close()
+            return orig_probe(conn, ordered_keepers, max_dups_per_keeper=max_dups_per_keeper)
+
+        with patch.object(me, "_probe_bounded_donors", side_effect=_inject_late_dup):
+            _locked, dups, _pre, incomplete = me._lock_batch_resources(self.conn, ["cp1"], max_dups_per_keeper=50)
+        self.assertIn("cp1", incomplete)
+        self.assertNotIn("cp1", dups)
+        self.conn.rollback()
+
+        # 3. _load_keepers(for_update=True) locks PHASH rows with FOR SHARE and reads them cleanly
+        with self.conn:
+            self.conn.execute(
+                "INSERT INTO video_fingerprints (video_id, algorithm, fingerprint, computed_at) "
+                "VALUES ('cp1', 'PHASH', '0123456789abcdef', CURRENT_TIMESTAMP) "
+                "ON CONFLICT (video_id, algorithm) DO UPDATE SET fingerprint = EXCLUDED.fingerprint"
+            )
+        locked_k = me._load_keepers(self.conn, ["cp1"], for_update=True)
+        self.assertEqual(locked_k["cp1"]["phash"], "0123456789abcdef")
+
+        # 4. automation_rules FOR SHARE blocks concurrent disable until apply transaction finishes
+        with self.conn:
+            self.conn.execute(
+                "INSERT INTO automation_rules (rule_id, decision, title, reason, enabled) "
+                "VALUES ('auto_apply.published_metadata', 'auto_apply', 'Published metadata', 'PG concurrency test', true) "
+                "ON CONFLICT (rule_id) DO UPDATE SET enabled = true"
+            )
+        rule_locked = threading.Event()
+        release_rule = threading.Event()
+        holder_pid: dict[str, int] = {}
+        updater_pid: dict[str, int] = {}
+        blocked_ok = {"val": False}
+
+        def _reader() -> None:
+            c = db.connect(self.db_url)
+            try:
+                holder_pid["pid"] = int(c.execute("SELECT pg_backend_pid()").fetchone()[0])
+                self.assertTrue(me._automation_policy_enabled(c, for_share=True))
+                rule_locked.set()
+                release_rule.wait(timeout=5)
+                c.commit()
+            finally:
+                c.close()
+
+        def _disabler() -> None:
+            c = db.connect(self.db_url)
+            try:
+                updater_pid["pid"] = int(c.execute("SELECT pg_backend_pid()").fetchone()[0])
+                c.execute(
+                    "UPDATE automation_rules SET enabled = false WHERE rule_id = 'auto_apply.published_metadata'"
+                )
+                c.commit()
+            finally:
+                c.close()
+
+        tr = threading.Thread(target=_reader)
+        tr.start()
+        self.assertTrue(rule_locked.wait(timeout=5))
+        td = threading.Thread(target=_disabler)
+        td.start()
+        deadline = time.monotonic() + 5
+        while time.monotonic() < deadline and "pid" not in updater_pid:
+            time.sleep(0.02)
+        if "pid" in updater_pid and "pid" in holder_pid:
+            blocked_ok["val"] = self._wait_for_exact_block(updater_pid["pid"], holder_pid["pid"], timeout=4.0)
+        release_rule.set()
+        tr.join(timeout=10)
+        td.join(timeout=10)
+        self.assertTrue(blocked_ok["val"])
+        self.assertFalse(me._automation_policy_enabled(self.conn))
+
 
 if __name__ == "__main__":
     unittest.main()
