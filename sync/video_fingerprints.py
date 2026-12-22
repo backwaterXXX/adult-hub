@@ -590,6 +590,9 @@ def _raise_frame_failure(server, budget: FingerprintBudget, result) -> None:
     )
 
 
+_MAX_CONSECUTIVE_SPLIT_FAILURES = 2
+
+
 class _MlExtractionState:
     """Bounded per-job state for optional dual-scale ML frame extraction."""
 
@@ -609,11 +612,12 @@ class _MlExtractionState:
         self.bytes_used = 0
         self.skipped = 0
         self.error: Optional[str] = None
-        # The single decode that produced two sizes can fail while the plain
-        # decode still works, so the first failure degrades the mode instead of
-        # ending the analysis: the pHash frame is fetched alone and the ML frame is
-        # fetched alone, which costs a decode and no extra transfer.
+        # The single decode that produced two sizes can fail transiently while the
+        # plain decode still works. Recover the failing frame separately, and only
+        # disable split for the rest of the film after two consecutive failures
+        # so one transient I/O hiccup does not double ffmpeg work for every frame.
         self.split = True
+        self.split_failures = 0
         # The fixed name says which stage gave up; the detail says why, because
         # "split_fallback" alone cannot be acted on.
         self.error_detail: Optional[str] = None
@@ -757,13 +761,20 @@ def _extract_sample_frame_dual(ffmpeg: str, video_url: str, timestamp: float, de
         _unlink_quietly(ml_temp_path)
         if getattr(server, "transfer_error", None):
             _raise_frame_failure(server, budget, result)
-        ml_state.split = False
+        ml_state.split_failures += 1
         ml_state.error = "split_fallback"
         ml_state.error_detail = _stderr_detail(result)
-        logger.warning(
-            "Dual-scale ML extraction failed at frame %d (%s); decoding the two sizes separately",
-            index, ml_state.error_detail,
-        )
+        if ml_state.split_failures >= _MAX_CONSECUTIVE_SPLIT_FAILURES:
+            ml_state.split = False
+            logger.warning(
+                "Dual-scale ML extraction failed at frame %d (%s); disabling split for the rest of this film (%d/%d consecutive failures) and decoding separately",
+                index, ml_state.error_detail, ml_state.split_failures, _MAX_CONSECUTIVE_SPLIT_FAILURES,
+            )
+        else:
+            logger.warning(
+                "Dual-scale ML extraction failed at frame %d (%s); decoding this frame separately and keeping split enabled (%d/%d consecutive failures)",
+                index, ml_state.error_detail, ml_state.split_failures, _MAX_CONSECUTIVE_SPLIT_FAILURES,
+            )
         # The ranges are already cached, so the separate decode costs CPU only. One
         # failed graph used to cost the film its whole analysis: 13% of attempts
         # ended as "skipped:ffmpeg_split_failed" with no face material at all.
@@ -774,6 +785,7 @@ def _extract_sample_frame_dual(ffmpeg: str, video_url: str, timestamp: float, de
     if image.width != 160:
         _unlink_quietly(ml_temp_path)
         raise RuntimeError("ffmpeg returned an unexpected pHash frame size")
+    ml_state.split_failures = 0
     _record_ml_frame(ml_state, ml_temp_path, index, timestamp)
     return image
 
@@ -877,8 +889,8 @@ def _collect_sample_frames(ffmpeg: str, video_url: str, server, budget: Fingerpr
             image = _extract_sample_frame(ffmpeg, video_url, timestamp, deadline, budget, server,
                                           deps.Image)
             if ml_state is not None and ml_state.active and not ml_state.split:
-                # The split graph failed earlier: keep the ML frame from its own
-                # decode, so one broken graph does not cost the film its faces.
+                # Two consecutive split failures disabled dual-scale for this film:
+                # keep the ML frame from its own decode without losing face material.
                 _extract_ml_frame_only(ffmpeg, video_url, timestamp, deadline, budget, server,
                                        deps.Image, index, ml_state)
         frames.append(image)

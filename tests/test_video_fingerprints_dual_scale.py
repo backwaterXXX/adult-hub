@@ -266,13 +266,249 @@ class TestDualScaleHarness(FingerprintHarness):
 
         self.assertEqual(digest, ("1234567890abcdef", PREFETCH))
         self.assertEqual(call_modes[0], "split", "the split graph is tried first")
-        self.assertEqual(call_modes.count("split"), 1, "and only once")
+        self.assertEqual(call_modes.count("split"), 2, "disabled after two consecutive failures")
+        self.assertEqual(call_modes[:6], ["split", "ml_only", "legacy", "split", "ml_only", "legacy"])
         self.assertEqual(call_modes.count("legacy"), 25, "every pHash frame is decoded alone")
         self.assertEqual(call_modes.count("ml_only"), 25, "every ML frame is decoded alone")
         self.assertEqual(len(frames_seen[0]), 25, "the analysis keeps its material")
+        self.assertEqual(len({f["index"] for f in frames_seen[0]}), 25, "no duplicate frame indices")
         self.assertEqual(stats_seen[0]["error"], "split_fallback")
         self.assertEqual(stats_seen[0]["error_detail"], "mjpeg write error")
         self.assertEqual(len(self.resolver.requests), 2)
+        self.assertEqual(list(ml_root.iterdir()), [])
+
+    def test_single_split_failure_at_frame_zero_keeps_split_for_next_frames(self):
+        ml_root = self.root / "ml-split-once"
+        ml_root.mkdir()
+        call_modes: list[str] = []
+        split_attempt = {"n": 0}
+
+        def fake_run(argv, **kwargs):
+            if "-filter_complex" in argv:
+                idx = split_attempt["n"]
+                split_attempt["n"] += 1
+                call_modes.append("split")
+                if idx == 0:
+                    Path(argv[-1]).write_bytes(b"partial")
+                    return Completed(returncode=1, stderr=b"transient I/O error")
+                Path(argv[-1]).write_bytes(b"\xff\xd8frame\xff\xd9")
+                return Completed(stdout=frame_payload())
+            if argv[-1] == "pipe:1":
+                call_modes.append("legacy")
+                return Completed(stdout=frame_payload())
+            call_modes.append("ml_only")
+            Path(argv[-1]).write_bytes(b"\xff\xd8frame\xff\xd9")
+            return Completed(stdout=b"")
+
+        self.subprocess.run = fake_run
+        stats_seen: list[dict] = []
+        frames_seen: list[list] = []
+        with self.assertLogs(self.module.logger.name, level="WARNING") as logs:
+            digest = self.phash(ml_frames_dir=str(ml_root), ml_stats_sink=stats_seen.append,
+                                ml_frame_callback=frames_seen.append)
+
+        self.assertEqual(digest, ("1234567890abcdef", PREFETCH))
+        self.assertEqual(call_modes[:4], ["split", "ml_only", "legacy", "split"])
+        self.assertEqual(call_modes.count("split"), 25)
+        self.assertEqual(call_modes.count("ml_only"), 1)
+        self.assertEqual(call_modes.count("legacy"), 1)
+        self.assertEqual(len(frames_seen[0]), 25)
+        self.assertEqual([f["index"] for f in frames_seen[0]], list(range(25)))
+        self.assertEqual(stats_seen[0]["error"], "split_fallback")
+        log_text = "\n".join(logs.output)
+        self.assertIn("keeping split enabled (1/2 consecutive failures)", log_text)
+        self.assertNotIn("disabling split", log_text)
+        self.assertEqual(list(ml_root.iterdir()), [])
+
+    def test_alternating_split_failures_reset_counter_and_retry_every_frame(self):
+        ml_root = self.root / "ml-split-alt"
+        ml_root.mkdir()
+        call_modes: list[str] = []
+        split_attempt = {"n": 0}
+
+        def fake_run(argv, **kwargs):
+            if "-filter_complex" in argv:
+                idx = split_attempt["n"]
+                split_attempt["n"] += 1
+                call_modes.append("split")
+                if idx in {0, 2}:
+                    Path(argv[-1]).write_bytes(b"partial")
+                    return Completed(returncode=1, stderr=b"transient split error")
+                Path(argv[-1]).write_bytes(b"\xff\xd8frame\xff\xd9")
+                return Completed(stdout=frame_payload())
+            if argv[-1] == "pipe:1":
+                call_modes.append("legacy")
+                return Completed(stdout=frame_payload())
+            call_modes.append("ml_only")
+            Path(argv[-1]).write_bytes(b"\xff\xd8frame\xff\xd9")
+            return Completed(stdout=b"")
+
+        self.subprocess.run = fake_run
+        frames_seen: list[list] = []
+        stats_seen: list[dict] = []
+        with self.assertLogs(self.module.logger.name, level="WARNING") as logs:
+            digest = self.phash(ml_frames_dir=str(ml_root), ml_stats_sink=stats_seen.append,
+                                ml_frame_callback=frames_seen.append)
+
+        self.assertEqual(digest, ("1234567890abcdef", PREFETCH))
+        self.assertEqual(call_modes[:8], ["split", "ml_only", "legacy", "split", "split", "ml_only", "legacy", "split"])
+        self.assertEqual(call_modes.count("split"), 25)
+        self.assertEqual(call_modes.count("ml_only"), 2)
+        self.assertEqual(call_modes.count("legacy"), 2)
+        self.assertEqual([f["index"] for f in frames_seen[0]], list(range(25)))
+        self.assertEqual(stats_seen[0]["error"], "split_fallback")
+        log_text = "\n".join(logs.output)
+        self.assertEqual(log_text.count("keeping split enabled (1/2 consecutive failures)"), 2)
+        self.assertNotIn("disabling split", log_text)
+        self.assertEqual(list(ml_root.iterdir()), [])
+
+    def test_two_consecutive_split_failures_disable_split_and_new_film_starts_fresh(self):
+        ml_root = self.root / "ml-split-two-films"
+        ml_root.mkdir()
+        film1_modes: list[str] = []
+        film2_modes: list[str] = []
+        active_modes = film1_modes
+        fail_split = {"on": True}
+
+        def fake_run(argv, **kwargs):
+            if "-filter_complex" in argv:
+                active_modes.append("split")
+                if fail_split["on"]:
+                    Path(argv[-1]).write_bytes(b"partial")
+                    return Completed(returncode=1, stderr=b"broken graph")
+                Path(argv[-1]).write_bytes(b"\xff\xd8frame\xff\xd9")
+                return Completed(stdout=frame_payload())
+            if argv[-1] == "pipe:1":
+                active_modes.append("legacy")
+                return Completed(stdout=frame_payload())
+            active_modes.append("ml_only")
+            Path(argv[-1]).write_bytes(b"\xff\xd8frame\xff\xd9")
+            return Completed(stdout=b"")
+
+        self.subprocess.run = fake_run
+        frames_1: list[list] = []
+        with self.assertLogs(self.module.logger.name, level="WARNING") as logs:
+            self.phash(ml_frames_dir=str(ml_root), ml_frame_callback=frames_1.append)
+
+        self.assertEqual(film1_modes.count("split"), 2)
+        self.assertEqual(film1_modes.count("ml_only"), 25)
+        self.assertEqual(film1_modes.count("legacy"), 25)
+        self.assertEqual([f["index"] for f in frames_1[0]], list(range(25)))
+        log_text = "\n".join(logs.output)
+        self.assertIn("keeping split enabled (1/2 consecutive failures)", log_text)
+        self.assertIn("disabling split for the rest of this film (2/2 consecutive failures)", log_text)
+
+        # Second film must start fresh with split=True and split_failures=0
+        active_modes = film2_modes
+        fail_split["on"] = False
+        frames_2: list[list] = []
+        stats_2: list[dict] = []
+        self.phash(ml_frames_dir=str(ml_root), ml_stats_sink=stats_2.append,
+                   ml_frame_callback=frames_2.append)
+        self.assertEqual(film2_modes.count("split"), 25)
+        self.assertEqual(film2_modes.count("ml_only"), 0)
+        self.assertEqual(film2_modes.count("legacy"), 0)
+        self.assertEqual([f["index"] for f in frames_2[0]], list(range(25)))
+        self.assertIsNone(stats_2[0].get("error"))
+        self.assertEqual(list(ml_root.iterdir()), [])
+
+    def test_split_empty_stdout_counts_toward_threshold_and_buffer_skip_does_not_reset(self):
+        ml_root = self.root / "ml-split-empty"
+        ml_root.mkdir()
+        call_modes: list[str] = []
+
+        def fake_run(argv, **kwargs):
+            if "-filter_complex" in argv:
+                call_modes.append("split")
+                Path(argv[-1]).write_bytes(b"partial")
+                return Completed(returncode=0, stdout=b"", stderr=b"empty output")
+            if argv[-1] == "pipe:1":
+                call_modes.append("legacy")
+                return Completed(stdout=frame_payload())
+            call_modes.append("ml_only")
+            Path(argv[-1]).write_bytes(b"\xff\xd8frame\xff\xd9")
+            return Completed(stdout=b"")
+
+        self.subprocess.run = fake_run
+        stats_seen: list[dict] = []
+        with self.assertLogs(self.module.logger.name, level="WARNING") as logs:
+            self.phash(ml_frames_dir=str(ml_root), ml_stats_sink=stats_seen.append)
+        self.assertEqual(call_modes.count("split"), 2)
+        self.assertIn("disabling split for the rest of this film (2/2 consecutive failures)", "\n".join(logs.output))
+        self.assertEqual(stats_seen[0]["error"], "split_fallback")
+        self.assertEqual(list(ml_root.iterdir()), [])
+
+    def test_no_split_failures_runs_zero_extra_decodes(self):
+        ml_root = self.root / "ml-split-clean"
+        ml_root.mkdir()
+        call_modes: list[str] = []
+
+        def fake_run(argv, **kwargs):
+            if "-filter_complex" in argv:
+                call_modes.append("split")
+                Path(argv[-1]).write_bytes(b"\xff\xd8frame\xff\xd9")
+                return Completed(stdout=frame_payload())
+            call_modes.append("other")
+            return Completed(stdout=frame_payload())
+
+        self.subprocess.run = fake_run
+        stats_seen: list[dict] = []
+        frames_seen: list[list] = []
+        digest = self.phash(ml_frames_dir=str(ml_root), ml_stats_sink=stats_seen.append,
+                            ml_frame_callback=frames_seen.append)
+        self.assertEqual(digest, ("1234567890abcdef", PREFETCH))
+        self.assertEqual(call_modes.count("split"), 25)
+        self.assertEqual(call_modes.count("other"), 0)
+        self.assertEqual(len(frames_seen[0]), 25)
+        self.assertIsNone(stats_seen[0].get("error"))
+        self.assertEqual(list(ml_root.iterdir()), [])
+
+    def test_split_transfer_error_and_timeout_propagate_without_fallback(self):
+        ml_root = self.root / "ml-split-errors"
+        ml_root.mkdir()
+
+        # 1. TimeoutExpired -> TimeoutError without fallback
+        timeout_modes: list[str] = []
+
+        def timeout_run(argv, **kwargs):
+            if "-filter_complex" in argv:
+                timeout_modes.append("split")
+                Path(argv[-1]).write_bytes(b"partial")
+                raise subprocess.TimeoutExpired(cmd="ffmpeg", timeout=1)
+            timeout_modes.append("fallback")
+            return Completed(stdout=frame_payload())
+
+        self.subprocess.run = timeout_run
+        with self.assertRaises(TimeoutError):
+            self.phash(ml_frames_dir=str(ml_root))
+        self.assertEqual(timeout_modes, ["split"])
+        self.assertEqual(list(ml_root.iterdir()), [])
+
+        # 2. Transfer error -> propagates without fallback
+        transfer_modes: list[str] = []
+
+        def transfer_run(argv, **kwargs):
+            if "-filter_complex" in argv:
+                transfer_modes.append("split")
+                Path(argv[-1]).write_bytes(b"partial")
+                return Completed(returncode=1, stderr=b"connection reset")
+            transfer_modes.append("fallback")
+            return Completed(stdout=frame_payload())
+
+        orig_helper = self.module._extract_sample_frame_dual
+
+        def failing_transfer_dual(ffmpeg, video_url, timestamp, deadline, budget, server, image_module, index, ml_state):
+            server.transfer_error = RuntimeError("stream transfer failed")
+            try:
+                return orig_helper(ffmpeg, video_url, timestamp, deadline, budget, server, image_module, index, ml_state)
+            finally:
+                server.transfer_error = None
+
+        self.subprocess.run = transfer_run
+        with patch.object(self.module, "_extract_sample_frame_dual", side_effect=failing_transfer_dual):
+            with self.assertRaises(RuntimeError):
+                self.phash(ml_frames_dir=str(ml_root))
+        self.assertEqual(transfer_modes, ["split"])
         self.assertEqual(list(ml_root.iterdir()), [])
 
     def test_a_split_failure_logs_the_reason_without_the_stream_url(self):
@@ -295,6 +531,8 @@ class TestDualScaleHarness(FingerprintHarness):
         self.assertIn("Invalid data found", message)
         self.assertIn("<url>", message)
         self.assertNotIn("secret-token", message)
+        self.assertIn("keeping split enabled (1/2 consecutive failures)", message)
+        self.assertIn("disabling split for the rest of this film (2/2 consecutive failures)", message)
 
     def test_temp_dir_cleaned_up_when_budget_exhausted_or_error_raised(self):
         ml_root = self.root / "ml-cleanup-err"
