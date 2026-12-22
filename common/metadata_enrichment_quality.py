@@ -192,6 +192,45 @@ def _is_junk_studio(
     return False, ""
 
 
+def _is_junk_list_item(item: str, *, channel_names: set[str] | None = None) -> bool:
+    text = clean_scalar(item)
+    lowered = text.casefold()
+    if lowered in _PLACEHOLDER_MARKERS:
+        return True
+    if _URL_RE.search(text) or _HANDLE_RE.search(text):
+        return True
+    if any(marker in lowered for marker in _AD_MARKERS):
+        return True
+    if _AAEN_PREFIX_RE.match(text):
+        return True
+    norm = _norm_text(text)
+    if norm and channel_names:
+        norm_channels = {_norm_text(ch) for ch in channel_names if _norm_text(ch)}
+        if norm in norm_channels:
+            return True
+    return False
+
+
+def filter_junk_list_items(
+    field: str,
+    value: Any,
+    *,
+    channel_names: set[str] | None = None,
+) -> tuple[list[str], int]:
+    """Drop ad markers, URLs, handles, placeholders, and channel names from list fields."""
+    items = parse_list(value)
+    if field not in {"tags", "categories"}:
+        return items, 0
+    kept: list[str] = []
+    removed = 0
+    for item in items:
+        if _is_junk_list_item(item, channel_names=channel_names):
+            removed += 1
+        else:
+            kept.append(item)
+    return kept, removed
+
+
 def is_junk_value(
     field: str,
     value: Any,
@@ -201,7 +240,14 @@ def is_junk_value(
 ) -> tuple[bool, str]:
     """Detect ads, URLs, placeholders, and channel names masquerading as metadata."""
     if field in LIST_FIELDS:
-        return (True, "empty") if not parse_list(value) else (False, "")
+        items = parse_list(value)
+        if not items:
+            return True, "empty"
+        if field in {"tags", "categories"}:
+            kept, _removed = filter_junk_list_items(field, items, channel_names=channel_names)
+            if not kept:
+                return True, "all_items_junk"
+        return False, ""
     text = clean_scalar(value)
     lowered = text.casefold()
     if lowered in _PLACEHOLDER_MARKERS:
@@ -383,6 +429,29 @@ def _donor_effective_value(duplicate: dict[str, Any], field: str) -> tuple[Any, 
     return normalize_value(field, dup_video.get(field)), "identical_material_documented", donor_origin, override_rev
 
 
+def _clean_donor_value(
+    field: str,
+    raw_val: Any,
+    *,
+    channel_names: set[str],
+    approved_aliases: dict[str, str] | None,
+) -> tuple[Any | None, int]:
+    """Normalize and filter junk from a donor value; returns ``(value_or_none, junk_count)``."""
+    if field == "studio":
+        raw_val = normalize_studio(str(raw_val), approved_aliases)
+    elif field in {"tags", "categories"}:
+        cleaned_items, dropped = filter_junk_list_items(field, raw_val, channel_names=channel_names)
+        if not cleaned_items:
+            return None, dropped
+        return cleaned_items, dropped
+    junk, _reason = is_junk_value(
+        field, raw_val, channel_names=channel_names, approved_aliases=approved_aliases
+    )
+    if junk:
+        return None, 1
+    return raw_val, 0
+
+
 def _field_candidates(
     keeper: dict[str, Any],
     duplicates: list[dict[str, Any]],
@@ -417,13 +486,11 @@ def _field_candidates(
         raw_val, provenance, donor_origin, donor_override_rev = _donor_effective_value(dup, field)
         if is_empty_value(field, raw_val):
             continue
-        if field == "studio":
-            raw_val = normalize_studio(str(raw_val), approved_aliases)
-        junk, _reason = is_junk_value(
+        raw_val, junk_count = _clean_donor_value(
             field, raw_val, channel_names=channel_names, approved_aliases=approved_aliases
         )
-        if junk:
-            rejected_junk += 1
+        rejected_junk += junk_count
+        if raw_val is None:
             continue
         key = (
             json.dumps(sorted(item.casefold() for item in parse_list(raw_val)), ensure_ascii=False)

@@ -1221,6 +1221,30 @@ class Stage6DVerificationTests(unittest.TestCase):
         self.assertIn("[^[:alnum:]_]+", gap_sql)
         self.assertNotIn("btrim(lower(v.studio)) = btrim(lower(coalesce(v.channel_name, '')))", gap_sql)
 
+    def test_list_field_tags_and_categories_strip_ad_markers_and_channel_names(self) -> None:
+        from common.metadata_enrichment_quality import filter_junk_list_items
+
+        raw = ["Only Guys: The best Gay Bareback Porn ☣️💦", "https://t.me/spam", "@promo_ch", "AAEN Channel", "KeeperChan", "Creampie"]
+        kept, removed = filter_junk_list_items("tags", raw, channel_names={"KeeperChan"})
+        self.assertEqual(kept, ["Creampie"])
+        self.assertEqual(removed, 5)
+        self.assertTrue(is_junk_value("tags", ["Only Guys: The best Gay Bareback Porn", "https://t.me/spam"])[0])
+        self.assertFalse(is_junk_value("tags", ["Creampie", "https://t.me/spam"])[0])
+
+        # Donor with mixed junk + valid tag fills only the clean tag and counts removed junk
+        keeper = _keeper({"tags": [], "channel_name": "KeeperChan"})
+        dup = _identical_dup("lt1", {"tags": ["Only Guys: The best Gay Bareback Porn ☣️💦", "Creampie"]})
+        res = plan_field_decision(keeper, [dup], "tags")
+        self.assertEqual(res["action"], "fill")
+        self.assertEqual(res["fill"]["after"], ["Creampie"])
+        self.assertEqual(res["rejected_junk"], 1)
+
+        # Donor with ONLY junk tags is completely skipped
+        dup_all_junk = _identical_dup("lt2", {"tags": ["Only Guys: The best Gay Bareback Porn ☣️💦", "KeeperChan"]})
+        res_junk = plan_field_decision(keeper, [dup_all_junk], "tags")
+        self.assertEqual(res_junk["action"], "noop")
+        self.assertEqual(res_junk["rejected_junk"], 2)
+
 
 if __name__ == "__main__":
     unittest.main()
