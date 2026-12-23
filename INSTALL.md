@@ -962,6 +962,36 @@ so single-account channel loss never interrupts sync or drops cursor continuity.
 **Rolling back to 0.8.10 needs no restore.** Both releases are `0052`, so stopping 0.8.11 and
 starting the pinned 0.8.10 digests is a supported rollback with nothing lost. No data is affected.
 
+### Upgrading to and Rolling Back 0.8.15 (Offline Repair Tools for Historical Dates and Artwork)
+
+0.8.15 adds **no migration**. The schema stays at `0054` (unchanged since 0.8.13/0.8.14), and an
+upgrade from 0.8.14 is a version and image change only: no `CONFIRM_SCHEMA_UPGRADE`, no
+`migrate_db.py apply`. **Rolling back to 0.8.14 needs no restore** — both releases are `0054`.
+
+What 0.8.15 ships is two offline repair tools, run from a source checkout (they are deliberately
+**not** inside the images yet):
+
+- `tools/repair_scene_match_dates.py` backfills historical `videos.scene_matched_at` from donor
+  snapshot proof. `--mode dry-run` (default) is a verified READ ONLY pass that prints fingerprint
+  counters and a deterministic `plan_id`; apply requires `--plan-id` + `--confirm` + `--max-rows`
+  equal to the dry-run batch and writes one guarded, reversible batch; `--mode rollback` reverses
+  a committed plan without overwriting later edits. Every operation appends to a private,
+  fsync'd JSONL journal (`data/scene-date-repair.jsonl`, mode 0600): **keep that journal** — without
+  its `commit` entry the automatic rollback refuses. Plan ids bind the bytes of both this tool and
+  `tools/preview_scene_date_candidates.py`, so a code change invalidates outstanding plans by
+  design; always dry-run again after an update.
+- `tools/backfill_artwork_metadata.py` measures the bytes behind historical `unknown`-provenance
+  poster rows and fills only the missing SHA-256/width/height columns. `scan` (default) is a
+  verified READ ONLY keyset pass (`--max-rows` is a hard cap on rows fetched); `apply` takes a
+  0600 plan document written by `--plan-out`, requires `--plan-id`, re-verifies every file and row,
+  and caps each batch at `--apply-limit` (hard maximum 25). It never changes `artwork_source` and
+  never overwrites rival values; conflicts are counted, not fixed. stdout carries fingerprints
+  only — raw paths stay in the 0600 plan/cursor files. Resume with `--cursor-out`/`--after-cursor`.
+
+Both tools refuse implicit connections: an explicit database URL is required
+(`DATABASE_URL` / `ADULT_HUB_BACKFILL_DATABASE_URL`), and neither one falls back to the
+application connection or a default database.
+
 ### Schema History, Rollback and Recovery
 
 `schema_migrations` is bookkeeping: one row per migration step that ran. It says nothing about
