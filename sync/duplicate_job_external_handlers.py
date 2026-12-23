@@ -557,21 +557,24 @@ def _prewarm_artwork_derivatives(dest) -> None:
         logger.debug("artwork derivative prewarm failed for %s", dest, exc_info=True)
 
 
-def _record_generated_artwork_metadata(conn, dest, stored_path, video_id, source) -> None:
+def _record_generated_artwork_metadata(conn, dest, stored_path, video_id, source,
+                                       previous_bytes=None, published_bytes=None) -> None:
     """Tag the registered row with the bytes this artwork job just published.
 
-    A metadata failure must not discard an otherwise successful poster: the
-    file is already published, so the job records the problem and continues.
+    The provenance write runs inside a savepoint and a failed UPDATE is
+    repaired before the job continues: the replaced file comes back when the
+    path provably still holds this publication's bytes, otherwise the stale
+    claim is cleared. A failure that leaves the row false re-raises so the job
+    retry heals it instead of a claim nobody can vouch for surviving.
     """
     if not stored_path:
         return
     from sync.artwork_metadata import record_artwork_metadata
 
-    try:
-        record_artwork_metadata(conn, stored_path=stored_path, video_id=video_id,
-                                source=source, path=dest)
-    except Exception:
-        logger.warning("Could not record artwork provenance for %s", video_id, exc_info=True)
+    record_artwork_metadata(conn, stored_path=stored_path, video_id=video_id,
+                            source=source, path=dest,
+                            previous_bytes=previous_bytes,
+                            published_bytes=published_bytes)
 
 
 def _action_artwork_generate(conn, job_id, payload, media_dir, services):  # noqa: C901 - deferral branches
@@ -582,11 +585,15 @@ def _action_artwork_generate(conn, job_id, payload, media_dir, services):  # noq
         DEFAULT_ARTWORK_EXTRACTION_TIMEOUT,
         extract_video_frame,
     )
+    from sync.artwork_metadata import capture_artwork_bytes
     from sync.media_files import resolve_media_path
 
     video_id, offset, timeout = _artwork_generate_request(payload, DEFAULT_ARTWORK_EXTRACTION_TIMEOUT)
     _core._record_job_progress(conn, job_id, "generating_artwork")
     dest, stored_path = _artwork_destination(conn, video_id, payload, media_dir, resolve_media_path)
+    # The file this publication replaces, held for the repair path: when the
+    # provenance UPDATE fails, the row must not keep claiming the old bytes.
+    previous_artwork = capture_artwork_bytes(dest)
     if payload.get("only_if_artwork_invalid") is True and _artwork_already_valid(dest):
         return {"local_state": "artwork_already_valid", "skipped": True}, True
     api_base = _artwork_api_base()
@@ -622,11 +629,16 @@ def _action_artwork_generate(conn, job_id, payload, media_dir, services):  # noq
             title = str(source[0] or "") if source else ""
             studio = str(source[1] or "") if source else ""
             if write_placeholder_artwork(dest, title=title, studio=studio):
+                # The bytes this publication put on disk, read before the
+                # prewarm so a rival's later swap cannot pass as this frame.
+                published_bytes = capture_artwork_bytes(dest)
                 _prewarm_artwork_derivatives(dest)
                 from sync.artwork_metadata import ARTWORK_SOURCE_UNKNOWN
 
                 _record_generated_artwork_metadata(conn, dest, stored_path, video_id,
-                                                   ARTWORK_SOURCE_UNKNOWN)
+                                                   ARTWORK_SOURCE_UNKNOWN,
+                                                   previous_bytes=previous_artwork,
+                                                   published_bytes=published_bytes)
                 return {"local_state": "artwork_placeholder"}, True
         try:
             import httpx
@@ -649,11 +661,16 @@ def _action_artwork_generate(conn, job_id, payload, media_dir, services):  # noq
                                 offset=offset, timeout=timeout)
     poor_exposure_kept = _retry_better_exposure(conn, video_id, dest, stream_url, extract_video_frame,
                                                 offset=offset, timeout=timeout)
+    # The final frame bytes, read before the prewarm so a rival's swap during
+    # it cannot pass as this publication for the repair's authorship check.
+    published_bytes = capture_artwork_bytes(dest)
     _prewarm_artwork_derivatives(dest)
     from sync.artwork_metadata import ARTWORK_SOURCE_GENERATED_FRAME
 
     _record_generated_artwork_metadata(conn, dest, stored_path, video_id,
-                                       ARTWORK_SOURCE_GENERATED_FRAME)
+                                       ARTWORK_SOURCE_GENERATED_FRAME,
+                                       previous_bytes=previous_artwork,
+                                       published_bytes=published_bytes)
     result = {"local_state": "artwork_generated",
               "variant": str(variant or "original")}
     if poor_exposure_kept:

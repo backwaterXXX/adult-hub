@@ -722,5 +722,417 @@ class SqlErrorIsolationTests(PgTestCase):
                          "the restored bytes stay even though metadata failed")
 
 
+class ReplacementRecordingFailureTests(PgTestCase):
+    """R2: a replacement whose provenance UPDATE fails must not leave the
+    replaced file's claim describing the new file's bytes.
+
+    The failure is a real SQL error (a trigger aborting the UPDATE) and the row
+    starts from a non-empty published claim, so the forbidden end state is
+    "new bytes on disk + old claim in the row".
+    """
+
+    VIDEO_ID = "telegram:72:1"
+    STORED = "adult/telegram/telegram_72_1.jpg"
+
+    def setUp(self):
+        super().setUp()
+        # A trigger leaked by an earlier run must not abort this setUp's claim.
+        self.conn.execute("DROP TRIGGER IF EXISTS r2_artwork_fail ON synced_files")
+        self.addCleanup(self._drop_leaked_trigger)
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        self.media_dir = Path(self.temp.name)
+        (self.media_dir / "adult" / "telegram").mkdir(parents=True)
+        self.dest = self.media_dir / "adult" / "telegram" / "telegram_72_1.jpg"
+        self.preview = _jpeg_bytes(320, 180, seed=51)
+        self.frame = _jpeg_bytes(640, 360, seed=52)
+        self.dest.write_bytes(self.preview)
+        self.neighbour_marker = (ARTWORK_SOURCE_SCENE_POSTER, "b" * 64, 10, 20)
+        with self.conn:
+            self.conn.execute(
+                "INSERT INTO videos (id, provider, title, duration)"
+                " VALUES (%s, 'telegram', 'Stale Claim', 600)", (self.VIDEO_ID,))
+            self.conn.execute(
+                "INSERT INTO videos (id, provider, title, duration)"
+                " VALUES ('telegram:72:2', 'telegram', 'Neighbour', 600)")
+            self.conn.execute(
+                "INSERT INTO synced_files (file_path, video_id, category)"
+                " VALUES (%s, %s, 'video')", (self.STORED, self.VIDEO_ID))
+            self.conn.execute(
+                "INSERT INTO synced_files (file_path, video_id, category)"
+                " VALUES ('adult/telegram/neighbour.jpg', 'telegram:72:2', 'video')")
+        from sync.artwork_metadata import record_artwork_metadata
+
+        record_artwork_metadata(
+            self.conn, stored_path=self.STORED, video_id=self.VIDEO_ID,
+            source=ARTWORK_SOURCE_TELEGRAM_PREVIEW, data=self.preview)
+        self.conn.execute(
+            "UPDATE synced_files SET artwork_source='scene_poster',"
+            " artwork_sha256=%s, artwork_width=10, artwork_height=20"
+            " WHERE file_path = 'adult/telegram/neighbour.jpg'", ("b" * 64,))
+        self.conn.commit()
+        self.marker = self._row()
+        self.assertEqual(self.marker[0], ARTWORK_SOURCE_TELEGRAM_PREVIEW,
+                         "the regression needs a non-empty old metadata claim")
+
+    def _drop_leaked_trigger(self):
+        try:
+            self.conn.rollback()  # an errored test may leave an aborted transaction
+        except Exception:
+            pass
+        self.conn.execute("DROP TRIGGER IF EXISTS r2_artwork_fail ON synced_files")
+
+    def _arm_sql_failure_trigger(self):
+        """A real SQL error that aborts every UPDATE of the claimed row."""
+        self.conn.execute(
+            "CREATE OR REPLACE FUNCTION r2_abort_artwork_update() RETURNS trigger"
+            " AS $trg$ BEGIN RAISE EXCEPTION 'forced artwork update failure';"
+            " END $trg$ LANGUAGE plpgsql")
+        self.conn.execute(
+            "CREATE TRIGGER r2_artwork_fail BEFORE UPDATE ON synced_files"
+            " FOR EACH ROW WHEN (OLD.video_id = 'telegram:72:1')"
+            " EXECUTE FUNCTION r2_abort_artwork_update()")
+
+    def _row(self):
+        return self.conn.execute(
+            "SELECT artwork_source, artwork_sha256, artwork_width, artwork_height"
+            " FROM synced_files WHERE file_path = %s AND video_id = %s",
+            (self.STORED, self.VIDEO_ID)).fetchone()
+
+    def _neighbour_row(self):
+        return self.conn.execute(
+            "SELECT artwork_source, artwork_sha256, artwork_width, artwork_height"
+            " FROM synced_files WHERE file_path = 'adult/telegram/neighbour.jpg'").fetchone()
+
+    def _run_generate(self, *, extract_ok=True, placeholder_writer=None):
+        import sync.duplicate_job_external_handlers as handlers
+
+        def fake_extract(extract, source_url, target, *, offset=None, timeout=None):
+            if not extract_ok:
+                return False, "ffmpeg failed"
+            Path(target).write_bytes(self.frame)
+            return True, ""
+
+        patches = [
+            mock.patch.object(handlers, "_artwork_destination",
+                              return_value=(self.dest, self.STORED)),
+            mock.patch.object(handlers, "_artwork_api_base",
+                              return_value="http://resolver:8090/admin"),
+            mock.patch.object(handlers, "_artwork_variant", return_value=None),
+            mock.patch.object(handlers, "_artwork_already_valid", return_value=False),
+            mock.patch.object(handlers, "_extract_artwork_frame", side_effect=fake_extract),
+            mock.patch.object(handlers, "_prewarm_artwork_derivatives"),
+        ]
+        if not extract_ok:
+            patches.append(mock.patch.object(handlers, "_artwork_thumbnail_fallback",
+                                             return_value="missing"))
+            if placeholder_writer is not None:
+                patches.append(mock.patch(
+                    "common.artwork_placeholder.write_placeholder_artwork",
+                    side_effect=placeholder_writer))
+        with patches[0], patches[1], patches[2], patches[3], patches[4], patches[5]:
+            if len(patches) > 6:
+                with patches[6], patches[7]:
+                    return handlers._action_artwork_generate(
+                        self.conn, "job-r2", {"video_id": self.VIDEO_ID},
+                        self.media_dir, None)
+            return handlers._action_artwork_generate(
+                self.conn, "job-r2", {"video_id": self.VIDEO_ID}, self.media_dir, None)
+
+    def _fail_a_replacement_recording(self):
+        """Simulate a published frame whose provenance UPDATE then fails."""
+        self.dest.write_bytes(self.frame)
+        from sync.artwork_metadata import record_artwork_metadata
+
+        return record_artwork_metadata(
+            self.conn, stored_path=self.STORED, video_id=self.VIDEO_ID,
+            source=ARTWORK_SOURCE_GENERATED_FRAME,
+            data=self.frame, path=self.dest,
+            previous_bytes=self.preview, published_bytes=self.frame)
+
+    def test_frame_replacement_with_failed_metadata_does_not_keep_the_old_claim(self):
+        self._arm_sql_failure_trigger()
+
+        result, success = self._run_generate()
+
+        self.assertTrue(success, result)
+        self.assertFalse(
+            self.dest.read_bytes() == self.frame and self._row() == self.marker,
+            "forbidden state: the new frame's bytes under the replaced file's claim")
+        self.assertEqual(self.dest.read_bytes(), self.preview,
+                         "the replaced file comes back when the recording cannot be written")
+        self.assertEqual(self._row(), self.marker,
+                         "the claim that survived is true for the bytes that survived")
+
+    def test_placeholder_replacement_with_failed_metadata_restores_the_old_file(self):
+        self._arm_sql_failure_trigger()
+        placeholder = _jpeg_bytes(640, 360, seed=53)
+
+        def fake_placeholder(dest, **_kwargs):
+            Path(dest).write_bytes(placeholder)
+            return True
+
+        result, success = self._run_generate(extract_ok=False,
+                                             placeholder_writer=fake_placeholder)
+
+        self.assertTrue(success, result)
+        self.assertFalse(
+            self.dest.read_bytes() == placeholder and self._row() == self.marker,
+            "forbidden state: placeholder bytes under the replaced file's claim")
+        self.assertEqual(self.dest.read_bytes(), self.preview)
+        self.assertEqual(self._row(), self.marker)
+
+    def test_the_correct_path_still_records_the_new_claim(self):
+        # No trigger armed: the recording succeeds as it always did.
+        result, success = self._run_generate()
+
+        self.assertTrue(success, result)
+        self.assertEqual(self.dest.read_bytes(), self.frame)
+        self.assertEqual(self._row(),
+                         _expect(ARTWORK_SOURCE_GENERATED_FRAME, self.frame, 640, 360))
+
+    def test_neighbour_rows_and_later_queries_survive_the_repair(self):
+        self._arm_sql_failure_trigger()
+
+        _result, success = self._run_generate()
+
+        self.assertTrue(success)
+        self.assertEqual(self._neighbour_row(), self.neighbour_marker,
+                         "another owner's claim is never touched by the repair")
+        self.assertEqual(self.conn.execute(
+            "SELECT count(*) FROM synced_files WHERE video_id = 'telegram:72:2'").fetchone()[0], 1,
+            "a subsequent query on the same connection returns the repaired state")
+        self.assertEqual(self._row(), self.marker)
+
+    def test_caller_transaction_remains_usable_after_the_repair(self):
+        self._arm_sql_failure_trigger()
+        self.conn.execute("SELECT 1")  # the caller's transaction starts here
+        self.conn.execute(
+            "INSERT INTO videos (id, provider, title)"
+            " VALUES ('telegram:early:72', 'telegram', 'Earlier Change')")
+
+        self.assertFalse(self._fail_a_replacement_recording())
+
+        self.assertEqual(  # an aborted transaction would raise here
+            self.conn.execute(
+                "SELECT title FROM videos WHERE id='telegram:early:72'").fetchone()[0],
+            "Earlier Change",
+            "the caught error must not undo the caller's earlier work")
+        self.assertEqual(self.dest.read_bytes(), self.preview)
+        self.assertEqual(self._row(), self.marker)
+        self.conn.rollback()
+
+    def test_the_caller_can_still_roll_the_whole_unit_back(self):
+        """External rollback: the disk-side restore survives it."""
+        self._arm_sql_failure_trigger()
+        self.conn.execute("SELECT 1")
+
+        self.assertFalse(self._fail_a_replacement_recording())
+        self.conn.rollback()
+
+        self.assertEqual(self.dest.read_bytes(), self.preview,
+                         "the disk-side restore survives the caller's rollback")
+        self.assertEqual(self._row(), self.marker,
+                         "the rolled-back claim matches the restored file")
+
+    def test_a_connection_without_an_open_transaction_recovers(self):
+        self._arm_sql_failure_trigger()
+
+        self.assertFalse(self._fail_a_replacement_recording())
+
+        self.assertEqual(self.conn.execute("SELECT 1").fetchone()[0], 1)
+        self.assertEqual(self.dest.read_bytes(), self.preview)
+        self.assertEqual(self._row(), self.marker)
+
+
+class AbsentPathAndSwapRepairTests(PgTestCase):
+    """R2's absent-path publications and parallel swaps.
+
+    The trigger aborts provenance writes but lets through the writes that clear
+    a claim to unknown (the repair's invalidation) and a rival publisher's own
+    scene_poster recording.
+    """
+
+    VIDEO_ID = "telegram:73:1"
+    STORED = "telegram_73_1.jpg"  # write_media_files keys on the bare file name
+
+    def setUp(self):
+        super().setUp()
+        self.conn.execute("DROP TRIGGER IF EXISTS r2b_artwork_fail ON synced_files")
+        self.addCleanup(self._drop_leaked_trigger)
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        self.media_dir = Path(self.temp.name)
+        self.dest = self.media_dir / self.STORED
+        self.preview = _jpeg_bytes(400, 300, seed=61)
+        self.frame = _jpeg_bytes(640, 360, seed=64)
+        with self.conn:
+            self.conn.execute(
+                "INSERT INTO videos (id, provider, title, duration, thumbnail)"
+                " VALUES (%s, 'telegram', 'Swap Claim', 600,"
+                " '/admin/api/thumb?provider=telegram&ref=-100%%3A73%%3A1')",
+                (self.VIDEO_ID,))
+            self.conn.execute(
+                "INSERT INTO synced_files (file_path, video_id, category)"
+                " VALUES (%s, %s, 'video')", (self.STORED, self.VIDEO_ID))
+        from sync.artwork_metadata import record_artwork_metadata
+
+        record_artwork_metadata(
+            self.conn, stored_path=self.STORED, video_id=self.VIDEO_ID,
+            source=ARTWORK_SOURCE_TELEGRAM_PREVIEW, data=self.preview)
+        self.conn.commit()
+        self.marker = self._row()
+        self.assertEqual(self.marker[0], ARTWORK_SOURCE_TELEGRAM_PREVIEW)
+
+    def _drop_leaked_trigger(self):
+        try:
+            self.conn.rollback()  # an errored test may leave an aborted transaction
+        except Exception:
+            pass
+        self.conn.execute("DROP TRIGGER IF EXISTS r2b_artwork_fail ON synced_files")
+
+    def _arm_sparing_trigger(self):
+        self.conn.execute(
+            "CREATE OR REPLACE FUNCTION r2b_abort_artwork_update() RETURNS trigger"
+            " AS $trg$ BEGIN RAISE EXCEPTION 'forced artwork update failure';"
+            " END $trg$ LANGUAGE plpgsql")
+        # Fires only when a provenance write changes the claim's bytes or
+        # source label: register_media_file's upsert (unchanged claim), the
+        # repair's clear to unknown and a rival's scene_poster recording pass.
+        self.conn.execute(
+            "CREATE TRIGGER r2b_artwork_fail BEFORE UPDATE ON synced_files"
+            " FOR EACH ROW WHEN (OLD.video_id = 'telegram:73:1'"
+            " AND NEW.artwork_source NOT IN ('unknown', 'scene_poster')"
+            " AND (NEW.artwork_sha256 IS DISTINCT FROM OLD.artwork_sha256"
+            "      OR NEW.artwork_source IS DISTINCT FROM OLD.artwork_source))"
+            " EXECUTE FUNCTION r2b_abort_artwork_update()")
+
+    def _row(self):
+        return self.conn.execute(
+            "SELECT artwork_source, artwork_sha256, artwork_width, artwork_height"
+            " FROM synced_files WHERE file_path = %s AND video_id = %s",
+            (self.STORED, self.VIDEO_ID)).fetchone()
+
+    def _prepared(self):
+        return {"comp_id": self.VIDEO_ID, "jpg_file": self.dest,
+                "thumb_url": ("http://resolver:8090/admin/api/thumb"
+                              "?provider=telegram&ref=-100%3A73%3A1"),
+                "genres": set()}
+
+    def test_download_with_failed_metadata_clears_the_stale_claim(self):
+        from sync.video_persistence import write_media_files
+
+        published = _jpeg_bytes(500, 300, seed=62)
+        self._arm_sparing_trigger()
+
+        def publish(url, path):
+            Path(path).write_bytes(published)
+            return True
+
+        services = SimpleNamespace(download_image=publish, time_fn=lambda: 1700000000.0)
+        write_media_files(services, self._prepared(), self.conn, commit=True)
+
+        self.assertEqual(self.dest.read_bytes(), published)
+        self.assertEqual(self._row(), (ARTWORK_SOURCE_UNKNOWN, None, None, None),
+                         "the stale claim is cleared and committed with the batch")
+
+    def test_thumbnail_fallback_with_failed_metadata_clears_the_stale_claim(self):
+        import sync.duplicate_job_external_handlers as handlers
+
+        published = _jpeg_bytes(400, 300, seed=63)
+        self._arm_sparing_trigger()
+
+        with mock.patch.object(handlers, "_core", SimpleNamespace(
+                os=mock.Mock(getenv=lambda key, default=None: default),
+                time=mock.Mock())), \
+                mock.patch.object(handlers, "_thumbnail_http_get", return_value=published):
+            outcome = handlers._artwork_thumbnail_fallback(
+                self.conn, self.VIDEO_ID, self.dest, stored_path=self.STORED)
+
+        self.assertEqual(outcome, "stored")
+        self.assertEqual(self.dest.read_bytes(), published)
+        self.assertEqual(self._row(), (ARTWORK_SOURCE_UNKNOWN, None, None, None))
+
+    def test_record_level_absent_path_failure_invalidates_the_claim(self):
+        from sync.artwork_metadata import record_artwork_metadata
+
+        self._arm_sparing_trigger()
+
+        updated = record_artwork_metadata(
+            self.conn, stored_path=self.STORED, video_id=self.VIDEO_ID,
+            source=ARTWORK_SOURCE_TELEGRAM_PREVIEW, data=self.frame, path=self.dest)
+
+        self.assertFalse(updated, "the failed write reports it did not update the row")
+        self.assertEqual(self._row(), (ARTWORK_SOURCE_UNKNOWN, None, None, None),
+                         "the stale claim is cleared inside the helper's own boundary")
+        self.assertEqual(self.conn.execute("SELECT 1").fetchone()[0], 1)
+
+    def test_a_failed_download_leaves_the_row_reset_not_false(self):
+        from sync.video_persistence import write_media_files
+
+        self._arm_sparing_trigger()
+        services = SimpleNamespace(download_image=lambda url, path: False,
+                                   time_fn=lambda: 1700000000.0)
+        write_media_files(services, self._prepared(), self.conn, commit=True)
+
+        self.assertFalse(self.dest.exists())
+        self.assertEqual(self._row(), (ARTWORK_SOURCE_UNKNOWN, None, None, None),
+                         "an absent path never keeps a claim to bytes it does not hold")
+
+    def _generate_with_prewarm_hook(self, hook):
+        import sync.duplicate_job_external_handlers as handlers
+
+        def fake_extract(extract, source_url, target, *, offset=None, timeout=None):
+            Path(target).write_bytes(self.frame)
+            return True, ""
+
+        with mock.patch.object(handlers, "_artwork_destination",
+                               return_value=(self.dest, self.STORED)), \
+                mock.patch.object(handlers, "_artwork_api_base",
+                                  return_value="http://resolver:8090/admin"), \
+                mock.patch.object(handlers, "_artwork_variant", return_value=None), \
+                mock.patch.object(handlers, "_artwork_already_valid", return_value=False), \
+                mock.patch.object(handlers, "_extract_artwork_frame",
+                                  side_effect=fake_extract), \
+                mock.patch.object(handlers, "_prewarm_artwork_derivatives", side_effect=hook):
+            return handlers._action_artwork_generate(
+                self.conn, "job-r2-swap", {"video_id": self.VIDEO_ID},
+                self.media_dir, None)
+
+    def test_an_unrecorded_rival_swap_keeps_the_rival_file_and_clears_the_claim(self):
+        rival = _jpeg_bytes(400, 300, seed=65)
+        self._arm_sparing_trigger()
+
+        def rival_prewarm(dest):
+            Path(dest).write_bytes(rival)  # a rival replaces the published frame
+
+        result, success = self._generate_with_prewarm_hook(rival_prewarm)
+
+        self.assertTrue(success, result)
+        self.assertEqual(self.dest.read_bytes(), rival,
+                         "the rival's file is never overwritten by the repair")
+        self.assertEqual(self._row(), (ARTWORK_SOURCE_UNKNOWN, None, None, None),
+                         "no authorship could be confirmed, so the stale claim is cleared")
+
+    def test_a_recorded_rival_swap_is_left_untouched(self):
+        from sync.artwork_metadata import record_artwork_metadata
+
+        rival = _jpeg_bytes(400, 300, seed=66)
+        self._arm_sparing_trigger()
+
+        def rival_prewarm(dest):
+            Path(dest).write_bytes(rival)
+            record_artwork_metadata(
+                self.conn, stored_path=self.STORED, video_id=self.VIDEO_ID,
+                source=ARTWORK_SOURCE_SCENE_POSTER, data=rival)
+
+        result, success = self._generate_with_prewarm_hook(rival_prewarm)
+
+        self.assertTrue(success, result)
+        self.assertEqual(self.dest.read_bytes(), rival)
+        self.assertEqual(self._row(), _expect(ARTWORK_SOURCE_SCENE_POSTER, rival, 400, 300),
+                         "the rival's recorded claim stays true; the repair touches nothing")
+
+
 if __name__ == "__main__":
     unittest.main()

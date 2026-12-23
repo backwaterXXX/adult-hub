@@ -11,6 +11,8 @@ from __future__ import annotations
 
 import hashlib
 import logging
+import os
+import tempfile
 from pathlib import Path
 from typing import Any, Optional
 from urllib.parse import parse_qs, urlparse
@@ -31,6 +33,9 @@ ARTWORK_SOURCES = frozenset({
 
 _CLEAR_SQL = ("UPDATE synced_files SET artwork_source = %s, artwork_sha256 = %s, "
               "artwork_width = %s, artwork_height = %s WHERE file_path = %s AND video_id = %s")
+
+_CLAIM_SQL = ("SELECT artwork_sha256 FROM synced_files"
+              " WHERE file_path = %s AND video_id = %s")
 
 
 def is_telegram_preview_url(url: Any) -> bool:
@@ -67,11 +72,12 @@ def artwork_metadata_from_bytes(data: bytes) -> Optional[dict]:
     }
 
 
-def _unwind_failed_provenance_write(conn: Any, *, was_in_transaction: bool) -> None:
+def _unwind_failed_provenance_write(conn: Any, *, was_in_transaction: bool,
+                                    savepoint: str = "artwork_provenance") -> None:
     """Undo the failed write without ending a caller-owned transaction."""
     if was_in_transaction:
         try:
-            conn.execute("ROLLBACK TO SAVEPOINT artwork_provenance")
+            conn.execute(f"ROLLBACK TO SAVEPOINT {savepoint}")
         except Exception:
             logger.debug("Could not unwind the artwork provenance savepoint", exc_info=True)
         return
@@ -83,9 +89,152 @@ def _unwind_failed_provenance_write(conn: Any, *, was_in_transaction: bool) -> N
             logger.debug("Could not roll back the failed artwork provenance write", exc_info=True)
 
 
+def capture_artwork_bytes(path) -> Optional[bytes]:
+    """Bytes of the regular file at ``path``, or None; symlinks are never read."""
+    if path is None:
+        return None
+    try:
+        target = Path(path)
+        if target.is_symlink() or not target.is_file():
+            return None
+        return target.read_bytes()
+    except OSError:
+        return None
+
+
+def _atomic_replace_bytes(path, data: bytes) -> None:
+    """Put ``data`` under ``path`` through a temp file in the same directory."""
+    target = Path(path)
+    handle_fd, tmp_name = tempfile.mkstemp(dir=str(target.parent),
+                                           prefix=".artwork-restore-", suffix=".tmp")
+    try:
+        with os.fdopen(handle_fd, "wb") as handle:
+            handle.write(data)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(tmp_name, target)
+    except BaseException:
+        try:
+            os.unlink(tmp_name)
+        except OSError:
+            pass
+        raise
+
+
+def _execute_scoped(conn: Any, sql: str, params, *, savepoint: str):
+    """Run one statement inside the caller's transaction boundary.
+
+    The statement joins the caller's transaction under a savepoint when the
+    caller owns one and ends with its own commit otherwise, so neither boundary
+    leaks an aborted transaction.
+    """
+    was_in_transaction = bool(getattr(conn, "in_transaction", False))
+    if was_in_transaction:
+        conn.execute(f"SAVEPOINT {savepoint}")
+    try:
+        cur = conn.execute(sql, params)
+    except Exception:
+        _unwind_failed_provenance_write(conn, was_in_transaction=was_in_transaction,
+                                        savepoint=savepoint)
+        raise
+    if was_in_transaction:
+        conn.execute(f"RELEASE SAVEPOINT {savepoint}")
+    else:
+        commit = getattr(conn, "commit", None)
+        if commit is not None:
+            commit()
+    return cur
+
+
+def _read_claim_state(conn: Any, stored_path: str, video_id: str) -> tuple:
+    """(state, sha256) of the row's claim: ``missing``, ``empty``, ``set`` or ``read_failed``."""
+    try:
+        row = _execute_scoped(conn, _CLAIM_SQL, (str(stored_path), str(video_id)),
+                              savepoint="artwork_claim_read").fetchone()
+    except Exception:
+        logger.debug("Could not read the artwork claim for %s", video_id, exc_info=True)
+        return ("read_failed", None)
+    if row is None:
+        return ("missing", None)
+    sha256 = row[0]
+    return ("set", sha256) if sha256 else ("empty", None)
+
+
+def _invalidate_claim(conn: Any, stored_path: str, video_id: str) -> bool:
+    """Clear a claim that no longer describes the bytes on disk."""
+    try:
+        _execute_scoped(conn, _CLEAR_SQL,
+                        (ARTWORK_SOURCE_UNKNOWN, None, None, None,
+                         str(stored_path), str(video_id)),
+                        savepoint="artwork_claim_clear")
+    except Exception:
+        logger.warning("Could not clear the stale artwork claim for %s", video_id,
+                       exc_info=True)
+        return False
+    return True
+
+
+def _authorship_confirmed(previous_bytes: Optional[bytes], disk_sha: Optional[str],
+                          published_sha: Optional[str]) -> bool:
+    """True when the path provably still holds the bytes this caller published."""
+    return (previous_bytes is not None and disk_sha is not None
+            and published_sha is not None and disk_sha == published_sha)
+
+
+def _repair_after_failed_recording(conn: Any, *, stored_path: str, video_id: str,
+                                   path, previous_bytes: Optional[bytes],
+                                   published_sha: Optional[str]) -> bool:
+    """Re-establish consistency after a provenance UPDATE failed.
+
+    Restoring the replaced file is preferred: it survives a caller rollback and
+    a database that still refuses writes, and it only runs with confirmed
+    authorship so a rival's file is never overwritten. Without a backup or
+    without authorship, a false claim is cleared to unknown/NULL inside the
+    caller's transaction boundary. Returns False when neither could establish
+    safety, in which case the original error re-raises so a job retry can heal
+    the row instead of a false claim surviving.
+    """
+    disk_bytes = capture_artwork_bytes(path)
+    disk_sha = hashlib.sha256(disk_bytes).hexdigest() if disk_bytes else None
+    state, claim_sha = _read_claim_state(conn, stored_path, video_id)
+
+    if state == "read_failed":
+        # The database will not answer: only the disk-side restore can
+        # re-establish consistency, and only with confirmed authorship.
+        if _authorship_confirmed(previous_bytes, disk_sha, published_sha):
+            try:
+                _atomic_replace_bytes(Path(path), previous_bytes)
+            except OSError:
+                logger.debug("Could not restore the replaced artwork file", exc_info=True)
+                return False
+            logger.warning("Restored the replaced artwork file for %s after the"
+                           " provenance row became unreadable", video_id)
+            return True
+        return False
+
+    if state in ("missing", "empty"):
+        return True  # no row, or nothing false in it: the publication stands
+
+    if claim_sha == disk_sha:
+        return True  # the claim truthfully describes the bytes on disk
+
+    if _authorship_confirmed(previous_bytes, disk_sha, published_sha):
+        try:
+            _atomic_replace_bytes(Path(path), previous_bytes)
+        except OSError:
+            logger.debug("Could not restore the replaced artwork file", exc_info=True)
+        else:
+            if claim_sha == hashlib.sha256(previous_bytes).hexdigest():
+                return True
+            # The claim described other bytes as well: clear it too.
+    return _invalidate_claim(conn, stored_path, video_id)
+
+
 def record_artwork_metadata(conn: Any, *, stored_path: str, video_id: str, source: str,
                             data: Optional[bytes] = None,
-                            path: Optional[Path] = None) -> bool:
+                            path: Optional[Path] = None,
+                            previous_bytes: Optional[bytes] = None,
+                            published_bytes: Optional[bytes] = None) -> bool:
     """Write the four artwork columns for exactly one (file_path, video_id) row.
 
     The metadata is computed from the final bytes of the published file (the
@@ -97,14 +246,18 @@ def record_artwork_metadata(conn: Any, *, stored_path: str, video_id: str, sourc
     the statement commits on its own only when it opened the transaction.
     When a caller owns the transaction, the write runs inside a savepoint so
     a caught database error cannot leave the outer transaction aborted.
+
+    A failed UPDATE triggers a repair before anything else surfaces. With
+    ``previous_bytes`` (the file this publication replaced) and
+    ``published_bytes`` (the bytes this publication put on disk), the replaced
+    file is restored when the path provably still holds them; otherwise the
+    stale claim is cleared to unknown/NULL inside the same transaction
+    boundary. A repaired failure returns False instead of raising; when no
+    repair could establish consistency the original error re-raises, so a job
+    retry heals the row rather than a false claim surviving.
     """
     if data is None and path is not None:
-        try:
-            target = Path(path)
-            if not target.is_symlink() and target.is_file():
-                data = target.read_bytes()
-        except OSError:
-            data = None
+        data = capture_artwork_bytes(path)
     metadata = artwork_metadata_from_bytes(data) if data is not None else None
     if metadata is None:
         label, sha256, width, height = ARTWORK_SOURCE_UNKNOWN, None, None, None
@@ -120,6 +273,17 @@ def record_artwork_metadata(conn: Any, *, stored_path: str, video_id: str, sourc
                            (label, sha256, width, height, str(stored_path), str(video_id)))
     except Exception:
         _unwind_failed_provenance_write(conn, was_in_transaction=was_in_transaction)
+        published_sha = (hashlib.sha256(published_bytes).hexdigest()
+                         if published_bytes else None)
+        try:
+            repaired = _repair_after_failed_recording(
+                conn, stored_path=stored_path, video_id=video_id, path=path,
+                previous_bytes=previous_bytes, published_sha=published_sha)
+        except Exception:
+            logger.debug("Ignored exception in artwork provenance repair", exc_info=True)
+            repaired = False
+        if repaired:
+            return False
         raise
     rowcount = getattr(cur, "rowcount", None)
     updated = rowcount > 0 if isinstance(rowcount, int) else False

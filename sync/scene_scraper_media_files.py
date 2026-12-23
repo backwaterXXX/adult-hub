@@ -84,7 +84,11 @@ def _update_media_files(
             return False
         # Download and refresh the linked scene poster when available.
         if matched.poster_url:
+            from sync.artwork_metadata import capture_artwork_bytes
+
             for stored_name, poster_path in poster_paths:
+                # The file this download replaces, held for the repair path.
+                previous_artwork = capture_artwork_bytes(poster_path)
                 if _download_scene_poster(
                     matched.poster_url, poster_path, video_id, http_client=http_client,
                 ):
@@ -101,6 +105,8 @@ def _update_media_files(
                             video_id=video_id,
                             source=ARTWORK_SOURCE_SCENE_POSTER,
                             path=poster_path,
+                            previous_bytes=previous_artwork,
+                            published_bytes=capture_artwork_bytes(poster_path),
                         )
     except Exception as e:
         if strict:

@@ -94,13 +94,19 @@ class _ArtworkSearch:
         self.lookup_error = False
 
     def save_from(self, start: int = 0):
+        from sync.artwork_metadata import capture_artwork_bytes
+
         for provider, scene in self.matches[start:]:
+            # The file this publication replaces, held for the repair path.
+            previous_artwork = capture_artwork_bytes(self.artwork_path)
             if self.sources.download_scene_poster(scene.poster_url, self.artwork_path, self.video_id):
-                self._record_saved_poster()
+                self._record_saved_poster(
+                    previous_bytes=previous_artwork,
+                    published_bytes=capture_artwork_bytes(self.artwork_path))
                 return provider
         return None
 
-    def _record_saved_poster(self) -> None:
+    def _record_saved_poster(self, previous_bytes=None, published_bytes=None) -> None:
         """Tag the registered row with the scene-poster bytes just published."""
         if self.conn is None or not self.stored_path:
             return
@@ -112,6 +118,8 @@ class _ArtworkSearch:
             video_id=self.video_id,
             source=ARTWORK_SOURCE_SCENE_POSTER,
             path=self.artwork_path,
+            previous_bytes=previous_bytes,
+            published_bytes=published_bytes,
         )
 
     def add_linked_matches(self, scene_id: str, source: str) -> None:
