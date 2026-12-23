@@ -82,7 +82,7 @@ class TestActiveMigrationValidation(unittest.TestCase):
             _validate_active_migrations((self._migration(2), self._migration(1)))
 
     def test_chain_is_the_baseline_plus_appended_migrations(self):
-        self.assertEqual([migration.version for migration in MIGRATIONS], [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46, 47, 48, 49, 50, 51, 52, 53])
+        self.assertEqual([migration.version for migration in MIGRATIONS], [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46, 47, 48, 49, 50, 51, 52, 53, 54])
         self.assertEqual(MIGRATIONS[0].name, "0001_baseline")
         self.assertIs(MIGRATIONS[0], baseline)
         self.assertEqual(MIGRATIONS[1].name, "0002_catalog_sort_indexes")
@@ -194,12 +194,12 @@ class TestTitleSortColumn(PgTestCase):
 class TestMigrationsEngine(PgTestCase):
     def test_fresh_database_applies_the_chain_and_is_then_up_to_date(self):
         applied = recreate_database(self.conn)
-        self.assertEqual([m.version for m in applied], [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46, 47, 48, 49, 50, 51, 52, 53])
+        self.assertEqual([m.version for m in applied], [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46, 47, 48, 49, 50, 51, 52, 53, 54])
         self.assertEqual(applied[0].name, "0001_baseline")
 
         status = get_migration_status(self.conn)
         self.assertTrue(status.is_up_to_date)
-        self.assertEqual(status.current_version, 53)
+        self.assertEqual(status.current_version, 54)
         self.assertEqual(status.pending, [])
 
         records = get_applied_migrations(self.conn)
@@ -253,7 +253,8 @@ class TestMigrationsEngine(PgTestCase):
                       (50, "0050_face_decision_auto_gate"),
                       (51, "0051_backup_recovery_history"),
                       (52, "0052_legacy_proposal_policy"),
-                      (53, "0053_playback_session_diagnostics")])
+                      (53, "0053_playback_session_diagnostics"),
+                      (54, "0054_synced_files_artwork_provenance")])
 
         existing_tables = db.table_names(self.conn)
         for table in APPLICATION_TABLES:
@@ -383,9 +384,9 @@ class TestMigrationsEngine(PgTestCase):
 
         step = apply_migrations(self.conn)
 
-        self.assertEqual([migration.version for migration in step], [48, 49, 50, 51, 52, 53],
-                         "the upgrade applies 0048 through 0053 in one pass, in order")
-        self.assertEqual(get_migration_status(self.conn).current_version, 53)
+        self.assertEqual([migration.version for migration in step], [48, 49, 50, 51, 52, 53, 54],
+                         "the upgrade applies 0048 through 0054 in one pass, in order")
+        self.assertEqual(get_migration_status(self.conn).current_version, 54)
         self.assertEqual(apply_migrations(self.conn), [], "a second run has nothing to do")
 
         video = self.conn.execute(
@@ -456,7 +457,7 @@ class TestMigrationsEngine(PgTestCase):
                 " ON CONFLICT (job_id) DO NOTHING")
 
         step = apply_migrations(self.conn)
-        self.assertEqual([migration.version for migration in step], [49, 50, 51, 52, 53])
+        self.assertEqual([migration.version for migration in step], [49, 50, 51, 52, 53, 54])
 
         phash_row = self.conn.execute(
             "SELECT source_kind, run_id FROM video_phash_jobs WHERE id = 'p-49'").fetchone()
@@ -471,7 +472,7 @@ class TestMigrationsEngine(PgTestCase):
                 " FROM face_cast_settings WHERE id = 1").fetchone(),
             (False, False, "off"),
         )
-        self.assertEqual(get_migration_status(self.conn).current_version, 53)
+        self.assertEqual(get_migration_status(self.conn).current_version, 54)
 
     def _a_0049_database(self) -> None:
         """Recreate the 0.8.2-without-0050 state: the chain up to 0049, no verdicts."""
@@ -533,8 +534,8 @@ class TestMigrationsEngine(PgTestCase):
 
         step = apply_migrations(self.conn)
 
-        self.assertEqual([migration.version for migration in step], [50, 51, 52, 53])
-        self.assertEqual(get_migration_status(self.conn).current_version, 53)
+        self.assertEqual([migration.version for migration in step], [50, 51, 52, 53, 54])
+        self.assertEqual(get_migration_status(self.conn).current_version, 54)
         self.assertEqual(apply_migrations(self.conn), [], "a second run has nothing to do")
 
         row = self.conn.execute(
@@ -612,12 +613,12 @@ class TestMigrationsEngine(PgTestCase):
 
         with self.conn:
             self.conn.execute(
-                f"DELETE FROM {SCHEMA_MIGRATIONS_TABLE} WHERE version IN (50, 51, 52, 53)")
+                f"DELETE FROM {SCHEMA_MIGRATIONS_TABLE} WHERE version IN (50, 51, 52, 53, 54)")
         self.assertEqual(get_migration_status(self.conn).current_version, 49)
 
         step = apply_migrations(self.conn)
 
-        self.assertEqual([migration.version for migration in step], [50, 51, 52, 53])
+        self.assertEqual([migration.version for migration in step], [50, 51, 52, 53, 54])
         self.assertEqual(schema_snapshot(self.conn), before,
                          "re-applying 0050 must not change the schema")
         self.assertEqual(
@@ -702,12 +703,12 @@ class TestMigrationsEngine(PgTestCase):
 
         with self.conn:
             self.conn.execute(
-                f"DELETE FROM {SCHEMA_MIGRATIONS_TABLE} WHERE version IN (48, 49, 50, 51, 52, 53)")
+                f"DELETE FROM {SCHEMA_MIGRATIONS_TABLE} WHERE version IN (48, 49, 50, 51, 52, 53, 54)")
         self.assertEqual(get_migration_status(self.conn).current_version, 47)
 
         step = apply_migrations(self.conn)
 
-        self.assertEqual([migration.version for migration in step], [48, 49, 50, 51, 52, 53])
+        self.assertEqual([migration.version for migration in step], [48, 49, 50, 51, 52, 53, 54])
         self.assertEqual(schema_snapshot(self.conn), before,
                          "re-applying 0048/0049/0050 must not change the schema")
         self.assertEqual(
@@ -776,6 +777,16 @@ class TestMigrationsEngine(PgTestCase):
             ):
                 self.conn.execute(statement)
 
+    def _strip_0054_objects(self) -> None:
+        """Remove the 0054 artwork provenance columns from a fresh database."""
+        with self.conn:
+            self.conn.execute(
+                "ALTER TABLE public.synced_files"
+                " DROP COLUMN IF EXISTS artwork_source,"
+                " DROP COLUMN IF EXISTS artwork_sha256,"
+                " DROP COLUMN IF EXISTS artwork_width,"
+                " DROP COLUMN IF EXISTS artwork_height")
+
     def _a_0051_database(self) -> None:
         _drop_everything(self.conn)
         self.addCleanup(recreate_database, self.conn)
@@ -785,6 +796,7 @@ class TestMigrationsEngine(PgTestCase):
         self.assertEqual(applied[-1].version, 51)
         self._strip_0052_objects()
         self._strip_0053_objects()
+        self._strip_0054_objects()
         self.assertEqual(get_migration_status(self.conn).current_version, 51)
 
     def _a_0052_database(self) -> None:
@@ -795,6 +807,7 @@ class TestMigrationsEngine(PgTestCase):
             applied = apply_migrations(self.conn)
         self.assertEqual(applied[-1].version, 52)
         self._strip_0053_objects()
+        self._strip_0054_objects()
         self.assertEqual(get_migration_status(self.conn).current_version, 52)
 
     def test_migration_0052_upgrades_0051_and_preserves_existing_proposals(self):
@@ -818,9 +831,9 @@ class TestMigrationsEngine(PgTestCase):
 
         applied = apply_migrations(self.conn)
 
-        self.assertEqual([m.version for m in applied], [52, 53])
+        self.assertEqual([m.version for m in applied], [52, 53, 54])
         self.assertEqual(apply_migrations(self.conn), [], "a second run has nothing to do")
-        self.assertEqual(get_migration_status(self.conn).current_version, 53)
+        self.assertEqual(get_migration_status(self.conn).current_version, 54)
         for table in ("metadata_review_proposals", "telegram_performer_proposals"):
             columns = set(db.table_columns(self.conn, table))
             for column in ("deferred_at", "deferred_by", "policy_token", "policy_reason",
@@ -851,17 +864,99 @@ class TestMigrationsEngine(PgTestCase):
         recreate_database(self.conn)
         fresh = schema_snapshot(self.conn)
         self.assertEqual(upgraded, fresh,
-                         "the baseline and the 0051→0053 chain must describe the same schema")
+                         "the baseline and the 0051→0054 chain must describe the same schema")
 
-    def test_a_fresh_0053_install_matches_the_52_to_53_upgrade(self):
+    def test_a_fresh_0054_install_matches_the_52_to_54_upgrade(self):
         self._a_0052_database()
         applied = apply_migrations(self.conn)
-        self.assertEqual([m.version for m in applied], [53])
+        self.assertEqual([m.version for m in applied], [53, 54])
         upgraded = schema_snapshot(self.conn)
         recreate_database(self.conn)
         fresh = schema_snapshot(self.conn)
         self.assertEqual(upgraded, fresh,
-                         "the baseline and the 0052→0053 chain must describe the same schema")
+                         "the baseline and the 0052→0054 chain must describe the same schema")
+
+    def _a_0053_database(self) -> None:
+        """The 0.8.5 state: the chain to 0053 without the 0054 provenance columns."""
+        _drop_everything(self.conn)
+        self.addCleanup(recreate_database, self.conn)
+        with mock.patch("common.migrations.runner.MIGRATIONS",
+                        tuple(m for m in MIGRATIONS if m.version <= 53)):
+            applied = apply_migrations(self.conn)
+        self.assertEqual(applied[-1].version, 53)
+        self._strip_0054_objects()
+        self.assertEqual(get_migration_status(self.conn).current_version, 53)
+
+    def test_migration_0054_upgrades_a_0053_database_and_keeps_existing_rows(self):
+        """Artwork provenance arrives as unknown defaults; no source is guessed."""
+        self._a_0053_database()
+        with self.conn:
+            self.conn.execute(
+                "INSERT INTO videos (id, provider, title, duration)"
+                " VALUES ('v-54', 'telegram', 'Provenance', 600)")
+            self.conn.execute(
+                "INSERT INTO synced_files (file_path, video_id, category, created_at)"
+                " VALUES ('adult/telegram/v-54.jpg', 'v-54', 'video',"
+                " '2026-11-01 12:00:00+00')")
+        self.assertNotIn("artwork_source", db.table_columns(self.conn, "synced_files"))
+
+        applied = apply_migrations(self.conn)
+
+        self.assertEqual([m.version for m in applied], [54])
+        self.assertEqual(get_migration_status(self.conn).current_version, 54)
+        self.assertEqual(apply_migrations(self.conn), [], "a second run has nothing to do")
+        self.assertEqual(
+            self.conn.execute(
+                "SELECT artwork_source, artwork_sha256, artwork_width, artwork_height"
+                " FROM synced_files WHERE file_path = 'adult/telegram/v-54.jpg'").fetchone(),
+            ("unknown", None, None, None),
+            "an existing row keeps its file and gains only the unknown defaults",
+        )
+
+    def test_a_fresh_0054_install_matches_the_53_to_54_upgrade(self):
+        self._a_0053_database()
+        applied = apply_migrations(self.conn)
+        self.assertEqual([m.version for m in applied], [54])
+        upgraded = schema_snapshot(self.conn)
+        recreate_database(self.conn)
+        fresh = schema_snapshot(self.conn)
+        self.assertEqual(upgraded, fresh,
+                         "the baseline and the 0053→0054 chain must describe the same schema")
+
+    def test_0054_reapplies_after_a_rollback_pruned_the_stamp(self):
+        """A rollback forgets 0054 but keeps its columns; re-running must not reset them."""
+        recreate_database(self.conn)
+        self.addCleanup(recreate_database, self.conn)
+        with self.conn:
+            self.conn.execute(
+                "INSERT INTO videos (id, provider, title, duration)"
+                " VALUES ('v-54r', 'telegram', 'Reapply', 600)")
+            self.conn.execute(
+                "INSERT INTO synced_files (file_path, video_id, category)"
+                " VALUES ('adult/telegram/v-54r.jpg', 'v-54r', 'video')")
+            self.conn.execute(
+                "UPDATE synced_files SET artwork_source = 'scene_poster',"
+                " artwork_sha256 = %s, artwork_width = 640, artwork_height = 360"
+                " WHERE file_path = 'adult/telegram/v-54r.jpg'",
+                ("a" * 64,))
+        before = schema_snapshot(self.conn)
+        with self.conn:
+            self.conn.execute(
+                f"DELETE FROM {SCHEMA_MIGRATIONS_TABLE} WHERE version = 54")
+        self.assertEqual(get_migration_status(self.conn).current_version, 53)
+
+        applied = apply_migrations(self.conn)
+
+        self.assertEqual([m.version for m in applied], [54])
+        self.assertEqual(schema_snapshot(self.conn), before,
+                         "re-applying 0054 must not change the schema")
+        self.assertEqual(
+            self.conn.execute(
+                "SELECT artwork_source, artwork_width, artwork_height FROM synced_files"
+                " WHERE file_path = 'adult/telegram/v-54r.jpg'").fetchone(),
+            ("scene_poster", 640, 360),
+            "re-applying 0054 must not rewrite recorded provenance",
+        )
 
     def test_0052_reapplies_after_a_rollback_pruned_the_stamp(self):
         recreate_database(self.conn)
@@ -879,9 +974,9 @@ class TestMigrationsEngine(PgTestCase):
         before = schema_snapshot(self.conn)
         with self.conn:
             self.conn.execute(
-                f"DELETE FROM {SCHEMA_MIGRATIONS_TABLE} WHERE version IN (52, 53)")
+                f"DELETE FROM {SCHEMA_MIGRATIONS_TABLE} WHERE version IN (52, 53, 54)")
         self.assertEqual(get_migration_status(self.conn).current_version, 51)
-        self.assertEqual([m.version for m in apply_migrations(self.conn)], [52, 53])
+        self.assertEqual([m.version for m in apply_migrations(self.conn)], [52, 53, 54])
         self.assertEqual(schema_snapshot(self.conn), before)
         self.assertEqual(
             self.conn.execute(
@@ -898,12 +993,12 @@ class TestMigrationsEngine(PgTestCase):
                         tuple(m for m in MIGRATIONS if m.version <= 51)):
             status = get_migration_status(self.conn)
             self.assertEqual(status.current_version, 51)
-            self.assertEqual(status.newer_versions, (52, 53))
+            self.assertEqual(status.newer_versions, (52, 53, 54))
             self.assertTrue(status.schema_is_newer)
             self.assertFalse(status.is_up_to_date)
             with self.assertRaisesRegex(RuntimeError, "belongs to a newer release"):
                 apply_migrations(self.conn)
-            self.assertEqual(get_migration_status(self.conn).newer_versions, (52, 53))
+            self.assertEqual(get_migration_status(self.conn).newer_versions, (52, 53, 54))
 
     def test_apply_migrations_is_idempotent(self):
         recreate_database(self.conn)
@@ -914,7 +1009,7 @@ class TestMigrationsEngine(PgTestCase):
         _drop_everything(self.conn)
         self.addCleanup(recreate_database, self.conn)
         applied = apply_migrations(self.conn)
-        self.assertEqual([m.version for m in applied], [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46, 47, 48, 49, 50, 51, 52, 53])
+        self.assertEqual([m.version for m in applied], [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46, 47, 48, 49, 50, 51, 52, 53, 54])
 
     def test_concurrent_apply_migrations_is_serialized(self):
         # Containers starting together may both call apply_migrations on an
@@ -955,7 +1050,7 @@ class TestMigrationsEngine(PgTestCase):
             self.conn.execute("SELECT id FROM videos WHERE id='v-test-1'").fetchone())
 
         applied = recreate_database(self.conn)
-        self.assertEqual([m.version for m in applied], [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46, 47, 48, 49, 50, 51, 52, 53])
+        self.assertEqual([m.version for m in applied], [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46, 47, 48, 49, 50, 51, 52, 53, 54])
         self.assertIsNone(
             self.conn.execute("SELECT id FROM videos WHERE id='v-test-1'").fetchone())
 
@@ -972,7 +1067,7 @@ class TestMigrationsEngine(PgTestCase):
         self.assertNotIn(14, versions)
         self.assertNotIn(77, versions)
         status = get_migration_status(self.conn)
-        self.assertEqual(status.current_version, 53)
+        self.assertEqual(status.current_version, 54)
         self.assertTrue(status.is_up_to_date)
 
     def test_a_newer_schema_is_refused_before_any_write(self):
@@ -984,7 +1079,7 @@ class TestMigrationsEngine(PgTestCase):
         recreate_database(self.conn)
         self.addCleanup(recreate_database, self.conn)
         with self.conn:
-            _record(self.conn, 54, "0054_from_a_newer_release")
+            _record(self.conn, 55, "0055_from_a_newer_release")
         with self.conn:
             self.conn.execute(
                 "INSERT INTO videos (id, title, duration) VALUES ('kept-1', 'Kept', 600)"
@@ -1007,12 +1102,12 @@ class TestMigrationsEngine(PgTestCase):
         recreate_database(self.conn)
         self.addCleanup(recreate_database, self.conn)
         with self.conn:
-            _record(self.conn, 54, "0054_from_a_newer_release")
+            _record(self.conn, 55, "0055_from_a_newer_release")
 
         status = get_migration_status(self.conn)
 
-        self.assertEqual(status.current_version, 53)
-        self.assertEqual(status.newer_versions, (54,),
+        self.assertEqual(status.current_version, 54)
+        self.assertEqual(status.newer_versions, (55,),
                          "the row a newer release wrote has to be visible")
         self.assertTrue(status.schema_is_newer)
         self.assertFalse(status.is_up_to_date,
@@ -1065,7 +1160,7 @@ class TestMigrationsEngine(PgTestCase):
             # A real migrator commits its rows before it releases the lock.
             other.execute(
                 f"INSERT INTO {SCHEMA_MIGRATIONS_TABLE} (version, name) "
-                "VALUES (54, '0054_from_a_newer_release')")
+                "VALUES (55, '0055_from_a_newer_release')")
         other.execute("SELECT pg_advisory_unlock(%s)", (MIGRATION_LOCK_ID,))
         other.commit()
         worker.join(timeout=30)
@@ -1075,8 +1170,8 @@ class TestMigrationsEngine(PgTestCase):
                       "the newer row must be refused, not rewritten")
         self.assertEqual(
             [row[0] for row in self.conn.execute(
-                f"SELECT version FROM {SCHEMA_MIGRATIONS_TABLE} WHERE version = 54")],
-            [54], "the newer row must survive the refused run")
+                f"SELECT version FROM {SCHEMA_MIGRATIONS_TABLE} WHERE version = 55")],
+            [55], "the newer row must survive the refused run")
 
     def _a_0050_database(self) -> None:
         """The 0.8.2 end state: chain to 0050, without the backup history objects.
@@ -1143,9 +1238,9 @@ class TestMigrationsEngine(PgTestCase):
 
         applied = apply_migrations(self.conn)
 
-        self.assertEqual([m.version for m in applied], [51, 52, 53])
+        self.assertEqual([m.version for m in applied], [51, 52, 53, 54])
         self.assertEqual(apply_migrations(self.conn), [], "a second run has nothing to do")
-        self.assertEqual(get_migration_status(self.conn).current_version, 53)
+        self.assertEqual(get_migration_status(self.conn).current_version, 54)
         self.assertIn("backup_verification_history", db.table_names(self.conn))
         self.assertIn("backup_restore_test_history", db.table_names(self.conn))
         self.assertEqual(
@@ -1203,12 +1298,12 @@ class TestMigrationsEngine(PgTestCase):
         before = schema_snapshot(self.conn)
         with self.conn:
             self.conn.execute(
-                f"DELETE FROM {SCHEMA_MIGRATIONS_TABLE} WHERE version IN (51, 52, 53)")
+                f"DELETE FROM {SCHEMA_MIGRATIONS_TABLE} WHERE version IN (51, 52, 53, 54)")
         self.assertEqual(get_migration_status(self.conn).current_version, 50)
 
         applied = apply_migrations(self.conn)
 
-        self.assertEqual([m.version for m in applied], [51, 52, 53])
+        self.assertEqual([m.version for m in applied], [51, 52, 53, 54])
         self.assertEqual(schema_snapshot(self.conn), before,
                          "re-applying 0051 must not change the schema")
         self.assertEqual(

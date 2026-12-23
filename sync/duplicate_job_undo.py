@@ -381,12 +381,40 @@ def _restore_repointed_aliases(conn, restored_video_id: str, current_keeper_id: 
         )
 
 
+_SCENE_MATCH_FIELDS = ('scene_match_source', 'scene_match_external_id',
+                       'scene_match_url', 'scene_match_confidence')
+_SCENE_MATCH_DATE = 'scene_matched_at'
+
+
+def _restore_scene_match_group(conn, keeper_id: str, current: dict, old_video: dict,
+                               new_video: dict) -> None:
+    """Roll the scene match back as one group, or leave every field alone.
+
+    Half a match is worse than none: a pre-merge stamp welded onto a scene id the
+    keeper got later reads as a dated match that never happened. The group goes
+    back only while the whole post-merge state - stamp included - still stands,
+    so a later person or scraper edit protects every field of it. A snapshot
+    predating the stamp has no key at all; missing evidence is not an explicit
+    NULL, so an unknown stamp is neither checked nor written and old undos stay
+    exactly as compatible as they were.
+    """
+    unchanged = all(current.get(field) == new_video.get(field) for field in _SCENE_MATCH_FIELDS)
+    if unchanged and _SCENE_MATCH_DATE in new_video:
+        unchanged = current.get(_SCENE_MATCH_DATE) == new_video.get(_SCENE_MATCH_DATE)
+    if not unchanged:
+        return
+    for field in _SCENE_MATCH_FIELDS:
+        conn.execute(f'UPDATE videos SET {field}=%s WHERE id=%s', (old_video.get(field), keeper_id))
+    if _SCENE_MATCH_DATE in old_video:
+        conn.execute(f'UPDATE videos SET {_SCENE_MATCH_DATE}=%s WHERE id=%s',
+                     (old_video.get(_SCENE_MATCH_DATE), keeper_id))
+
+
 def _restore_keeper_video_fields(conn, keeper_id: str, current: dict, old_video: dict, new_video: dict) -> None:
-    for field in ('title', 'plot', 'studio', 'date_released', 'thumbnail', 'performers', 'categories', 'tags',
-                  'scene_match_source', 'scene_match_external_id', 'scene_match_url',
-                  'scene_match_confidence'):
+    for field in ('title', 'plot', 'studio', 'date_released', 'thumbnail', 'performers', 'categories', 'tags'):
         if current.get(field) == new_video.get(field):
             conn.execute(f'UPDATE videos SET {field}=%s WHERE id=%s', (old_video.get(field), keeper_id))
+    _restore_scene_match_group(conn, keeper_id, current, old_video, new_video)
     current_categories = set(_core.json.loads(current.get('categories') or '[]')
                              if isinstance(current.get('categories'), str) else current.get('categories') or [])
     after_categories = set(_core.json.loads(new_video.get('categories') or '[]')

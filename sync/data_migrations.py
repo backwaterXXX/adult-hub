@@ -60,7 +60,8 @@ def _resolve_default_services(services: Optional[DataMigrationServices]) -> Data
     )
 
 
-def _copy_sidecar_files(old_path: Path, new_path: Path) -> None:
+def _copy_sidecar_files(old_path: Path, new_path: Path) -> bool:
+    """Copy the poster bytes; True only when this call actually moved them."""
     source = old_path
     if source.exists() and source != new_path and not new_path.exists():
         tmp_path = new_path.with_suffix(".jpg.tmp")
@@ -69,16 +70,73 @@ def _copy_sidecar_files(old_path: Path, new_path: Path) -> None:
             os.replace(tmp_path, new_path)
         finally:
             tmp_path.unlink(missing_ok=True)
+        return True
+    return False
 
 
-def _replace_synced_file_row(conn: db.Connection, old_name, new_path: Path, video_id, category, created_at) -> None:
+def _target_provenance(new_path: Path, provenance: tuple) -> tuple:
+    """Metadata for a target this migration did not write.
+
+    A pre-existing file may hold someone else's image: only a hash match
+    confirms the moved label describes these bytes. Otherwise the row gets
+    ``unknown`` plus measurements of the file that is really there.
+    """
+    from sync.artwork_metadata import artwork_metadata_from_bytes
+
+    if not new_path.is_file() or new_path.is_symlink():
+        return ("unknown", None, None, None)
+    try:
+        data = new_path.read_bytes()
+    except OSError:
+        return ("unknown", None, None, None)
+    measured = artwork_metadata_from_bytes(data)
+    if measured is None:
+        return ("unknown", None, None, None)
+    if str(provenance[1] or "") == measured["sha256"]:
+        return tuple(provenance[:4])
+    return ("unknown", measured["sha256"], measured["width"], measured["height"])
+
+
+def _replace_synced_file_row(conn: db.Connection, old_name, new_path: Path, video_id, category,
+                             created_at, *, copied: bool = True) -> None:
+    # A poster whose bytes this migration just copied keeps its provenance;
+    # a pre-existing target is re-verified before any label moves to it, and
+    # an already-registered target row keeps its own metadata untouched.
+    provenance = conn.execute(
+        "SELECT artwork_source, artwork_sha256, artwork_width, artwork_height "
+        "FROM synced_files WHERE file_path = %s", (old_name,)
+    ).fetchone()
+    if provenance is None:
+        provenance = ("unknown", None, None, None)
+    if not copied:
+        provenance = _target_provenance(new_path, provenance)
     with conn:
         conn.execute("DELETE FROM synced_files WHERE file_path = %s", (old_name,))
-        conn.execute("""INSERT INTO synced_files
-            (file_path, video_id, category, created_at) VALUES (%s, %s, %s, %s)
-            ON CONFLICT (file_path) DO UPDATE SET video_id=EXCLUDED.video_id,
-                category=EXCLUDED.category, created_at=EXCLUDED.created_at""",
-            (new_path.name, video_id, category, created_at))
+        if copied:
+            # The bytes now under new_path are the ones this call copied: the
+            # target row's artwork metadata must be replaced, including with
+            # unknown/NULL when the source had no recorded provenance.
+            conn.execute("""INSERT INTO synced_files
+                (file_path, video_id, category, created_at,
+                 artwork_source, artwork_sha256, artwork_width, artwork_height)
+                VALUES (%s, %s, %s, %s, %s, %s, %s, %s)
+                ON CONFLICT (file_path) DO UPDATE SET video_id=EXCLUDED.video_id,
+                    category=EXCLUDED.category, created_at=EXCLUDED.created_at,
+                    artwork_source=EXCLUDED.artwork_source,
+                    artwork_sha256=EXCLUDED.artwork_sha256,
+                    artwork_width=EXCLUDED.artwork_width,
+                    artwork_height=EXCLUDED.artwork_height""",
+                (new_path.name, video_id, category, created_at,
+                 str(provenance[0] or "unknown"), provenance[1], provenance[2], provenance[3]))
+        else:
+            conn.execute("""INSERT INTO synced_files
+                (file_path, video_id, category, created_at,
+                 artwork_source, artwork_sha256, artwork_width, artwork_height)
+                VALUES (%s, %s, %s, %s, %s, %s, %s, %s)
+                ON CONFLICT (file_path) DO UPDATE SET video_id=EXCLUDED.video_id,
+                    category=EXCLUDED.category, created_at=EXCLUDED.created_at""",
+                (new_path.name, video_id, category, created_at,
+                 str(provenance[0] or "unknown"), provenance[1], provenance[2], provenance[3]))
 
 
 def _configured_resolver_public_urls(values: tuple[str, ...] | None = None) -> tuple[str, ...]:
@@ -204,9 +262,10 @@ def _migrate_synced_file_row(conn: db.Connection, media_dir: Path, svc: DataMigr
     if new_path.is_symlink() or (new_path.exists() and not new_path.is_file()):
         svc.logger.warning("Skipping unsafe artwork target for %s", video_id)
         return
-    _copy_sidecar_files(old_path, new_path)
+    copied = _copy_sidecar_files(old_path, new_path)
     if str(old_name) != new_path.name:
-        _replace_synced_file_row(conn, old_name, new_path, video_id, category, created_at)
+        _replace_synced_file_row(conn, old_name, new_path, video_id, category, created_at,
+                                 copied=copied)
     remove_owned_legacy_stream_file(old_path.with_suffix(".strm"), str(video_id), svc.resolver_public_urls)
     if old_path != new_path and old_path.is_file() and not old_path.is_symlink():
         old_path.unlink(missing_ok=True)

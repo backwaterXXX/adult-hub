@@ -52,7 +52,7 @@ from common.metadata_enrichment_quality import (
     plan_thumbnail_suggestion,
     validate_batch_id,
 )
-from common.processing_state import input_version, should_process, states_for
+from common.processing_state import _as_seconds, input_version, should_process, states_for
 
 OPERATION_TYPE = "metadata_enrichment_batch"
 DEFAULT_SCAN_LIMIT = 200
@@ -1662,42 +1662,162 @@ def filter_with_processing_state(
     return to_process, skipped_reasons
 
 
-def _classify_matched_gap_reasons(conn) -> dict[str, int]:
+# Backward-compatible keys of the matched-gap reason totals.
+# ``not_fetched_yet`` stays in the API but is always 0: attempt writes were
+# best-effort/optional in earlier versions and retention prunes rows once they
+# are overdue (error rows can disappear after roughly 10-17 days, no_match
+# after ~40 days, found after ~190 days). Missing history therefore never
+# proves that no lookup ran, and such films are classified as ``unknown``.
+_MATCHED_GAP_REASON_KEYS = (
+    "missing_at_provider", "not_fetched_yet", "mapping_error",
+    "skipped_during_sync", "unknown", "lookup_error",
+)
+
+# Scene identity columns (raport 9D): a film counts as matched only with a full
+# ``(scene_match_source, scene_match_external_id)`` pair after trim. A lone
+# ``scene_matched_at`` is the legacy negative cache written in October 2026
+# (checked, no match) and a lone half-pair is a partial identifier.
+_SQL_HAS_SCENE_SOURCE = "coalesce(btrim(v.scene_match_source), '') <> ''"
+_SQL_HAS_SCENE_EXT = "coalesce(btrim(v.scene_match_external_id), '') <> ''"
+_SQL_IS_MATCHED_PAIR = f"({_SQL_HAS_SCENE_SOURCE} AND {_SQL_HAS_SCENE_EXT})"
+
+
+def _matched_gap_attempt_reason(outcome: str | None) -> str:
+    if outcome == "no_match":
+        return "missing_at_provider"
+    if outcome == "error":
+        return "lookup_error"
+    return "unknown"
+
+
+def _classify_matched_gap_reasons(conn) -> dict[str, Any]:
+    """Attribute one reason per matched film that has a metadata gap (9C).
+
+    A film is matched only when both ``scene_match_source`` and
+    ``scene_match_external_id`` are non-empty after trim; ``scene_matched_at``
+    alone is the October-2026 negative cache and is excluded. Attempt evidence
+    is limited to scene-identifying sources (media inspection and artwork
+    fetches never identify a scene, see ``common.matching_overview``). Each film
+    contributes exactly one reason; ties resolve deterministically by the most
+    recent identifying attempt (``last_attempt_at DESC``, then ``source ASC``),
+    considering only attempts recorded at or after the current match.
+
+    ``processing_state`` stage ``scene_identify`` records a skip marker through
+    ``outcome = 'skipped'`` only; ``reason`` is free-form text and is not
+    inspected for the word "skip". A skip marker counts only when it can be
+    shown to post-date the match and to be strictly newer than the latest
+    identifying attempt. Ties and incomparable dates prefer the concrete
+    identification outcome, while pairs without a match date are still
+    supported by comparing the two event timestamps.
+
+    Reason semantics:
+    - ``skipped_during_sync``: a credible post-match skip marker newer than any
+      identifying attempt since the match (or with no such attempt).
+    - ``missing_at_provider``: the latest identifying attempt returned
+      ``no_match`` after the current match — the lookup ran and the provider
+      route produced nothing; this is NOT proof that a specific field is absent
+      from an otherwise-known scene.
+    - ``lookup_error``: the latest identifying attempt errored. Stored error
+      codes cannot separate network/provider failures from mapping failures, so
+      these are never reported as mapping errors.
+    - ``unknown``: no conclusive evidence — the latest attempt succeeded yet the
+      field is still empty (a ``found`` scene response is not stored, so field
+      absence at the provider is unproven), or no identifying attempt row
+      survives. Missing history is never positive evidence: earlier versions
+      skipped attempt writes in some paths and retention eventually prunes
+      error/no_match/found rows.
+    - ``not_fetched_yet``: reserved (0) for API compatibility. No schema field
+      or write path positively proves that a lookup has not happened yet.
+    - ``mapping_error``: reserved (0). No recorded status evidences a confirmed
+      mapping failure; classifying network errors as mapping errors is exactly
+      the 9B false positive this report must avoid.
+    """
+    from common.matching_overview import _NOT_A_MATCHING_STRATEGY
+
     rows = conn.execute(
-        """
-        SELECT v.id, e.outcome, e.last_error_code, p.outcome, p.reason
-        FROM videos v
-        LEFT JOIN video_metadata_overrides o ON o.video_id = v.id
-        LEFT JOIN external_metadata_attempts e ON e.entity_type = 'video' AND e.entity_key = v.id
-        LEFT JOIN processing_state p ON p.video_id = v.id AND p.stage = 'scene_identify'
-        WHERE v.scene_matched_at IS NOT NULL
-          AND (
-              coalesce(nullif(btrim(coalesce(o.fields->>'plot', v.plot, '')), ''), '') = ''
-              OR (
-                  CASE
-                      WHEN o.fields ? 'performers' AND jsonb_typeof(o.fields->'performers') = 'array'
-                          THEN jsonb_array_length(o.fields->'performers')
-                      WHEN jsonb_typeof(v.performers) = 'array'
-                          THEN jsonb_array_length(v.performers)
-                      ELSE 0
-                  END
-              ) = 0
-          )
-        """
+        f"""
+        WITH gaps AS (
+            SELECT * FROM (
+                SELECT v.id, v.scene_matched_at,
+                    (coalesce(nullif(btrim(coalesce(o.fields->>'plot', v.plot, '')), ''), '') = '') AS gap_plot,
+                    ((CASE
+                        WHEN o.fields ? 'performers' AND jsonb_typeof(o.fields->'performers') = 'array'
+                            THEN jsonb_array_length(o.fields->'performers')
+                        WHEN jsonb_typeof(v.performers) = 'array'
+                            THEN jsonb_array_length(v.performers)
+                        ELSE 0
+                    END) = 0) AS gap_perf
+                FROM videos v
+                LEFT JOIN video_metadata_overrides o ON o.video_id = v.id
+                WHERE {_SQL_HAS_SCENE_SOURCE}
+                  AND {_SQL_HAS_SCENE_EXT}
+            ) t
+            WHERE gap_plot OR gap_perf
+        ), latest AS (
+            SELECT DISTINCT ON (a.entity_key)
+                   a.entity_key,
+                   a.outcome AS latest_outcome,
+                   a.last_attempt_at AS latest_attempt_at
+            FROM external_metadata_attempts a
+            JOIN gaps g ON g.id = a.entity_key
+            WHERE a.entity_type = 'video'
+              AND NOT (a.source = ANY(%s))
+              AND a.last_attempt_at >= coalesce(g.scene_matched_at, to_timestamp(0))
+            ORDER BY a.entity_key, a.last_attempt_at DESC NULLS LAST, a.source ASC
+        )
+        SELECT g.id, g.gap_plot, g.gap_perf, g.scene_matched_at,
+               l.latest_outcome, l.latest_attempt_at,
+               p.outcome AS ledger_outcome, p.last_attempt_at AS ledger_attempt_at
+        FROM gaps g
+        LEFT JOIN latest l ON l.entity_key = g.id
+        LEFT JOIN processing_state p ON p.video_id = g.id AND p.stage = 'scene_identify'
+        """,
+        (list(_NOT_A_MATCHING_STRATEGY),),
     ).fetchall()
-    counts = dict.fromkeys(("missing_at_provider", "not_fetched_yet", "mapping_error", "skipped_during_sync", "unknown"), 0)
-    for _vid, ext_outcome, ext_error, proc_outcome, proc_reason in rows:
-        if ext_outcome == "no_match" or (ext_outcome == "found" and not ext_error):
-            counts["missing_at_provider"] += 1
-        elif ext_outcome == "error" or proc_outcome == "error":
-            counts["mapping_error"] += 1
-        elif proc_outcome == "skipped" or (proc_reason and "skip" in str(proc_reason)):
-            counts["skipped_during_sync"] += 1
-        elif ext_outcome is None and proc_outcome is None:
-            counts["not_fetched_yet"] += 1
+
+    reasons = dict.fromkeys(_MATCHED_GAP_REASON_KEYS, 0)
+    by_gap_class = {
+        cls: dict.fromkeys(_MATCHED_GAP_REASON_KEYS, 0)
+        for cls in ("plot_only", "perf_only", "both")
+    }
+    for (_vid, gap_plot, gap_perf, matched_at, latest_outcome, latest_attempt_at,
+         ledger_outcome, ledger_attempt_at) in rows:
+        matched_epoch = _as_seconds(matched_at)
+        ledger_epoch = _as_seconds(ledger_attempt_at)
+        attempt_epoch = _as_seconds(latest_attempt_at)
+        skip_credible = ledger_outcome == "skipped"
+        if skip_credible and matched_at is not None:
+            # Without comparable timestamps a skip marker cannot be shown to
+            # belong to the current match (date-less pairs keep matched_at NULL).
+            skip_credible = (
+                matched_epoch is not None
+                and ledger_epoch is not None
+                and ledger_epoch >= matched_epoch
+            )
+        if skip_credible and latest_outcome is None:
+            reason = "skipped_during_sync"
+        elif (
+            skip_credible
+            and ledger_epoch is not None
+            and attempt_epoch is not None
+            and ledger_epoch > attempt_epoch
+        ):
+            reason = "skipped_during_sync"
         else:
-            counts["unknown"] += 1
-    return counts
+            # Concrete attempt outcome wins on ties, older skips, and
+            # incomparable timestamps; absent evidence is unknown.
+            reason = _matched_gap_attempt_reason(latest_outcome)
+        gap_class = "both" if (gap_plot and gap_perf) else ("plot_only" if gap_plot else "perf_only")
+        reasons[reason] += 1
+        by_gap_class[gap_class][reason] += 1
+
+    gap_split = {cls: sum(counts.values()) for cls, counts in by_gap_class.items()}
+    gap_split["total"] = sum(reasons.values())
+    return {
+        "reasons": reasons,
+        "gap_split": gap_split,
+        "reasons_by_gap": by_gap_class,
+    }
 
 
 def _sql_norm_text_expr(expr: str) -> str:
@@ -1716,7 +1836,11 @@ def compute_gap_report(conn, *, scan_limit: int = DEFAULT_SCAN_LIMIT) -> dict[st
         f"""
         SELECT
             count(*) AS total,
-            count(*) FILTER (WHERE v.scene_matched_at IS NOT NULL) AS matched,
+            count(*) FILTER (WHERE {_SQL_IS_MATCHED_PAIR}) AS matched,
+            count(*) FILTER (WHERE v.scene_matched_at IS NOT NULL
+                              AND NOT {_SQL_IS_MATCHED_PAIR}) AS date_only_legacy,
+            count(*) FILTER (WHERE ({_SQL_HAS_SCENE_SOURCE}) <> ({_SQL_HAS_SCENE_EXT})) AS partial_identifiers,
+            count(*) FILTER (WHERE {_SQL_IS_MATCHED_PAIR} AND v.scene_matched_at IS NULL) AS matched_missing_date,
             count(*) FILTER (WHERE coalesce(nullif(btrim(coalesce(o.fields->>'title', v.title, '')), ''), '') = '') AS missing_title,
             count(*) FILTER (WHERE coalesce(nullif(btrim(coalesce(o.fields->>'plot', v.plot, '')), ''), '') = '') AS missing_plot,
             count(*) FILTER (WHERE jsonb_array_length(coalesce(v.categories, '[]'::jsonb)) = 0) AS missing_categories,
@@ -1730,8 +1854,8 @@ def compute_gap_report(conn, *, scan_limit: int = DEFAULT_SCAN_LIMIT) -> dict[st
                 END
             ) = 0) AS missing_performers,
             count(*) FILTER (WHERE coalesce(nullif(btrim(coalesce(v.thumbnail, '')), ''), '') = '') AS missing_thumbnail,
-            count(*) FILTER (WHERE v.scene_matched_at IS NOT NULL AND coalesce(nullif(btrim(coalesce(o.fields->>'plot', v.plot, '')), ''), '') = '') AS matched_missing_plot,
-            count(*) FILTER (WHERE v.scene_matched_at IS NOT NULL AND (
+            count(*) FILTER (WHERE {_SQL_IS_MATCHED_PAIR} AND coalesce(nullif(btrim(coalesce(o.fields->>'plot', v.plot, '')), ''), '') = '') AS matched_missing_plot,
+            count(*) FILTER (WHERE {_SQL_IS_MATCHED_PAIR} AND (
                 CASE
                     WHEN o.fields ? 'performers' AND jsonb_typeof(o.fields->'performers') = 'array'
                         THEN jsonb_array_length(o.fields->'performers')
@@ -1740,6 +1864,39 @@ def compute_gap_report(conn, *, scan_limit: int = DEFAULT_SCAN_LIMIT) -> dict[st
                     ELSE 0
                 END
             ) = 0) AS matched_missing_performers,
+            count(*) FILTER (WHERE {_SQL_IS_MATCHED_PAIR}
+                              AND coalesce(nullif(btrim(coalesce(o.fields->>'plot', v.plot, '')), ''), '') = ''
+                              AND NOT (
+                CASE
+                    WHEN o.fields ? 'performers' AND jsonb_typeof(o.fields->'performers') = 'array'
+                        THEN jsonb_array_length(o.fields->'performers')
+                    WHEN jsonb_typeof(v.performers) = 'array'
+                        THEN jsonb_array_length(v.performers)
+                    ELSE 0
+                END
+            ) = 0) AS matched_plot_only,
+            count(*) FILTER (WHERE {_SQL_IS_MATCHED_PAIR}
+                              AND coalesce(nullif(btrim(coalesce(o.fields->>'plot', v.plot, '')), ''), '') <> ''
+                              AND (
+                CASE
+                    WHEN o.fields ? 'performers' AND jsonb_typeof(o.fields->'performers') = 'array'
+                        THEN jsonb_array_length(o.fields->'performers')
+                    WHEN jsonb_typeof(v.performers) = 'array'
+                        THEN jsonb_array_length(v.performers)
+                    ELSE 0
+                END
+            ) = 0) AS matched_perf_only,
+            count(*) FILTER (WHERE {_SQL_IS_MATCHED_PAIR}
+                              AND coalesce(nullif(btrim(coalesce(o.fields->>'plot', v.plot, '')), ''), '') = ''
+                              AND (
+                CASE
+                    WHEN o.fields ? 'performers' AND jsonb_typeof(o.fields->'performers') = 'array'
+                        THEN jsonb_array_length(o.fields->'performers')
+                    WHEN jsonb_typeof(v.performers) = 'array'
+                        THEN jsonb_array_length(v.performers)
+                    ELSE 0
+                END
+            ) = 0) AS matched_both,
             count(*) FILTER (WHERE o.video_id IS NOT NULL) AS videos_with_manual_overrides,
             count(*) FILTER (WHERE {norm_studio} <> '' AND {norm_studio} = {norm_channel}) AS junk_studio_matches_channel
         FROM videos v
@@ -1748,9 +1905,14 @@ def compute_gap_report(conn, *, scan_limit: int = DEFAULT_SCAN_LIMIT) -> dict[st
     ).fetchone()
     total = int(row[0] or 0)
     matched = int(row[1] or 0)
+    # Legacy negative-cache cohort and half-filled identifiers are reported
+    # separately; ``unrecognized_videos`` stays total-minus-matched for consumers.
+    date_only_legacy = int(row[2] or 0)
+    partial_identifiers = int(row[3] or 0)
+    matched_missing_date = int(row[4] or 0)
     unrecognized = max(0, total - matched)
     unrec_rows = conn.execute(
-        """
+        f"""
         WITH primary_src AS (
             SELECT DISTINCT ON (video_id)
                 video_id,
@@ -1766,6 +1928,7 @@ def compute_gap_report(conn, *, scan_limit: int = DEFAULT_SCAN_LIMIT) -> dict[st
         FROM videos v
         LEFT JOIN primary_src ps ON ps.video_id = v.id
         WHERE v.scene_matched_at IS NULL
+          AND NOT ({_SQL_IS_MATCHED_PAIR})
         GROUP BY 1, 2
         ORDER BY cnt DESC, stable_id ASC
         LIMIT 4
@@ -1773,6 +1936,9 @@ def compute_gap_report(conn, *, scan_limit: int = DEFAULT_SCAN_LIMIT) -> dict[st
     ).fetchall()
     pending_reviews = int(conn.execute("SELECT count(*) FROM video_proposals WHERE status = 'pending'").fetchone()[0])
     preview_window = plan_enrichment_batch(conn, scan_limit=scan_limit, video_limit=MAX_VIDEO_LIMIT, conflict_limit=0, suggestion_limit=0)
+    gap_diag = _classify_matched_gap_reasons(conn) or {}
+    # Plain ``{reason: count}`` returns stay compatible with older patches.
+    reasons = gap_diag.get("reasons") if isinstance(gap_diag.get("reasons"), dict) else gap_diag
     return {
         "ok": True,
         "scope_note": "global_counts cover the entire catalog; sample_enrichment_window is bounded by scan_limit.",
@@ -1781,18 +1947,33 @@ def compute_gap_report(conn, *, scan_limit: int = DEFAULT_SCAN_LIMIT) -> dict[st
             "matched_videos": matched,
             "unrecognized_videos": unrecognized,
             "missing": {
-                "title": int(row[2] or 0),
-                "plot": int(row[3] or 0),
-                "categories": int(row[4] or 0),
-                "performers": int(row[5] or 0),
-                "thumbnail": int(row[6] or 0),
+                "title": int(row[5] or 0),
+                "plot": int(row[6] or 0),
+                "categories": int(row[7] or 0),
+                "performers": int(row[8] or 0),
+                "thumbnail": int(row[9] or 0),
             },
-            "missing_matched_only": {"plot": int(row[7] or 0), "performers": int(row[8] or 0)},
-            "videos_with_manual_overrides": int(row[9] or 0),
-            "junk_studio_matches_channel": int(row[10] or 0),
+            "missing_matched_only": {"plot": int(row[10] or 0), "performers": int(row[11] or 0)},
+            "match_identifier_health": {
+                "date_only_legacy": date_only_legacy,
+                "partial_identifiers": partial_identifiers,
+                "matched_missing_date": matched_missing_date,
+            },
+            "matched_gap_split": {
+                "plot_only": int(row[12] or 0),
+                "perf_only": int(row[13] or 0),
+                "both": int(row[14] or 0),
+                "complete": matched - int(row[12] or 0) - int(row[13] or 0) - int(row[14] or 0),
+            },
+            "videos_with_manual_overrides": int(row[15] or 0),
+            "junk_studio_matches_channel": int(row[16] or 0),
             "pending_review_proposals": pending_reviews,
         },
-        "matched_gap_reasons": _classify_matched_gap_reasons(conn),
+        "matched_gap_reasons": reasons,
+        "matched_gap_breakdown": {
+            "gap_split": gap_diag.get("gap_split") or {},
+            "reasons_by_gap": gap_diag.get("reasons_by_gap") or {},
+        },
         "top_unrecognized_groups": [
             {
                 "channel_key": str(r[0]),

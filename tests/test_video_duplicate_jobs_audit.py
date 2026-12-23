@@ -54,11 +54,13 @@ class TestVideoDuplicateJobsAudit(BaseVideoDuplicateJobsTestCase):
         queued = execute_operation(self.db_url, plan["plan_id"])
         downloader_calls = []
 
-        def create_only(url, path):
+        def create_only(url, path, *, on_published=None):
             downloader_calls.append((url, path))
             if path.exists():
                 return path.read_bytes() == b"restored-artwork"
             path.write_bytes(b"restored-artwork")
+            if on_published is not None:
+                on_published()
             return True
 
         with patch.object(sync, "thumbnail_urls", return_value=("https://public.invalid/p.jpg", "https://images.invalid/catalog-poster.jpg")), \

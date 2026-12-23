@@ -55,10 +55,12 @@ class ThumbnailFallbackTests(unittest.TestCase):
         dest = Path("/media/adult/some-item.jpg")
         captured = {}
 
-        def fake_download(url, target, *, services=None):
+        def fake_download(url, target, *, services=None, on_published=None):
             captured["url"] = url
             captured["dest"] = target
             captured["fail_ttl"] = services.fail_ttl_seconds
+            if on_published is not None:
+                on_published()
             return True
 
         with mock.patch.object(handlers, "_core", SimpleNamespace(
@@ -164,7 +166,7 @@ class ArtworkGenerateFallbackTests(unittest.TestCase):
         core = SimpleNamespace(os=mock.Mock(), time=mock.Mock(), _record_job_progress=progress)
         dest = Path("/media/adult/item.jpg")
         with mock.patch.object(handlers, "_core", core), \
-                mock.patch.object(handlers, "_artwork_destination", return_value=dest), \
+                mock.patch.object(handlers, "_artwork_destination", return_value=(dest, dest.name)), \
                 mock.patch.object(handlers, "_artwork_api_base", return_value="http://resolver:8090/admin"), \
                 mock.patch.object(handlers, "_artwork_variant", return_value=None), \
                 mock.patch.object(handlers, "_artwork_already_valid", return_value=False), \
@@ -196,7 +198,8 @@ class ArtworkGenerateFallbackTests(unittest.TestCase):
         with mock.patch("common.artwork_placeholder.write_placeholder_artwork", return_value=True):
             _result, _success, _fallback, conn = self._run((False, "ffmpeg failed"), "missing")
 
-        sql = conn.execute.call_args.args[0]
+        sqls = [call.args[0] for call in conn.execute.call_args_list]
+        sql = next((s for s in sqls if "NULLIF(studio" in s), "")
         # Telegram rows have no studio once the channel label moved out of it.
         self.assertIn("NULLIF(studio, '')", sql)
         self.assertIn("channel_name", sql)

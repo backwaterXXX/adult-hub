@@ -13,7 +13,7 @@ from sync import duplicate_jobs as _core
 class _RepairTarget:
     """One selected catalog item with the inputs its repair needs."""
     item: dict
-    artwork_paths: list[Path]
+    artwork_paths: list[tuple[str, Path]]
     repair_artwork: bool
     thumbnail_url: str
 
@@ -46,7 +46,8 @@ def _repair_flags(findings: list) -> bool:
     return any(finding["kind"] == "missing_artwork" for finding in findings)
 
 
-def _artwork_paths(conn, video_id: str, media_dir: Path, media_root: Path, services) -> list[Path]:
+def _artwork_paths(conn, video_id: str, media_dir: Path, media_root: Path, services
+                   ) -> list[tuple[str, Path]]:
     """Resolve registered poster paths without following symlinks."""
     file_rows = conn.execute(
         "SELECT file_path FROM synced_files WHERE video_id=%s ORDER BY file_path", (video_id,)
@@ -60,7 +61,7 @@ def _artwork_paths(conn, video_id: str, media_dir: Path, media_root: Path, servi
             raise ValueError("An artwork path is unavailable or unsafe.")
         if artwork_path.exists() and not artwork_path.is_file():
             raise ValueError("An artwork path is unavailable or unsafe.")
-        artwork_paths.append(artwork_path)
+        artwork_paths.append((str(file_row[0]), artwork_path))
     return artwork_paths
 
 
@@ -82,15 +83,36 @@ def _collect_target(conn, item: dict, media_dir: Path, media_root: Path, service
                          repair_artwork=repair_artwork, thumbnail_url=thumbnail_url)
 
 
-def _restore_artwork(target: _RepairTarget, services) -> int:
+def _restore_artwork(conn, target: _RepairTarget, services) -> int:
+    from sync.artwork_metadata import download_source_for_url, record_artwork_metadata
+
     _public_url, download_url = services.thumbnail_urls(target.thumbnail_url)
     parsed = urlparse(str(download_url or ""))
     if parsed.scheme not in {"http", "https"} or not parsed.hostname or parsed.username or parsed.password:
         raise ValueError("The selected artwork source is unavailable or unsafe.")
     written = 0
-    for artwork_path in target.artwork_paths:
-        if not services.download_image_if_missing(download_url, artwork_path):
+    for stored_path, artwork_path in target.artwork_paths:
+        preview_existed = artwork_path.exists()
+        published_here = False
+
+        def _mark_published():
+            nonlocal published_here
+            published_here = True
+
+        if not services.download_image_if_missing(download_url, artwork_path,
+                                                  on_published=_mark_published):
             raise RuntimeError("Artwork could not be restored without replacing an existing file.")
+        if not preview_existed and published_here:
+            # A file this repair linked into place gets provenance; a rival
+            # publication or a reused valid poster earns no new label.
+            try:
+                record_artwork_metadata(conn, stored_path=stored_path,
+                                        video_id=target.item["video_id"],
+                                        source=download_source_for_url(download_url),
+                                        path=artwork_path)
+            except Exception:
+                _core.logger.warning("Could not record artwork provenance for %s",
+                                     target.item["video_id"], exc_info=True)
         try:
             from resolver.artwork_derivatives import prewarm_file
 
@@ -121,7 +143,7 @@ def _audit_repair_artwork(conn, job_id: str, payload: dict, media_dir: Path, ser
             raise ValueError("Audit findings or library metadata changed before the repair.")
         _core._record_job_progress(conn, job_id, "restoring_files", completed=index - 1, total=len(targets))
         if target.repair_artwork:
-            repaired_artwork_files += _restore_artwork(target, services)
+            repaired_artwork_files += _restore_artwork(conn, target, services)
         _core._record_job_progress(conn, job_id, "restoring_files", completed=index, total=len(targets))
     local_state = "artwork_repaired"
     _core._store_job_result_field(conn, job_id, "local_state", local_state)

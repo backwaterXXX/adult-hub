@@ -1,3 +1,4 @@
+import hashlib
 import json
 import logging
 import tempfile
@@ -680,6 +681,330 @@ class TestVideoPersistence(PgTestCase):
             (keeper_id,),
         ).fetchone()
         self.assertEqual(keeper_src, (keeper_id, keeper_id, 5, 0), "Re-sync must not reset priority or is_active")
+
+
+class TestArtworkProvenancePersistence(PgTestCase):
+    """write_media_files and the flush batch label the bytes they published."""
+
+    PROXY = "/admin/api/thumb?provider=telegram&ref=-100%3A9%3A1"
+
+    def setUp(self):
+        super().setUp()
+        self.temp_dir = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp_dir.cleanup)
+        self.media_dir = self.root = Path(self.temp_dir.name) / "media"
+        self.media_dir.mkdir()
+
+    @staticmethod
+    def _jpeg(width, height, tone):
+        import io
+
+        from PIL import Image
+
+        image = Image.new("RGB", (width, height), (tone, 90, 200 - tone))
+        image.putpixel((0, 0), (255, tone, 10))
+        buffer = io.BytesIO()
+        image.save(buffer, "JPEG", quality=92)
+        return buffer.getvalue()
+
+    def _downloader(self, data_box):
+        def download_image(url, target, **_kwargs):
+            Path(target).write_bytes(data_box["bytes"])
+            return True
+
+        return download_image
+
+    def _make_services(self, data_box=None, **overrides):
+        defaults = {
+            "stable_media_basename": lambda cid: cid.replace(":", "_"),
+            "map_categories": lambda cats, title="": set(cats),
+            "normalize_performers": lambda perfs: list(perfs),
+            "thumbnail_urls": lambda url: (url or "", url or ""),
+            "download_image": self._downloader(data_box) if data_box else MagicMock(),
+            "sync_unique_video": None,
+            "persist_prepared_video": None,
+            "logger": logging.getLogger("test"),
+            "time_fn": lambda: 1700000000.0,
+        }
+        defaults.update(overrides)
+        if defaults["persist_prepared_video"] is None:
+            defaults["persist_prepared_video"] = lambda conn, prep: persist_prepared_video(
+                conn, prep, time_fn=defaults["time_fn"])
+        if defaults["sync_unique_video"] is None:
+            defaults["sync_unique_video"] = lambda **kwargs: sync_unique_video(
+                services=services_obj, **kwargs)
+        services_obj = VideoPersistenceServices(**defaults)
+        return services_obj
+
+    def _prepare(self, services, video_id, thumbnail):
+        return sync_unique_video(
+            video={"provider": "testprov", "provider_video_id": video_id,
+                   "title": f"Prov {video_id}", "duration": 600, "thumbnail": thumbnail},
+            genres=set(), tags=set(), target_dir=self.media_dir, conn=self.conn,
+            commit=False, _prepare_only=True, services=services)
+
+    def _row(self, file_path):
+        return self.conn.execute(
+            "SELECT artwork_source, artwork_sha256, artwork_width, artwork_height"
+            " FROM synced_files WHERE file_path = %s AND video_id = %s",
+            (file_path, "testprov:" + file_path.split("_")[-1].split(".")[0])).fetchone()
+
+    def test_first_preview_save_records_source_hash_and_dimensions(self):
+        data = self._jpeg(640, 360, 20)
+        services = self._make_services({"bytes": data})
+        prepared = self._prepare(services, "p1", self.PROXY)
+        self.assertEqual(self.conn.execute(
+            "SELECT count(*) FROM synced_files").fetchone()[0], 0,
+            "no synced_files row exists before the file is saved")
+
+        write_media_files(services, prepared, self.conn)
+
+        self.assertEqual(self._row("testprov_p1.jpg"),
+                         ("telegram_preview", hashlib.sha256(data).hexdigest(), 640, 360))
+
+    def test_an_external_download_url_stays_unknown_but_is_measured(self):
+        data = self._jpeg(500, 281, 60)
+        services = self._make_services({"bytes": data})
+        prepared = self._prepare(services, "p2", "http://img.example/p2.jpg")
+
+        write_media_files(services, prepared, self.conn)
+
+        self.assertEqual(self._row("testprov_p2.jpg"),
+                         ("unknown", hashlib.sha256(data).hexdigest(), 500, 281))
+
+    def test_a_cache_hit_keeps_the_recorded_metadata_and_skips_the_download(self):
+        first = self._jpeg(400, 225, 100)
+        services = self._make_services({"bytes": first})
+        prepared = self._prepare(services, "p3", self.PROXY)
+        write_media_files(services, prepared, self.conn)
+        marker = self._row("testprov_p3.jpg")
+
+        # Same path again: the file is present, so nothing is fetched or hashed.
+        services.download_image = MagicMock(side_effect=AssertionError("must not download"))
+        write_media_files(services, prepared, self.conn)
+        self.assertEqual(self._row("testprov_p3.jpg"), marker)
+
+    def test_republishing_an_unchanged_file_does_not_relabel_it(self):
+        data = self._jpeg(320, 180, 140)
+        services = self._make_services({"bytes": data})
+        prepared = self._prepare(services, "p4", self.PROXY)
+        write_media_files(services, prepared, self.conn)
+
+        # Republish path: the row is re-registered, now bound to a bare URL.
+        prepared = self._prepare(services, "p4", "http://img.example/other.jpg")
+        write_media_files(services, prepared, self.conn)
+
+        self.assertEqual(self._row("testprov_p4.jpg"),
+                         ("telegram_preview", hashlib.sha256(data).hexdigest(), 320, 180))
+
+    def test_a_failed_download_keeps_the_old_files_row(self):
+        data = self._jpeg(320, 180, 30)
+        services = self._make_services({"bytes": data})
+        prepared = self._prepare(services, "p5", self.PROXY)
+        write_media_files(services, prepared, self.conn)
+
+        prepared["jpg_file"].unlink()
+        services.download_image = MagicMock(side_effect=OSError("network down"))
+        with self.assertRaises(OSError):
+            write_media_files(services, prepared, self.conn, commit=False)
+
+        self.assertEqual(self._row("testprov_p5.jpg"),
+                         ("telegram_preview", hashlib.sha256(data).hexdigest(), 320, 180))
+
+    def test_commit_false_rolls_back_the_provenance_with_the_batch(self):
+        data = self._jpeg(320, 180, 80)
+        services = self._make_services({"bytes": data})
+        prepared = self._prepare(services, "p6", self.PROXY)
+
+        write_media_files(services, prepared, self.conn, commit=False)
+        self.conn.rollback()
+
+        self.assertEqual(self.conn.execute(
+            "SELECT count(*) FROM synced_files WHERE file_path = 'testprov_p6.jpg'"
+        ).fetchone()[0], 0)
+
+    def test_the_flush_batch_records_provenance_for_every_video(self):
+        preview = self._jpeg(640, 360, 120)
+        external = self._jpeg(200, 120, 210)
+
+        def download_image(url, target, **_kwargs):
+            data = preview if url == self.PROXY else external
+            Path(target).write_bytes(data)
+            return True
+
+        services = self._make_services(download_image=download_image)
+        collected = {
+            "testprov:b1": {
+                "video": {"provider": "testprov", "provider_video_id": "b1",
+                          "title": "Batch One", "duration": 600, "thumbnail": self.PROXY},
+                "genres": set(), "tags": set()},
+            "testprov:b2": {
+                "video": {"provider": "testprov", "provider_video_id": "b2",
+                          "title": "Batch Two", "duration": 600,
+                          "thumbnail": "http://img.example/b2.jpg"},
+                "genres": set(), "tags": set()},
+        }
+        written = flush_collected(
+            collected=collected, conn=self.conn, media_dir=self.media_dir,
+            source_name="TestSource", services=services)
+
+        self.assertEqual(written, 2)
+        row1 = self.conn.execute(
+            "SELECT artwork_source, artwork_sha256, artwork_width, artwork_height"
+            " FROM synced_files WHERE file_path = 'testprov_b1.jpg'").fetchone()
+        row2 = self.conn.execute(
+            "SELECT artwork_source, artwork_sha256, artwork_width, artwork_height"
+            " FROM synced_files WHERE file_path = 'testprov_b2.jpg'").fetchone()
+        self.assertEqual((row1[0], row1[2], row1[3]), ("telegram_preview", 640, 360))
+        self.assertEqual((row2[0], row2[2], row2[3]), ("unknown", 200, 120))
+        self.assertEqual(row1[1], hashlib.sha256(preview).hexdigest())
+        self.assertEqual(row2[1], hashlib.sha256(external).hexdigest())
+
+
+class TestArtworkBindingChanges(PgTestCase):
+    """A path rebound to another video must not inherit the old owner's bytes."""
+
+    PROXY = "/admin/api/thumb?provider=telegram&ref=-100%3A9%3A1"
+
+    def setUp(self):
+        super().setUp()
+        self.temp_dir = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp_dir.cleanup)
+        self.media_dir = Path(self.temp_dir.name) / "media"
+        self.media_dir.mkdir()
+        self.dest = self.media_dir / "owner.jpg"
+
+    @staticmethod
+    def _jpeg(width, height, tone):
+        return TestArtworkProvenancePersistence._jpeg(width, height, tone)
+
+    def _make_services(self, **overrides):
+        return TestArtworkProvenancePersistence()._make_services(**overrides)
+
+    @staticmethod
+    def _prepared(video_id, thumb_url=None):
+        return {"thumb_url": thumb_url, "jpg_file": None, "comp_id": video_id,
+                "genres": set()}
+
+    def _row(self):
+        return self.conn.execute(
+            "SELECT video_id, artwork_source, artwork_sha256, artwork_width, artwork_height"
+            " FROM synced_files WHERE file_path = 'owner.jpg'").fetchone()
+
+    def _publish(self, video_id, data):
+        box = {"bytes": data}
+        services = self._make_services()
+        services.download_image = TestArtworkProvenancePersistence()._downloader(box)
+        prepared = self._prepared(video_id, self.PROXY)
+        prepared["jpg_file"] = self.dest
+        write_media_files(services, prepared, self.conn)
+        return hashlib.sha256(data).hexdigest()
+
+    def test_a_rebound_path_without_publication_drops_the_previous_owner_data(self):
+        first = self._jpeg(640, 360, 11)
+        sha = self._publish("testprov:owner-a", first)
+        self.assertEqual(self._row(),
+                         ("testprov:owner-a", "telegram_preview", sha, 640, 360))
+
+        # A's file is gone; B registers the same path without publishing anything.
+        self.dest.unlink()
+        prepared = self._prepared("testprov:owner-b")
+        prepared["jpg_file"] = self.dest
+        write_media_files(self._make_services(), prepared, self.conn)
+
+        self.assertEqual(self._row(), ("testprov:owner-b", "unknown", None, None, None),
+                         "B must not inherit A's hash, source or dimensions")
+
+    def test_a_rebind_over_an_existing_file_clears_the_previous_owner_data(self):
+        first = self._jpeg(640, 360, 12)
+        self._publish("testprov:owner-a", first)
+
+        # The file stays on disk but this registration published nothing.
+        prepared = self._prepared("testprov:owner-b")
+        prepared["jpg_file"] = self.dest
+        write_media_files(self._make_services(), prepared, self.conn)
+
+        self.assertEqual(self._row(), ("testprov:owner-b", "unknown", None, None, None),
+                         "the unverified bytes under B may be nobody's preview")
+
+    def test_a_rebind_with_a_confirmed_publication_records_the_new_owner(self):
+        self._publish("testprov:owner-a", self._jpeg(640, 360, 13))
+        self.dest.unlink()
+        second = self._jpeg(500, 281, 14)
+        sha = self._publish("testprov:owner-b", second)
+
+        self.assertEqual(self._row(),
+                         ("testprov:owner-b", "telegram_preview", sha, 500, 281))
+
+    def test_reregistering_the_same_video_keeps_the_provenance(self):
+        self._publish("testprov:owner-a", self._jpeg(640, 360, 15))
+        marker = self._row()
+
+        prepared = self._prepared("testprov:owner-a")  # cache hit: file present
+        prepared["jpg_file"] = self.dest
+        write_media_files(self._make_services(), prepared, self.conn)
+
+        self.assertEqual(self._row(), marker)
+
+    def test_a_missing_file_after_a_failed_download_clears_the_row(self):
+        self._publish("testprov:owner-a", self._jpeg(640, 360, 16))
+        self.dest.unlink()
+
+        services = self._make_services()
+        services.download_image = lambda url, target, **_kwargs: False
+        prepared = self._prepared("testprov:owner-a", self.PROXY)
+        prepared["jpg_file"] = self.dest
+        write_media_files(services, prepared, self.conn)
+
+        self.assertEqual(self._row(), ("testprov:owner-a", "unknown", None, None, None),
+                         "metadata describing a deleted file is stale, not owned")
+
+    def test_a_present_file_is_never_swapped_and_keeps_its_data(self):
+        """Old file stays valid: registration must not touch bytes or metadata."""
+        first = self._jpeg(640, 360, 17)
+        sha = self._publish("testprov:owner-a", first)
+
+        services = self._make_services()
+        services.download_image = MagicMock(side_effect=OSError("disk gone"))
+        prepared = self._prepared("testprov:owner-a", self.PROXY)
+        prepared["jpg_file"] = self.dest
+        write_media_files(services, prepared, self.conn, commit=False)
+        services.download_image.assert_not_called()
+
+        self.assertEqual(self.dest.read_bytes(), first)
+        self.assertEqual(self._row(),
+                         ("testprov:owner-a", "telegram_preview", sha, 640, 360))
+
+    def test_an_unconfirmed_download_is_not_labelled_as_a_preview(self):
+        """The file appears from another write; this download published nothing."""
+        rival = self._jpeg(320, 180, 18)
+
+        def rival_write(url, target, **_kwargs):
+            Path(target).write_bytes(rival)
+            return False  # our download did not publish the image
+
+        services = self._make_services()
+        services.download_image = rival_write
+        prepared = self._prepared("testprov:race", self.PROXY)
+        prepared["jpg_file"] = self.dest
+        write_media_files(services, prepared, self.conn)
+
+        self.assertEqual(self._row(), ("testprov:race", "unknown", None, None, None),
+                         "a file this download did not publish earns no source label")
+
+    def test_the_rebind_reset_rolls_back_with_the_caller(self):
+        first = self._jpeg(640, 360, 19)
+        sha = self._publish("testprov:owner-a", first)
+        self.dest.unlink()
+
+        prepared = self._prepared("testprov:owner-b")
+        prepared["jpg_file"] = self.dest
+        write_media_files(self._make_services(), prepared, self.conn, commit=False)
+        self.conn.rollback()
+
+        self.assertEqual(self._row(),
+                         ("testprov:owner-a", "telegram_preview", sha, 640, 360),
+                         "the reset lives in the same upsert and transaction")
 
 
 class TestVideoPersistenceChannelHints(unittest.TestCase):

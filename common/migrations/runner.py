@@ -91,6 +91,9 @@ from common.migrations.m0052_legacy_proposal_policy import (
 from common.migrations.m0053_playback_session_diagnostics import (
     migration as playback_session_diagnostics,
 )
+from common.migrations.m0054_synced_files_artwork_provenance import (
+    migration as synced_files_artwork_provenance,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -150,6 +153,7 @@ MIGRATIONS: tuple[Migration, ...] = (
     backup_recovery_history,
     legacy_proposal_policy,
     playback_session_diagnostics,
+    synced_files_artwork_provenance,
 )
 
 

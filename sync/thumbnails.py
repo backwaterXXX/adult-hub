@@ -206,37 +206,55 @@ def _remove_partial_download(tmp_path: Path) -> None:
 
 
 def download_image(url: str, dest_path: Path, *,
-                   services: Optional[ThumbnailServices] = None) -> None:
-    """Download image to dest_path with negative caching on 404 permanent failures."""
+                   services: Optional[ThumbnailServices] = None) -> bool:
+    """Download image to dest_path; True only when this call published the file.
+
+    Negative caching on 404 permanent failures. Reuse of a present file, a
+    skipped retry and any failure all answer False so callers cannot mistake
+    another writer's file for their own publication.
+    """
     svc = _resolve_default_services(services)
     if _reuse_existing_thumbnail(dest_path, url):
-        return
+        return False
     if _recently_failed(dest_path, svc):
-        return
+        return False
     tmp_path = dest_path.with_suffix(".jpg.tmp")
     try:
         data = svc.http_get(url, timeout=15.0)
         if _valid_thumbnail_bytes(data, url):
             _persist_thumbnail(tmp_path, dest_path, data)
-        else:
-            svc.logger.warning("Downloaded thumbnail too small (%d bytes) for %s", len(data), url)
+            return True
+        svc.logger.warning("Downloaded thumbnail too small (%d bytes) for %s", len(data), url)
     except Exception as e:
         _remove_partial_download(tmp_path)
         _log_download_failure(svc, url, dest_path, e)
+    return False
 
+
+def _existing_thumbnail_ok(dest_path: Path, url: str) -> bool:
+    """True when the file already on disk is a valid non-symlink thumbnail."""
+    if dest_path.is_symlink():
+        return False
+    try:
+        return dest_path.is_file() and _valid_thumbnail_bytes(dest_path.read_bytes(), url)
+    except OSError:
+        return False
 
 
 def download_image_if_missing(url: str, dest_path: Path, *,
-                              services: Optional[ThumbnailServices] = None) -> bool:
-    """Create an artwork sidecar only if absent; never replace an existing file."""
+                              services: Optional[ThumbnailServices] = None,
+                              on_published: Optional[Callable[[], None]] = None) -> bool:
+    """Create an artwork sidecar only if absent; never replace an existing file.
+
+    ``on_published`` runs only when this call linked the file into place, which
+    tells callers their bool ``True`` came from their own publication and not
+    from a file another writer created meanwhile.
+    """
     svc = _resolve_default_services(services)
     if dest_path.is_symlink():
         return False
     if dest_path.exists():
-        try:
-            return dest_path.is_file() and _valid_thumbnail_bytes(dest_path.read_bytes(), url)
-        except OSError:
-            return False
+        return _existing_thumbnail_ok(dest_path, url)
     temporary = None
     try:
         data = svc.http_get(url, timeout=15.0)
@@ -250,14 +268,11 @@ def download_image_if_missing(url: str, dest_path: Path, *,
             os.fsync(stream.fileno())
         try:
             os.link(temporary, dest_path, follow_symlinks=False)
-            return True
         except FileExistsError:
-            if dest_path.is_symlink():
-                return False
-            try:
-                return dest_path.is_file() and _valid_thumbnail_bytes(dest_path.read_bytes(), url)
-            except OSError:
-                return False
+            return _existing_thumbnail_ok(dest_path, url)
+        if on_published is not None:
+            on_published()
+        return True
     finally:
         if temporary is not None:
             try:

@@ -791,7 +791,11 @@ CREATE TABLE public.synced_files (
     file_path text NOT NULL,
     video_id text,
     category text,
-    created_at timestamp with time zone
+    created_at timestamp with time zone,
+    artwork_source text DEFAULT 'unknown' NOT NULL,
+    artwork_sha256 text,
+    artwork_width integer,
+    artwork_height integer
 );
 
 CREATE TABLE public.resolver_usage_daily (

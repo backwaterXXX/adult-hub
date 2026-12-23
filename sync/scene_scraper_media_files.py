@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import hashlib
 from pathlib import Path
-from typing import Any, List, Optional
+from typing import Any, List, Optional, Tuple
 import logging
 from common.http_rate_limit import request_with_host_limit
 
@@ -20,6 +20,9 @@ class _MediaTargets:
 
     def __init__(self) -> None:
         self.poster_paths: List[Path] = []
+        # The exact ``synced_files.file_path`` each poster path was resolved
+        # from, so provenance updates can key on the registered row itself.
+        self.poster_names: List[Optional[str]] = []
         self.registered_files = False
 
 
@@ -37,11 +40,12 @@ def _collect_registered_artwork(conn: Any, video_id: str, media_dir: Path, stric
         poster_path = media_path
         if poster_path not in targets.poster_paths:
             targets.poster_paths.append(poster_path)
+            targets.poster_names.append(str(file_path))
 
 
 def _resolve_poster_paths(conn: Optional[Any], video_id: str, media_dir: Path,
-                          strict: bool) -> List[Path]:
-    """Return registered artwork paths; fall back only when one match is unambiguous."""
+                          strict: bool) -> List[Tuple[Optional[str], Path]]:
+    """Return (registered file_path, artwork path) pairs; fall back only on one unambiguous match."""
     targets = _MediaTargets()
     if conn is not None:
         try:
@@ -59,7 +63,8 @@ def _resolve_poster_paths(conn: Optional[Any], video_id: str, media_dir: Path,
                 raise FileNotFoundError(f"Artwork file not found for {video_id}")
             return []
         targets.poster_paths.append(poster_path)
-    return targets.poster_paths
+        targets.poster_names.append(None)
+    return list(zip(targets.poster_names, targets.poster_paths))
 
 
 def _update_media_files(
@@ -79,10 +84,24 @@ def _update_media_files(
             return False
         # Download and refresh the linked scene poster when available.
         if matched.poster_url:
-            for poster_path in poster_paths:
-                poster_saved = _download_scene_poster(
+            for stored_name, poster_path in poster_paths:
+                if _download_scene_poster(
                     matched.poster_url, poster_path, video_id, http_client=http_client,
-                ) or poster_saved
+                ):
+                    poster_saved = True
+                    if conn is not None and stored_name:
+                        from sync.artwork_metadata import (
+                            ARTWORK_SOURCE_SCENE_POSTER,
+                            record_artwork_metadata,
+                        )
+
+                        record_artwork_metadata(
+                            conn,
+                            stored_path=stored_name,
+                            video_id=video_id,
+                            source=ARTWORK_SOURCE_SCENE_POSTER,
+                            path=poster_path,
+                        )
     except Exception as e:
         if strict:
             raise

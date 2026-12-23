@@ -1207,7 +1207,7 @@ class Stage6DVerificationTests(unittest.TestCase):
             def execute(self, sql, params=None):
                 captured_sql.append(sql)
                 if "AS junk_studio_matches_channel" in sql:
-                    return _FakeCursor([(10, 5, 1, 2, 3, 4, 5, 1, 2, 1, 3)])
+                    return _FakeCursor([(10, 5, 1, 0, 2, 1, 2, 3, 4, 5, 1, 2, 1, 0, 1, 1, 3)])
                 if "FROM video_proposals" in sql:
                     return _FakeCursor([(0,)])
                 return _FakeCursor([])

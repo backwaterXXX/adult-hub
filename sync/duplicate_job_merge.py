@@ -80,6 +80,7 @@ class _KeeperMerge:
         self.k_studio = (self.k_vid.get('studio') or '').strip()
         self.metadata_fields = ('title', 'plot', 'studio', 'date_released')
         self.metadata_candidates = {field: [] for field in self.metadata_fields}
+        self.scene_match_taken = False
         self.list_override_candidates = {'performers': [], 'tags': []}
         self.performer_candidates = []
         # A hand-written cast list on the keeper, and whether the keeper owns it:
@@ -129,14 +130,25 @@ def _collect_loser_candidates(merge: _KeeperMerge, l_vid: dict, loser_overrides:
             merge.metadata_candidates[field].append((1000, merge.override_time, True, str(value)))
 
 
-def _copy_scene_match_and_thumbnail(k_vid: dict, l_vid: dict) -> None:
+def _copy_scene_match_and_thumbnail(k_vid: dict, l_vid: dict) -> bool:
+    """Take over the donor's scene match as one group; report whether it happened.
+
+    The stamp belongs to the match, not to the row: copying the identity fields
+    without the date is what produced keepers with a scene match that no report
+    can date. A donor without a stamp carries a NULL over; that is the match's
+    real state, not something to fill with the current time.
+    """
+    taken = False
     if (not k_vid.get('scene_match_external_id') and l_vid.get('scene_match_external_id')):
         k_vid['scene_match_source'] = l_vid.get('scene_match_source')
         k_vid['scene_match_external_id'] = l_vid.get('scene_match_external_id')
         k_vid['scene_match_url'] = l_vid.get('scene_match_url')
         k_vid['scene_match_confidence'] = l_vid.get('scene_match_confidence')
+        k_vid['scene_matched_at'] = l_vid.get('scene_matched_at')
+        taken = True
     if not k_vid.get('thumbnail') and l_vid.get('thumbnail'):
         k_vid['thumbnail'] = l_vid.get('thumbnail')
+    return taken
 
 
 def _attach_loser_source(conn, keeper: str, loser: str, now) -> None:
@@ -274,7 +286,8 @@ def _merge_loser(conn, merge: _KeeperMerge, keeper: str, job_id, payload: dict, 
         }
     loser_override_time = _epoch(loser_override_row[1]) if loser_override_row else 0.0
     _collect_loser_candidates(merge, l_vid, loser_overrides, loser_override_time)
-    _copy_scene_match_and_thumbnail(merge.k_vid, l_vid)
+    if _copy_scene_match_and_thumbnail(merge.k_vid, l_vid):
+        merge.scene_match_taken = True
     if conn.execute('SELECT 1 FROM videos WHERE id=%s', (loser,)).fetchone():
         clean_sources = _check_source_inventory(conn, loser, snapshot)
         if 'sources' not in snapshot:
@@ -348,14 +361,23 @@ def _finalize_keeper_row(conn, merge: _KeeperMerge, keeper: str, job_id, snapsho
     _apply_list_override_winners(merge)
     resolved = _resolve_merged_cast(conn, merge, keeper)
     cast = resolved['cast']
-    conn.execute('UPDATE videos SET title=%s,plot=%s,studio=%s,date_released=%s,thumbnail=%s,performers=%s,categories=%s,tags=%s,scene_match_source=%s,scene_match_external_id=%s,scene_match_url=%s,scene_match_confidence=%s WHERE id=%s',
-                 (k_vid.get('title'), k_vid.get('plot'), k_vid.get('studio'),
-                  k_vid.get('date_released'), k_vid.get('thumbnail'),
-                  _core.json.dumps(cast, ensure_ascii=False),
-                  _core.json.dumps(sorted(merge.merged_cats), ensure_ascii=False),
-                  _core.json.dumps(sorted(merge.merged_tags), ensure_ascii=False),
-                  k_vid.get('scene_match_source'), k_vid.get('scene_match_external_id'),
-                  k_vid.get('scene_match_url'), k_vid.get('scene_match_confidence'), keeper))
+    assignments = ('title=%s,plot=%s,studio=%s,date_released=%s,thumbnail=%s,performers=%s,'
+                   'categories=%s,tags=%s,scene_match_source=%s,scene_match_external_id=%s,'
+                   'scene_match_url=%s,scene_match_confidence=%s')
+    params = [k_vid.get('title'), k_vid.get('plot'), k_vid.get('studio'),
+              k_vid.get('date_released'), k_vid.get('thumbnail'),
+              _core.json.dumps(cast, ensure_ascii=False),
+              _core.json.dumps(sorted(merge.merged_cats), ensure_ascii=False),
+              _core.json.dumps(sorted(merge.merged_tags), ensure_ascii=False),
+              k_vid.get('scene_match_source'), k_vid.get('scene_match_external_id'),
+              k_vid.get('scene_match_url'), k_vid.get('scene_match_confidence')]
+    if merge.scene_match_taken:
+        # Only a taken-over match moves the stamp; without one the keeper's own
+        # date must stay byte-identical, not be rewritten from the seconds-rounded
+        # value the snapshot read carries.
+        assignments += ',scene_matched_at=%s'
+        params.append(k_vid.get('scene_matched_at'))
+    conn.execute(f'UPDATE videos SET {assignments} WHERE id=%s', (*params, keeper))
     if merge.merged_override_fields:
         conn.execute('INSERT INTO video_metadata_overrides (video_id,fields,revision,updated_at) VALUES (%s,%s,1,CURRENT_TIMESTAMP) ON CONFLICT (video_id) DO UPDATE SET fields=EXCLUDED.fields,revision=video_metadata_overrides.revision+1,updated_at=CURRENT_TIMESTAMP',
                      (keeper, _core.json.dumps(merge.merged_override_fields, ensure_ascii=False)))

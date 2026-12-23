@@ -71,7 +71,7 @@ class StartScreenRetryTests(unittest.TestCase):
         extract = mock.Mock(return_value=extract_result)
         dest = Path("/media/adult/item.jpg")
         with mock.patch.object(handlers, "_core", core), \
-                mock.patch.object(handlers, "_artwork_destination", return_value=dest), \
+                mock.patch.object(handlers, "_artwork_destination", return_value=(dest, dest.name)), \
                 mock.patch.object(handlers, "_artwork_api_base", return_value="http://resolver:8090/admin"), \
                 mock.patch.object(handlers, "_artwork_variant", return_value=None), \
                 mock.patch.object(handlers, "_artwork_already_valid", return_value=False), \

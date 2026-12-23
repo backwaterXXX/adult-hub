@@ -398,7 +398,7 @@ def _artwork_destination(conn, video_id: str, payload: dict, media_dir, resolve_
     dest = resolve_media_path(selected_path, media_dir).with_suffix(".jpg")
     if dest.is_symlink():
         raise ValueError("Artwork destination must not be a symlink.")
-    return dest
+    return dest, selected_path
 
 
 def _artwork_already_valid(dest) -> bool:
@@ -457,7 +457,7 @@ def _thumbnail_http_get(url: str, timeout: float = 15.0, **_kwargs) -> bytes:
         return response.content
 
 
-def _artwork_thumbnail_fallback(conn, video_id: str, dest) -> str:
+def _artwork_thumbnail_fallback(conn, video_id: str, dest, stored_path: str = "") -> str:
     """Store the provider preview when ffmpeg cannot decode the stream.
 
     Telegram keeps some files as undecodable previews, so frame extraction fails
@@ -493,7 +493,15 @@ def _artwork_thumbnail_fallback(conn, video_id: str, dest) -> str:
             # The preview is a retry path, not a cache: never skip it on a marker.
             fail_ttl_seconds=0,
         )
-        if download_image_if_missing(fetch_url, dest, services=services):
+        preview_existed = Path(dest).exists()
+        published_here = False
+
+        def _mark_published():
+            nonlocal published_here
+            published_here = True
+
+        if download_image_if_missing(fetch_url, dest, services=services,
+                                     on_published=_mark_published):
             # A message whose only thumb is 90x50 answers with a preview no card
             # can use, and storing it would mark the item finished and re-queue
             # it again on the next pass. Treat it as the missing preview it is,
@@ -504,6 +512,19 @@ def _artwork_thumbnail_fallback(conn, video_id: str, dest) -> str:
                 except OSError:
                     pass
                 return "missing"
+            if not preview_existed and published_here and stored_path:
+                # This call linked the file and nothing occupied the path
+                # before: record the provenance from the bytes just published.
+                # A file that merely appeared during the retry earns no label.
+                from sync.artwork_metadata import download_source_for_url, record_artwork_metadata
+
+                record_artwork_metadata(
+                    conn,
+                    stored_path=stored_path,
+                    video_id=video_id,
+                    source=download_source_for_url(fetch_url),
+                    path=dest,
+                )
             return "stored"
         return "error"
     except Exception as exc:
@@ -536,6 +557,23 @@ def _prewarm_artwork_derivatives(dest) -> None:
         logger.debug("artwork derivative prewarm failed for %s", dest, exc_info=True)
 
 
+def _record_generated_artwork_metadata(conn, dest, stored_path, video_id, source) -> None:
+    """Tag the registered row with the bytes this artwork job just published.
+
+    A metadata failure must not discard an otherwise successful poster: the
+    file is already published, so the job records the problem and continues.
+    """
+    if not stored_path:
+        return
+    from sync.artwork_metadata import record_artwork_metadata
+
+    try:
+        record_artwork_metadata(conn, stored_path=stored_path, video_id=video_id,
+                                source=source, path=dest)
+    except Exception:
+        logger.warning("Could not record artwork provenance for %s", video_id, exc_info=True)
+
+
 def _action_artwork_generate(conn, job_id, payload, media_dir, services):  # noqa: C901 - deferral branches
     if transfer_priority.action_deferred("artwork_generate"):
         raise PlaybackDeferred("artwork generation deferred for active playback")
@@ -548,7 +586,7 @@ def _action_artwork_generate(conn, job_id, payload, media_dir, services):  # noq
 
     video_id, offset, timeout = _artwork_generate_request(payload, DEFAULT_ARTWORK_EXTRACTION_TIMEOUT)
     _core._record_job_progress(conn, job_id, "generating_artwork")
-    dest = _artwork_destination(conn, video_id, payload, media_dir, resolve_media_path)
+    dest, stored_path = _artwork_destination(conn, video_id, payload, media_dir, resolve_media_path)
     if payload.get("only_if_artwork_invalid") is True and _artwork_already_valid(dest):
         return {"local_state": "artwork_already_valid", "skipped": True}, True
     api_base = _artwork_api_base()
@@ -566,7 +604,7 @@ def _action_artwork_generate(conn, job_id, payload, media_dir, services):  # noq
     if not success and _is_deferred_artwork_error(error):
         _raise_artwork_deferral(stream_url)
     if not success:
-        preview = _artwork_thumbnail_fallback(conn, video_id, dest)
+        preview = _artwork_thumbnail_fallback(conn, video_id, dest, stored_path)
         if preview == "stored":
             _prewarm_artwork_derivatives(dest)
             return {"local_state": "artwork_from_thumbnail", "variant": "thumbnail"}, True
@@ -585,6 +623,10 @@ def _action_artwork_generate(conn, job_id, payload, media_dir, services):  # noq
             studio = str(source[1] or "") if source else ""
             if write_placeholder_artwork(dest, title=title, studio=studio):
                 _prewarm_artwork_derivatives(dest)
+                from sync.artwork_metadata import ARTWORK_SOURCE_UNKNOWN
+
+                _record_generated_artwork_metadata(conn, dest, stored_path, video_id,
+                                                   ARTWORK_SOURCE_UNKNOWN)
                 return {"local_state": "artwork_placeholder"}, True
         try:
             import httpx
@@ -608,6 +650,10 @@ def _action_artwork_generate(conn, job_id, payload, media_dir, services):  # noq
     poor_exposure_kept = _retry_better_exposure(conn, video_id, dest, stream_url, extract_video_frame,
                                                 offset=offset, timeout=timeout)
     _prewarm_artwork_derivatives(dest)
+    from sync.artwork_metadata import ARTWORK_SOURCE_GENERATED_FRAME
+
+    _record_generated_artwork_metadata(conn, dest, stored_path, video_id,
+                                       ARTWORK_SOURCE_GENERATED_FRAME)
     result = {"local_state": "artwork_generated",
               "variant": str(variant or "original")}
     if poor_exposure_kept:

@@ -24,6 +24,10 @@ def _delete_batches(conn: db.Connection, statement: str) -> int:
 def prune_history(conn: db.Connection | None = None) -> dict[str, int]:
     """Delete reversible or append-only history older than the retention window (10 days).
 
+    ``external_metadata_attempts`` rows additionally survive until their
+    scheduled ``next_attempt_at`` is 10 days overdue, preserving retry and
+    refresh state (30-day no_match, 180-day found).
+
     Current active decisions, active quarantines, and running jobs are retained.
     A quarantine's source audit job is retained until the quarantine record is
     itself eligible for removal.
@@ -67,10 +71,18 @@ def prune_history(conn: db.Connection | None = None) -> dict[str, int]:
                 )
                 DELETE FROM admin_operation_plans p USING expired e WHERE p.plan_id=e.plan_id
             """,
+            # Metadata identity/refresh state must outlive its own schedule: a
+            # 10-day prune would erase no_match (30d) and found (180d) refresh
+            # locks and let scrapers re-query providers far more often than the
+            # cadence in ``common.external_metadata``. Keep the 10-day floor and
+            # require the scheduled follow-up to be overdue by the same window,
+            # so a late worker still finds its retry state. next_attempt_at is
+            # NOT NULL in the baseline schema, so no NULL branch is needed.
             "external_metadata_attempts": """
                 WITH expired AS (
                     SELECT entity_type,entity_key,source FROM external_metadata_attempts
                     WHERE updated_at < now() - interval '10 days'
+                      AND next_attempt_at < now() - interval '10 days'
                     ORDER BY updated_at,entity_type,entity_key,source LIMIT %s
                     FOR UPDATE SKIP LOCKED
                 )

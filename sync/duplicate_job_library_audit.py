@@ -38,7 +38,11 @@ def _missing_metadata_fields(effective: dict, source: dict) -> list:
     item was reported as missing a studio).
     """
     missing_fields = []
-    enrichable = bool(str(source.get("scene_matched_at") or "").strip())
+    # A lone scene_matched_at is the October-2026 negative cache ("checked, no
+    # match"), not an identification; only a full (source, external_id) pair
+    # means there is something to enrich from (raport 9D, Etap 9C).
+    enrichable = bool(str(source.get("scene_match_source") or "").strip()) and \
+        bool(str(source.get("scene_match_external_id") or "").strip())
     if not str(effective.get("title") or "").strip():
         missing_fields.append("title")
     if enrichable and not effective.get("performers"):

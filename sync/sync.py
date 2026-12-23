@@ -511,9 +511,11 @@ def download_image(url: str, dest_path: Path):
     return _download_image_impl(url, dest_path, services=_thumbnail_services())
 
 
-def download_image_if_missing(url: str, dest_path: Path) -> bool:
+def download_image_if_missing(url: str, dest_path: Path,
+                              *, on_published: Optional[Callable[[], None]] = None) -> bool:
     from sync.thumbnails import download_image_if_missing as _download_if_missing
-    return _download_if_missing(url, dest_path, services=_thumbnail_services())
+    return _download_if_missing(url, dest_path, services=_thumbnail_services(),
+                                on_published=on_published)
 
 
 

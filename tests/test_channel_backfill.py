@@ -141,7 +141,9 @@ class MissingMetadataRuleTests(unittest.TestCase):
 
         unmatched = _missing_metadata_fields({"title": "T", "studio": ""}, {"thumbnail": "x"})
         matched = _missing_metadata_fields(
-            {"title": "T", "studio": ""}, {"thumbnail": "x", "scene_matched_at": "2026-01-01"}
+            {"title": "T", "studio": ""},
+            {"thumbnail": "x", "scene_matched_at": "2026-01-01",
+             "scene_match_source": "stashdb:oshash", "scene_match_external_id": "s-1"},
         )
 
         self.assertNotIn("studio", unmatched)

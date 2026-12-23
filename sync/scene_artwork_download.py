@@ -44,8 +44,8 @@ def _import_scene_sources():
     )
 
 
-def _artwork_target(conn, media_dir: Path, video_id: str) -> Path:
-    """Return the registered ``.jpg`` path for the video."""
+def _artwork_target(conn, media_dir: Path, video_id: str) -> tuple[Path, str]:
+    """Return the registered ``.jpg`` path for the video and its stored row name."""
     from sync.media_files import resolve_media_path
     file_rows = conn.execute(
         "SELECT file_path FROM synced_files WHERE video_id=%s ORDER BY file_path",
@@ -53,9 +53,10 @@ def _artwork_target(conn, media_dir: Path, video_id: str) -> Path:
     ).fetchall()
     root = media_dir.resolve()
     for file_row in file_rows:
-        candidate = resolve_media_path(str(file_row[0]), media_dir)
+        stored_path = str(file_row[0])
+        candidate = resolve_media_path(stored_path, media_dir)
         if candidate.is_relative_to(root) and not candidate.is_symlink():
-            return candidate
+            return candidate, stored_path
     raise ValueError("Target media file not found in library.")
 
 
@@ -81,19 +82,37 @@ class _ArtworkSearch:
     contacted when earlier ones did not yield a saved poster.
     """
 
-    def __init__(self, video_id: str, artwork_path: Path, duration, sources):
+    def __init__(self, video_id: str, artwork_path: Path, duration, sources,
+                 conn=None, stored_path: str = ""):
         self.video_id = video_id
         self.artwork_path = artwork_path
         self.duration = duration
         self.sources = sources
+        self.conn = conn
+        self.stored_path = stored_path
         self.matches: list[tuple[str, object]] = []
         self.lookup_error = False
 
     def save_from(self, start: int = 0):
         for provider, scene in self.matches[start:]:
             if self.sources.download_scene_poster(scene.poster_url, self.artwork_path, self.video_id):
+                self._record_saved_poster()
                 return provider
         return None
+
+    def _record_saved_poster(self) -> None:
+        """Tag the registered row with the scene-poster bytes just published."""
+        if self.conn is None or not self.stored_path:
+            return
+        from sync.artwork_metadata import ARTWORK_SOURCE_SCENE_POSTER, record_artwork_metadata
+
+        record_artwork_metadata(
+            self.conn,
+            stored_path=self.stored_path,
+            video_id=self.video_id,
+            source=ARTWORK_SOURCE_SCENE_POSTER,
+            path=self.artwork_path,
+        )
 
     def add_linked_matches(self, scene_id: str, source: str) -> None:
         if not scene_id:
@@ -174,8 +193,9 @@ def download_artwork_for_video(conn, media_dir: Path, video_id: str) -> dict:
         raise ValueError("Video no longer exists in the library.")
     title, duration, match_source, external_id = row
 
-    artwork_path = _artwork_target(conn, media_dir, video_id)
-    search = _ArtworkSearch(video_id, artwork_path, duration, _import_scene_sources())
+    artwork_path, stored_path = _artwork_target(conn, media_dir, video_id)
+    search = _ArtworkSearch(video_id, artwork_path, duration, _import_scene_sources(),
+                            conn=conn, stored_path=stored_path)
     search.add_linked_matches(str(external_id or "").strip(), str(match_source or "").casefold())
     saved_provider = search.save_from()
     if saved_provider:

@@ -278,17 +278,40 @@ def _record_primary_video_source(
 
 
 def register_media_file(conn: db.Connection, prepared: Dict[str, Any],
-                        time_fn: Callable[[], float] = time.time) -> None:
-    """Keep the poster path available to artwork and catalog maintenance code."""
-    conn.execute("""INSERT INTO synced_files (file_path, video_id, category, created_at)
-        VALUES (%s, %s, %s, %s)
+                        time_fn: Callable[[], float] = time.time, *,
+                        reset_provenance: bool = False) -> None:
+    """Keep the poster path available to artwork and catalog maintenance code.
+
+    A path rebound to another video (or registered while its file is absent)
+    loses the previous publication's provenance in this same upsert, so a new
+    owner never inherits a stale hash, source or dimensions. Re-registering the
+    same video over an unchanged file keeps the recorded metadata.
+    """
+    reset = reset_provenance
+    conn.execute("""INSERT INTO synced_files (file_path, video_id, category, created_at,
+            artwork_source, artwork_sha256, artwork_width, artwork_height)
+        VALUES (%s, %s, %s, %s, 'unknown', NULL, NULL, NULL)
         ON CONFLICT (file_path) DO UPDATE SET
             video_id = EXCLUDED.video_id,
             category = EXCLUDED.category,
-            created_at = EXCLUDED.created_at""", (prepared["jpg_file"].name,
-                                 prepared["comp_id"],
-                                 ", ".join(sorted(prepared.get("genres") or [])),
-                                 int(time_fn())))
+            created_at = EXCLUDED.created_at,
+            artwork_source = CASE
+                WHEN %s OR EXCLUDED.video_id IS DISTINCT FROM synced_files.video_id
+                    THEN 'unknown' ELSE synced_files.artwork_source END,
+            artwork_sha256 = CASE
+                WHEN %s OR EXCLUDED.video_id IS DISTINCT FROM synced_files.video_id
+                    THEN NULL ELSE synced_files.artwork_sha256 END,
+            artwork_width = CASE
+                WHEN %s OR EXCLUDED.video_id IS DISTINCT FROM synced_files.video_id
+                    THEN NULL ELSE synced_files.artwork_width END,
+            artwork_height = CASE
+                WHEN %s OR EXCLUDED.video_id IS DISTINCT FROM synced_files.video_id
+                    THEN NULL ELSE synced_files.artwork_height END""",
+                 (prepared["jpg_file"].name,
+                  prepared["comp_id"],
+                  ", ".join(sorted(prepared.get("genres") or [])),
+                  int(time_fn()),
+                  reset, reset, reset, reset))
 
 
 _EXISTING_VIDEO_ROW_COLUMNS = (
@@ -601,9 +624,27 @@ def write_media_files(services: VideoPersistenceServices, prepared: Dict[str, An
                       conn: db.Connection, *, commit: bool = True) -> None:
     """Publish the thumbnail and register its stable artwork path."""
     thumb_url = prepared.get("thumb_url")
-    if thumb_url and not prepared["jpg_file"].exists():
-        services.download_image(thumb_url, prepared["jpg_file"])
-    register_media_file(conn, prepared, time_fn=services.time_fn)
+    jpg_file = prepared["jpg_file"]
+    published_new_image = False
+    if thumb_url and not jpg_file.exists():
+        # Only a confirmed publication counts: a file that merely appeared
+        # (another writer, a skipped retry) never inherits this download's URL.
+        published_new_image = bool(services.download_image(thumb_url, jpg_file)) \
+            and jpg_file.exists()
+    register_media_file(
+        conn, prepared, time_fn=services.time_fn,
+        reset_provenance=not published_new_image and not jpg_file.exists(),
+    )
+    if published_new_image:
+        from sync.artwork_metadata import download_source_for_url, record_artwork_metadata
+
+        record_artwork_metadata(
+            conn,
+            stored_path=jpg_file.name,
+            video_id=prepared["comp_id"],
+            source=download_source_for_url(thumb_url),
+            path=jpg_file,
+        )
     if commit:
         conn.commit()
 

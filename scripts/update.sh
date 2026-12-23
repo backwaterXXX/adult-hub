@@ -32,7 +32,7 @@ Options:
 Environment:
   APP_VERSION              Target release tag (must match VERSION when both are set)
   CONFIRM_SCHEMA_UPGRADE   Set to 1 only after taking and verifying a fresh backup
-                           when the database schema is behind (51 -> 52). The script
+                           when the database schema is behind (53 -> 54). The script
                            checks the confirmation flag; it does not verify the backup.
   UPDATE_MIN_FREE_DISK_MB  Minimum free space required before changing state (default: 1024)
 EOF
@@ -195,10 +195,10 @@ fi
 # `ps --format json` prints `"unhealthy"`, which a `grep healthy` matches, so
 # nothing here compares text: the container is inspected and its state read.
 UPDATE_READY_TIMEOUT_SECONDS="${UPDATE_READY_TIMEOUT_SECONDS:-180}"
-# Schema that still predates this release's migration (0053). Below or equal to
+# Schema that still predates this release's migration (0054). Below or equal to
 # it, an old image is still compatible; above it, an old image must not return.
-MAX_OLD_SCHEMA=52
-LATEST_SCHEMA=53
+MAX_OLD_SCHEMA=53
+LATEST_SCHEMA=54
 MIN_FREE_DISK_MB="${UPDATE_MIN_FREE_DISK_MB:-1024}"
 
 compose_standalone() {
