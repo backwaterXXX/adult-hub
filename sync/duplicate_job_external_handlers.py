@@ -1040,6 +1040,8 @@ def _action_phash_generation(conn, job_id, payload, media_dir, services):
         "no_frames": 0,
         "skipped_disabled": 0,
         "errors": 0,
+        "dedup_reused": 0,
+        "dedup_wait_timeout": 0,
     }
     kwargs = {
         "limit": limit,
@@ -1060,6 +1062,8 @@ def _action_phash_generation(conn, job_id, payload, media_dir, services):
         "face_analysis_no_frames": int(face_stats.get("no_frames", 0)),
         "face_analysis_skipped": int(face_stats.get("skipped_disabled", 0)),
         "face_analysis_errors": int(face_stats.get("errors", 0)),
+        "phash_dedup_reused": int(face_stats.get("dedup_reused", 0)),
+        "phash_dedup_wait_timeout": int(face_stats.get("dedup_wait_timeout", 0)),
         "batch_limit": limit,
         "local_state": "phash_generation_completed",
     }, False

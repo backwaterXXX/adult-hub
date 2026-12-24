@@ -412,6 +412,26 @@ def defer_for_playback(db_url: str | None, job: dict) -> bool:
         conn.close()
 
 
+def defer_dedup(db_url: str | None, job: dict) -> bool:
+    """Return a job to the queue without consuming an attempt after dedup wait."""
+    conn = db.connect(db_url)
+    try:
+        changed = conn.execute(
+            """UPDATE video_phash_jobs SET state='queued',attempts=GREATEST(attempts-1,0),
+               available_at=CURRENT_TIMESTAMP,lease_token=NULL,lease_until=NULL,
+               processing_started_at=NULL,error_code=NULL,error_detail='',
+               updated_at=CURRENT_TIMESTAMP WHERE id=%s AND state='processing' AND lease_token=%s""",
+            (job["id"], job["lease_token"]),
+        ).rowcount
+        conn.commit()
+        return changed == 1
+    except Exception:
+        conn.rollback()
+        raise
+    finally:
+        conn.close()
+
+
 def defer_until_daily_reset(db_url: str | None, job: dict) -> bool:
     """Keep daily-budget-limited work queued until the transfer budget resets."""
     reset_at = next_daily_reset_timestamp()

@@ -293,6 +293,23 @@ def _upsert_scheduled_phash_job(
     return str(row[0]) if row is not None else None
 
 
+def active_foreign_phash_job(conn: Any, video_id: str) -> dict[str, Any] | None:
+    """An active pHash job owned by somebody else (e.g. the resolver)."""
+    row = conn.execute(
+        "SELECT id, state, submitted_by_user_id, source_kind FROM video_phash_jobs"
+        " WHERE video_id = %s AND algorithm_version = %s AND decoder_profile = %s"
+        "   AND job_kind = 'phash' AND state = ANY(%s)"
+        "   AND submitted_by_user_id IS DISTINCT FROM %s LIMIT 1",
+        (str(video_id), PHASH_ALGORITHM_VERSION, PHASH_DECODER_PROFILE,
+         list(ACTIVE_PHASH_STATES), SCHEDULED_PHASH_OWNER),
+    ).fetchone()
+    if row is None:
+        return None
+    return {"job_id": str(row[0]), "state": str(row[1]),
+            "submitted_by": str(row[2]) if row[2] else None,
+            "source_kind": str(row[3]) if row[3] else None}
+
+
 def _blocking_phash_job(conn: Any, video_id: str) -> dict[str, Any] | None:
     """The foreign pHash job that kept the scheduled run from taking the slot."""
     row = conn.execute(
