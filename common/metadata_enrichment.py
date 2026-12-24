@@ -34,6 +34,7 @@ from psycopg.types.json import Jsonb
 
 from common.managed_sources import canonical_channel_id
 from common.material_relation import IDENTICAL
+from common.metadata_enrichment_guard import install_guards, release_guards
 from common.metadata_enrichment_quality import (
     AUTO_ENRICHABLE_FIELDS,
     FIELD_POLICY_MAP,
@@ -1049,17 +1050,18 @@ def _apply_one_candidate(
     prelocked_losers: set[str],
     policy_enabled: bool,
     approved_aliases: dict[str, str] | None,
-) -> tuple[bool, int, list[dict[str, str]]]:
+) -> tuple[bool, int, list[dict[str, str]], dict[str, str]]:
+    """Fill one video; return ``(applied, fields, skips, protection_per_field)``."""
     video_id = item["video_id"]
     event_key = f"metadata_enrichment:{batch_id}:{video_id}"
     if conn.execute("SELECT 1 FROM admin_audit_events WHERE event_key = %s", (event_key,)).fetchone():
-        return False, 0, [{"video_id": video_id, "reason": "already_applied"}]
+        return False, 0, [{"video_id": video_id, "reason": "already_applied"}], {}
     if locked is None:
-        return False, 0, [{"video_id": video_id, "reason": "video_missing"}]
+        return False, 0, [{"video_id": video_id, "reason": "video_missing"}], {}
     if _keeper_fingerprint(locked) != item.get("source_fingerprint"):
-        return False, 0, [{"video_id": video_id, "reason": "source_changed_since_preview"}]
+        return False, 0, [{"video_id": video_id, "reason": "source_changed_since_preview"}], {}
     if any(dup["loser_id"] not in prelocked_losers for dup in live_dups):
-        return False, 0, [{"video_id": video_id, "reason": "duplicate_set_changed_during_lock"}]
+        return False, 0, [{"video_id": video_id, "reason": "duplicate_set_changed_during_lock"}], {}
 
     updates: dict[str, Any] = {}
     audit_changes: dict[str, dict[str, Any]] = {}
@@ -1083,10 +1085,15 @@ def _apply_one_candidate(
             "batch_id": batch_id,
         }
     if not updates:
-        return False, 0, skips or [{"video_id": video_id, "reason": "no_eligible_fields"}]
+        return False, 0, skips or [{"video_id": video_id, "reason": "no_eligible_fields"}], {}
     _update_video_fields(conn, video_id, updates)
+    # §10.2: the written value must outlive this transaction, so record exactly which
+    # fields it covers; sync paths skip a field only while this value is still present.
+    protection = install_guards(conn, batch_id=batch_id, video_id=video_id, values=updates)
+    for field, state in protection.items():
+        audit_changes[field]["protection"] = state
     _record_batch_audit(conn, event_key=event_key, video_id=video_id, changes=audit_changes)
-    return True, len(updates), skips
+    return True, len(updates), skips, protection
 
 
 def _queue_approved_conflicts(conn, conflicts: list[dict[str, Any]], *, batch_id: str, proposal_limit: int) -> int:
@@ -1278,6 +1285,8 @@ def apply_enrichment_batch(
                 "already_completed": True,
                 "applied_videos": 0,
                 "applied_fields": 0,
+                "guards_installed": int(prior_result.get("guards_installed") or 0),
+                "guard_conflicts": int(prior_result.get("guard_conflicts") or 0),
                 "total_applied_videos": len(prior_result.get("applied_videos") or []),
                 "skipped": [],
                 "conflicts_queued": 0,
@@ -1304,6 +1313,8 @@ def apply_enrichment_batch(
         )
         applied_now = 0
         fields_now = 0
+        guards_installed = 0
+        guard_conflicts = 0
         skipped: list[dict[str, str]] = []
         for item in ordered_candidates:
             if item["video_id"] in applied_set:
@@ -1314,7 +1325,7 @@ def apply_enrichment_batch(
                 continue
             # Re-read automation rule with FOR SHARE so concurrent disable blocks or stops cleanly.
             policy_enabled = _automation_policy_enabled(conn, for_share=True)
-            did_apply, field_count, item_skips = _apply_one_candidate(
+            did_apply, field_count, item_skips, protection = _apply_one_candidate(
                 conn,
                 batch_id=safe_batch,
                 item=item,
@@ -1330,6 +1341,8 @@ def apply_enrichment_batch(
                 applied_set.add(item["video_id"])
                 applied_now += 1
                 fields_now += field_count
+                guards_installed += sum(1 for state in protection.values() if state == "installed")
+                guard_conflicts += sum(1 for state in protection.values() if state != "installed")
         eligible_conflicts, conflict_skips = _filter_verified_conflicts(
             conn,
             planned_conflicts,
@@ -1372,6 +1385,8 @@ def apply_enrichment_batch(
         "already_completed": False,
         "applied_videos": applied_now,
         "applied_fields": fields_now,
+        "guards_installed": guards_installed,
+        "guard_conflicts": guard_conflicts,
         "total_applied_videos": len(applied_videos),
         "skipped": skipped,
         "conflicts_queued": queued,
@@ -1399,6 +1414,23 @@ def _preserved_entry(cur_norm: Any, safe_batch: str, reason: str, *, overridden:
     }
 
 
+def _rollback_field_decision(conn, *, video_id: str, field: str, entry: dict[str, Any],
+                             locked: dict[str, Any], batch_event_id: int) -> tuple[Any, Any, str, bool]:
+    """Classify one enriched field for rollback: (current, revert_to, reason, overridden).
+
+    ``revert_to`` is None when the field must stay as it is; the reason names the
+    keeper: a manual override, a newer edit, or a value this batch no longer owns.
+    """
+    cur_norm = normalize_value(field, locked.get(field))
+    if field in locked["overrides"]:
+        return cur_norm, None, "preserved_manual_override", True
+    if _has_newer_field_event(conn, video_id=video_id, field=field, batch_event_id=batch_event_id):
+        return cur_norm, None, "preserved_newer_edit", False
+    if cur_norm != normalize_value(field, entry.get("after")):
+        return cur_norm, None, "preserved_value_changed", False
+    return cur_norm, normalize_value(field, entry.get("before")), "reverted_enrichment_batch", False
+
+
 def _rollback_one_video(
     conn,
     *,
@@ -1407,10 +1439,11 @@ def _rollback_one_video(
     batch_event_id: int,
     changes: dict[str, Any],
     locked: dict[str, Any] | None,
-) -> tuple[int, int, int]:
+) -> tuple[int, int, int, int, int]:
+    """Revert one video; return (reverted, manual, changed, guards_released, guards_held)."""
     rollback_key = f"metadata_enrichment_rollback:{safe_batch}:{video_id}"
     if locked is None:
-        return 0, 0, 0
+        return 0, 0, 0, 0, 0
     updates: dict[str, Any] = {}
     rollback_changes: dict[str, dict[str, Any]] = {}
     manual_edits = 0
@@ -1418,34 +1451,44 @@ def _rollback_one_video(
     for field, entry in sorted(changes.items()):
         if field not in AUTO_ENRICHABLE_FIELDS or not isinstance(entry, dict):
             continue
-        cur_norm = normalize_value(field, locked.get(field))
-        if field in locked["overrides"]:
-            manual_edits += 1
-            rollback_changes[field] = _preserved_entry(cur_norm, safe_batch, "preserved_manual_override", overridden=True)
-        elif _has_newer_field_event(conn, video_id=video_id, field=field, batch_event_id=batch_event_id):
-            changed_fields += 1
-            rollback_changes[field] = _preserved_entry(cur_norm, safe_batch, "preserved_newer_edit", overridden=False)
-        elif cur_norm != normalize_value(field, entry.get("after")):
-            changed_fields += 1
-            rollback_changes[field] = _preserved_entry(cur_norm, safe_batch, "preserved_value_changed", overridden=False)
-        else:
-            before_val = normalize_value(field, entry.get("before"))
-            updates[field] = before_val
-            rollback_changes[field] = {
-                "before": cur_norm,
-                "after": before_val,
-                "before_overridden": False,
-                "after_overridden": False,
-                "source": f"rollback:{safe_batch}",
-                "reason": "reverted_enrichment_batch",
-                "batch_id": safe_batch,
-            }
+        cur_norm, before_val, reason, overridden = _rollback_field_decision(
+            conn, video_id=video_id, field=field, entry=entry,
+            locked=locked, batch_event_id=batch_event_id,
+        )
+        if before_val is None:
+            manual_edits += int(overridden)
+            changed_fields += int(not overridden)
+            rollback_changes[field] = _preserved_entry(
+                cur_norm, safe_batch, reason, overridden=overridden)
+            continue
+        updates[field] = before_val
+        rollback_changes[field] = {
+            "before": cur_norm,
+            "after": before_val,
+            "before_overridden": False,
+            "after_overridden": False,
+            "source": f"rollback:{safe_batch}",
+            "reason": reason,
+            "batch_id": safe_batch,
+        }
+    released: list[str] = []
+    held: list[str] = []
     if updates:
         _update_video_fields(conn, video_id, updates)
+        # Release protection for exactly the fields this batch wrote and is now
+        # handing back; a row another batch owns stays, and a field that only
+        # changed hands keeps the protection its new owner recorded.
+        released, held = release_guards(
+            conn, batch_id=safe_batch, video_id=video_id, fields=sorted(updates)
+        )
+        for field in released:
+            rollback_changes[field]["protection"] = "released"
+        for field in held:
+            rollback_changes[field]["protection"] = "held_by_other_batch"
     # Always write per-video rollback marker so repeated rollback is strictly idempotent.
     if rollback_changes:
         _record_batch_audit(conn, event_key=rollback_key, video_id=video_id, changes=rollback_changes)
-    return len(updates), manual_edits, changed_fields
+    return len(updates), manual_edits, changed_fields, len(released), len(held)
 
 
 def _summarize_rollback_markers(conn, safe_batch: str) -> dict[str, Any]:
@@ -1461,12 +1504,19 @@ def _summarize_rollback_markers(conn, safe_batch: str) -> dict[str, Any]:
     reverted_fields = 0
     preserved_manual = 0
     preserved_changed = 0
+    guards_released = 0
+    guards_held = 0
     for (changes_raw,) in marker_rows:
         video_reverted = 0
         for entry in parse_json_obj(changes_raw).values():
             if not isinstance(entry, dict):
                 continue
             reason = str(entry.get("reason") or "")
+            protection = str(entry.get("protection") or "")
+            if protection == "released":
+                guards_released += 1
+            elif protection == "held_by_other_batch":
+                guards_held += 1
             if reason == "preserved_manual_override":
                 preserved_manual += 1
             elif reason in {"preserved_newer_edit", "preserved_value_changed"}:
@@ -1484,6 +1534,8 @@ def _summarize_rollback_markers(conn, safe_batch: str) -> dict[str, Any]:
         "reverted_fields": reverted_fields,
         "preserved_manual_edits": preserved_manual,
         "preserved_changed_fields": preserved_changed,
+        "guards_released": guards_released,
+        "guards_held": guards_held,
     }
 
 
@@ -1497,6 +1549,8 @@ def _resolve_historical_rollback(
     cur_reverted_fields: int,
     cur_manual: int,
     cur_changed: int,
+    cur_guards_released: int,
+    cur_guards_held: int,
 ) -> tuple[dict[str, Any], bool]:
     """Return ``(historical_summary, should_update_plan)`` preserving first rollback outcome."""
     has_stored = (
@@ -1513,6 +1567,8 @@ def _resolve_historical_rollback(
                 "reverted_fields": int(prior_result.get("reverted_fields") or 0),
                 "preserved_manual_edits": int(prior_result.get("preserved_manual_edits") or 0),
                 "preserved_changed_fields": int(prior_result.get("preserved_changed_fields") or 0),
+                "guards_released": int(prior_result.get("guards_released") or 0),
+                "guards_held": int(prior_result.get("guards_held") or 0),
             }
             return summary, False
         summary = _summarize_rollback_markers(conn, safe_batch)
@@ -1522,6 +1578,8 @@ def _resolve_historical_rollback(
         rev_f = int(prior_result.get("reverted_fields") or 0) + cur_reverted_fields
         man = int(prior_result.get("preserved_manual_edits") or 0) + cur_manual
         chg = int(prior_result.get("preserved_changed_fields") or 0) + cur_changed
+        rel = int(prior_result.get("guards_released") or 0) + cur_guards_released
+        held = int(prior_result.get("guards_held") or 0) + cur_guards_held
         return {
             "status": "rolled_back",
             "partial": bool(prior_result.get("partial")) or (man + chg) > 0,
@@ -1529,6 +1587,8 @@ def _resolve_historical_rollback(
             "reverted_fields": rev_f,
             "preserved_manual_edits": man,
             "preserved_changed_fields": chg,
+            "guards_released": rel,
+            "guards_held": held,
         }, True
     summary = _summarize_rollback_markers(conn, safe_batch)
     return summary, True
@@ -1566,6 +1626,8 @@ def rollback_enrichment_batch(conn, *, batch_id: str) -> dict[str, Any]:
                 "reverted_fields": 0,
                 "preserved_manual_edits": 0,
                 "preserved_changed_fields": 0,
+                "guards_released": 0,
+                "guards_held": 0,
                 "already_rolled_back": 0,
                 "proposal_policy_on_rollback": "existing_review_proposals_untouched",
             }
@@ -1575,6 +1637,8 @@ def rollback_enrichment_batch(conn, *, batch_id: str) -> dict[str, Any]:
         reverted_fields = 0
         preserved_manual_edits = 0
         preserved_changed_fields = 0
+        guards_released = 0
+        guards_held = 0
         already_rolled_back = 0
         newly_processed = False
         for event_id, video_id_raw, changes_raw in rows:
@@ -1584,13 +1648,15 @@ def rollback_enrichment_batch(conn, *, batch_id: str) -> dict[str, Any]:
                 already_rolled_back += 1
                 continue
             newly_processed = True
-            reverted, manual, changed = _rollback_one_video(
+            reverted, manual, changed, released, held = _rollback_one_video(
                 conn, safe_batch=safe_batch, video_id=video_id,
                 batch_event_id=int(event_id), changes=parse_json_obj(changes_raw),
                 locked=locked_videos.get(video_id),
             )
             preserved_manual_edits += manual
             preserved_changed_fields += changed
+            guards_released += released
+            guards_held += held
             if reverted:
                 reverted_videos += 1
                 reverted_fields += reverted
@@ -1601,6 +1667,8 @@ def rollback_enrichment_batch(conn, *, batch_id: str) -> dict[str, Any]:
             cur_reverted_fields=reverted_fields,
             cur_manual=preserved_manual_edits,
             cur_changed=preserved_changed_fields,
+            cur_guards_released=guards_released,
+            cur_guards_held=guards_held,
         )
         if plan_row is not None and should_update:
             conn.execute(
@@ -1619,6 +1687,8 @@ def rollback_enrichment_batch(conn, *, batch_id: str) -> dict[str, Any]:
         "reverted_fields": reverted_fields,
         "preserved_manual_edits": preserved_manual_edits,
         "preserved_changed_fields": preserved_changed_fields,
+        "guards_released": guards_released,
+        "guards_held": guards_held,
         "already_rolled_back": already_rolled_back,
         "historical_result": hist,
         "current_call": {
@@ -1626,6 +1696,8 @@ def rollback_enrichment_batch(conn, *, batch_id: str) -> dict[str, Any]:
             "reverted_fields": reverted_fields,
             "preserved_manual_edits": preserved_manual_edits,
             "preserved_changed_fields": preserved_changed_fields,
+            "guards_released": guards_released,
+            "guards_held": guards_held,
             "already_rolled_back": already_rolled_back,
         },
         "proposal_policy_on_rollback": "existing_review_proposals_untouched",

@@ -63,10 +63,11 @@ class FakeConnection:
 class TestTelegramTitleCleanup(unittest.TestCase):
     def _row(self, video_id, title, caption, *, filename="", overrides=None,
              scene_source=None, channel=AD_CHANNEL, source_text=None,
-             performers=None):
+             performers=None, title_guarded=False):
         return (
             video_id, title, "slug", caption if source_text is None else source_text,
             filename, list(performers or []), [], [], scene_source, overrides or {}, channel, SEEN_EPOCH,
+            title_guarded,
         )
 
     def test_repairs_titles_tags_and_genres_while_protecting_overrides(self):

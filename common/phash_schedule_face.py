@@ -132,6 +132,8 @@ def _resolve_block_reason(
 
 def load_face_cast_settings(conn: Any = None) -> dict[str, Any]:
     """Resolve effective settings honoring strict env kill-switches and DB runtime toggles."""
+    from common.face_cast_pilot import DEFAULT_PILOT_STATE, read_pilot_state
+
     biometric_enabled = _flag("ADULT_HUB_BIOMETRIC_ENABLED", False)
     face_shadow_enabled = _flag("PHASH_FACE_SHADOW_ENABLED", False)
     env_schedule = _flag("PHASH_SCHEDULE_FACE_ANALYSIS_ENABLED", False)
@@ -188,6 +190,11 @@ def load_face_cast_settings(conn: Any = None) -> dict[str, Any]:
         "settings_source": source,
         "updated_at": str(db_row["updated_at"]) if db_row and db_row.get("updated_at") else None,
         "updated_by": db_row.get("updated_by") if db_row else None,
+        # Pilot quota (schema 0056). A dead connection is never asked again here:
+        # it already failed the base read, so it reports pilot-off defaults. The
+        # pre-0056 schema is answered by read_pilot_state's catalog probe, which
+        # keeps the transaction usable (raport-face-pilot-review-2412 B3).
+        **(dict(DEFAULT_PILOT_STATE) if db_status == "unavailable" else read_pilot_state(conn)),
     }
 
 

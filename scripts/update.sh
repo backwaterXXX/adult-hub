@@ -32,7 +32,7 @@ Options:
 Environment:
   APP_VERSION              Target release tag (must match VERSION when both are set)
   CONFIRM_SCHEMA_UPGRADE   Set to 1 only after taking and verifying a fresh backup
-                           when the database schema is behind (53 -> 54). The script
+                           when the database schema is behind (54 -> 56). The script
                            checks the confirmation flag; it does not verify the backup.
   UPDATE_MIN_FREE_DISK_MB  Minimum free space required before changing state (default: 1024)
 EOF
@@ -195,10 +195,11 @@ fi
 # `ps --format json` prints `"unhealthy"`, which a `grep healthy` matches, so
 # nothing here compares text: the container is inspected and its state read.
 UPDATE_READY_TIMEOUT_SECONDS="${UPDATE_READY_TIMEOUT_SECONDS:-180}"
-# Schema that still predates this release's migration (0054). Below or equal to
-# it, an old image is still compatible; above it, an old image must not return.
-MAX_OLD_SCHEMA=53
-LATEST_SCHEMA=54
+# Schema that still predates this release's migrations (0055 and 0056). Below
+# or equal to it, an old image is still compatible; above it, an old image must
+# not return.
+MAX_OLD_SCHEMA=54
+LATEST_SCHEMA=56
 MIN_FREE_DISK_MB="${UPDATE_MIN_FREE_DISK_MB:-1024}"
 
 compose_standalone() {
@@ -525,7 +526,7 @@ if ! "${DOCKER_BIN}" compose --env-file .env -p "${COMPOSE_PROJECT_NAME}" -f "${
     echo "[ERROR] Container image build failed." >&2
     if [ "${SYNC_WAS_RUNNING}" -eq 1 ]; then
         # Only an old image on the old schema may come back. After a committed
-        # 0052 the previous sync refuses the schema, and starting it anyway would
+        # 0056 the previous sync refuses the schema, and starting it anyway would
         # resurrect an old writer on a database it does not understand.
         previous_schema="$(database_schema_version || true)"
         if [ -z "${previous_schema}" ]; then
