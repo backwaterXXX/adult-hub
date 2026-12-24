@@ -6,8 +6,9 @@ from dataclasses import replace
 from pathlib import Path
 from typing import Any, Optional, Tuple
 
-logger = logging.getLogger(__name__)
+from common.metadata_enrichment_guard import live_guard_fields
 
+logger = logging.getLogger(__name__)
 from sync.scene_scraper_models import ScrapedScene  # noqa: E402
 
 from sync import scene_scrapers as _core  # noqa: E402
@@ -110,10 +111,15 @@ def _same_value(left, right, field) -> bool:
 
 
 def _plan_one_field(field: str, candidate, overrides: dict, current_value, *, trusted: bool,
-                    has_scene_catalog_match: bool, matched_priority: int, current_priority: int):
-    """Decide what to do with one candidate field: "auto" to apply it, "review" to propose it, or None."""
+                    has_scene_catalog_match: bool, matched_priority: int, current_priority: int,
+                    guarded: frozenset = frozenset()):
+    """Decide what to do with one candidate field: "auto" to apply it, "review" to propose it, or None.
+
+    ``guarded`` names fields an approved enrichment batch filled; those read as
+    operator-owned here even though no row exists in ``video_metadata_overrides``.
+    """
     if trusted:
-        return "auto" if field not in overrides else None
+        return "auto" if field not in overrides and field not in guarded else None
     # A confirmed StashDB/ThePornDB scene match is the canonical title
     # source. Keep an explicit operator override, but replace Telegram's
     # supplied title and avoid creating a redundant review proposal.
@@ -131,7 +137,8 @@ def _plan_one_field(field: str, candidate, overrides: dict, current_value, *, tr
 
 
 def _plan_metadata_changes(candidates: dict, current_values: dict, overrides: dict, *, trusted: bool,
-                           has_scene_catalog_match: bool, matched_priority: int, current_priority: int):
+                           has_scene_catalog_match: bool, matched_priority: int, current_priority: int,
+                           guarded: frozenset = frozenset()):
     """Split matched scene fields into automatic updates and review proposals."""
     auto_values = {}
     review_changes = {}
@@ -141,7 +148,7 @@ def _plan_metadata_changes(candidates: dict, current_values: dict, overrides: di
         kind = _plan_one_field(
             field, candidate, overrides, current_values[field], trusted=trusted,
             has_scene_catalog_match=has_scene_catalog_match, matched_priority=matched_priority,
-            current_priority=current_priority,
+            current_priority=current_priority, guarded=guarded,
         )
         if kind == "auto":
             auto_values[field] = candidate
@@ -247,10 +254,12 @@ def _apply_matched_scene(conn: Any, media_dir: Path, video_id: str, matched: Scr
     current_source = str(current.get("scene_match_source") or "").casefold()
     if trusted_text and any(token in current_source for token in ("phash", "oshash", "fingerprint")):
         return False
+    # §10.2: an enrichment value the operator approved is not the catalog's to redo.
+    guarded = frozenset(live_guard_fields(conn, video_id)) if conn is not None else frozenset()
     auto_values, review_changes = _plan_metadata_changes(
         candidates, current_values, overrides, trusted=trusted_fingerprint or trusted_text,
         has_scene_catalog_match=has_scene_catalog_match, matched_priority=matched_priority,
-        current_priority=current_priority,
+        current_priority=current_priority, guarded=guarded,
     )
     if matched.poster_url and str(current.get("thumbnail") or "").strip() != matched.poster_url.strip():
         auto_values["thumbnail"] = matched.poster_url

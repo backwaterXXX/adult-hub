@@ -12,6 +12,41 @@ _TOP_COLOR = (43, 47, 54)
 _BOTTOM_COLOR = (74, 85, 104)
 _TEXT_COLOR = (240, 243, 248)
 _MUTED_COLOR = (176, 186, 200)
+PLACEHOLDER_COLOR_TOLERANCE = 14
+
+
+def _close_to(pixel, color, tolerance: int) -> bool:
+    return all(abs(int(channel) - target) <= tolerance
+               for channel, target in zip(pixel[:3], color))
+
+
+def looks_like_placeholder(data: bytes) -> bool:
+    """True for the deterministic gradient poster written by this module.
+
+    The placeholder is a fixed 640x360 vertical gradient between two known
+    colors; sampling the top and bottom edges (clear of the centered initials
+    and caption) catches it without touching any identity data.
+    """
+    try:
+        from io import BytesIO
+
+        from PIL import Image
+
+        with Image.open(BytesIO(data)) as image:
+            if image.size != PLACEHOLDER_SIZE:
+                return False
+            rgb = image.convert("RGB")
+            width, height = rgb.size
+            for x in (2, width // 2, width - 3):
+                if not _close_to(rgb.getpixel((x, 2)), _TOP_COLOR,
+                                 PLACEHOLDER_COLOR_TOLERANCE):
+                    return False
+                if not _close_to(rgb.getpixel((x, height - 3)), _BOTTOM_COLOR,
+                                 PLACEHOLDER_COLOR_TOLERANCE):
+                    return False
+            return True
+    except Exception:
+        return False
 
 
 def placeholder_initials(title: str) -> str:

@@ -153,6 +153,30 @@ All face-analysis and auto-cast flags default to disabled (`false` / `off`) and 
 | `FACE_CAST_AUTO_APPLY_ENABLED` | `resolver` | `false` | Independent hard kill switch for automatic cast writes; must be `true` before DB or runtime `auto` mode can modify `videos.performers`. |
 | `FACE_ANALYSIS_RECOVERY_HOURS` | `resolver` | `1` | Age after which a `processing` analysis row whose worker died is returned to the queue (or closed as `failed`/`frames_missing` when its frames are gone). |
 
+#### SHADOW All-Faces Pass (0.8.17, Default OFF)
+
+One detection pass that keeps every usable face per frame next to the existing largest-face decision. Results are aggregate counters in a separate JSON ledger only - no cast, no identity rows, no crops, and no effect on auto-cast. With the flag off the legacy path is bit-identical.
+
+| Variable | Service(s) | Default | Description |
+| :--- | :--- | :--- | :--- |
+| `FACE_MULTIFACE_SHADOW_ENABLED` | `sync`, `resolver` | `false` | Enables the all-faces SHADOW pass; only an explicit `true` turns it on. |
+| `FACE_MULTIFACE_MAX_FACES_PER_FRAME` | `sync`, `resolver` | `8` | Faces kept per frame, clamped to 1-32. |
+| `FACE_MULTIFACE_MAX_FACES_PER_VIDEO` | `sync`, `resolver` | `120` | Faces kept per video, clamped to 1-1000. |
+| `FACE_MULTIFACE_SHADOW_METRICS_PATH` | `sync`, `resolver` | *(empty → beside the face worker heartbeat)* | JSON ledger path for the aggregate counters. |
+
+#### pHash Download Dedup (0.8.17, Default OFF)
+
+Single-flight for identical scheduled/resolver pHash work: one download serves both, coordination is `flock`-based with atomic claim handover, release on error/cancel and recovery after a crashed owner. Only coordination metadata is shared - never media caches, range ledgers or frame directories. `resolver` and `sync` must see the same `PHASH_DEDUP_DIR` for a shared claim to be possible; a reused result is only accepted when it covers the face frames the waiter still needs.
+
+| Variable | Service(s) | Default | Description |
+| :--- | :--- | :--- | :--- |
+| `PHASH_DEDUP_ENABLED` | `sync`, `resolver` | `false` | Enables single-flight dedup; with it off every job downloads on its own as before. |
+| `PHASH_DEDUP_DIR` | `sync`, `resolver` | `/data/cache/phash-dedup` | Shared coordination directory; must be identical in both services. |
+| `PHASH_DEDUP_WAIT_SECONDS` | `sync`, `resolver` | `60` | Bound for a waiter on an in-flight owner. |
+| `PHASH_DEDUP_POLL_SECONDS` | `sync`, `resolver` | `0.1` | Waiter poll interval. |
+| `PHASH_DEDUP_RESULT_TTL_SECONDS` | `sync`, `resolver` | `600` | Reuse window for published results. |
+| `PHASH_DEDUP_ACCESS_CONTEXT` | `sync`, `resolver` | *(empty)* | Optional context label recorded on claims for observability only. |
+
 ### 2.7 Catalog Automation: Which Path Runs It
 
 Catalog automation reviews the waiting proposal queue. It has two possible owners and the

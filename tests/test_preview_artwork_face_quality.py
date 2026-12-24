@@ -306,6 +306,11 @@ class BucketAndDedupTests(Base):
         second = analyze(records, self.base, detector=FakeDetector(
             {hashlib.sha256(high).hexdigest(): [_face(200)],
              hashlib.sha256(mid).hexdigest(): [_face(200)]}), max_detections=1)
+        # Timing is the only field allowed to vary between identical runs.
+        self.assertIn("timing", first)
+        self.assertIn("timing", second)
+        first.pop("timing")
+        second.pop("timing")
         self.assertEqual(first, second)
         self.assertEqual(first["analysis"]["buckets_sent_to_detector"],
                          {"480_959": 0, "ge_960": 1})
@@ -443,6 +448,7 @@ class CliTests(Base):
         payload = json.loads(stream.getvalue())
         self.assertEqual(payload["mode"], "validate-only")
         self.assertEqual(payload["manifest"]["records_verified"], 1)
+        self.assertEqual(payload["timing"]["detector"]["wall"]["calls"], 0)
 
 
 class LimitAndConfigTests(Base):
@@ -818,6 +824,10 @@ class MemoryAndRevalidationTests(Base):
         forward = analyze(records, self.base, detector=forward_detector)
         reversed_detector = FakeDetector(faces)
         backward = analyze(list(reversed(records)), self.base, detector=reversed_detector)
+        self.assertIn("timing", forward)
+        self.assertIn("timing", backward)
+        forward.pop("timing")
+        backward.pop("timing")
         self.assertEqual(json.dumps(forward, sort_keys=True),
                          json.dumps(backward, sort_keys=True))
         self.assertEqual(forward_detector.calls, reversed_detector.calls)
@@ -829,7 +839,118 @@ class MemoryAndRevalidationTests(Base):
         validate_forward = analyze(records, self.base, mode="validate-only")
         validate_backward = analyze(list(reversed(records)), self.base,
                                     mode="validate-only")
+        validate_forward.pop("timing")
+        validate_backward.pop("timing")
         self.assertEqual(validate_forward, validate_backward)
+
+
+class PlaceholderGateTests(Base):
+    def _placeholder_bytes(self, rel: str) -> bytes:
+        from common.artwork_placeholder import write_placeholder_artwork
+
+        dest = self.base / rel
+        self.assertTrue(write_placeholder_artwork(dest, title="Twin Peaks"))
+        return dest.read_bytes()
+
+    def test_placeholder_bytes_rejected_even_under_preview_label(self):
+        data = self._placeholder_bytes("ph.jpg")
+        records = [
+            self.record("ph.jpg", data, video_key="film-ph"),
+            self.record("ph.jpg", data, video_key="film-other"),
+        ]
+        selection = select_candidates(records, self.base, max_file_bytes=2 ** 23,
+                                      max_pixels=20_000_000, max_side=8192)
+        self.assertEqual(selection["exclusions"]["placeholder_image"], 2)
+        self.assertEqual(selection["buckets"], {"lt_480": 0, "480_959": 0, "ge_960": 0})
+        self.assertEqual(selection["unique"], [])
+
+    def test_real_640x360_image_is_not_flagged_as_placeholder(self):
+        image = _jpeg_bytes(640, 360, 41)
+        self.write("r.jpg", image)
+        selection = select_candidates([self.record("r.jpg", image)], self.base,
+                                      max_file_bytes=2 ** 23, max_pixels=20_000_000,
+                                      max_side=8192)
+        self.assertEqual(selection["exclusions"]["placeholder_image"], 0)
+        self.assertEqual(selection["buckets"], {"lt_480": 0, "480_959": 1, "ge_960": 0})
+        self.assertEqual(len(selection["unique"]), 1)
+
+    def test_declared_mismatch_rejects_before_the_placeholder_gate(self):
+        # Counters stay mutually exclusive: the first failing gate claims the record.
+        data = self._placeholder_bytes("ph2.jpg")
+        selection = select_candidates(
+            [self.record("ph2.jpg", data, artwork_width=960, artwork_height=540)],
+            self.base, max_file_bytes=2 ** 23, max_pixels=20_000_000, max_side=8192)
+        self.assertEqual(selection["exclusions"]["dimensions_mismatch"], 1)
+        self.assertEqual(selection["exclusions"]["placeholder_image"], 0)
+
+
+class TimingTests(Base):
+    def test_detection_timing_reports_calls_means_and_percentiles(self):
+        import time
+
+        class SlowDetector(FakeDetector):
+            def detect(self, image_bytes):
+                time.sleep(0.002)
+                return super().detect(image_bytes)
+
+        images, records = [], []
+        for index, seed in enumerate(range(71, 76)):
+            image = _jpeg_bytes(1000 + index, 700, seed)
+            rel = f"t{index}.jpg"
+            self.write(rel, image)
+            images.append(image)
+            records.append(self.record(rel, image, video_key=f"film-{index}"))
+        faces = {hashlib.sha256(image).hexdigest(): [_face(200)] for image in images}
+        report = analyze(records, self.base, detector=SlowDetector(faces))
+        timing = report["timing"]
+        self.assertEqual(timing["unit"], "milliseconds")
+        wall = timing["detector"]["wall"]
+        cpu = timing["detector"]["cpu"]
+        self.assertEqual(wall["calls"], len(records))
+        self.assertEqual(cpu["calls"], len(records))
+        self.assertEqual(wall["calls"], report["analysis"]["detector_calls"])
+        self.assertGreaterEqual(wall["mean_ms"], 1.0)  # the stub sleeps 2 ms per call
+        self.assertLessEqual(wall["p50_ms"], wall["p95_ms"])
+        self.assertGreaterEqual(wall["total_ms"], wall["p95_ms"])
+        self.assertGreaterEqual(wall["p50_ms"], 0.0)
+        self.assertGreaterEqual(timing["selection"]["wall_ms"], 0.0)
+        self.assertGreaterEqual(timing["run"]["wall_ms"], timing["selection"]["wall_ms"])
+        self.assertGreaterEqual(timing["run"]["wall_ms"], wall["total_ms"])
+
+    def test_crashing_detector_calls_are_sampled_in_timing(self):
+        image = _jpeg_bytes(1000, 700, 77)
+        self.write("x.jpg", image)
+        report = analyze([self.record("x.jpg", image)], self.base,
+                         detector=FakeDetector(always_raise=True))
+        self.assertEqual(report["detection"]["detector_errors"], 1)
+        self.assertEqual(report["timing"]["detector"]["wall"]["calls"], 1)
+
+    def test_validate_only_timing_has_no_detector_samples(self):
+        image = _jpeg_bytes(1280, 720, 78)
+        self.write("vt.jpg", image)
+        report = analyze([self.record("vt.jpg", image)], self.base, mode="validate-only")
+        wall = report["timing"]["detector"]["wall"]
+        self.assertEqual(wall["calls"], 0)
+        self.assertIsNone(wall["mean_ms"])
+        self.assertIsNone(wall["p50_ms"])
+        self.assertGreaterEqual(report["timing"]["selection"]["wall_ms"], 0.0)
+        self.assertIsNotNone(report["timing"]["run"]["wall_ms"])
+
+    def test_timing_names_no_identifiers_and_survives_cli(self):
+        image = _jpeg_bytes(1280, 720, 79)
+        self.write("tt.jpg", image)
+        manifest = self.manifest([self.record("tt.jpg", image, video_key="film-timing")])
+        import contextlib
+
+        stream = io.StringIO()
+        with contextlib.redirect_stdout(stream):
+            code = main(["--manifest", str(manifest), "--base-dir", str(self.base),
+                         "--mode", "validate-only"])
+        self.assertEqual(code, 0)
+        payload = json.loads(stream.getvalue())
+        self.assertIn("timing", payload)
+        self.assertNotIn("film-timing", stream.getvalue())
+        self.assertNotIn("tt.jpg", stream.getvalue())
 
 
 if __name__ == "__main__":

@@ -11,6 +11,7 @@ from typing import TYPE_CHECKING, Any, Dict, List, Optional, Tuple
 
 from common import db
 from common.duration import MIN_VIDEO_DURATION_SECONDS, passes_minimum_video_duration
+from common.metadata_enrichment_guard import guarded_exists
 from common.telegram_access_guard import TelegramAccessDeferred, assert_telegram_channel_read_allowed
 from common.video_metadata import load_metadata_state
 
@@ -133,7 +134,8 @@ def _persist_prepared_batch(prepared_items: List[Dict[str, Any]], conn: db.Conne
             # One junction delete covers the whole batch; each item is marked so
             # persist_prepared_video skips its own per-video delete.
             conn.execute(
-                "DELETE FROM video_categories WHERE video_id = ANY(%s)",
+                f"DELETE FROM video_categories vc WHERE vc.video_id = ANY(%s)"
+                f" AND NOT {guarded_exists('categories', 'vc.video_id')}",
                 ([prepared["comp_id"] for prepared in prepared_items],))
             for prepared in prepared_items:
                 prepared["_categories_predeleted"] = True

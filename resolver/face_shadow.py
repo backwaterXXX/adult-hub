@@ -44,7 +44,12 @@ from common.phash_schedule_face import UNKNOWN_MODE, VALID_AUTO_MODES
 from common.video_cast_proposals import upsert_proposal
 from common.video_face_decisions import FaceDecisionRecord, record_decision
 from common.video_face_evidence import store_evidence as store_face_evidence
-from common.video_face_observations import FrameInput, observe_frames, read_frame
+from common.video_face_observations import (
+    FrameInput,
+    observe_frames,
+    observe_frames_multiface,
+    read_frame,
+)
 
 LOGGER = logging.getLogger("resolver.face_shadow")
 
@@ -96,14 +101,33 @@ def collect_shadow_observations(
     Each observation also carries the cropped face the detector compared, so the
     person reviewing the decision can see it. The frames themselves are deleted
     with the job directory, so this is the only moment the picture exists.
+
+    When the multiface SHADOW flag is on, the *same* detection pass additionally
+    yields every usable face per frame under ``payload["multiface"]`` - counters
+    and embeddings only, never a crop - so the all-faces view costs no second
+    download, decode or detection run. With the flag off this function returns
+    exactly what it always did.
     """
+    from common.face_multiface_shadow import multiface_limits, multiface_shadow_enabled
+
     inputs: list[FrameInput] = []
     for frame in frames:
         data = read_frame(str(frame.get("path", "")))
         if data is None:
             continue
         inputs.append(FrameInput(timestamp=float(frame.get("timestamp", 0.0)), image_bytes=data))
-    observations = observe_frames(inputs, detector, settings=settings, deadline=deadline)
+
+    multiface_enabled = multiface_shadow_enabled()
+    if multiface_enabled:
+        per_frame, per_video = multiface_limits()
+        scan = observe_frames_multiface(
+            inputs, detector, settings=settings, deadline=deadline,
+            max_faces_per_frame=per_frame, max_faces_total=per_video)
+        observations = scan.legacy
+    else:
+        scan = None
+        observations = observe_frames(inputs, detector, settings=settings, deadline=deadline)
+
     by_stamp = {round(float(item.timestamp), 3): item.image_bytes for item in inputs}
     payloads = []
     for item in observations.observations:
@@ -118,11 +142,26 @@ def collect_shadow_observations(
         if crop and len(crop) <= MAX_EVIDENCE_CROP_BYTES:
             payload["crop_base64"] = base64.b64encode(crop).decode("ascii")
         payloads.append(payload)
-    return {
+    result: dict[str, Any] = {
         "status": "ok",
         "frames": observations.summary(),
         "observations": payloads,
     }
+    if scan is not None:
+        counters = scan.frame_counters()
+        # The legacy ambiguous-frame counter, folded in so the multiface ledger
+        # can contrast "frames skipped as ambiguous" with true multi-face frames.
+        counters["legacy_frames_multiple_faces"] = scan.legacy.frames_multiple_faces
+        result["multiface"] = {
+            "counters": counters,
+            "faces": [
+                {"timestamp": item.timestamp, "frame_index": item.frame_index,
+                 "face_index": item.face_index, "embedding": list(item.embedding),
+                 "detector_score": item.detector_score, "box_min_side": item.box_min_side}
+                for item in scan.faces
+            ],
+        }
+    return result
 
 
 def make_shadow_callback(
@@ -527,6 +566,71 @@ def _record_shadow_failure(db_url: str | None, job_id: str, code: str,
                        job_id, type(exc).__name__)
 
 
+def _attach_multiface_metrics(summary: dict[str, Any], db_url: str | None, job_id: str,
+                              shadow_payload: dict[str, Any], *,
+                              settings: MatchSettings | None,
+                              cancel: "Callable[[], bool] | None",
+                              gallery_loader: Callable[[Any], tuple[dict[str, tuple[float, ...]],
+                                                                  set[str]]] | None,
+                              log: logging.Logger) -> None:
+    """Run the multiface SHADOW step without ever failing the job."""
+    if not shadow_payload.get("multiface"):
+        return
+    try:
+        metrics = _multiface_shadow_step(db_url, job_id, shadow_payload,
+                                         settings=settings, cancel=cancel, log=log,
+                                         gallery_loader=gallery_loader)
+        if metrics is not None:
+            summary["multiface"] = metrics
+    except Exception as exc:
+        log.warning("Face shadow job %s multiface step skipped (%s)",
+                    job_id, type(exc).__name__)
+
+
+def _multiface_shadow_step(db_url: str | None, job_id: str, shadow_payload: dict[str, Any],
+                           *, settings: MatchSettings | None,
+                           cancel: "Callable[[], bool] | None",
+                           log: logging.Logger,
+                           gallery_loader: Callable[[Any], tuple[dict[str, tuple[float, ...]],
+                                                               set[str]]] | None = None,
+                           ) -> dict[str, Any] | None:
+    """Score the payload's every-face view and publish its aggregate counters.
+
+    Nothing here touches the decision row, the evidence, the proposals or the
+    auto gates: the result is counters only, held in the returned summary and
+    accumulated in the multiface ledger file. The gallery inputs come from the
+    same cached, read-only load the legacy decision used.
+    """
+    from common.face_multiface_shadow import (
+        evaluate_multiface_faces,
+        format_multiface_summary,
+        record_multiface_ledger,
+    )
+
+    block = shadow_payload.get("multiface") or {}
+    faces = block.get("faces") or []
+    counters = block.get("counters") or {}
+    if not faces and not counters:
+        return None
+    galleries, excluded = gallery_inputs_cached(
+        db_url, gallery_loader=gallery_loader,
+        model_version=_known_model_version(shadow_payload.get("model_version")))
+    budget = detection_budget_seconds()
+    deadline = time.monotonic() + budget if budget > 0 else None
+    outcome = evaluate_multiface_faces(
+        faces, galleries,
+        settings=settings or MatchSettings(),
+        excluded_performers=excluded,
+        counters=counters,
+        deadline=deadline,
+        cancel=cancel,
+    )
+    metrics = outcome["metrics"]
+    log.info("Face shadow job %s multiface %s", job_id, format_multiface_summary(metrics))
+    record_multiface_ledger(metrics, logger=log)
+    return metrics
+
+
 def evaluate_face_shadow(
     db_url: str | None,
     job_id: str,
@@ -535,6 +639,7 @@ def evaluate_face_shadow(
     gallery_loader: Callable[[Any], tuple[dict[str, tuple[float, ...]], set[str]]] | None = None,
     settings: MatchSettings | None = None,
     logger: logging.Logger | None = None,
+    cancel: Callable[[], bool] | None = None,
 ) -> dict[str, Any]:
     """Score child face observations against galleries read-only and log the decision.
 
@@ -634,6 +739,13 @@ def evaluate_face_shadow(
         # Everything that needed the candidate has run; callers only ever get the
         # result and the verdict.
         summary["performer_id"] = None
+    # Opt-in SHADOW view of every usable face. Counters only: it runs after
+    # every legacy write, is wrapped so it cannot fail the job, and feeds
+    # neither evidence, nor proposals, nor the auto gates. No-op when the
+    # multiface flag kept the payload free of that block.
+    _attach_multiface_metrics(summary, db_url, job_id, shadow_payload,
+                              settings=settings, cancel=cancel,
+                              gallery_loader=gallery_loader, log=log)
     return summary
 
 

@@ -52,13 +52,13 @@
     maintenance: { title: 'Maintenance', intro: 'Tasks, schedules, backups, service state and devices.' }
   };
   const LIBRARY_TABS = ['videos', 'duplicates', 'quarantine'];
-  const MAINTENANCE_TABS = ['tasks', 'schedules', 'backups', 'status', 'actions', 'devices'];
+  const MAINTENANCE_TABS = ['tasks', 'schedules', 'backups', 'ml', 'status', 'actions', 'devices'];
   const JOB_VIEWS = ['tasks', 'history', 'bulk'];
   const DUPLICATE_MATCHES = ['catalog', 'visual'];
   // One element per maintenance tab; the ids predate the five-section layout.
   const MAINTENANCE_PANES = {
     tasks: '#mTasksPane', schedules: '#mSchedulesPane', backups: '#mBackupsPane',
-    status: '#mStatusPane', actions: '#mActionsPane', devices: '#mDevicesPane'
+    ml: '#mMlPane', status: '#mStatusPane', actions: '#mActionsPane', devices: '#mDevicesPane'
   };
   const navOwner = route => route;
 
@@ -370,6 +370,9 @@
     // The device panel also owns its own read; the router only says when it becomes visible.
     if (next.route === 'maintenance' && state.maintenanceTab === 'devices'
       && (routeChanged || maintenanceTabChanged)) void window.AdminV2.loadDevices?.();
+    // The ML statistics panel owns its own read, and only reads when it becomes visible.
+    if (next.route === 'maintenance' && state.maintenanceTab === 'ml'
+      && (routeChanged || maintenanceTabChanged)) void window.AdminV2.loadMlStats?.();
     if (next.route === 'library') {
       void loadChannelFilterOptions();
       syncFiltersFromUrl();

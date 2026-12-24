@@ -129,6 +129,42 @@ class ChannelReconciliationTests(PgTestCase):
         # rows, but it cannot prove the studio is wrong.
         self.assertEqual(self._row("telegram:-1001:30:30"), ("BelAmi", "BelAmi"))
 
+    def test_an_enrichment_guard_keeps_a_studio_that_spells_like_the_label(self):
+        # §10.2: an approved batch wrote the studio; the nightly pass must not
+        # clear it just because the value matches the channel label, on any of
+        # the three statements (own-label clear, label sweep, handle sweep).
+        from common.metadata_enrichment_guard import install_guards
+
+        with self.conn:
+            install_guards(self.conn, batch_id="batch-1", video_id="telegram:-1001:1:1",
+                           values={"studio": "Alpha"})
+            install_guards(self.conn, batch_id="batch-1", video_id="telegram:-1002:7:7",
+                           values={"studio": "Alpha"})
+            install_guards(self.conn, batch_id="batch-1", video_id="telegram:abandoned:8:8",
+                           values={"studio": "abandoned"})
+
+        labelled, cleared = reconcile_channel_names(self.conn, self.config)
+
+        self.assertEqual(labelled, 6)
+        self.assertEqual(cleared, 1)
+        self.assertEqual(self._row("telegram:-1001:1:1"), ("Alpha", "Alpha"))
+        self.assertEqual(self._row("telegram:-1002:7:7"), ("Alpha", "Beta"))
+        self.assertEqual(self._row("telegram:abandoned:8:8"), ("abandoned", ""))
+        self.assertEqual(self._row("telegram:-1002:5:5"), ("", "Beta"))
+
+    def test_a_guard_written_for_another_value_does_not_stop_the_clear(self):
+        # Protection stays value-bound: a row whose studio no longer carries the
+        # batch's text is the catalog's to clean up again.
+        from common.metadata_enrichment_guard import install_guards
+
+        with self.conn:
+            install_guards(self.conn, batch_id="batch-1", video_id="telegram:-1001:1:1",
+                           values={"studio": "BelAmi"})
+
+        reconcile_channel_names(self.conn, self.config)
+
+        self.assertEqual(self._row("telegram:-1001:1:1"), ("", "Alpha"))
+
     def test_a_second_pass_changes_nothing(self):
         reconcile_channel_names(self.conn, self.config)
 

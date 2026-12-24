@@ -596,7 +596,28 @@ def backfill_telegram_fingerprints(
 
 
 def _fetch_phash_candidate_rows(conn: Any, video_ids: Optional[List[str]], batch_limit: int):
+    from common import phash_dedup
     if video_ids is not None:
+        if phash_dedup.enabled():
+            from common.phash_backfill import PHASH_ALGORITHM_VERSION, PHASH_DECODER_PROFILE
+            from common.phash_schedule_face import ACTIVE_PHASH_STATES, SCHEDULED_PHASH_OWNER
+            return conn.execute(
+                """SELECT v.id, v.duration
+                   FROM videos v
+                   LEFT JOIN video_fingerprints f ON f.video_id=v.id AND f.algorithm='PHASH'
+                   WHERE v.id = ANY(%s) AND v.provider='telegram' AND v.duration > 0
+                     AND f.video_id IS NULL
+                     AND NOT EXISTS (
+                         SELECT 1 FROM video_phash_jobs j
+                         WHERE j.video_id = v.id AND j.algorithm_version = %s
+                           AND j.decoder_profile = %s AND j.job_kind = 'phash'
+                           AND j.state = ANY(%s)
+                           AND j.submitted_by_user_id IS DISTINCT FROM %s
+                     )
+                   ORDER BY v.id""",
+                (video_ids, PHASH_ALGORITHM_VERSION, PHASH_DECODER_PROFILE,
+                 list(ACTIVE_PHASH_STATES), SCHEDULED_PHASH_OWNER),
+            ).fetchall()
         return conn.execute(
             """SELECT v.id, v.duration
                FROM videos v
@@ -605,6 +626,29 @@ def _fetch_phash_candidate_rows(conn: Any, video_ids: Optional[List[str]], batch
                  AND f.video_id IS NULL
                ORDER BY v.id""",
             (video_ids,),
+        ).fetchall()
+    if phash_dedup.enabled():
+        from common.phash_backfill import PHASH_ALGORITHM_VERSION, PHASH_DECODER_PROFILE
+        from common.phash_schedule_face import ACTIVE_PHASH_STATES, SCHEDULED_PHASH_OWNER
+        return conn.execute(
+            """SELECT v.id, v.duration
+               FROM videos v
+               LEFT JOIN video_fingerprints f ON f.video_id=v.id AND f.algorithm='PHASH'
+               LEFT JOIN external_metadata_attempts a
+                 ON a.entity_type='video' AND a.entity_key=v.id AND a.source='telegram_phash_gen'
+               WHERE v.provider='telegram' AND v.duration > 0 AND f.video_id IS NULL
+                 AND NOT EXISTS (
+                     SELECT 1 FROM video_phash_jobs j
+                     WHERE j.video_id = v.id AND j.algorithm_version = %s
+                       AND j.decoder_profile = %s AND j.job_kind = 'phash'
+                       AND j.state = ANY(%s)
+                       AND j.submitted_by_user_id IS DISTINCT FROM %s
+                 )
+                 AND (a.entity_key IS NULL OR a.outcome <> 'error' OR a.next_attempt_at <= CURRENT_TIMESTAMP)
+               ORDER BY a.last_attempt_at ASC NULLS FIRST, v.first_seen DESC NULLS LAST, v.id DESC
+               LIMIT %s""",
+            (PHASH_ALGORITHM_VERSION, PHASH_DECODER_PROFILE,
+             list(ACTIVE_PHASH_STATES), SCHEDULED_PHASH_OWNER, batch_limit),
         ).fetchall()
     return conn.execute(
         """SELECT v.id, v.duration
@@ -655,7 +699,11 @@ def _resolver_retry_seconds() -> float:
 def _record_face_stats(face_stats: Optional[dict[str, int]], outcome: Optional[dict[str, Any]]) -> None:
     if face_stats is None or not isinstance(outcome, dict):
         return
-    if outcome.get("queued"):
+    if outcome.get("dedup_reused"):
+        face_stats["dedup_reused"] = int(face_stats.get("dedup_reused", 0)) + 1
+    elif outcome.get("dedup_wait_timeout"):
+        face_stats["dedup_wait_timeout"] = int(face_stats.get("dedup_wait_timeout", 0)) + 1
+    elif outcome.get("queued"):
         face_stats["queued"] = int(face_stats.get("queued", 0)) + 1
     elif outcome.get("no_frames"):
         face_stats["no_frames"] = int(face_stats.get("no_frames", 0)) + 1
@@ -688,6 +736,9 @@ def _generate_one_telegram_phash(
                 conn, video_id, duration, budget, timeout, rate, run_id=run_id,
             )
             _record_face_stats(face_stats, outcome)
+            if (outcome.get("dedup_wait_timeout") or outcome.get("dedup_aborted")
+                    or outcome.get("skipped_before_download")):
+                return False, False
             return True, False
         except PlaybackDeferred:
             # Waiting for a viewer is not an error and consumes no retry; the
@@ -720,6 +771,56 @@ def _generate_one_telegram_phash(
     return False, True
 
 
+def _scheduled_result_usable(conn: Any, video_id: Any, faces_wanted: bool):
+    def result_usable(result: dict[str, Any]) -> bool:
+        if faces_wanted and not result.get("face_analysis_handled"):
+            return False
+        try:
+            row = conn.execute(
+                "SELECT fingerprint FROM video_fingerprints WHERE video_id=%s AND algorithm='PHASH'",
+                (str(video_id),),
+            ).fetchone()
+        except Exception:
+            return False
+        return bool(row and str(row[0]) == str(result.get("fingerprint")))
+    return result_usable
+
+
+def _dedup_scheduled_reused(conn: Any, video_id: Any, claim: Any) -> Optional[dict[str, Any]]:
+    """Report dict when the scheduled pass may reuse the winner's result."""
+    if not claim.reused:
+        return None
+    result = claim.result or {}
+    if _core.record_attempt:
+        try:
+            _core.record_attempt(conn, "video", video_id, "telegram_phash_gen", "found")
+        except Exception:
+            _core.logger.debug("Could not record reused pHash attempt for %s", video_id, exc_info=True)
+    return {
+        "queued": False,
+        "dedup_reused": True,
+        "fingerprint": result.get("fingerprint"),
+        "dedup_source": result.get("source"),
+        "fingerprint_bytes": int(result.get("bytes_read") or 0),
+    }
+
+
+def _dedup_scheduled_wait(claim: Any) -> Optional[dict[str, Any]]:
+    """Report dict (or raise) when the claim never became owned."""
+    from common import phash_dedup
+
+    if claim.deferred_playback:
+        raise PlaybackDeferred("pHash generation deferred during dedup wait")
+    if not (claim.timed_out or claim.aborted):
+        return None
+    phash_dedup.note("scheduled_dedup_wait_timeout" if claim.timed_out else "scheduled_dedup_wait_aborted")
+    return {
+        "queued": False,
+        "dedup_wait_timeout": bool(claim.timed_out),
+        "dedup_aborted": bool(claim.aborted),
+    }
+
+
 def _store_one_telegram_phash(
     conn: Any,
     video_id: Any,
@@ -731,6 +832,129 @@ def _store_one_telegram_phash(
     run_id: Optional[str] = None,
 ) -> dict[str, Any]:
     """Compute one pHash and persist it; raises whatever the generator raises."""
+    from common import phash_dedup
+
+    if not phash_dedup.enabled():
+        return _store_one_telegram_phash_locked(
+            conn, video_id, duration, budget, timeout, rate, run_id=run_id,
+        )
+
+    from common.phash_backfill import PHASH_ALGORITHM_VERSION, PHASH_DECODER_PROFILE
+    from common.phash_schedule_face import (
+        active_foreign_phash_job,
+        schedule_face_analysis_enabled,
+    )
+
+    try:
+        chosen_variant, original_size = phash_dedup.resolve_variant(str(video_id))
+    except Exception:
+        _core.logger.debug("Variant resolution failed for scheduled pHash %s", video_id, exc_info=True)
+        chosen_variant, original_size = None, None
+    duration_us = min(86_400_000_000, max(1, int(duration or 0) * 1_000_000))
+    identity = phash_dedup.build_identity(
+        video_id=str(video_id), duration_us=duration_us,
+        algorithm_version=PHASH_ALGORITHM_VERSION,
+        decoder_profile=PHASH_DECODER_PROFILE,
+        variant=chosen_variant or "original",
+        provider="telegram",
+    )
+    try:
+        faces_wanted = bool(schedule_face_analysis_enabled(conn))
+    except Exception:
+        faces_wanted = False
+
+    with phash_dedup.claim_work(
+        identity, role="scheduled", job_id=run_id,
+        wait_seconds=phash_dedup.wait_seconds(),
+        result_usable=_scheduled_result_usable(conn, video_id, faces_wanted),
+    ) as claim:
+        reused = _dedup_scheduled_reused(conn, video_id, claim)
+        if reused is not None:
+            return reused
+        waiting = _dedup_scheduled_wait(claim)
+        if waiting is not None:
+            return waiting
+        try:
+            active = active_foreign_phash_job(conn, str(video_id))
+        except Exception:
+            _core.logger.debug("Could not check active pHash jobs for %s", video_id, exc_info=True)
+            active = None
+        if active:
+            claim.release_skipped("resolver_job_active")
+            phash_dedup.note("scheduled_skipped_active_resolver_job")
+            return {
+                "queued": False,
+                "phash_job_busy": True,
+                "skipped_before_download": True,
+                **active,
+            }
+        return _store_one_telegram_phash_locked(
+            conn, video_id, duration, budget, timeout, rate,
+            run_id=run_id, claim=claim,
+            pin_variant=True, chosen_variant=chosen_variant, original_size=original_size,
+        )
+
+
+def _locked_provenance(conn: Any, video_id: Any, phash: str) -> None:
+    # Provenance is optional metadata. A savepoint keeps its failure from
+    # aborting the transaction that holds the freshly computed pHash.
+    conn.execute("SAVEPOINT phash_provenance")
+    try:
+        conn.execute(
+            """INSERT INTO video_phash_provenance
+               (video_id, fingerprint, generator_version, decoder_profile, submitted_by_user_id)
+               VALUES (%s, %s, %s, %s, %s)
+               ON CONFLICT (video_id) DO UPDATE SET
+               fingerprint=EXCLUDED.fingerprint, generator_version=EXCLUDED.generator_version,
+               submitted_at=CURRENT_TIMESTAMP""",
+            (str(video_id), phash,
+             "stash-phash-689a6b400625d6da2afb58a7f908c88bcdb6f8ab-v2:resolver-ffmpeg-stash-v2",
+             "resolver-ffmpeg-stash-v2", "phash-generator"),
+        )
+        conn.execute("RELEASE SAVEPOINT phash_provenance")
+    except Exception:
+        conn.execute("ROLLBACK TO SAVEPOINT phash_provenance")
+        _core.logger.debug("Could not record pHash provenance for %s", video_id, exc_info=True)
+
+
+def _locked_publish(conn: Any, video_id: Any, claim: Optional[Any], phash: str,
+                    phash_bytes: Any, face_outcome: dict[str, Any]) -> dict[str, Any]:
+    if _core.record_attempt:
+        try:
+            _core.record_attempt(conn, "video", video_id, "telegram_phash_gen", "found")
+        except Exception:
+            if claim is None:
+                raise
+            _core.logger.debug("Could not record pHash attempt for %s", video_id, exc_info=True)
+    if claim is not None:
+        claim.complete({
+            "fingerprint": phash,
+            "bytes_read": int(phash_bytes or 0),
+            "source": "scheduled",
+            "face_analysis_handled": bool(
+                face_outcome.get("queued") or face_outcome.get("no_frames")
+            ),
+            "face_analysis_queued": bool(face_outcome.get("queued")),
+            "stored": True,
+        })
+    return face_outcome
+
+
+def _store_one_telegram_phash_locked(
+    conn: Any,
+    video_id: Any,
+    duration: Any,
+    budget: int,
+    timeout: int,
+    rate: int,
+    *,
+    run_id: Optional[str] = None,
+    claim: Optional[Any] = None,
+    pin_variant: bool = False,
+    chosen_variant: Optional[str] = None,
+    original_size: Optional[int] = None,
+) -> dict[str, Any]:
+    """Run the download/store while the caller (if any) holds the dedup claim."""
     from common.phash_schedule_face import (
         drop_frames_dir,
         enqueue_scheduled_face_analysis,
@@ -740,12 +964,20 @@ def _store_one_telegram_phash(
 
     planned_job_id, frames_dir = prepare_scheduled_ml_frames_dir(conn, str(video_id))
     ml_stats: dict[str, Any] = {}
+    size_sink = _phash_size_sink(conn, str(video_id))
     phash_kwargs: dict[str, Any] = {
         "byte_budget": budget,
         "timeout_seconds": timeout,
         "max_bytes_per_second": rate,
-        "size_sink": _phash_size_sink(conn, str(video_id)),
+        "size_sink": size_sink,
     }
+    if pin_variant:
+        phash_kwargs["variant"] = chosen_variant or "original"
+        if chosen_variant is not None and original_size and int(original_size) > 0:
+            try:
+                size_sink(int(original_size))
+            except Exception:
+                _core.logger.debug("Ignored exception in scheduled pHash size sink", exc_info=True)
     if planned_job_id is not None and frames_dir is not None:
         phash_kwargs["ml_frames_dir"] = frames_dir
         phash_kwargs["ml_keep_frames"] = True
@@ -762,25 +994,7 @@ def _store_one_telegram_phash(
         )
         with conn:
             _core._store_video_fingerprint(conn, video_id, "PHASH", phash)
-            # Provenance is optional metadata. A savepoint keeps its failure from
-            # aborting the transaction that holds the freshly computed pHash.
-            conn.execute("SAVEPOINT phash_provenance")
-            try:
-                conn.execute(
-                    """INSERT INTO video_phash_provenance
-                       (video_id, fingerprint, generator_version, decoder_profile, submitted_by_user_id)
-                       VALUES (%s, %s, %s, %s, %s)
-                       ON CONFLICT (video_id) DO UPDATE SET
-                       fingerprint=EXCLUDED.fingerprint, generator_version=EXCLUDED.generator_version,
-                       submitted_at=CURRENT_TIMESTAMP""",
-                    (str(video_id), phash,
-                     "stash-phash-689a6b400625d6da2afb58a7f908c88bcdb6f8ab-v2:resolver-ffmpeg-stash-v2",
-                     "resolver-ffmpeg-stash-v2", "phash-generator"),
-                )
-                conn.execute("RELEASE SAVEPOINT phash_provenance")
-            except Exception:
-                conn.execute("ROLLBACK TO SAVEPOINT phash_provenance")
-                _core.logger.debug("Could not record pHash provenance for %s", video_id, exc_info=True)
+            _locked_provenance(conn, video_id, phash)
             face_outcome = enqueue_scheduled_face_analysis(
                 conn,
                 video_id=str(video_id),
@@ -804,15 +1018,14 @@ def _store_one_telegram_phash(
     if stale_frames_dir:
         # The previous job's frames are only dead once the new row is committed.
         drop_frames_dir(stale_frames_dir)
-    if _core.record_attempt:
-        _core.record_attempt(conn, "video", video_id, "telegram_phash_gen", "found")
-    return face_outcome
+    return _locked_publish(conn, video_id, claim, phash, _phash_bytes, face_outcome)
 
 
 def _init_face_stats(face_stats: Optional[dict[str, int]]) -> None:
     if face_stats is None:
         return
-    for key in ("queued", "no_frames", "skipped_disabled", "busy", "errors"):
+    for key in ("queued", "no_frames", "skipped_disabled", "busy", "errors",
+                "dedup_reused", "dedup_wait_timeout"):
         face_stats.setdefault(key, 0)
 
 

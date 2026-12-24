@@ -11,6 +11,7 @@ import logging
 
 from common import db
 from common.json_helpers import json_object as _json_object
+from common.metadata_enrichment_guard import live_guard_sql
 from common.title_cleaning import clean_title_text, extract_title_hashtags
 
 logger = logging.getLogger(__name__)
@@ -229,10 +230,12 @@ def _fetch_title_batch(conn, cursor_seen: str, cursor_id: str, size: int) -> tup
     monotonically, so rows inserted behind the previous cursor (a channel
     whose id sorts early) are still picked up on the next pass.
     """
-    rows = conn.execute("""
+    guard_title = live_guard_sql("title", row="v")
+    rows = conn.execute(f"""
         SELECT v.id, v.title, v.slug, v.source_text, v.source_filename, v.performers,
                v.categories, v.tags, v.scene_match_source, o.fields,
-               COALESCE(v.channel_name, ''), v.first_seen
+               COALESCE(v.channel_name, ''), v.first_seen,
+               {guard_title}
         FROM videos v
         LEFT JOIN video_metadata_overrides o ON o.video_id=v.id
         WHERE v.provider='telegram'
@@ -247,7 +250,8 @@ def _clean_title_row(conn, row, map_category, ad_captions, generic_titles) -> tu
     """Clean one video's title, categories and tags; return (title changed, tags added,
     categories added)."""
     (video_id, raw_title, slug, source_text, source_filename, performers_raw,
-     categories_raw, tags_raw, scene_source, overrides_raw, channel_name, _first_seen) = row
+     categories_raw, tags_raw, scene_source, overrides_raw, channel_name, _first_seen,
+     title_guarded) = row
     video_id = str(video_id)
     overrides = _json_object(overrides_raw)
     source_text = str(source_text or "")
@@ -263,7 +267,10 @@ def _clean_title_row(conn, row, map_category, ad_captions, generic_titles) -> tu
         bool(str(scene_source or "").strip())
         and any(source in str(scene_source).casefold() for source in _CATALOG_SOURCES)
     )
-    can_change_title = "title" not in overrides and not is_catalog_title
+    # §10.2: an enrichment-approved title is operator-owned just like an override.
+    can_change_title = (
+        "title" not in overrides and not is_catalog_title and not bool(title_guarded)
+    )
     # A caption repeated across many posts of one channel is an ad, and a
     # title that merely repeats one of its lines carries no information about
     # THIS video. The same holds for a title that repeats across unrelated

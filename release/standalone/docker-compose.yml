@@ -26,7 +26,7 @@ services:
       start_period: 10s
 
   migration:
-    image: ${SYNC_IMAGE:-ghcr.io/backwaterxxx/adult-hub-sync:0.8.16}
+    image: ${SYNC_IMAGE:-ghcr.io/backwaterxxx/adult-hub-sync:0.8.17}
     restart: "no"
     command:
       - python
@@ -45,7 +45,7 @@ services:
       - ${CONFIG_PATH:-./config.yaml}:/config/config.yaml:ro
 
   resolver:
-    image: ${RESOLVER_IMAGE:-ghcr.io/backwaterxxx/adult-hub-resolver:0.8.16}
+    image: ${RESOLVER_IMAGE:-ghcr.io/backwaterxxx/adult-hub-resolver:0.8.17}
     restart: unless-stopped
     ports:
       - "${RESOLVER_BIND_IP:-127.0.0.1}:${RESOLVER_PORT:-8090}:8090"
@@ -69,7 +69,7 @@ services:
     environment:
       - TZ=${TZ:-Europe/Warsaw}
       - PYTHONUNBUFFERED=1
-      - APP_VERSION=${APP_VERSION:-0.8.16}
+      - APP_VERSION=${APP_VERSION:-0.8.17}
       - LOG_LEVEL=${LOG_LEVEL:-INFO}
       - ADMIN_V2_MONITOR_BACKUPS=${ADMIN_V2_MONITOR_BACKUPS:-false}
       - RESOLVER_WATCHDOG_INTERVAL_SECONDS=${RESOLVER_WATCHDOG_INTERVAL_SECONDS:-10}
@@ -153,9 +153,26 @@ services:
       - RANGE_PROBE_MAX_LINES=${RANGE_PROBE_MAX_LINES:-50000}
       - RANGE_PROBE_MAX_BYTES=${RANGE_PROBE_MAX_BYTES:-8388608}
       - RANGE_PROBE_TTL_SECONDS=${RANGE_PROBE_TTL_SECONDS:-86400}
+      # 0.8.17 opt-in flags. Both default off; legacy paths stay bit-identical
+      # and neither touches the range-repeat probe above.
+      # SHADOW all-faces pass: aggregate counters only - no cast, no identity rows,
+      # no crops and no impact on auto-cast.
+      - FACE_MULTIFACE_SHADOW_ENABLED=${FACE_MULTIFACE_SHADOW_ENABLED:-false}
+      - FACE_MULTIFACE_MAX_FACES_PER_FRAME=${FACE_MULTIFACE_MAX_FACES_PER_FRAME:-8}
+      - FACE_MULTIFACE_MAX_FACES_PER_VIDEO=${FACE_MULTIFACE_MAX_FACES_PER_VIDEO:-120}
+      - FACE_MULTIFACE_SHADOW_METRICS_PATH=${FACE_MULTIFACE_SHADOW_METRICS_PATH:-}
+      # Single-flight pHash downloads; resolver and sync must share PHASH_DEDUP_DIR,
+      # and only coordination metadata is shared - never media caches or frames.
+      - PHASH_DEDUP_ENABLED=${PHASH_DEDUP_ENABLED:-false}
+      - PHASH_DEDUP_DIR=${PHASH_DEDUP_DIR:-/data/cache/phash-dedup}
+      - PHASH_DEDUP_WAIT_SECONDS=${PHASH_DEDUP_WAIT_SECONDS:-60}
+      - PHASH_DEDUP_POLL_SECONDS=${PHASH_DEDUP_POLL_SECONDS:-0.1}
+      - PHASH_DEDUP_RESULT_TTL_SECONDS=${PHASH_DEDUP_RESULT_TTL_SECONDS:-600}
+      - PHASH_DEDUP_ACCESS_CONTEXT=${PHASH_DEDUP_ACCESS_CONTEXT:-}
+
 
   sync:
-    image: ${SYNC_IMAGE:-ghcr.io/backwaterxxx/adult-hub-sync:0.8.16}
+    image: ${SYNC_IMAGE:-ghcr.io/backwaterxxx/adult-hub-sync:0.8.17}
     restart: unless-stopped
     stop_grace_period: 4m
     mem_limit: 1g
@@ -192,7 +209,7 @@ services:
     environment:
       - TZ=${TZ:-Europe/Warsaw}
       - PYTHONUNBUFFERED=1
-      - APP_VERSION=${APP_VERSION:-0.8.16}
+      - APP_VERSION=${APP_VERSION:-0.8.17}
       - LOG_LEVEL=${LOG_LEVEL:-INFO}
       - CONFIG_PATH=${CONFIG_PATH:-/config/config.yaml}
       - ADMIN_SOURCE_OVERRIDES_PATH=${ADMIN_SOURCE_OVERRIDES_PATH:-/data/admin-source-overrides.json}
@@ -255,9 +272,26 @@ services:
       - RANGE_PROBE_MAX_LINES=${RANGE_PROBE_MAX_LINES:-50000}
       - RANGE_PROBE_MAX_BYTES=${RANGE_PROBE_MAX_BYTES:-8388608}
       - RANGE_PROBE_TTL_SECONDS=${RANGE_PROBE_TTL_SECONDS:-86400}
+      # 0.8.17 opt-in flags. Both default off; legacy paths stay bit-identical
+      # and neither touches the range-repeat probe above.
+      # SHADOW all-faces pass: aggregate counters only - no cast, no identity rows,
+      # no crops and no impact on auto-cast.
+      - FACE_MULTIFACE_SHADOW_ENABLED=${FACE_MULTIFACE_SHADOW_ENABLED:-false}
+      - FACE_MULTIFACE_MAX_FACES_PER_FRAME=${FACE_MULTIFACE_MAX_FACES_PER_FRAME:-8}
+      - FACE_MULTIFACE_MAX_FACES_PER_VIDEO=${FACE_MULTIFACE_MAX_FACES_PER_VIDEO:-120}
+      - FACE_MULTIFACE_SHADOW_METRICS_PATH=${FACE_MULTIFACE_SHADOW_METRICS_PATH:-}
+      # Single-flight pHash downloads; resolver and sync must share PHASH_DEDUP_DIR,
+      # and only coordination metadata is shared - never media caches or frames.
+      - PHASH_DEDUP_ENABLED=${PHASH_DEDUP_ENABLED:-false}
+      - PHASH_DEDUP_DIR=${PHASH_DEDUP_DIR:-/data/cache/phash-dedup}
+      - PHASH_DEDUP_WAIT_SECONDS=${PHASH_DEDUP_WAIT_SECONDS:-60}
+      - PHASH_DEDUP_POLL_SECONDS=${PHASH_DEDUP_POLL_SECONDS:-0.1}
+      - PHASH_DEDUP_RESULT_TTL_SECONDS=${PHASH_DEDUP_RESULT_TTL_SECONDS:-600}
+      - PHASH_DEDUP_ACCESS_CONTEXT=${PHASH_DEDUP_ACCESS_CONTEXT:-}
+
 
   telegram-auth:
-    image: ${RESOLVER_IMAGE:-ghcr.io/backwaterxxx/adult-hub-resolver:0.8.16}
+    image: ${RESOLVER_IMAGE:-ghcr.io/backwaterxxx/adult-hub-resolver:0.8.17}
     profiles: ["tools"]
     restart: "no"
     stdin_open: true

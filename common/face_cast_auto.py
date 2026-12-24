@@ -7,6 +7,7 @@ import json
 import re
 from typing import Any
 
+from common import face_cast_pilot as pilot
 from common.cast_merge import cast_names, flatten_name
 from common.performer_alias_names import current_name
 from common.performer_lookalikes import audit_freshness
@@ -19,6 +20,8 @@ TRUSTED_CONFIRMATION_SOURCES = frozenset({
 })
 MIN_SUPPORT_FRAMES = 2
 MIN_TEMPORAL_GAP_SECONDS = 1.0
+MAX_DRY_RUN_HOURS = 8760  # one year; matches the admin cohort-window resolver
+_DRY_RUN_SOURCES = frozenset({"phash-generation", "queue"})
 MIN_GALLERY_REFERENCES = 3
 
 _PROMO_OR_COMPILATION_RE = re.compile(
@@ -133,9 +136,13 @@ def _record_shadow_verdict(conn: Any, *, job_id: str, verdict: str, reason: str)
     before the gates) and carries no identity in SHADOW, which makes it the safe
     place for the verdict, and a retried job replaces its own row instead of
     inventing a second film.
+
+    The identity-free pilot counters (0056) re-state this job's verdict before the
+    row is replaced, so a retried job restates its answer instead of double-counting.
     """
     from common.video_face_decisions import record_auto_gate
 
+    pilot.sync_shadow_verdict(conn, job_id=job_id, verdict=verdict, reason=reason)
     # A missing decision row means the matcher never stored a result for this job;
     # there is nothing to attach the answer to, and inventing a row would be the
     # fake audit entry this design exists to avoid.
@@ -164,6 +171,13 @@ def _record_audit(
     phash_fingerprint: str | None,
     model_version: str | None,
 ) -> int:
+    # Re-state this decision key in the identity-free rejection counters (0056)
+    # before the upsert replaces the row, while the per-video advisory lock is
+    # held. No-op unless the pilot is enabled.
+    pilot.sync_audit_verdict(
+        conn, job_id=str(job_id), performer_id=str(performer_id), mode=mode,
+        outcome=outcome, reason=reason,
+    )
     row = conn.execute(
         """
         INSERT INTO face_cast_decisions_audit (
@@ -259,10 +273,15 @@ def _resolve_performer(conn: Any, performer_id: str) -> tuple[str | None, set[st
 
 def _check_opt_in_eligibility(
     conn: Any, performer_id: str, video_id: str, channel_name: str | None, existing_cast: list[str],
+    *, lock: bool = True,
 ) -> str | None:
+    # ``lock`` keeps the writer's FOR SHARE read-consistency against revocations;
+    # a dry-run passes lock=False, because waiting behind an in-flight revocation
+    # would make the read-only preview block on row locks it never needs.
+    share = " FOR SHARE" if lock else ""
     perf = conn.execute(
         "SELECT opt_in_enabled, adult_verified, revoked_at "
-        "FROM face_cast_eligible_performers WHERE performer_id = %s FOR SHARE",
+        "FROM face_cast_eligible_performers WHERE performer_id = %s" + share,
         (str(performer_id),),
     ).fetchone()
     if perf is None or not bool(perf[0]) or not bool(perf[1]) or perf[2] is not None:
@@ -271,7 +290,7 @@ def _check_opt_in_eligibility(
     mat_key = f"video:{video_id}"
     mat_row = conn.execute(
         "SELECT opt_in_enabled, adult_verified, revoked_at, allow_without_existing_cast "
-        "FROM face_cast_eligible_sources WHERE source_key = %s FOR SHARE",
+        "FROM face_cast_eligible_sources WHERE source_key = %s" + share,
         (mat_key,),
     ).fetchone()
     if mat_row is None or not bool(mat_row[0]) or not bool(mat_row[1]) or mat_row[2] is not None:
@@ -281,7 +300,7 @@ def _check_opt_in_eligibility(
     chan_rows = (
         conn.execute(
             "SELECT opt_in_enabled, adult_verified, revoked_at, allow_without_existing_cast "
-            "FROM face_cast_eligible_sources WHERE source_key = ANY(%s) FOR SHARE",
+            "FROM face_cast_eligible_sources WHERE source_key = ANY(%s)" + share,
             (chan_keys,),
         ).fetchall()
         if chan_keys
@@ -734,6 +753,7 @@ def _collect_block_reason(
     job_err: str | None,
     perf_err: str | None,
     model_version: str | None,
+    lock: bool = True,
 ) -> str | None:
     video_id = str(video_row["id"])
     reason = (
@@ -742,6 +762,7 @@ def _collect_block_reason(
         or _check_temporal_support(summary, shadow_payload)
         or _check_opt_in_eligibility(
             conn, performer_id, video_id, video_row.get("channel_name"), current_cast,
+            lock=lock,
         )
         or _check_gallery_and_audit(conn, performer_id, model_version)
     )
@@ -813,6 +834,30 @@ def _write_or_simulate_cast(
             run_id=run_id,
             mode="auto",
             reason=recheck_err,
+            cast_before=current_cast,
+            phash_fp=phash_fp,
+            model_version=model_version,
+            source_revision=src_rev,
+        )
+
+    # Pilot quota (0056): one conditional UPDATE reserves this successful write.
+    # Disabled pilot returns allowed immediately, so pre-pilot behaviour is intact;
+    # a rolled-back transaction gives the quota back because the counter lives in
+    # this same transaction. Reverts never refund it - the cap bounds the blast
+    # radius of the pilot, not its net effect.
+    cap_ok, cap_state = pilot.consume_apply_quota(conn)
+    if not cap_ok:
+        return _block_result(
+            conn,
+            batch_id=batch_id,
+            job_id=job_id,
+            video_id=video_id,
+            performer_id=performer_id,
+            performer_name=display_name,
+            source_kind=source_kind,
+            run_id=run_id,
+            mode="auto",
+            reason="pilot_apply_cap_reached",
             cast_before=current_cast,
             phash_fp=phash_fp,
             model_version=model_version,
@@ -922,6 +967,318 @@ def _record_already_in_cast(
     }
 
 
+def _gate_inputs(
+    conn: Any, *, job_id: str, video_id: str, video_row: dict[str, Any],
+) -> dict[str, Any]:
+    """The shared per-film inputs every gate reads: current cast and job state."""
+    current_cast = cast_names(video_row.get("performers"))
+    phash_fp, source_kind, run_id, job_err = _check_job_and_phash(conn, job_id, video_id)
+    return {
+        "current_cast": current_cast,
+        "phash_fp": phash_fp,
+        "source_kind": source_kind,
+        "run_id": run_id,
+        "job_err": job_err,
+        "batch_id": run_id or f"job:{job_id}",
+    }
+
+
+def evaluate_cast_qualification(
+    conn: Any,
+    *,
+    video_row: dict[str, Any],
+    job_id: str,
+    summary: dict[str, Any],
+    shadow_payload: dict[str, Any],
+    inputs: dict[str, Any] | None = None,
+    lock: bool = True,
+) -> dict[str, Any]:
+    """The one gate chain, shared by the auto write path and the dry-run preview.
+
+    Read-only. It resolves the performer, walks the hard gates, checks whether the
+    candidate is already cast, and looks for the independent confirmation, then
+    reports the first verdict that stops this film or ``would_apply`` together with
+    the confirming source. Recording, capping and writing stay with the caller,
+    which is the only place that knows the effective mode - a dry-run and the auto
+    writer therefore cannot drift apart, because they run this same code. The
+    caller still owes the mode mirroring (flags, kill switch, replay, quota state);
+    ``lock=False`` is the dry-run variant that reads the opt-in rows without row
+    locks and can therefore go stale against a concurrent revocation.
+    """
+    performer_id = str(summary.get("performer_id") or "").strip()
+    level = str(summary.get("level") or "no_result")
+    model_version = str(shadow_payload.get("model_version") or "").strip() or None
+    inputs = inputs or _gate_inputs(
+        conn, job_id=job_id, video_id=str(video_row["id"]), video_row=video_row,
+    )
+    base = {"performer_id": performer_id, "model_version": model_version, **inputs}
+    if level != "auto" or not performer_id:
+        return {**base, "verdict": "not_auto", "reason": "decision_not_auto",
+                "display_name": performer_id, "alias_keys": set(), "src_rev": None}
+
+    canonical, alias_keys, perf_err = _resolve_performer(conn, performer_id)
+    display_name = canonical or performer_id
+    src_rev = _source_revision(video_row, inputs["phash_fp"], display_name)
+    verdict = {**base, "display_name": display_name, "alias_keys": alias_keys, "src_rev": src_rev}
+
+    block_reason = _collect_block_reason(
+        conn,
+        video_row=video_row,
+        performer_id=performer_id,
+        alias_keys=alias_keys,
+        current_cast=inputs["current_cast"],
+        summary=summary,
+        shadow_payload=shadow_payload,
+        job_err=inputs["job_err"],
+        perf_err=perf_err,
+        model_version=model_version,
+        lock=lock,
+    )
+    if block_reason:
+        return {**verdict, "verdict": "blocked", "reason": block_reason}
+    if _in_current_cast(inputs["current_cast"], alias_keys):
+        return {**verdict, "verdict": "already_in_cast", "reason": "already_in_cast"}
+    confirming_source, conf_err = _find_independent_confirmation(
+        conn, video_row, performer_id, alias_keys,
+    )
+    if conf_err:
+        return {**verdict, "verdict": "blocked", "reason": conf_err}
+    return {**verdict, "verdict": "would_apply", "reason": None,
+            "confirming_source": confirming_source}
+
+
+# Columns a stored decision carries; enough to re-run the gate chain read-only.
+_DECISION_SELECT = (
+    "SELECT job_id, video_id, model_version, level, performer_id, support "
+    "FROM video_face_decisions WHERE {where} ORDER BY created_at DESC LIMIT 1"
+)
+
+
+def _decision_payloads(
+    conn: Any, *, job_id: str | None, video_id: str | None,
+) -> tuple[dict[str, Any], dict[str, Any], str | None] | None:
+    row = None
+    if job_id:
+        row = conn.execute(_DECISION_SELECT.format(where="job_id = %s"), (str(job_id),)).fetchone()
+    elif video_id:
+        row = conn.execute(_DECISION_SELECT.format(where="video_id = %s"), (str(video_id),)).fetchone()
+    if row is None:
+        return None
+    summary = {"level": str(row[3] or "no_result"), "performer_id": str(row[4] or ""),
+               "support": int(row[5] or 0)}
+    # Observation timestamps are not persisted (video_face_evidence stores one
+    # crop row per job), so a stored-only preview cannot re-check the temporal
+    # gap gate: with empty timestamps the gate passes, never fails. Callers that
+    # still hold the live payload should pass it in for a faithful preview.
+    shadow_payload = {"model_version": str(row[2] or ""), "observations": []}
+    return summary, shadow_payload, (str(row[0]) if row[0] is not None else None)
+
+
+def _dry_run_resolve_targets(
+    conn: Any, job_id: str, video_id: str,
+    summary: dict[str, Any] | None, shadow_payload: dict[str, Any] | None,
+) -> tuple[str, str, dict[str, Any] | None, dict[str, Any] | None, dict[str, Any] | None]:
+    """Resolve (target_job, target_video, summary, shadow_payload, early_answer).
+
+    ``early_answer`` is set when the identifiers or payloads cannot be resolved;
+    the caller returns it verbatim.
+    """
+    target_video, target_job = str(video_id or "").strip(), str(job_id or "").strip()
+    if summary is None or shadow_payload is None:
+        payloads = _decision_payloads(conn, job_id=target_job or None,
+                                      video_id=target_video or None)
+        if payloads is None:
+            return target_job, target_video, None, None, {
+                "status": "not_found", "verdict": "blocked", "reason": "decision_not_recorded",
+                "job_id": target_job or None, "video_id": target_video or None}
+        summary, shadow_payload, stored_job = payloads
+        target_job = target_job or stored_job or ""
+    elif target_video and not target_job:
+        # A handed-in summary still needs the job the auto writer would have run
+        # under; the latest stored decision for this film is that job. Without
+        # one the gate's own "phash_job_not_done" refusal is the honest answer,
+        # so no synthetic job id is invented.
+        payloads = _decision_payloads(conn, job_id=None, video_id=target_video)
+        if payloads is not None:
+            target_job = payloads[2] or ""
+    if not target_video:
+        stored = conn.execute(
+            "SELECT video_id FROM video_face_decisions WHERE job_id = %s", (target_job,)
+        ).fetchone()
+        if stored is None:
+            return target_job, target_video, summary, shadow_payload, {
+                "status": "not_found", "verdict": "blocked",
+                "reason": "decision_not_recorded", "job_id": target_job or None,
+                "video_id": None}
+        target_video = str(stored[0])
+    return target_job, target_video, summary, shadow_payload, None
+
+
+def dry_run_cast_qualification(
+    conn: Any,
+    *,
+    job_id: str | None = None,
+    video_id: str | None = None,
+    summary: dict[str, Any] | None = None,
+    shadow_payload: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """What the auto path would record for one film, with nothing written.
+
+    Same gate chain as ``evaluate_and_apply_face_cast`` (shared code, not shared
+    copy), and the same early refusals around it: effective flags and kill
+    switch, the auto replay guard and the pilot cap state (read, never
+    consumed). A plain read: no advisory lock, no row locks, no audit row, no
+    counters and no quota - so a revocation racing this call can make the
+    answer stale until the next one. Answers use the stored decision row - and
+    the job it was recorded for - when no live summary is handed in.
+    """
+    if not job_id and not video_id:
+        raise ValueError("dry_run_cast_qualification needs job_id or video_id")
+    target_job, target_video, summary, shadow_payload, early = _dry_run_resolve_targets(
+        conn, str(job_id or ""), str(video_id or ""), summary, shadow_payload)
+    if early is not None:
+        return early
+
+    vrow = conn.execute(
+        "SELECT id, title, channel_name, performers, scene_match_source, "
+        "scene_match_external_id, source_text, source_filename, performer_resolution "
+        "FROM videos WHERE id = %s",
+        (target_video,),
+    ).fetchone()
+    if vrow is None:
+        return {"status": "not_found", "verdict": "blocked", "reason": "unknown_video",
+                "job_id": target_job or None, "video_id": target_video}
+    video_row = {"id": str(vrow[0]), "title": vrow[1], "channel_name": vrow[2],
+                 "performers": vrow[3], "scene_match_source": vrow[4],
+                 "scene_match_external_id": vrow[5], "source_text": vrow[6],
+                 "source_filename": vrow[7], "performer_resolution": vrow[8]}
+
+    # Mirror everything evaluate_and_apply_face_cast checks before and after the
+    # shared chain, so a preview that says "would_apply" answers the same "yes"
+    # the writer would give under the effective flags.
+    settings = load_face_cast_settings(conn)
+    _mode, refusal = refuse_before_gates(
+        settings, None, level=str(summary.get("level") or "no_result"),
+        performer_id=str(summary.get("performer_id") or "").strip(),
+    )
+    if refusal is not None:
+        return {"status": "ok", "verdict": "blocked", "reason": refusal["reason"],
+                "job_id": target_job or None, "video_id": target_video,
+                "would_add": False, "mode": refusal.get("mode")}
+    mode = _mode
+    if mode == "off" and settings["auto_mode_wanted"] != "off":
+        return {"status": "ok", "verdict": "blocked", "reason": "kill_switch_off",
+                "job_id": target_job or None, "video_id": target_video,
+                "would_add": False, "mode": "auto" if settings["auto_mode_wanted"] == "auto" else mode}
+
+    q = evaluate_cast_qualification(
+        conn, video_row=video_row,
+        job_id=target_job,
+        summary=summary, shadow_payload=shadow_payload,
+        lock=False,
+    )
+    verdict = q["verdict"]
+    result = {
+        "status": "ok",
+        "verdict": verdict,
+        "reason": q["reason"],
+        "job_id": target_job or None,
+        "video_id": target_video,
+        "batch_id": q["batch_id"] if target_job else None,
+        "source_kind": q["source_kind"],
+        "confirming_source": q.get("confirming_source"),
+        "would_add": verdict == "would_apply",
+        "mode": mode,
+    }
+    if mode == "auto":
+        existing = _already_recorded_auto_apply(conn, target_job or "", q["performer_id"])
+        if existing is not None:
+            result.update({"verdict": existing["outcome"], "reason": existing["outcome"],
+                           "decision_id": existing["decision_id"], "would_add": False})
+            return result
+        if verdict == "would_apply" and settings.get("pilot_enabled") and (
+                settings.get("pilot_applies_remaining") is None
+                or settings["pilot_applies_remaining"] <= 0):
+            # The writer's conditional UPDATE would refuse this write; the cap is
+            # reported, never consumed, by the preview.
+            result.update({"verdict": "blocked", "reason": "pilot_apply_cap_reached",
+                           "would_add": False})
+    return result
+
+
+def dry_run_recent_qualifications(
+    conn: Any, *, limit: int = 100, hours: int | None = None, source: str | None = None,
+) -> dict[str, Any]:
+    """Run the shared gate chain over recent stored decisions, read-only.
+
+    Aggregated by verdict and gate reason so a cohort can be assessed without a
+    hand-built label file; the per-item list carries ids and codes only, never a
+    name. This is the dry-run twin of the auto path: same code and same flag
+    mirroring, so the answer is the answer auto would take on this data.
+    ``hours`` and ``source`` are validated here, not trusted from callers.
+    """
+    clamped = max(1, min(200, int(limit)))
+    if hours is not None:
+        try:
+            window = int(hours)
+        except (TypeError, ValueError):
+            raise ValueError("hours must be an integer number of hours") from None
+        if not 1 <= window <= MAX_DRY_RUN_HOURS:
+            raise ValueError(f"hours must be between 1 and {MAX_DRY_RUN_HOURS}")
+    else:
+        window = None
+    if source is not None and source != "all" and source not in _DRY_RUN_SOURCES:
+        raise ValueError(f"source must be one of 'all' or {sorted(_DRY_RUN_SOURCES)}")
+    where = "WHERE d.level = 'auto' AND d.performer_id IS NOT NULL"
+    params: list[Any] = []
+    if window is not None:
+        where += " AND d.created_at >= CURRENT_TIMESTAMP - make_interval(hours => %s)"
+        params.append(window)
+    if source and source != "all":
+        where += " AND j.source_kind = %s"
+        params.append(str(source))
+    rows = conn.execute(
+        f"SELECT d.job_id, d.video_id, d.model_version, d.level, d.performer_id, d.support "
+        f"FROM video_face_decisions d LEFT JOIN video_phash_jobs j ON j.id = d.job_id "
+        f"{where} ORDER BY d.created_at DESC LIMIT %s",
+        (*params, clamped),
+    ).fetchall()
+
+    skipped_shadow_rows = conn.execute(
+        "SELECT count(*) FROM video_face_decisions d "
+        "LEFT JOIN video_phash_jobs j ON j.id = d.job_id "
+        "WHERE d.level = 'auto' AND d.performer_id IS NULL"
+        + (" AND d.created_at >= CURRENT_TIMESTAMP - make_interval(hours => %s)"
+           if window is not None else "")
+        + (" AND j.source_kind = %s" if source and source != "all" else "")
+    , tuple(params)).fetchone()
+
+    by_verdict: dict[str, int] = {}
+    by_reason: dict[str, int] = {}
+    items: list[dict[str, Any]] = []
+    for job_id, row_video_id, model_version, level, performer_id, support in rows:
+        summary = {"level": str(level or "no_result"), "performer_id": str(performer_id or ""),
+                   "support": int(support or 0)}
+        result = dry_run_cast_qualification(
+            conn, job_id=str(job_id), video_id=str(row_video_id),
+            summary=summary, shadow_payload={"model_version": str(model_version or ""),
+                                             "observations": []},
+        )
+        verdict = str(result["verdict"])
+        reason = str(result.get("reason") or "would_apply")
+        by_verdict[verdict] = by_verdict.get(verdict, 0) + 1
+        by_reason[reason] = by_reason.get(reason, 0) + 1
+        items.append({"job_id": str(job_id), "video_id": str(row_video_id),
+                      "verdict": verdict, "reason": None if verdict == "would_apply" else reason})
+    return {
+        "evaluated": len(rows),
+        "skipped_no_identity_rows": int(skipped_shadow_rows[0] or 0),
+        "by_verdict": by_verdict,
+        "by_reason": by_reason,
+        "items": items,
+    }
+
+
 def evaluate_and_apply_face_cast(
     conn: Any,
     *,
@@ -935,6 +1292,8 @@ def evaluate_and_apply_face_cast(
 
     ``job_mode`` is the mode the job started in. It caps what this call may do, so a
     panel switch in the middle of a job cannot turn a measurement into a write.
+    The gates themselves live in :func:`evaluate_cast_qualification`, the single
+    chain shared with the dry-run preview.
     """
     settings = load_face_cast_settings(conn)
     performer_id = str(summary.get("performer_id") or "").strip()
@@ -958,9 +1317,10 @@ def evaluate_and_apply_face_cast(
     if vrow is None:
         return {"action": "noop", "outcome": "noop", "mode": mode, "reason": "unknown_video", "changed": False}
     video_row = dict(zip([col.name for col in video_cur.description], vrow))
-    current_cast = cast_names(video_row.get("performers"))
-    phash_fp, source_kind, run_id, job_err = _check_job_and_phash(conn, job_id, str(video_id))
-    batch_id = run_id or f"job:{job_id}"
+    inputs = _gate_inputs(conn, job_id=job_id, video_id=str(video_id), video_row=video_row)
+    current_cast = inputs["current_cast"]
+    phash_fp, source_kind, run_id = inputs["phash_fp"], inputs["source_kind"], inputs["run_id"]
+    batch_id = inputs["batch_id"]
 
     if mode == "off":
         return _block_result(
@@ -979,100 +1339,68 @@ def evaluate_and_apply_face_cast(
             model_version=model_version,
         )
 
-    canonical, alias_keys, perf_err = _resolve_performer(conn, performer_id)
-    display_name = canonical or performer_id
-    src_rev = _source_revision(video_row, phash_fp, display_name)
-
+    q = evaluate_cast_qualification(
+        conn, video_row=video_row, job_id=job_id, summary=summary,
+        shadow_payload=shadow_payload, inputs=inputs,
+    )
     if mode == "auto":
-        existing = _already_recorded_auto_apply(conn, job_id, performer_id)
+        existing = _already_recorded_auto_apply(conn, job_id, q["performer_id"])
         if existing is not None:
             return existing
 
-    block_reason = _collect_block_reason(
-        conn,
-        video_row=video_row,
-        performer_id=performer_id,
-        alias_keys=alias_keys,
-        current_cast=current_cast,
-        summary=summary,
-        shadow_payload=shadow_payload,
-        job_err=job_err,
-        perf_err=perf_err,
-        model_version=model_version,
-    )
-    if block_reason:
+    if q["verdict"] == "not_auto":
+        return _noop(mode, "decision_not_auto")
+    if q["verdict"] == "blocked":
         return _block_result(
             conn,
-            batch_id=batch_id,
+            batch_id=q["batch_id"],
             job_id=job_id,
             video_id=str(video_id),
-            performer_id=performer_id,
-            performer_name=display_name,
-            source_kind=source_kind,
-            run_id=run_id,
+            performer_id=q["performer_id"],
+            performer_name=q["display_name"],
+            source_kind=q["source_kind"],
+            run_id=q["run_id"],
             mode=mode,
-            reason=block_reason,
-            cast_before=current_cast,
-            phash_fp=phash_fp,
-            model_version=model_version,
-            source_revision=src_rev,
+            reason=q["reason"],
+            cast_before=q["current_cast"],
+            phash_fp=q["phash_fp"],
+            model_version=q["model_version"],
+            source_revision=q["src_rev"],
         )
-
-    if _in_current_cast(current_cast, alias_keys):
+    if q["verdict"] == "already_in_cast":
         return _record_already_in_cast(
             conn,
             mode=mode,
-            batch_id=batch_id,
+            batch_id=q["batch_id"],
             job_id=job_id,
             video_id=str(video_id),
-            performer_id=performer_id,
-            performer_name=display_name,
-            source_kind=source_kind,
-            run_id=run_id,
-            current_cast=current_cast,
-            src_rev=src_rev,
-            phash_fp=phash_fp,
-            model_version=model_version,
-        )
-
-    confirming_source, conf_err = _find_independent_confirmation(
-        conn, video_row, performer_id, alias_keys,
-    )
-    if conf_err:
-        return _block_result(
-            conn,
-            batch_id=batch_id,
-            job_id=job_id,
-            video_id=str(video_id),
-            performer_id=performer_id,
-            performer_name=display_name,
-            source_kind=source_kind,
-            run_id=run_id,
-            mode=mode,
-            reason=conf_err,
-            cast_before=current_cast,
-            phash_fp=phash_fp,
-            model_version=model_version,
-            source_revision=src_rev,
+            performer_id=q["performer_id"],
+            performer_name=q["display_name"],
+            source_kind=q["source_kind"],
+            run_id=q["run_id"],
+            current_cast=q["current_cast"],
+            src_rev=q["src_rev"],
+            phash_fp=q["phash_fp"],
+            model_version=q["model_version"],
         )
 
     return _write_or_simulate_cast(
         conn,
         mode=mode,
-        batch_id=batch_id,
+        batch_id=q["batch_id"],
         job_id=job_id,
         video_id=str(video_id),
-        performer_id=performer_id,
-        display_name=display_name,
-        alias_keys=alias_keys,
+        performer_id=q["performer_id"],
+        display_name=q["display_name"],
+        alias_keys=q["alias_keys"],
         channel_name=video_row.get("channel_name"),
-        source_kind=source_kind,
-        run_id=run_id,
-        current_cast=current_cast,
-        confirming_source=confirming_source,
-        src_rev=src_rev,
-        phash_fp=phash_fp,
-        model_version=model_version,
+        source_kind=q["source_kind"],
+        run_id=q["run_id"],
+        current_cast=q["current_cast"],
+        confirming_source=q["confirming_source"],
+        src_rev=q["src_rev"],
+        phash_fp=q["phash_fp"],
+        model_version=q["model_version"],
     )
 
 
