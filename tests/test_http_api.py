@@ -78,6 +78,7 @@ class BaseHttpApiTestCase(unittest.TestCase):
         # or a source in, and takes a decision or a whole batch back.
         ("POST", "/admin/api/v2/phash-cast/settings"),
         ("POST", "/admin/api/v2/phash-cast/stop"),
+        ("POST", "/admin/api/v2/phash-cast/pilot"),
         ("POST", "/admin/api/v2/phash-cast/eligibility/performers"),
         ("POST", "/admin/api/v2/phash-cast/eligibility/sources"),
         ("POST", "/admin/api/v2/phash-cast/decisions/{decision_id}/revert"),
