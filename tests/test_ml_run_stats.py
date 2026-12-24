@@ -71,6 +71,16 @@ class WindowResolutionTest(unittest.TestCase):
 class MlRunStatisticsTest(PgTestCase):
     """One fixture, several questions about what the aggregates must not claim."""
 
+    def setUp(self):
+        # Queue ages are measured against the database clock, so the fixture
+        # clock must be re-anchored right before each seed, not at import time:
+        # discovery imports every module first and this class may run minutes
+        # later.
+        global NOW, EPOCH
+        NOW = datetime.now(timezone.utc).replace(microsecond=0)
+        EPOCH = NOW.timestamp()
+        super().setUp()
+
     def _video(self, video_id: str) -> None:
         self.conn.execute(
             "INSERT INTO videos (id, provider, title, source_filename) VALUES (%s, 'telegram', %s, %s)",
