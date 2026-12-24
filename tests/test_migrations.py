@@ -25,6 +25,7 @@ from common.migrations.m0002_catalog_sort_indexes import migration as catalog_so
 from common.migrations.m0001_baseline import SCHEMA_BASELINE_SQL, migration as baseline
 from common.migrations.runner import (
     MIGRATION_LOCK_ID,
+    _classify_unknown_history,
     _validate_active_migrations,
     ensure_schema_migrations_table,
 )
@@ -1160,7 +1161,7 @@ class TestMigrationsEngine(PgTestCase):
                 with mock.patch("common.migrations.runner.MIGRATIONS",
                                 tuple(m for m in MIGRATIONS if m.version <= chain_end)):
                     status = get_migration_status(self.conn)
-                    self.assertEqual(status.current_version, 56)
+                    self.assertEqual(status.current_version, chain_end)
                     self.assertEqual(status.newer_versions, expected_newer)
                     self.assertTrue(status.schema_is_newer)
                     self.assertFalse(status.is_up_to_date)
