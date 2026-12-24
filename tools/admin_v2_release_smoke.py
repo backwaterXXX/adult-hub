@@ -37,6 +37,7 @@ RETAINED_JSON_ROUTES = (
     ("tasks", "/admin/api/v2/jobs?state=all&limit=1"),
     ("schedules", "/admin/api/v2/schedules"),
     ("backups", "/admin/api/v2/backups"),
+    ("ml_run_stats", "/admin/api/v2/ml/run-stats?period=24h"),
 )
 RETIRED_ROUTES = (
     ("manual_audits", "/admin/api/v2/audits"),

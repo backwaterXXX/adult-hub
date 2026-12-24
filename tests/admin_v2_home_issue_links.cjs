@@ -75,8 +75,8 @@ for (const script of ['automation.js', 'phash-cast.js', 'proposals.js', 'matchin
 assert.match(html, /id="performerDirectoryPane"/, 'People is a single directory screen');
 assert.match(html, /id="peopleTitle"/, 'the People section names itself');
 assert.deepEqual([...html.matchAll(/<a\b[^>]*data-maintenance-tab="([a-z]+)"/g)].map(([, name]) => name),
-  ['tasks', 'schedules', 'backups', 'status', 'actions', 'devices'],
-  'Maintenance keeps tasks, schedules, backups, service state, actions and devices');
+  ['tasks', 'schedules', 'backups', 'ml', 'status', 'actions', 'devices'],
+  'Maintenance keeps tasks, schedules, backups, ML statistics, service state, actions and devices');
 assert.match(html, /<a class="service-status" id="serviceStatus" href="#maintenance\?tab=status"/,
   'the service chip leads to the service state');
 assert.match(html, /<a class="service-status active-tasks" id="activeTasks" href="#maintenance"/,

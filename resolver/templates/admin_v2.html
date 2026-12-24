@@ -16,6 +16,7 @@
   <script defer src="/admin/assets-v2/admin-v2-video-reads.js"></script>
   <script defer src="/admin/assets-v2/admin-v2-people.js"></script>
   <script defer src="/admin/assets-v2/devices.js"></script>
+  <script defer src="/admin/assets-v2/ml-statistics.js"></script>
   <script defer src="/admin/assets-v2/admin-v2-main.js"></script>
   <script defer src="/admin/assets-v2/section-tabs.js"></script>
   <script defer src="/admin/assets-v2/jobs.js"></script>
@@ -275,6 +276,7 @@
             <a href="#maintenance" id="maintenanceTasksTab" data-maintenance-tab="tasks" role="tab" aria-selected="true" aria-controls="mTasksPane">Tasks</a>
             <a href="#maintenance?tab=schedules" id="maintenanceSchedulesTab" data-maintenance-tab="schedules" role="tab" aria-selected="false" aria-controls="mSchedulesPane">Schedules</a>
             <a href="#maintenance?tab=backups" id="maintenanceBackupsTab" data-maintenance-tab="backups" role="tab" aria-selected="false" aria-controls="mBackupsPane">Backups</a>
+            <a href="#maintenance?tab=ml" id="maintenanceMlTab" data-maintenance-tab="ml" role="tab" aria-selected="false" aria-controls="mMlPane">ML statistics</a>
             <a href="#maintenance?tab=status" id="maintenanceStatusTab" data-maintenance-tab="status" role="tab" aria-selected="false" aria-controls="mStatusPane">Service status</a>
             <a href="#maintenance?tab=actions" id="maintenanceActionsTab" data-maintenance-tab="actions" role="tab" aria-selected="false" aria-controls="mActionsPane">Actions</a>
             <a href="#maintenance?tab=devices" id="maintenanceDevicesTab" data-maintenance-tab="devices" role="tab" aria-selected="false" aria-controls="mDevicesPane">Devices</a>
@@ -344,6 +346,67 @@
             <div class="panel-heading"><div><h3 id="backupHistoryTitle">Recent backup activity</h3><p class="page-intro">Verification results are tied to the exact archive version; a replaced file does not inherit an earlier success.</p></div></div>
             <div id="backupHistory" class="operation-history-list" aria-live="polite"></div>
           </section>
+        </section>
+          </div>
+
+          <div class="library-pane" id="mMlPane" hidden role="tabpanel" aria-labelledby="maintenanceMlTab">
+        <section id="mlStatsView" class="panel operation-history-panel" aria-labelledby="mlStatsTitle">
+          <div class="panel-heading">
+            <div>
+              <p class="eyebrow">FACE ANALYSIS &amp; AUTO-CAST</p>
+              <h2 id="mlStatsTitle">ML run statistics</h2>
+              <p class="page-intro">Read-only aggregates for one period: what was analysed, what the queue still holds, what reached the catalog, and how long the backlog should take at the measured rate.</p>
+            </div>
+            <div class="ml-stats-actions"><button class="button button-quiet" type="button" id="mlStatsRefresh">Refresh</button></div>
+          </div>
+          <form id="mlStatsFilters" class="filter-bar ml-stats-filters">
+            <div class="filter-field"><label for="mlStatsPeriod">Period</label><select id="mlStatsPeriod" name="period"><option value="6h">Last 6 hours</option><option value="24h">Last 24 hours</option><option value="7d">Last 7 days</option><option value="30d">Last 30 days</option></select></div>
+            <div class="filter-field"><label for="mlStatsChannel">Source</label><select id="mlStatsChannel" name="channel"><option value="all">All sources</option><option value="phash-generation">Scheduled run</option><option value="queue">Manual queue</option></select></div>
+            <div class="filter-field"><label for="mlStatsFrom">From</label><input id="mlStatsFrom" name="date_from" type="datetime-local" step="60" lang="en"></div>
+            <div class="filter-field"><label for="mlStatsTo">To</label><input id="mlStatsTo" name="date_to" type="datetime-local" step="60" lang="en"></div>
+            <div class="jobs-filter-actions"><button class="button button-quiet" type="button" id="mlStatsClearRange">Use period</button></div>
+          </form>
+          <div id="mlStatsFeedback" class="catalog-feedback" role="status">No statistics loaded yet.</div>
+          <div id="mlStatsError" class="catalog-state" role="alert" hidden></div>
+          <div id="mlStatsNotice" class="state-banner" hidden role="status"></div>
+          <p id="mlStatsWindow" class="panel-footnote">No statistics loaded.</p>
+          <h3 class="diagnostics-subheading">Completion time</h3>
+          <p class="page-intro">The estimate divides the current backlog by the rate this period measured. No measured rate means no estimate, and an empty queue is a real zero.</p>
+          <div class="status-grid" id="mlStatsForecast"></div>
+          <div class="status-grid ml-stats-secondary" id="mlStatsThroughput"></div>
+          <h3 class="diagnostics-subheading">Films analysed</h3>
+          <div class="status-grid" id="mlStatsFilms"></div>
+          <div class="ml-stats-split" id="mlStatsChannels"></div>
+          <h3 class="diagnostics-subheading">Queue and errors</h3>
+          <div class="status-grid" id="mlStatsQueue"></div>
+          <div class="ml-stats-columns">
+            <section class="operation-history-panel" aria-labelledby="mlStatsErrorsTitle">
+              <h3 id="mlStatsErrorsTitle">Errors</h3>
+              <div id="mlStatsErrors" class="operation-history-list" aria-live="polite"></div>
+            </section>
+            <section class="operation-history-panel" aria-labelledby="mlStatsSkipsTitle">
+              <h3 id="mlStatsSkipsTitle">Skipped analyses</h3>
+              <div id="mlStatsSkips" class="operation-history-list" aria-live="polite"></div>
+            </section>
+          </div>
+          <h3 class="diagnostics-subheading">Matcher output</h3>
+          <p class="page-intro">A level is not a correctness score: “auto” is the level the matcher would accept on its own, and the share of a level says nothing about accuracy. Frames show why a film had no usable face.</p>
+          <div class="status-grid" id="mlStatsDecisions"></div>
+          <div class="ml-stats-columns">
+            <div id="mlStatsLevels" class="operation-history-list" aria-live="polite"></div>
+            <div id="mlStatsFrames" class="operation-history-list" aria-live="polite"></div>
+          </div>
+          <h3 class="diagnostics-subheading">Cast changes</h3>
+          <p class="page-intro">Only recorded audit writes changed the catalog. A decision without an applied row left the cast untouched.</p>
+          <div class="status-grid" id="mlStatsCast"></div>
+          <div id="mlStatsProposals" class="operation-history-list" aria-live="polite"></div>
+          <h3 class="diagnostics-subheading">Scheduled runs and transfer</h3>
+          <div class="status-grid" id="mlStatsTransfer"></div>
+          <div id="mlStatsRuns" class="operation-history-list" aria-live="polite"></div>
+          <details class="ml-stats-notes" id="mlStatsNotesDetails">
+            <summary>About these numbers</summary>
+            <div id="mlStatsNotes" class="ml-stats-notes-body"></div>
+          </details>
         </section>
           </div>
 
