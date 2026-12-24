@@ -380,6 +380,7 @@ def _log_face_shadow(job: dict, result: dict) -> None:
     try:
         result["face_shadow_decision"] = evaluate_face_shadow(
             DB_URL, job["id"], result["face_shadow"], logger=LOGGER,
+            cancel=_stop.is_set,
         )
     except Exception as exc:
         LOGGER.warning("Face shadow job %s failed (%s); keeping pHash", job["id"], type(exc).__name__)

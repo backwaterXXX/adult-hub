@@ -132,7 +132,8 @@ def process_one(conn, job: dict[str, Any]) -> dict[str, Any]:
             LOGGER.info("Face analysis job %s skipped (%s)", job_id, reason)
             return {"job_id": job_id, "state": "skipped", "reason": reason}
         try:
-            decision = evaluate_face_shadow(DB_URL, job_id, payload, logger=LOGGER)
+            decision = evaluate_face_shadow(DB_URL, job_id, payload, logger=LOGGER,
+                                            cancel=_stop.is_set)
         except Exception as exc:
             finish(conn, job_id, state="failed",
                    error=f"decision failed: {type(exc).__name__}")
