@@ -62,12 +62,21 @@ Face criteria replicate the audit, reusing the shipped helpers in
 ``common.video_face_observations``: a face side is the smaller detector-box
 edge (``_box_side``), ``minimum_face_side`` is 64 px, and an image is ambiguous
 when its second-largest face reaches ``0.9`` of the largest (``_ambiguous``).
-Detection uses the local YuNet adapter only (no SFace, no embeddings, no
-network, no database, no cache, no galleries). ``--mode validate-only`` runs
-every rule except the detector itself; detection mode fails with a clear error
-when OpenCV or the pinned model is unavailable - a missing model never means
-zero faces. The only output is an aggregate JSON document on stdout: no
-identifiers, hashes, filenames, images or personal data.
+Verified images whose bytes match the deterministic placeholder poster
+(``common.artwork_placeholder.looks_like_placeholder``) are excluded as
+``placeholder_image``: a placeholder carries no real artwork, and the label
+alone (a pre-0054 or mislabeled row) is not trusted for that gate. Detection
+uses the local YuNet adapter only (no SFace, no embeddings, no network, no
+database, no cache, no galleries). ``--mode validate-only`` runs every rule
+except the detector itself; detection mode fails with a clear error when
+OpenCV or the pinned model is unavailable - a missing model never means zero
+faces. Every run reports ``timing`` (milliseconds): wall and CPU cost of the
+selection pass, per-detector-call totals with mean/p50/p95, and the whole-run
+cost, mirroring the audit's cost columns so a pilot can be priced before it
+runs. Timing is the only non-deterministic field of the report; all other
+fields are stable across runs for identical inputs. The only output is an
+aggregate JSON document on stdout: no identifiers, hashes, filenames, images
+or personal data.
 """
 
 from __future__ import annotations
@@ -76,8 +85,10 @@ import argparse
 import hashlib
 import io
 import json
+import math
 import os
 import sys
+import time
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -117,6 +128,7 @@ REJECTION_STAGES = (
     "sha_not_declared",
     "sha_mismatch",
     "dimensions_mismatch",
+    "placeholder_image",
 )
 
 
@@ -247,6 +259,13 @@ def _verify_declared(record, digest: str, width: int, height: int):
     return None
 
 
+def _is_placeholder_bytes(data: bytes) -> bool:
+    """Deterministic placeholder poster check (single canonical implementation)."""
+    from common.artwork_placeholder import looks_like_placeholder
+
+    return looks_like_placeholder(data)
+
+
 def inspect_record(record, base_dir: Path, *, max_file_bytes: int, max_pixels: int,
                    max_side: int):
     """Return ``(rejection_stage, None)`` or ``(None, Candidate)`` for one record."""
@@ -271,6 +290,8 @@ def inspect_record(record, base_dir: Path, *, max_file_bytes: int, max_pixels: i
         return "side_too_large", None
     if width * height > max_pixels:
         return "pixel_limit_exceeded", None
+    if _is_placeholder_bytes(data):
+        return "placeholder_image", None
     return None, Candidate(video_key=record["video_key"], file_path=record["file_path"],
                            sha256=digest, width=int(width), height=int(height),
                            long_side=long_side, bucket=_bucket_for(long_side))
@@ -430,14 +451,35 @@ def _reload_verified_bytes(candidate: Candidate, base_dir: Path, max_file_bytes:
     return data
 
 
+def _timing_stats(samples: list) -> dict:
+    """Aggregate one run's per-call second samples into millisecond counters."""
+    calls = len(samples)
+    if not calls:
+        return {"calls": 0, "total_ms": None, "mean_ms": None,
+                "p50_ms": None, "p95_ms": None}
+    ordered = sorted(samples)
+    total_ms = sum(ordered) * 1000
+    return {"calls": calls, "total_ms": round(total_ms, 3),
+            "mean_ms": round(total_ms / calls, 3),
+            "p50_ms": round(ordered[max(0, math.ceil(0.50 * calls) - 1)] * 1000, 3),
+            "p95_ms": round(ordered[max(0, math.ceil(0.95 * calls) - 1)] * 1000, 3)}
+
+
 def run_detection(unique, group_sizes, detector, *, base_dir: Path,
-                  max_file_bytes: int) -> tuple[dict, int, dict]:
-    """Classify every selected image once; errors are counted apart from negatives."""
+                  max_file_bytes: int) -> tuple[dict, int, dict, dict]:
+    """Classify every selected image once; errors are counted apart from negatives.
+
+    Each detector call is timed on both the wall clock and process CPU so the
+    report prices a future pilot run the way the audit priced its sample. A
+    failing call still consumed detector time and is sampled too.
+    """
     outcome = {"zero_faces": 0, "ambiguous": 0, "below_min_side": 0, "useful_images": 0,
                "detector_errors": 0, "face_count_distribution": {"0": 0, "1": 0, "2_plus": 0},
                "useful_by_bucket": {"480_959": 0, "ge_960": 0}, "useful_on_shared_images": 0}
     detector_calls = 0
     buckets_sent = {"480_959": 0, "ge_960": 0}
+    wall_samples: list = []
+    cpu_samples: list = []
     for candidate in unique:
         data = _reload_verified_bytes(candidate, base_dir, max_file_bytes)
         if data is None:
@@ -445,12 +487,16 @@ def run_detection(unique, group_sizes, detector, *, base_dir: Path,
             continue
         detector_calls += 1
         buckets_sent[candidate.bucket] += 1
+        call_wall_start = time.perf_counter()
+        call_cpu_start = time.process_time()
         try:
             boxes = detector.detect(data)
         except Exception:
             outcome["detector_errors"] += 1
             continue
         finally:
+            wall_samples.append(time.perf_counter() - call_wall_start)
+            cpu_samples.append(time.process_time() - call_cpu_start)
             data = None
         count = len(boxes)
         key = "2_plus" if count >= 2 else str(count)
@@ -463,12 +509,14 @@ def run_detection(unique, group_sizes, detector, *, base_dir: Path,
                 outcome["useful_on_shared_images"] += 1
         else:
             outcome[verdict] += 1
-    return outcome, detector_calls, buckets_sent
+    timing = {"wall": _timing_stats(wall_samples), "cpu": _timing_stats(cpu_samples)}
+    return outcome, detector_calls, buckets_sent, timing
 
 
 def build_report(selection, analyzed, deferred, detection, mode: str, limits: dict, *,
                  detector_calls: int | None = None,
-                 buckets_sent_to_detector: dict | None = None) -> dict:
+                 buckets_sent_to_detector: dict | None = None,
+                 timing: dict | None = None) -> dict:
     exclusions = selection["exclusions"]
     buckets = selection["buckets"]
     excluded_total = sum(exclusions.values())
@@ -496,6 +544,8 @@ def build_report(selection, analyzed, deferred, detection, mode: str, limits: di
             "resolution_bucket_side": ("longer image side (audit-aligned: "
                                        "180x320 -> <480, 640x360 -> 480_959)"),
             "resolution_buckets_px": {"skip_below": RESOLUTION_FLOOR_PX, "high_at": HIGH_RESOLUTION_PX},
+            "content_exclusions": ["placeholder_image: deterministic gradient poster"
+                                   " (common.artwork_placeholder.looks_like_placeholder)"],
             "face_side_definition": "smaller detector-box edge (audit _box_side)",
             "minimum_face_side_px": MIN_FACE_SIDE_PX,
             "ambiguity_ratio": AMBIGUITY_RATIO,
@@ -524,6 +574,12 @@ def build_report(selection, analyzed, deferred, detection, mode: str, limits: di
             "buckets_sent_to_detector": buckets_sent_to_detector,
         },
         "detection": detection,
+        "timing": timing if timing is not None else {
+            "unit": "milliseconds",
+            "selection": {"wall_ms": None, "cpu_ms": None},
+            "detector": {"wall": _timing_stats([]), "cpu": _timing_stats([])},
+            "run": {"wall_ms": None, "cpu_ms": None},
+        },
         "totals_consistent": bool(totals_consistent),
     }
 
@@ -538,12 +594,18 @@ def analyze(records, base_dir: Path, *, detector=None, mode: str = "detection",
         raise ValueError("max_detections must be zero or greater")
     if mode == "detection" and detector is None:
         raise ValueError("detection mode requires a detector")
+    run_wall_start = time.perf_counter()
+    run_cpu_start = time.process_time()
+    selection_wall_start = time.perf_counter()
+    selection_cpu_start = time.process_time()
     selection = select_candidates(records, base_dir, max_file_bytes=max_file_bytes,
                                   max_pixels=max_pixels, max_side=max_side)
+    selection_wall_ms = round((time.perf_counter() - selection_wall_start) * 1000, 3)
+    selection_cpu_ms = round((time.process_time() - selection_cpu_start) * 1000, 3)
     if mode == "detection":
         analyzed = selection["unique"][:max_detections]
         deferred = len(selection["unique"]) - len(analyzed)
-        detection, detector_calls, buckets_sent = run_detection(
+        detection, detector_calls, buckets_sent, detector_timing = run_detection(
             analyzed, selection["group_sizes"], detector,
             base_dir=base_dir, max_file_bytes=max_file_bytes)
     else:
@@ -552,11 +614,19 @@ def analyze(records, base_dir: Path, *, detector=None, mode: str = "detection",
         detection = None
         detector_calls = 0
         buckets_sent = {"480_959": 0, "ge_960": 0}
+        detector_timing = {"wall": _timing_stats([]), "cpu": _timing_stats([])}
     limits = {"max_file_bytes": max_file_bytes, "max_pixels": max_pixels,
               "max_side": max_side, "max_detections": max_detections}
-    return build_report(selection, analyzed, deferred, detection, mode, limits,
-                        detector_calls=detector_calls,
-                        buckets_sent_to_detector=buckets_sent)
+    report = build_report(
+        selection, analyzed, deferred, detection, mode, limits,
+        detector_calls=detector_calls, buckets_sent_to_detector=buckets_sent,
+        timing={"unit": "milliseconds",
+                "selection": {"wall_ms": selection_wall_ms, "cpu_ms": selection_cpu_ms},
+                "detector": detector_timing, "run": None})
+    report["timing"]["run"] = {
+        "wall_ms": round((time.perf_counter() - run_wall_start) * 1000, 3),
+        "cpu_ms": round((time.process_time() - run_cpu_start) * 1000, 3)}
+    return report
 
 
 def load_manifest_lines(path: Path) -> tuple[list, int]:

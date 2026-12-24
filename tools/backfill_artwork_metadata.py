@@ -81,11 +81,7 @@ sys.path.insert(0, str(REPO_ROOT))
 
 import psycopg  # noqa: E402 - the checkout is added to sys.path above
 
-from common.artwork_placeholder import (  # noqa: E402
-    PLACEHOLDER_SIZE,
-    _BOTTOM_COLOR,
-    _TOP_COLOR,
-)
+from common.artwork_placeholder import looks_like_placeholder  # noqa: E402
 from common.image_utils import (  # noqa: E402
     compute_content_dhash,
     is_black_image,
@@ -108,7 +104,6 @@ MAX_APPLY_LIMIT = 25
 MAX_FILE_BYTES_DEFAULT = 8 * 1024 * 1024
 MAX_PIXELS_DEFAULT = 20_000_000
 MAX_SIDE_DEFAULT = 8192
-PLACEHOLDER_COLOR_TOLERANCE = 14
 BUMPER_MAX_DISTANCE = 4
 PLAN_VERSION = 1
 DATABASE_URL_ENV = "ADULT_HUB_BACKFILL_DATABASE_URL"
@@ -150,39 +145,6 @@ class MeasurementLimits:
     max_file_bytes: int
     max_pixels: int
     max_side: int
-
-
-def _close_to(pixel, color, tolerance: int) -> bool:
-    return all(abs(int(channel) - target) <= tolerance
-               for channel, target in zip(pixel[:3], color))
-
-
-def looks_like_placeholder(data: bytes) -> bool:
-    """True for the deterministic gradient poster from common.artwork_placeholder.
-
-    The placeholder is a fixed 640x360 vertical gradient between two known
-    colors; sampling the top and bottom edges (clear of the centered initials
-    and caption) catches it without touching any identity data.
-    """
-    try:
-        from io import BytesIO
-
-        from PIL import Image
-
-        with Image.open(BytesIO(data)) as image:
-            if image.size != PLACEHOLDER_SIZE:
-                return False
-            rgb = image.convert("RGB")
-            width, height = rgb.size
-            for x in (2, width // 2, width - 3):
-                if not _close_to(rgb.getpixel((x, 2)), _TOP_COLOR, PLACEHOLDER_COLOR_TOLERANCE):
-                    return False
-                if not _close_to(rgb.getpixel((x, height - 3)), _BOTTOM_COLOR,
-                                 PLACEHOLDER_COLOR_TOLERANCE):
-                    return False
-            return True
-    except Exception:
-        return False
 
 
 def _read_capped(path: Path, limits: MeasurementLimits):
