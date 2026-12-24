@@ -552,6 +552,70 @@ def _acquire_once(identity: dict[str, Any], role: str, job_id: Any, root: str,
         raise
 
 
+def _coordination_failure(identity: dict[str, Any], role: str, job_id: Any, root: str,
+                          stage: str, exc: Exception) -> ClaimHandle:
+    logger.warning("pHash dedup %s failed (%s); continuing without lock", stage,
+                   type(exc).__name__)
+    _bump_counter("claim_errors", root=root)
+    return _owner_handle(identity, role, job_id, root, None, None, None, degraded=True)
+
+
+def _reuse_or_error(identity: dict[str, Any], role: str, job_id: Any, root: str,
+                    state_path: str, identity_hash: str,
+                    accept: Callable[[dict[str, Any]], bool]) -> Optional[ClaimHandle]:
+    """Return a REUSED handle for a published usable result, a degraded owner
+    handle when the acceptance check fails, or None to keep waiting."""
+    result = _usable_result(_read_state(state_path), identity_hash)
+    if result is None:
+        return None
+    try:
+        accepted = bool(accept(result))
+    except Exception as exc:
+        return _coordination_failure(identity, role, job_id, root,
+                                     "result check while waiting", exc)
+    if not accepted:
+        return None
+    _bump_counter("claims_reused", root=root)
+    return ClaimHandle(state=STATE_REUSED, identity=identity, role=role, result=result,
+                       _root=root, _identity_hash=identity_hash)
+
+
+def _wait_for_claim(identity: dict[str, Any], role: str, job_id: Any, root: str,
+                    accept: Callable[[dict[str, Any]], bool],
+                    abort_check: Optional[Callable[[], bool]],
+                    play_check: Callable[[], bool], deadline: float, poll: float,
+                    sleep: Callable[[float], None], clock: Callable[[], float]) -> ClaimHandle:
+    """Poll until owned/reused/aborted/deferred, degrade, or the deadline passes."""
+    identity_hash = identity["hash"]
+    state_path = _identity_state_path(root, identity_hash)
+    _bump_counter("waits_started", root=root)
+    while True:
+        if abort_check is not None and abort_check():
+            _bump_counter("waits_aborted", root=root)
+            return ClaimHandle(state=STATE_ABORTED, identity=identity, role=role,
+                               _root=root, _identity_hash=identity_hash)
+        if play_check():
+            _bump_counter("waits_deferred_playback", root=root)
+            return ClaimHandle(state=STATE_DEFERRED_PLAYBACK, identity=identity, role=role,
+                               _root=root, _identity_hash=identity_hash)
+        reuse = _reuse_or_error(identity, role, job_id, root, state_path, identity_hash, accept)
+        if reuse is not None:
+            return reuse
+        try:
+            attempt = _acquire_once(identity, role, job_id, root, accept)
+            if attempt.owned or attempt.reused:
+                return attempt
+        except Exception as exc:
+            return _coordination_failure(identity, role, job_id, root,
+                                         "coordination while waiting", exc)
+        remaining = deadline - clock()
+        if remaining <= 0:
+            _bump_counter("waits_timed_out", root=root)
+            return ClaimHandle(state=STATE_TIMEOUT, identity=identity, role=role,
+                               _root=root, _identity_hash=identity_hash)
+        sleep(min(poll, remaining))
+
+
 def claim_work(
     identity: dict[str, Any],
     *,
@@ -584,9 +648,7 @@ def claim_work(
     try:
         os.makedirs(resolved_root, mode=0o700, exist_ok=True)
         attempt = _acquire_once(identity, role, job_id, resolved_root, accept)
-        if attempt.owned:
-            return attempt
-        if attempt.reused:
+        if attempt.owned or attempt.reused:
             return attempt
     except Exception as exc:
         logger.warning("pHash dedup coordination unavailable (%s); continuing without lock",
@@ -594,54 +656,8 @@ def claim_work(
         _bump_counter("claim_errors", root=resolved_root)
         return _owner_handle(identity, role, job_id, resolved_root, None, None, None,
                              degraded=True)
-
-    identity_hash = identity["hash"]
-    state_path = _identity_state_path(resolved_root, identity_hash)
-    _bump_counter("waits_started", root=resolved_root)
-    deadline = clock() + wait_limit
-    while True:
-        if abort_check is not None and abort_check():
-            _bump_counter("waits_aborted", root=resolved_root)
-            return ClaimHandle(state=STATE_ABORTED, identity=identity, role=role,
-                               _root=resolved_root, _identity_hash=identity_hash)
-        if play_check():
-            _bump_counter("waits_deferred_playback", root=resolved_root)
-            return ClaimHandle(state=STATE_DEFERRED_PLAYBACK, identity=identity, role=role,
-                               _root=resolved_root, _identity_hash=identity_hash)
-        state = _read_state(state_path)
-        result = _usable_result(state, identity_hash)
-        if result is not None:
-            try:
-                accepted = bool(accept(result))
-            except Exception as exc:
-                logger.warning("pHash dedup result check failed while waiting (%s); continuing without lock",
-                               type(exc).__name__)
-                _bump_counter("claim_errors", root=resolved_root)
-                return _owner_handle(identity, role, job_id, resolved_root, None, None, None,
-                                     degraded=True)
-            if accepted:
-                _bump_counter("claims_reused", root=resolved_root)
-                return ClaimHandle(state=STATE_REUSED, identity=identity, role=role,
-                                   result=result, _root=resolved_root, _identity_hash=identity_hash)
-        try:
-            attempt = _acquire_once(identity, role, job_id, resolved_root, accept)
-            if attempt.owned:
-                return attempt
-            if attempt.reused:
-                return attempt
-        except Exception as exc:
-            logger.warning("pHash dedup coordination failed while waiting (%s); continuing without lock",
-                           type(exc).__name__)
-            _bump_counter("claim_errors", root=resolved_root)
-            return _owner_handle(identity, role, job_id, resolved_root, None, None, None,
-                                 degraded=True)
-        now = clock()
-        remaining = deadline - now
-        if remaining <= 0:
-            _bump_counter("waits_timed_out", root=resolved_root)
-            return ClaimHandle(state=STATE_TIMEOUT, identity=identity, role=role,
-                               _root=resolved_root, _identity_hash=identity_hash)
-        sleep(min(poll, remaining))
+    return _wait_for_claim(identity, role, job_id, resolved_root, accept, abort_check,
+                           play_check, clock() + wait_limit, poll, sleep, clock)
 
 
 __all__ = [

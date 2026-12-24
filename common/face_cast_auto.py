@@ -1074,6 +1074,46 @@ def _decision_payloads(
     return summary, shadow_payload, (str(row[0]) if row[0] is not None else None)
 
 
+def _dry_run_resolve_targets(
+    conn: Any, job_id: str, video_id: str,
+    summary: dict[str, Any] | None, shadow_payload: dict[str, Any] | None,
+) -> tuple[str, str, dict[str, Any] | None, dict[str, Any] | None, dict[str, Any] | None]:
+    """Resolve (target_job, target_video, summary, shadow_payload, early_answer).
+
+    ``early_answer`` is set when the identifiers or payloads cannot be resolved;
+    the caller returns it verbatim.
+    """
+    target_video, target_job = str(video_id or "").strip(), str(job_id or "").strip()
+    if summary is None or shadow_payload is None:
+        payloads = _decision_payloads(conn, job_id=target_job or None,
+                                      video_id=target_video or None)
+        if payloads is None:
+            return target_job, target_video, None, None, {
+                "status": "not_found", "verdict": "blocked", "reason": "decision_not_recorded",
+                "job_id": target_job or None, "video_id": target_video or None}
+        summary, shadow_payload, stored_job = payloads
+        target_job = target_job or stored_job or ""
+    elif target_video and not target_job:
+        # A handed-in summary still needs the job the auto writer would have run
+        # under; the latest stored decision for this film is that job. Without
+        # one the gate's own "phash_job_not_done" refusal is the honest answer,
+        # so no synthetic job id is invented.
+        payloads = _decision_payloads(conn, job_id=None, video_id=target_video)
+        if payloads is not None:
+            target_job = payloads[2] or ""
+    if not target_video:
+        stored = conn.execute(
+            "SELECT video_id FROM video_face_decisions WHERE job_id = %s", (target_job,)
+        ).fetchone()
+        if stored is None:
+            return target_job, target_video, summary, shadow_payload, {
+                "status": "not_found", "verdict": "blocked",
+                "reason": "decision_not_recorded", "job_id": target_job or None,
+                "video_id": None}
+        target_video = str(stored[0])
+    return target_job, target_video, summary, shadow_payload, None
+
+
 def dry_run_cast_qualification(
     conn: Any,
     *,
@@ -1094,33 +1134,10 @@ def dry_run_cast_qualification(
     """
     if not job_id and not video_id:
         raise ValueError("dry_run_cast_qualification needs job_id or video_id")
-    target_video = str(video_id or "").strip()
-    target_job = str(job_id or "").strip()
-    if summary is None or shadow_payload is None:
-        payloads = _decision_payloads(conn, job_id=target_job or None,
-                                      video_id=target_video or None)
-        if payloads is None:
-            return {"status": "not_found", "verdict": "blocked", "reason": "decision_not_recorded",
-                    "job_id": target_job or None, "video_id": target_video or None}
-        summary, shadow_payload, stored_job = payloads
-        target_job = target_job or stored_job or ""
-    elif target_video and not target_job:
-        # A handed-in summary still needs the job the auto writer would have run
-        # under; the latest stored decision for this film is that job. Without
-        # one the gate's own "phash_job_not_done" refusal is the honest answer,
-        # so no synthetic job id is invented.
-        payloads = _decision_payloads(conn, job_id=None, video_id=target_video)
-        if payloads is not None:
-            target_job = payloads[2] or ""
-    if not target_video:
-        stored = conn.execute(
-            "SELECT video_id FROM video_face_decisions WHERE job_id = %s", (target_job,)
-        ).fetchone()
-        if stored is None:
-            return {"status": "not_found", "verdict": "blocked",
-                    "reason": "decision_not_recorded", "job_id": target_job or None,
-                    "video_id": None}
-        target_video = str(stored[0])
+    target_job, target_video, summary, shadow_payload, early = _dry_run_resolve_targets(
+        conn, str(job_id or ""), str(video_id or ""), summary, shadow_payload)
+    if early is not None:
+        return early
 
     vrow = conn.execute(
         "SELECT id, title, channel_name, performers, scene_match_source, "

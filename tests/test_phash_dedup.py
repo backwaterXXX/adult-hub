@@ -17,16 +17,11 @@ import time
 import unittest
 from contextlib import contextmanager
 from pathlib import Path
-from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 from common import phash_dedup
 from common.phash_backfill import PHASH_ALGORITHM_VERSION, PHASH_DECODER_PROFILE
-from common.telegram_transfer_budget import (
-    DailyTelegramTransferBudgetExceeded,
-    DailyTelegramTransferBudgetUnavailable,
-)
-from common.transfer_priority import PlaybackDeferred, SourceUnavailableDeferred
+from common.transfer_priority import PlaybackDeferred
 
 VIDEO_ID = "telegram:-100:1:7"
 FINGERPRINT = "0123456789abcdef"
@@ -898,8 +893,6 @@ class TestScheduledResolverRace(unittest.TestCase):
         self.stub.release.clear()
         self.stack.enter_context(patch.object(self.worker, "HEARTBEAT_SECONDS", 0.01))
         self.queue.heartbeat_result = False
-        # Let the heartbeat lose/cancel the lease while compute is blocked.
-        original_compute = self.worker._compute
         def blocked_compute(job):
             self._resolver_compute(job)
             self.assertTrue(wait_until(lambda: self.stop_event.is_set(), timeout=2))

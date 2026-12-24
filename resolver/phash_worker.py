@@ -199,18 +199,25 @@ def _compute(job: dict) -> dict:
         return {"ok": False, "error_code": "generation_failed", "retryable": True,
                 "error_detail": _safe_error_detail(stderr or f"Generator exited with status {process.returncode}")}
     result = _parse_worker_result(raw, job_kind)
-    if keep_frames:
-        if result.get("ok") and face_analysis_queue_enabled() \
-                and _enqueue_face_analysis(job, job_ml_dir):
-            # The frames belong to the queued analysis now; deleting them here
-            # would hand the worker a directory that no longer exists.
-            result["face_analysis_queued"] = True
-            return result
-        try:
-            if result.get("ok"):
-                result["face_shadow"] = _analyse_face_frames(job, job_ml_dir)
-        finally:
-            shutil.rmtree(job_ml_dir, ignore_errors=True)
+    return _compute_face_frames(job, job_ml_dir, result, keep_frames)
+
+
+def _compute_face_frames(job: dict, job_ml_dir: str | None, result: dict,
+                         keep_frames: bool) -> dict:
+    """Attach face analysis to a compute result; the frames are consumed either way."""
+    if not keep_frames:
+        return result
+    if result.get("ok") and face_analysis_queue_enabled() \
+            and _enqueue_face_analysis(job, job_ml_dir):
+        # The frames belong to the queued analysis now; deleting them here
+        # would hand the worker a directory that no longer exists.
+        result["face_analysis_queued"] = True
+        return result
+    try:
+        if result.get("ok"):
+            result["face_shadow"] = _analyse_face_frames(job, job_ml_dir)
+    finally:
+        shutil.rmtree(job_ml_dir, ignore_errors=True)
     return result
 
 
@@ -410,7 +417,7 @@ def _resolver_face_analysis_handled(result: dict) -> bool:
     return isinstance(shadow, dict) and shadow.get("status") == "ok"
 
 
-def _process_dedup(job: dict, lease_lost: threading.Event) -> None:
+def _dedup_identity(job: dict) -> tuple[dict, str]:
     from common import phash_dedup
     from common.phash_backfill import PHASH_ALGORITHM_VERSION, PHASH_DECODER_PROFILE
 
@@ -427,90 +434,112 @@ def _process_dedup(job: dict, lease_lost: threading.Event) -> None:
         decoder_profile=job.get("decoder_profile") or PHASH_DECODER_PROFILE,
         variant=chosen_variant or "original", provider="telegram",
     )
+    return identity, chosen_variant or "original"
 
-    def result_usable(result: dict) -> bool:
-        if not result.get("fingerprint"):
-            return False
-        if _resolver_needs_face_frames() and not result.get("face_analysis_handled"):
-            return False
+
+def _dedup_result_usable(result: dict) -> bool:
+    if not result.get("fingerprint"):
+        return False
+    if _resolver_needs_face_frames() and not result.get("face_analysis_handled"):
+        return False
+    return True
+
+
+def _dedup_reused(job: dict, claim, lease_lost: threading.Event) -> bool:
+    """Store the winner's fingerprint for this job; False when the claim was won."""
+    if not claim.reused:
+        return False
+    winner = claim.result or {}
+    LOGGER.info("pHash job %s reuses %s result for %s", job.get("id"),
+                winner.get("source"), job.get("video_id"))
+    if lease_lost.is_set() or _stop.is_set():
         return True
+    result = {
+        "ok": True,
+        "fingerprint": winner.get("fingerprint"),
+        "bytes_read": 0,
+        "thumbnail": None,
+        "dedup_reused": True,
+    }
+    if not _store_success(job, result):
+        return True
+    LOGGER.info("Video %s job %s completed via dedup reuse", job.get("job_kind", "phash"),
+                job["id"])
+    return True
 
-    def should_abort() -> bool:
-        return lease_lost.is_set() or _stop.is_set()
 
-    with phash_dedup.claim_work(
-        identity, role="resolver", job_id=job.get("id"),
-        should_abort=should_abort, result_usable=result_usable,
-    ) as claim:
-        if claim.reused:
-            winner = claim.result or {}
-            LOGGER.info("pHash job %s reuses %s result for %s", job.get("id"),
-                        winner.get("source"), job.get("video_id"))
-            if lease_lost.is_set() or _stop.is_set():
-                return
-            result = {
-                "ok": True,
-                "fingerprint": winner.get("fingerprint"),
-                "bytes_read": 0,
-                "thumbnail": None,
-                "dedup_reused": True,
-            }
-            if not _store_success(job, result):
-                return
-            LOGGER.info("Video %s job %s completed via dedup reuse", job.get("job_kind", "phash"),
-                        job["id"])
-            return
-        if claim.deferred_playback:
-            try:
-                if phash_jobs.defer_for_playback(DB_URL, job):
-                    LOGGER.info("pHash job %s deferred for active playback during dedup wait", job["id"])
-            except Exception as exc:
-                LOGGER.warning("Could not defer pHash job %s for playback after dedup wait (%s)",
-                               job["id"], type(exc).__name__)
-            return
-        if claim.timed_out:
-            phash_dedup.note("resolver_dedup_wait_timeout")
-            try:
-                if phash_jobs.defer_dedup(DB_URL, job):
-                    LOGGER.info("pHash job %s deferred after dedup wait timeout", job["id"])
-            except Exception as exc:
-                LOGGER.warning("Could not defer pHash job %s after dedup wait (%s)",
-                               job["id"], type(exc).__name__)
-            return
-        if claim.aborted:
-            return
+def _dedup_wait_outcome(job: dict, claim) -> bool:
+    """Handle deferred/timeout/aborted claims; True when the job must not compute now."""
+    from common import phash_dedup
 
-        job_for_compute = dict(job)
-        job_for_compute["_dedup_variant"] = chosen_variant or "original"
-        result = _compute(job_for_compute)
+    if claim.deferred_playback:
+        try:
+            if phash_jobs.defer_for_playback(DB_URL, job):
+                LOGGER.info("pHash job %s deferred for active playback during dedup wait", job["id"])
+        except Exception as exc:
+            LOGGER.warning("Could not defer pHash job %s for playback after dedup wait (%s)",
+                           job["id"], type(exc).__name__)
+        return True
+    if claim.timed_out:
+        phash_dedup.note("resolver_dedup_wait_timeout")
+        try:
+            if phash_jobs.defer_dedup(DB_URL, job):
+                LOGGER.info("pHash job %s deferred after dedup wait timeout", job["id"])
+        except Exception as exc:
+            LOGGER.warning("Could not defer pHash job %s after dedup wait (%s)",
+                           job["id"], type(exc).__name__)
+        return True
+    return claim.aborted
+
+
+def _dedup_owner(job: dict, claim, lease_lost: threading.Event, variant: str) -> None:
+    job_for_compute = dict(job)
+    job_for_compute["_dedup_variant"] = variant
+    result = _compute(job_for_compute)
+    if lease_lost.is_set() or _stop.is_set():
+        claim.release_cancelled("lease_lost_or_stop")
+        return
+    if not result.get("ok"):
+        try:
+            _record_failed_result(job, result)
+        finally:
+            if result.get("error_code") == "playback_deferred":
+                claim.release_deferred("playback_deferred")
+            else:
+                claim.release_failed(result.get("error_code") or "generation_failed")
+        return
+    if not _store_success(job, result):
         if lease_lost.is_set() or _stop.is_set():
             claim.release_cancelled("lease_lost_or_stop")
+        else:
+            claim.release_failed("store_not_completed")
+        return
+    _log_face_shadow(job, result)
+    claim.complete({
+        "fingerprint": result.get("fingerprint"),
+        "bytes_read": int(result.get("bytes_read") or 0),
+        "source": "resolver",
+        "face_analysis_handled": _resolver_face_analysis_handled(result),
+        "face_analysis_queued": bool(result.get("face_analysis_queued")),
+        "stored": True,
+    })
+    LOGGER.info("Video %s job %s completed", job.get("job_kind", "phash"), job["id"])
+
+
+def _process_dedup(job: dict, lease_lost: threading.Event) -> None:
+    from common import phash_dedup
+
+    identity, variant = _dedup_identity(job)
+    with phash_dedup.claim_work(
+        identity, role="resolver", job_id=job.get("id"),
+        should_abort=lambda: lease_lost.is_set() or _stop.is_set(),
+        result_usable=_dedup_result_usable,
+    ) as claim:
+        if _dedup_reused(job, claim, lease_lost):
             return
-        if not result.get("ok"):
-            try:
-                _record_failed_result(job, result)
-            finally:
-                if result.get("error_code") == "playback_deferred":
-                    claim.release_deferred("playback_deferred")
-                else:
-                    claim.release_failed(result.get("error_code") or "generation_failed")
+        if _dedup_wait_outcome(job, claim):
             return
-        if not _store_success(job, result):
-            if lease_lost.is_set() or _stop.is_set():
-                claim.release_cancelled("lease_lost_or_stop")
-            else:
-                claim.release_failed("store_not_completed")
-            return
-        _log_face_shadow(job, result)
-        claim.complete({
-            "fingerprint": result.get("fingerprint"),
-            "bytes_read": int(result.get("bytes_read") or 0),
-            "source": "resolver",
-            "face_analysis_handled": _resolver_face_analysis_handled(result),
-            "face_analysis_queued": bool(result.get("face_analysis_queued")),
-            "stored": True,
-        })
-        LOGGER.info("Video %s job %s completed", job.get("job_kind", "phash"), job["id"])
+        _dedup_owner(job, claim, lease_lost, variant)
 
 
 def _process(job: dict, leader) -> None:
