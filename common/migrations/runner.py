@@ -97,6 +97,9 @@ from common.migrations.m0054_synced_files_artwork_provenance import (
 from common.migrations.m0055_video_metadata_enrichment_guards import (
     migration as video_metadata_enrichment_guards,
 )
+from common.migrations.m0056_face_cast_pilot import (
+    migration as face_cast_pilot,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -158,6 +161,7 @@ MIGRATIONS: tuple[Migration, ...] = (
     playback_session_diagnostics,
     synced_files_artwork_provenance,
     video_metadata_enrichment_guards,
+    face_cast_pilot,
 )
 
 
@@ -218,6 +222,7 @@ APPLICATION_TABLES: tuple[str, ...] = (
     "face_cast_settings",
     "face_cast_setting_events",
     "face_cast_decisions_audit",
+    "face_cast_rejection_counters",
     "video_visual_signatures",
     "video_visual_comparisons",
     "video_visual_jobs",

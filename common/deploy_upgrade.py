@@ -40,7 +40,7 @@ from typing import Callable, Iterable, Sequence
 
 # The last migration this release carries. `tests/test_deploy_upgrade_085.py`
 # asserts it equals the real chain, so this copy cannot drift silently.
-LATEST_SCHEMA = 55
+LATEST_SCHEMA = 56
 
 EXIT_OK = 0
 EXIT_REFUSED = 2

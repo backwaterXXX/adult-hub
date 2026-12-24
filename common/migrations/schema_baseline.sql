@@ -2169,10 +2169,16 @@ CREATE TABLE public.face_cast_settings (
     schedule_analysis_enabled boolean DEFAULT false NOT NULL,
     auto_apply_enabled boolean DEFAULT false NOT NULL,
     auto_mode text DEFAULT 'off'::text NOT NULL,
+    pilot_enabled boolean DEFAULT false NOT NULL,
+    pilot_max_applies integer,
+    pilot_applied_count integer DEFAULT 0 NOT NULL,
     updated_at timestamp with time zone DEFAULT CURRENT_TIMESTAMP NOT NULL,
     updated_by text,
     CONSTRAINT face_cast_settings_id_check CHECK ((id = 1)),
-    CONSTRAINT face_cast_settings_auto_mode_check CHECK ((auto_mode = ANY (ARRAY['off'::text, 'shadow'::text, 'auto'::text])))
+    CONSTRAINT face_cast_settings_auto_mode_check CHECK ((auto_mode = ANY (ARRAY['off'::text, 'shadow'::text, 'auto'::text]))),
+    CONSTRAINT face_cast_settings_pilot_max_applies_check CHECK (((pilot_max_applies IS NULL) OR (pilot_max_applies >= 0))),
+    CONSTRAINT face_cast_settings_pilot_applied_count_check CHECK ((pilot_applied_count >= 0)),
+    CONSTRAINT face_cast_settings_pilot_enabled_requires_cap_check CHECK (((NOT pilot_enabled) OR (pilot_max_applies IS NOT NULL)))
 );
 
 CREATE TABLE public.face_cast_setting_events (
@@ -2255,9 +2261,6 @@ ALTER TABLE ONLY public.face_cast_decisions_audit
     ADD CONSTRAINT face_cast_decisions_audit_pkey PRIMARY KEY (decision_id);
 
 ALTER TABLE ONLY public.face_cast_decisions_audit
-    ADD CONSTRAINT face_cast_decisions_audit_job_id_fkey FOREIGN KEY (job_id) REFERENCES public.video_phash_jobs(id) ON DELETE CASCADE;
-
-ALTER TABLE ONLY public.face_cast_decisions_audit
     ADD CONSTRAINT face_cast_decisions_audit_video_id_fkey FOREIGN KEY (video_id) REFERENCES public.videos(id) ON DELETE CASCADE;
 
 CREATE INDEX video_phash_jobs_source_idx ON public.video_phash_jobs USING btree (source_kind, created_at DESC);
@@ -2279,6 +2282,17 @@ CREATE INDEX face_cast_decisions_audit_batch_idx ON public.face_cast_decisions_a
 CREATE INDEX face_cast_decisions_audit_video_idx ON public.face_cast_decisions_audit USING btree (video_id, created_at DESC);
 
 CREATE INDEX face_cast_decisions_audit_outcome_idx ON public.face_cast_decisions_audit USING btree (outcome, created_at DESC);
+
+CREATE TABLE public.face_cast_rejection_counters (
+    reason text NOT NULL,
+    count bigint DEFAULT 0 NOT NULL,
+    updated_at timestamp with time zone DEFAULT CURRENT_TIMESTAMP NOT NULL,
+    CONSTRAINT face_cast_rejection_counters_reason_check CHECK ((reason ~ '^[a-z0-9_]{1,64}$'::text)),
+    CONSTRAINT face_cast_rejection_counters_count_check CHECK ((count >= 0))
+);
+
+ALTER TABLE ONLY public.face_cast_rejection_counters
+    ADD CONSTRAINT face_cast_rejection_counters_pkey PRIMARY KEY (reason);
 
 CREATE TABLE public.backup_verification_history (
     id bigint GENERATED ALWAYS AS IDENTITY,

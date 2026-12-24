@@ -60,6 +60,11 @@ class FakeConn:
             raise RuntimeError("database is not available")
         if flat.startswith("SELECT schedule_analysis_enabled"):
             return FakeCursor([self.row] if self.row else [])
+        if flat.startswith("SELECT column_name FROM information_schema.columns"):
+            # pilot columns of the 0056 schema: this fake world is pre-0056, and
+            # read_pilot_state must get its answer from this probe alone (no
+            # pilot SELECT, no poisoned transaction - review-2412 B3)
+            return FakeCursor([])
         if flat.startswith("SELECT id FROM face_cast_settings"):
             return FakeCursor([(1,)] if self.row else [])
         if flat.startswith("INSERT INTO face_cast_settings"):

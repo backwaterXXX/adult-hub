@@ -19,6 +19,7 @@ BASE_DIR = Path(__file__).resolve().parent
 from common.cli_env import load_dotenv_database_url
 from common.cli_env import normalize_host_url as _normalize_host_url
 from common.migrations import (
+    MIGRATIONS,
     apply_migrations,
     get_migration_status,
     recreate_database,
@@ -47,11 +48,21 @@ def cmd_status(args: argparse.Namespace) -> int:
     else:
         print(f"Status:          {'UP TO DATE' if status.is_up_to_date else f'{len(status.pending)} PENDING'}")
     if status.unknown_versions:
+        chain_end = max(m.version for m in MIGRATIONS)
+        chain_versions = {m.version for m in MIGRATIONS}
         print(
             "Unknown history:"
             f" {', '.join(str(version) for version in status.unknown_versions)}"
-            f" (this release's chain ends at {status.current_version})"
+            f" (this release's chain ends at {chain_end})"
         )
+        gaps = [version for version in status.unknown_versions if version not in chain_versions]
+        if gaps:
+            print(
+                "                 note: "
+                f"{', '.join(str(version) for version in gaps)} is in range but missing"
+                " from this checkout's chain (e.g. a migration merged in parallel);"
+                " 'apply' treats it as a leftover and drops its bookkeeping row."
+            )
     if status.newer_versions:
         print(
             "                 these rows were written by a newer release: start that"
