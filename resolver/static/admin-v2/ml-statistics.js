@@ -317,7 +317,6 @@
     if (unavailable(writes)) { missing('#mlStatsCast'); missing('#mlStatsProposals'); return; }
     const applied = writes.applied || {};
     const outcomes = writes.outcomes || {};
-    const appliedRows = applied.rows || 0;
     paint('#mlStatsCast', [
       card('Cast writes applied', count(applied.rows),
         applied.rows ? `${count(applied.films)} film(s) · ${count(applied.cast_widened)} widened · `
