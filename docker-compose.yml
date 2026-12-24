@@ -113,6 +113,14 @@ services:
       - TELEGRAM_PLAYBACK_LEASE_SECONDS=${TELEGRAM_PLAYBACK_LEASE_SECONDS:-90}
       - TELEGRAM_PLAYBACK_GRACE_SECONDS=${TELEGRAM_PLAYBACK_GRACE_SECONDS:-5}
       - TELEGRAM_PLAYBACK_ERROR_GRACE_SECONDS=${TELEGRAM_PLAYBACK_ERROR_GRACE_SECONDS:-30}
+      # Opt-in repeat-fetch measurement (Etap 3A / T1). Off unless RANGE_PROBE_ENABLED
+      # is set. An empty RANGE_PROBE_DIR keeps events beside each job's range cache
+      # (<cache_dir>/_probe); set it to cover tasks that have no cache directory.
+      - RANGE_PROBE_ENABLED=${RANGE_PROBE_ENABLED:-false}
+      - RANGE_PROBE_DIR=${RANGE_PROBE_DIR:-}
+      - RANGE_PROBE_MAX_LINES=${RANGE_PROBE_MAX_LINES:-50000}
+      - RANGE_PROBE_MAX_BYTES=${RANGE_PROBE_MAX_BYTES:-8388608}
+      - RANGE_PROBE_TTL_SECONDS=${RANGE_PROBE_TTL_SECONDS:-86400}
     healthcheck:
       test: ["CMD", "python3", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8090/admin/health/ready')"]
       interval: 15s
@@ -212,6 +220,14 @@ services:
       - PHASH_FACE_SHADOW_ENABLED=${PHASH_FACE_SHADOW_ENABLED:-false}
       - PHASH_SCHEDULE_FACE_ANALYSIS_ENABLED=${PHASH_SCHEDULE_FACE_ANALYSIS_ENABLED:-false}
       - PHASH_ML_FRAMES_DIR=${PHASH_ML_FRAMES_DIR:-/data/cache/phash-ml-frames}
+      # Opt-in repeat-fetch measurement (Etap 3A / T1). Off unless RANGE_PROBE_ENABLED
+      # is set. An empty RANGE_PROBE_DIR keeps events beside each job's range cache
+      # (<cache_dir>/_probe); set it to cover tasks that have no cache directory.
+      - RANGE_PROBE_ENABLED=${RANGE_PROBE_ENABLED:-false}
+      - RANGE_PROBE_DIR=${RANGE_PROBE_DIR:-}
+      - RANGE_PROBE_MAX_LINES=${RANGE_PROBE_MAX_LINES:-50000}
+      - RANGE_PROBE_MAX_BYTES=${RANGE_PROBE_MAX_BYTES:-8388608}
+      - RANGE_PROBE_TTL_SECONDS=${RANGE_PROBE_TTL_SECONDS:-86400}
     volumes:
       - /etc/localtime:/etc/localtime:ro
       - ./config.yaml:/config/config.yaml:ro

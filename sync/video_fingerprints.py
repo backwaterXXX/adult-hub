@@ -21,6 +21,7 @@ import logging
 
 import httpx
 from common import transfer_priority
+from common import range_probe
 from common.transfer_priority import PlaybackDeferred, SourceUnavailableDeferred
 from common.telegram_transfer_budget import (
     DailyTelegramTransferBudgetExceeded,
@@ -187,6 +188,11 @@ class FingerprintBudget:
             self.bytes_read = self._read_reserved_bytes()
             if not os.path.exists(self.usage_path):
                 self._write_usage()
+        # Opt-in, fail-silent repeat-fetch measurement (Etap 3A); None when disabled.
+        self._probe = range_probe.new_probe(
+            cache_root=cache_dir, video_id=video_id, variant=self.variant, cache_id=cache_id)
+        if self._probe is not None and self.total_size is not None:
+            self._probe.note_size(self.total_size)
 
     def _read_reserved_bytes(self) -> int:
         assert self.usage_path is not None
@@ -234,6 +240,8 @@ class FingerprintBudget:
             self.bytes_read = max(0, self.bytes_read - int(byte_count))
             if self.usage_path is not None:
                 self._write_usage()
+            if self._probe is not None:
+                self._probe.note_refund(int(byte_count))
             try:
                 refund_telegram_fingerprint_bytes(
                     int(byte_count), max_bytes_per_second=self._configured_rate(),
@@ -311,6 +319,8 @@ class FingerprintBudget:
             if not raw or not raw.isdigit():
                 raise ValueError("Resolver did not provide a video size")
             self.total_size = int(raw)
+        if self._probe is not None:
+            self._probe.note_size(self.total_size)
         if self.usage_path is not None:
             self._write_usage()
         return self.total_size
@@ -337,6 +347,8 @@ class FingerprintBudget:
                 cached_start, cached_data = cached
                 take = min(target_length - len(data), cached_start + len(cached_data) - cursor)
                 data.extend(cached_data[cursor - cached_start:cursor - cached_start + take])
+                if self._probe is not None:
+                    self._probe.note_local_read("ram", cursor, cursor + take, take, len(cached_data))
                 return take, 0, 0
             # Fetch a bounded block and serve FFmpeg's smaller reads from cache.
             fetch_start = cursor // self.prefetch_bytes * self.prefetch_bytes
@@ -358,6 +370,8 @@ class FingerprintBudget:
             return 0
         take = min(target_length - len(data), fetch_start + len(cached_block) - cursor)
         data.extend(cached_block[cursor - fetch_start:cursor - fetch_start + take])
+        if self._probe is not None:
+            self._probe.note_local_read("disk", cursor, cursor + take, take, len(cached_block))
         return take
 
     def _budgeted_length(self, length: int) -> Optional[int]:
@@ -393,7 +407,7 @@ class FingerprintBudget:
         last_error: Optional[BaseException] = None
         for attempt in range(1, attempts + 1):
             try:
-                return self._stream_block(fetch_start, end, length)
+                return self._stream_block(fetch_start, end, length, attempt)
             except (PlaybackDeferred, SourceUnavailableDeferred):
                 # The deferred 425 carried no bytes: release the pre-charge
                 # before yielding so resuming does not pay for this block twice.
@@ -413,45 +427,59 @@ class FingerprintBudget:
             f"{type(last_error).__name__}: {last_error}"
         ) from last_error
 
-    def _stream_block(self, fetch_start: int, end: int, length: int) -> bytes:
+    def _stream_block(self, fetch_start: int, end: int, length: int, attempt: int = 1) -> bytes:
         headers = {"Range": f"bytes={fetch_start}-{end}"}
         headers.update(transfer_priority.background_request_headers("phash"))
-        with self.http_client.stream(
-            "GET", self.stream_url,
-            headers=headers,
-            timeout=block_timeout_seconds(),
-        ) as response:
-            status = int(getattr(response, "status_code", 0) or 0)
-            reason = transfer_priority.deferred_reason(
-                status, getattr(response, "headers", {}) or {},
-            )
-            if reason == "playback":
-                raise PlaybackDeferred("Resolver deferred pHash range during playback")
-            if reason == "source_unavailable":
-                raise SourceUnavailableDeferred("Resolver deferred pHash range because source is unavailable")
-            if status != 206:
-                message = f"Resolver answered {status} for bytes {fetch_start}-{end}"
-                if status in (408, 429) or status >= 500:
-                    raise RetryableRangeBlockError(message)
-                raise RangeBlockError(message)
-            content_range = str(response.headers.get("content-range") or "")
-            match = re.fullmatch(r"bytes (\d+)-(\d+)/(\d+)", content_range)
-            if not match or tuple(map(int, match.groups())) != (fetch_start, end, self.total_size):
-                raise RangeBlockError(
-                    f"Resolver returned an unexpected byte range for {fetch_start}-{end}: "
-                    f"{content_range or 'no content-range'}"
+        chunk_data = bytearray()
+        try:
+            with self.http_client.stream(
+                "GET", self.stream_url,
+                headers=headers,
+                timeout=block_timeout_seconds(),
+            ) as response:
+                status = int(getattr(response, "status_code", 0) or 0)
+                reason = transfer_priority.deferred_reason(
+                    status, getattr(response, "headers", {}) or {},
                 )
-            chunk_data = bytearray()
-            for chunk in response.iter_bytes():
-                if len(chunk_data) + len(chunk) > length:
-                    raise RangeBlockError("Resolver exceeded the requested range")
-                chunk_data.extend(chunk)
-            if len(chunk_data) != length:
-                raise RetryableRangeBlockError(
-                    f"Resolver returned {len(chunk_data)} of {length} bytes for "
-                    f"{fetch_start}-{end}"
-                )
+                if reason == "playback":
+                    raise PlaybackDeferred("Resolver deferred pHash range during playback")
+                if reason == "source_unavailable":
+                    raise SourceUnavailableDeferred("Resolver deferred pHash range because source is unavailable")
+                if status != 206:
+                    message = f"Resolver answered {status} for bytes {fetch_start}-{end}"
+                    if status in (408, 429) or status >= 500:
+                        raise RetryableRangeBlockError(message)
+                    raise RangeBlockError(message)
+                content_range = str(response.headers.get("content-range") or "")
+                match = re.fullmatch(r"bytes (\d+)-(\d+)/(\d+)", content_range)
+                if not match or tuple(map(int, match.groups())) != (fetch_start, end, self.total_size):
+                    raise RangeBlockError(
+                        f"Resolver returned an unexpected byte range for {fetch_start}-{end}: "
+                        f"{content_range or 'no content-range'}"
+                    )
+                for chunk in response.iter_bytes():
+                    if len(chunk_data) + len(chunk) > length:
+                        raise RangeBlockError("Resolver exceeded the requested range")
+                    chunk_data.extend(chunk)
+                if len(chunk_data) != length:
+                    raise RetryableRangeBlockError(
+                        f"Resolver returned {len(chunk_data)} of {length} bytes for "
+                        f"{fetch_start}-{end}"
+                    )
+        finally:
+            # One HTTP response = one event, retries included: repeated *received*
+            # bytes are what the offline report compares against the union.
+            if self._probe is not None:
+                self._probe.note_network(fetch_start, end + 1, len(chunk_data), attempt)
         return bytes(chunk_data)
+
+    def close_probe(self, state: str = "ended") -> None:
+        """Best-effort end marker for the optional range probe; never raises."""
+        try:
+            if self._probe is not None:
+                self._probe.note_end(state)
+        except Exception:
+            logger.debug("Range probe could not record the job end", exc_info=True)
 
     def fetch(self, start: int, requested_end: int) -> tuple[int, bytes]:
         requested_end = self._validated_range(start, requested_end)
@@ -471,6 +499,8 @@ class FingerprintBudget:
             length = self._budgeted_length(length)
             if length is None:
                 break
+            if self._probe is not None:
+                self._probe.note_reserve(fetch_start, length)
             self._store_block(fetch_start, self._download_block(fetch_start, length))
         if not data:
             raise FingerprintBudgetExceeded("Video fingerprint byte budget exhausted")
@@ -1209,8 +1239,10 @@ def telegram_phash(video_id: str, duration: int, *, byte_budget: int = DEFAULT_B
                                                 thumbnail_candidates, deadline, deps)
 
         if thumbnail_only:
+            budget.close_probe("done")
             return None, budget.bytes_read, thumbnail_bytes
         sprite = deps.combine_images(frames)
+        budget.close_probe("done")
         return _phash_result(sprite, budget, duration, visual_samples, thumbnail_bytes,
                              include_thumbnail, include_visual_signature)
     finally:
@@ -1220,6 +1252,7 @@ def telegram_phash(video_id: str, duration: int, *, byte_budget: int = DEFAULT_B
         server.shutdown()
         server.server_close()
         thread.join(timeout=2)
+        budget.close_probe("ended")
 
 
 def _extract_verification_frame(ffmpeg: str, video_url: str, timestamp: float,
@@ -1274,8 +1307,10 @@ def telegram_frame_samples(video_id: str, timestamps: list[float], *,
                     raise FingerprintBudgetExceeded("Visual verification byte budget exhausted")
                 raise RuntimeError(f"Could not extract visual verification frame at {timestamp:.3f}s")
             output.append(result.stdout)
+        budget.close_probe("done")
         return output
     finally:
         server.shutdown()
         server.server_close()
         thread.join(timeout=2)
+        budget.close_probe("ended")
