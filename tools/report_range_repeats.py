@@ -49,6 +49,7 @@ def fmt_gb(value: int) -> str:
 
 
 def parse_time(raw: Optional[str]) -> Optional[float]:
+    """Epoch seconds or ISO 8601; an explicit UTC offset is honoured, not overwritten."""
     if raw is None:
         return None
     try:
@@ -56,9 +57,12 @@ def parse_time(raw: Optional[str]) -> Optional[float]:
     except ValueError:
         pass
     try:
-        return datetime.fromisoformat(raw).replace(tzinfo=timezone.utc).timestamp()
+        moment = datetime.fromisoformat(raw)
     except ValueError:
         raise SystemExit(f"Invalid timestamp: {raw!r} (use epoch seconds or ISO 8601)")
+    if moment.tzinfo is None:
+        moment = moment.replace(tzinfo=timezone.utc)
+    return moment.astimezone(timezone.utc).timestamp()
 
 
 def parse_metrics_log(path: str) -> dict:
@@ -113,15 +117,18 @@ def print_report(summary: dict, stats: dict, top: int, metrics: Optional[dict]) 
     totals = summary["totals"]
     coverage = summary["coverage"]
     received = totals["received_http_bytes"]
+    duplicates = stats.get("duplicate_paths") or 0
     print("Range-repeat measurement report (Etap 3A, T1)")
     print("=============================================")
     print(f"Event files read:      {stats['files']} "
           f"(unreadable: {stats['unreadable_files']}, saturated: {stats['saturated_files']},"
-          f" bad lines: {stats['bad_lines']})")
+          f" bad lines: {stats['bad_lines']}"
+          + (f", duplicate paths skipped: {duplicates}" if duplicates else "") + ")")
     print(f"Confirmed materials:   {totals['materials']}   tasks: {totals['jobs']}")
     print()
     print(f"HTTP layer (gateway <-> resolver, actually received): "
-          f"{fmt_gb(received)} in {totals['http_responses']} responses")
+          f"{fmt_gb(received)} in {totals['http_responses']} responses "
+          f"(failed attempts with no bytes: {totals['http_attempts_failed']})")
     print(f"  unique (union):      {fmt_gb(totals['unique_http_bytes'])}")
     print(f"  repeated total:      {fmt_gb(totals['repeated_bytes_total'])} "
           f"= {totals['repeat_pct_of_received_http']}% of received HTTP bytes (denominator: "
@@ -196,7 +203,7 @@ def main(argv: Optional[list] = None) -> int:
     if args.demo:
         events = demo_events()
         stats = {"files": 0, "lines": len(events), "bad_lines": 0,
-                 "saturated_files": 0, "unreadable_files": 0}
+                 "saturated_files": 0, "unreadable_files": 0, "duplicate_paths": 0}
         expected = (300, 150, 150)
         summary = range_probe.summarize(events)
         totals = summary["totals"]

@@ -272,6 +272,61 @@ def new_probe(cache_root: Optional[str] = None, video_id: Optional[str] = None,
 # Offline aggregation shared by tools/report_range_repeats.py and the tests.
 # ---------------------------------------------------------------------------
 
+# Numeric payload fields per event kind; anything else in these slots makes the
+# line unusable and is counted as a bad line instead of reaching the math.
+_EVENT_NUMBER_FIELDS = {
+    "net": ("s", "e", "b", "a"),
+    "hit": ("s", "e", "b", "h"),
+    "resv": ("s", "b"),
+    "refund": ("b",),
+    "fin": (),
+    "meta": ("size",),
+}
+
+
+def _coerce_int(value) -> Optional[int]:
+    if isinstance(value, bool) or value is None:
+        return None
+    if isinstance(value, int):
+        return value
+    if isinstance(value, float):
+        return int(value)
+    if isinstance(value, str):
+        try:
+            return int(value.strip())
+        except ValueError:
+            return None
+    return None
+
+
+def _normalize_event(record: dict) -> Optional[dict]:
+    """Return a copy with typed fields, or None when the line cannot be trusted."""
+    numbers = _EVENT_NUMBER_FIELDS.get(record.get("k"))
+    if numbers is None:
+        return None
+    event = dict(record)
+    raw_stamp = event.get("ts", 0.0)
+    if isinstance(raw_stamp, bool) or not isinstance(raw_stamp, (int, float, str)):
+        return None
+    try:
+        event["ts"] = float(raw_stamp)
+    except ValueError:
+        return None
+    if not isinstance(event.get("mat"), str) or not isinstance(event.get("job", ""), str):
+        return None
+    for name in ("src", "st"):
+        if name in event and not isinstance(event[name], str):
+            return None
+    for name in numbers:
+        if name not in event:
+            continue
+        value = _coerce_int(event[name])
+        if value is None:
+            return None
+        event[name] = value
+    return event
+
+
 def iter_event_files(paths: Iterable[str]) -> Iterator[str]:
     for path in paths:
         if os.path.isdir(path):
@@ -280,35 +335,64 @@ def iter_event_files(paths: Iterable[str]) -> Iterator[str]:
             yield path
 
 
+def _parse_event_line(raw: str, stats: dict) -> Optional[dict]:
+    """One JSONL line to a typed event; anything unusable is counted, never raised."""
+    raw = raw.strip()
+    if not raw:
+        return None
+    stats["lines"] += 1
+    try:
+        record = json.loads(raw)
+    except ValueError:
+        stats["bad_lines"] += 1
+        return None
+    if not isinstance(record, dict) or record.get("v") != EVENT_VERSION:
+        stats["bad_lines"] += 1
+        return None
+    kind = record.get("k")
+    if kind == "sat":
+        stats["saturated_files"] += 1
+        return None
+    if kind not in _EVENT_NUMBER_FIELDS:
+        return None  # a kind this version does not measure is skipped, not an error
+    event = _normalize_event(record)
+    if event is None:
+        stats["bad_lines"] += 1
+    return event
+
+
+def _read_event_file(path: str, stats: dict, events: list[dict]) -> None:
+    try:
+        with open(path, "r", encoding="utf-8") as handle:
+            for raw in handle:
+                event = _parse_event_line(raw, stats)
+                if event is not None:
+                    events.append(event)
+    except OSError:
+        stats["unreadable_files"] += 1
+
+
 def read_events(paths: Iterable[str]) -> tuple[list[dict], dict]:
-    """Parse event files; unreadable lines are counted, never fatal."""
+    """Parse event files; unreadable lines are counted, never fatal.
+
+    A path given twice (for example a directory and one of its own files) is
+    read once, so the reported bytes never double.
+    """
     events: list[dict] = []
     stats = {"files": 0, "lines": 0, "bad_lines": 0, "saturated_files": 0,
-             "unreadable_files": 0}
+             "unreadable_files": 0, "duplicate_paths": 0}
+    seen: set[str] = set()
     for path in iter_event_files(paths):
-        stats["files"] += 1
         try:
-            with open(path, "r", encoding="utf-8") as handle:
-                for raw in handle:
-                    raw = raw.strip()
-                    if not raw:
-                        continue
-                    stats["lines"] += 1
-                    try:
-                        record = json.loads(raw)
-                    except ValueError:
-                        stats["bad_lines"] += 1
-                        continue
-                    if not isinstance(record, dict) or record.get("v") != EVENT_VERSION:
-                        stats["bad_lines"] += 1
-                        continue
-                    if record.get("k") == "sat":
-                        stats["saturated_files"] += 1
-                        continue
-                    if record.get("k") in ("net", "hit", "resv", "refund", "fin", "meta"):
-                        events.append(record)
+            key = os.path.realpath(path)
         except OSError:
-            stats["unreadable_files"] += 1
+            key = path
+        if key in seen:
+            stats["duplicate_paths"] += 1
+            continue
+        seen.add(key)
+        stats["files"] += 1
+        _read_event_file(path, stats, events)
     return events, stats
 
 
@@ -432,6 +516,7 @@ def summarize(events: list[dict], since: Optional[float] = None,
 
     out_materials = {}
     totals = {"materials": 0, "jobs": 0, "received_http_bytes": 0, "http_responses": 0,
+              "http_attempts_failed": 0,
               "unique_http_bytes": 0, "repeated_bytes_in_task": 0, "repeated_bytes_across_tasks": 0,
               "repeated_bytes_total": 0, "cache_hit_bytes": 0, "cache_hit_reads": 0,
               "local_disk_read_bytes": 0, "reserved_bytes": 0, "refunded_bytes": 0}
@@ -464,8 +549,9 @@ def summarize(events: list[dict], since: Optional[float] = None,
         out_materials[mat] = entry
         totals["materials"] += 1
         totals["jobs"] += entry["job_count"]
-        for key in ("received_http_bytes", "http_responses", "unique_http_bytes",
-                    "repeated_bytes_in_task", "repeated_bytes_across_tasks",
+        for key in ("received_http_bytes", "http_responses", "http_attempts_failed",
+                    "unique_http_bytes", "repeated_bytes_in_task",
+                    "repeated_bytes_across_tasks",
                     "repeated_bytes_total", "cache_hit_bytes", "cache_hit_reads",
                     "local_disk_read_bytes", "reserved_bytes", "refunded_bytes"):
             totals[key] += entry[key]

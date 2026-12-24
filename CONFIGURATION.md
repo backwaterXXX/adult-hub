@@ -94,6 +94,13 @@ Telegram access-state lookup normalizes numeric `-100`/canonical forms and `@nam
 | `TELEGRAM_FINGERPRINT_DAILY_BYTE_BUDGET` | `30000000000` | Daily bandwidth quota allocated to background fingerprinting (30 GB). |
 | `TELEGRAM_FINGERPRINT_MAX_BYTES_PER_SECOND`| `2097152` | Maximum download bandwidth for fingerprinting jobs (2 MB/s). |
 | `TELEGRAM_FINGERPRINT_USAGE_PATH` | `/data/cache/telegram-fingerprint-daily-usage.json` | Shared path to persistent daily bandwidth counter between resolver and sync. |
+| `RANGE_PROBE_ENABLED` | `false` | Opt-in measurement of repeated background range fetches (0.8.16 T1). Writes anonymous JSONL events next to the range cache and never changes what is fetched. |
+| `RANGE_PROBE_DIR` | *(empty → `<cache_dir>/_probe`)* | Single directory for those events; set it to also cover jobs that run without a cache directory. |
+| `RANGE_PROBE_MAX_LINES` | `50000` | Events per process file, clamped to 100–2000000. |
+| `RANGE_PROBE_MAX_BYTES` | `8388608` | Bytes per process file (8 MiB), clamped to 4096–268435456. |
+| `RANGE_PROBE_TTL_SECONDS` | `86400` | Event files older than this are pruned when a probe opens, clamped to 60–2592000. |
+
+The events are read offline by `python3 tools/report_range_repeats.py PROBE_DIR --top 10`, which needs no database and no network; `--demo` checks the tool's own arithmetic.
 
 ### 2.4 Duplicate Detection & Upkeep
 
