@@ -6,6 +6,7 @@ from common import db
 from common.duration import passes_minimum_video_duration
 from common.performer_catalog import normalize_name
 from common.performers import is_known_non_performer_label
+from common.metadata_enrichment_guard import guarded_exists, live_guard_sql
 from sync.studio_tags import looks_like_channel_label
 import time
 from dataclasses import dataclass
@@ -111,11 +112,18 @@ def persist_prepared_video(
             clean_tags.append(st)
     tags_json = json.dumps(sorted(set(clean_tags)))
 
-    conn.execute("""
+    # §10.2: a field an approved enrichment batch filled reads as operator-owned,
+    # so the flush keeps the stored value instead of re-deriving it from the catalog.
+    guard_title = live_guard_sql("title")
+    guard_categories = live_guard_sql("categories")
+    guard_tags = live_guard_sql("tags")
+    guard_studio = live_guard_sql("studio")
+    conn.execute(f"""
         INSERT INTO videos (id, provider, title, slug, duration, thumbnail, performers, categories, tags, embed_host, playable, studio, first_seen, last_seen, source_text, source_filename, performer_resolution, width, height)
         VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s::jsonb, %s, %s)
         ON CONFLICT(id) DO UPDATE SET
-            title=excluded.title, duration=excluded.duration,
+            title=CASE WHEN {guard_title} THEN videos.title ELSE excluded.title END,
+            duration=excluded.duration,
             thumbnail=excluded.thumbnail,
             performers=CASE WHEN excluded.performer_resolution IS NOT NULL
                     AND NOT EXISTS (
@@ -135,10 +143,12 @@ def persist_prepared_video(
                      AND COALESCE((excluded.performer_resolution->>'priority')::integer,0)
                          >= COALESCE((videos.performer_resolution->>'priority')::integer,-1)
                 THEN excluded.performer_resolution ELSE videos.performer_resolution END,
-            categories=excluded.categories, tags=excluded.tags,
+            categories=CASE WHEN {guard_categories} THEN videos.categories ELSE excluded.categories END,
+            tags=CASE WHEN {guard_tags} THEN videos.tags ELSE excluded.tags END,
             embed_host=COALESCE(NULLIF(excluded.embed_host, ''), videos.embed_host),
             playable=COALESCE(excluded.playable, videos.playable),
-            studio=COALESCE(NULLIF(excluded.studio, ''), videos.studio),
+            studio=CASE WHEN {guard_studio} THEN videos.studio
+                    ELSE COALESCE(NULLIF(excluded.studio, ''), videos.studio) END,
             last_seen=excluded.last_seen,
             source_text=CASE WHEN excluded.source_text <> '' THEN excluded.source_text ELSE videos.source_text END,
             source_filename=CASE WHEN excluded.source_filename <> '' THEN excluded.source_filename ELSE videos.source_filename END,
@@ -210,14 +220,20 @@ def persist_prepared_video(
     # A page flush deletes the junction for the whole batch up front and marks
     # each item here, so only single-video writes pay the per-row delete.
     categories_predeleted = bool(prepared.pop("_categories_predeleted", False))
+    # The junction mirrors videos.categories, so a guarded category set is neither
+    # cleared nor extended: the flush leaves that listing exactly as enrichment wrote it.
+    keep_categories = guarded_exists("categories", "%s")
     if not categories_predeleted:
-        conn.execute("DELETE FROM video_categories WHERE video_id = %s", (comp_id,))
+        conn.execute(
+            f"DELETE FROM video_categories WHERE video_id = %s AND NOT {keep_categories}",
+            (comp_id, comp_id))
     genre_rows = [(comp_id, genre) for genre in mapped_genres
                   if genre and not genre.startswith("Browse")]
     if genre_rows:
         conn.executemany(
-            "INSERT INTO video_categories (video_id, category) VALUES (%s, %s) ON CONFLICT DO NOTHING",
-            genre_rows)
+            f"INSERT INTO video_categories (video_id, category)"
+            f" SELECT %s, %s WHERE NOT {keep_categories} ON CONFLICT DO NOTHING",
+            [(comp_id, genre, comp_id) for _vid, genre in genre_rows])
     _record_primary_video_source(conn, comp_id, provider, video, time_fn=time_fn)
 
 

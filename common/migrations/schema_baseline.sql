@@ -1057,6 +1057,17 @@ CREATE TABLE public.video_fingerprints (
     CONSTRAINT video_fingerprints_media_probe_status_check CHECK (((media_probe_status IS NULL) OR (media_probe_status = ANY (ARRAY['complete'::text, 'partial'::text, 'unavailable'::text]))))
 );
 
+CREATE TABLE public.video_metadata_enrichment_guards (
+    video_id text NOT NULL,
+    field text NOT NULL,
+    batch_id text NOT NULL,
+    applied_value jsonb NOT NULL,
+    created_at timestamp with time zone DEFAULT CURRENT_TIMESTAMP NOT NULL,
+    CONSTRAINT video_metadata_enrichment_guards_applied_value_check CHECK ((jsonb_typeof(applied_value) = ANY (ARRAY['string'::text, 'array'::text]))),
+    CONSTRAINT video_metadata_enrichment_guards_batch_id_check CHECK ((batch_id <> ''::text)),
+    CONSTRAINT video_metadata_enrichment_guards_field_check CHECK ((field = ANY (ARRAY['title'::text, 'studio'::text, 'date_released'::text, 'plot'::text, 'categories'::text, 'tags'::text])))
+);
+
 CREATE TABLE public.video_metadata_migration_issues (
     video_id text NOT NULL,
     field_name text NOT NULL,
@@ -1492,6 +1503,9 @@ ALTER TABLE ONLY public.video_duplicate_jobs
 ALTER TABLE ONLY public.video_fingerprints
     ADD CONSTRAINT video_fingerprints_pkey PRIMARY KEY (video_id, algorithm);
 
+ALTER TABLE ONLY public.video_metadata_enrichment_guards
+    ADD CONSTRAINT video_metadata_enrichment_guards_pkey PRIMARY KEY (video_id, field);
+
 ALTER TABLE ONLY public.video_metadata_migration_issues
     ADD CONSTRAINT video_metadata_migration_issues_pkey PRIMARY KEY (video_id, field_name);
 
@@ -1682,6 +1696,8 @@ CREATE INDEX idx_video_duplicate_jobs_history_retention ON public.video_duplicat
 
 CREATE INDEX idx_video_fingerprints_algorithm ON public.video_fingerprints USING btree (algorithm, fingerprint);
 
+CREATE INDEX idx_video_metadata_enrichment_guards_batch ON public.video_metadata_enrichment_guards USING btree (batch_id, video_id);
+
 CREATE INDEX idx_video_metadata_overrides_updated ON public.video_metadata_overrides USING btree (updated_at DESC);
 
 CREATE INDEX idx_video_performers_name ON public.video_performers USING btree (performer_name, video_id);
@@ -1788,6 +1804,9 @@ ALTER TABLE ONLY public.video_categories
 
 ALTER TABLE ONLY public.video_fingerprints
     ADD CONSTRAINT video_fingerprints_video_id_fkey FOREIGN KEY (video_id) REFERENCES public.videos(id) ON DELETE CASCADE;
+
+ALTER TABLE ONLY public.video_metadata_enrichment_guards
+    ADD CONSTRAINT video_metadata_enrichment_guards_video_id_fkey FOREIGN KEY (video_id) REFERENCES public.videos(id) ON DELETE CASCADE;
 
 ALTER TABLE ONLY public.video_metadata_migration_issues
     ADD CONSTRAINT video_metadata_migration_issues_video_id_fkey FOREIGN KEY (video_id) REFERENCES public.videos(id) ON DELETE CASCADE;
