@@ -104,15 +104,19 @@ def _run_phash_payload(payload: dict) -> dict:
 
     kind = payload["job_kind"]
     ml_kwargs, shadow_state = _ml_kwargs(payload, kind)
+    kwargs = {
+        "byte_budget": payload["byte_budget"], "timeout_seconds": payload["timeout_seconds"],
+        "resolver_url": "http://127.0.0.1:8090/admin",
+        "max_bytes_per_second": phash_transfer_rate,
+        "allow_rate_above_configured": True,
+        "cache_dir": payload["cache_dir"], "cache_id": payload["cache_id"],
+        "include_thumbnail": (kind != "phash"), "thumbnail_only": (kind == "thumbnail"),
+    }
+    if payload.get("variant") is not None:
+        kwargs["variant"] = payload["variant"]
     output = telegram_phash(
         payload["video_id"], payload["duration_us"] / 1000000,
-        byte_budget=payload["byte_budget"], timeout_seconds=payload["timeout_seconds"],
-        resolver_url="http://127.0.0.1:8090/admin",
-        max_bytes_per_second=phash_transfer_rate,
-        allow_rate_above_configured=True,
-        cache_dir=payload["cache_dir"], cache_id=payload["cache_id"],
-        include_thumbnail=(kind != "phash"), thumbnail_only=(kind == "thumbnail"),
-        **ml_kwargs)
+        **kwargs, **ml_kwargs)
     return _success_response(output, kind, shadow_state)
 
 

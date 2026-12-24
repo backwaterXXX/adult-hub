@@ -162,6 +162,8 @@ def _compute(job: dict) -> dict:
         "job_kind": job_kind,
         **ml_payload,
     }
+    if job.get("_dedup_variant") is not None:
+        payload["variant"] = job["_dedup_variant"]
     keep_frames = bool(ml_payload.get("ml_keep_frames")) and job_ml_dir is not None
     process = subprocess.Popen(
         [sys.executable, "-m", "resolver.phash_subprocess_entry"],
@@ -386,6 +388,131 @@ def _log_face_shadow(job: dict, result: dict) -> None:
         LOGGER.warning("Face shadow job %s failed (%s); keeping pHash", job["id"], type(exc).__name__)
 
 
+def _dedup_applicable(job: dict) -> bool:
+    if job.get("job_kind", "combined") != "phash":
+        return False
+    if not str(job.get("video_id") or "").startswith("telegram:"):
+        return False
+    from common import phash_dedup
+    return phash_dedup.enabled()
+
+
+def _resolver_needs_face_frames() -> bool:
+    def _flag(name: str) -> bool:
+        return (os.getenv(name) or "").strip().lower() == "true"
+    return _flag("PHASH_ML_FRAMES_ENABLED") or _flag("PHASH_FACE_SHADOW_ENABLED")
+
+
+def _resolver_face_analysis_handled(result: dict) -> bool:
+    if result.get("face_analysis_queued"):
+        return True
+    shadow = result.get("face_shadow")
+    return isinstance(shadow, dict) and shadow.get("status") == "ok"
+
+
+def _process_dedup(job: dict, lease_lost: threading.Event) -> None:
+    from common import phash_dedup
+    from common.phash_backfill import PHASH_ALGORITHM_VERSION, PHASH_DECODER_PROFILE
+
+    try:
+        chosen_variant, _original_size = phash_dedup.resolve_variant(
+            str(job["video_id"]), "auto", resolver_url="http://127.0.0.1:8090",
+        )
+    except Exception:
+        LOGGER.debug("Variant resolution failed for resolver pHash %s", job.get("id"), exc_info=True)
+        chosen_variant = None
+    identity = phash_dedup.build_identity(
+        video_id=str(job["video_id"]), duration_us=int(job["duration_us"]),
+        algorithm_version=job.get("algorithm_version") or PHASH_ALGORITHM_VERSION,
+        decoder_profile=job.get("decoder_profile") or PHASH_DECODER_PROFILE,
+        variant=chosen_variant or "original", provider="telegram",
+    )
+
+    def result_usable(result: dict) -> bool:
+        if not result.get("fingerprint"):
+            return False
+        if _resolver_needs_face_frames() and not result.get("face_analysis_handled"):
+            return False
+        return True
+
+    def should_abort() -> bool:
+        return lease_lost.is_set() or _stop.is_set()
+
+    with phash_dedup.claim_work(
+        identity, role="resolver", job_id=job.get("id"),
+        should_abort=should_abort, result_usable=result_usable,
+    ) as claim:
+        if claim.reused:
+            winner = claim.result or {}
+            LOGGER.info("pHash job %s reuses %s result for %s", job.get("id"),
+                        winner.get("source"), job.get("video_id"))
+            if lease_lost.is_set() or _stop.is_set():
+                return
+            result = {
+                "ok": True,
+                "fingerprint": winner.get("fingerprint"),
+                "bytes_read": 0,
+                "thumbnail": None,
+                "dedup_reused": True,
+            }
+            if not _store_success(job, result):
+                return
+            LOGGER.info("Video %s job %s completed via dedup reuse", job.get("job_kind", "phash"),
+                        job["id"])
+            return
+        if claim.deferred_playback:
+            try:
+                if phash_jobs.defer_for_playback(DB_URL, job):
+                    LOGGER.info("pHash job %s deferred for active playback during dedup wait", job["id"])
+            except Exception as exc:
+                LOGGER.warning("Could not defer pHash job %s for playback after dedup wait (%s)",
+                               job["id"], type(exc).__name__)
+            return
+        if claim.timed_out:
+            phash_dedup.note("resolver_dedup_wait_timeout")
+            try:
+                if phash_jobs.defer_dedup(DB_URL, job):
+                    LOGGER.info("pHash job %s deferred after dedup wait timeout", job["id"])
+            except Exception as exc:
+                LOGGER.warning("Could not defer pHash job %s after dedup wait (%s)",
+                               job["id"], type(exc).__name__)
+            return
+        if claim.aborted:
+            return
+
+        job_for_compute = dict(job)
+        job_for_compute["_dedup_variant"] = chosen_variant or "original"
+        result = _compute(job_for_compute)
+        if lease_lost.is_set() or _stop.is_set():
+            claim.release_cancelled("lease_lost_or_stop")
+            return
+        if not result.get("ok"):
+            try:
+                _record_failed_result(job, result)
+            finally:
+                if result.get("error_code") == "playback_deferred":
+                    claim.release_deferred("playback_deferred")
+                else:
+                    claim.release_failed(result.get("error_code") or "generation_failed")
+            return
+        if not _store_success(job, result):
+            if lease_lost.is_set() or _stop.is_set():
+                claim.release_cancelled("lease_lost_or_stop")
+            else:
+                claim.release_failed("store_not_completed")
+            return
+        _log_face_shadow(job, result)
+        claim.complete({
+            "fingerprint": result.get("fingerprint"),
+            "bytes_read": int(result.get("bytes_read") or 0),
+            "source": "resolver",
+            "face_analysis_handled": _resolver_face_analysis_handled(result),
+            "face_analysis_queued": bool(result.get("face_analysis_queued")),
+            "stored": True,
+        })
+        LOGGER.info("Video %s job %s completed", job.get("job_kind", "phash"), job["id"])
+
+
 def _process(job: dict, leader) -> None:
     heartbeat_stop = threading.Event()
     lease_lost = threading.Event()
@@ -394,6 +521,9 @@ def _process(job: dict, leader) -> None:
     )
     heartbeat_thread.start()
     try:
+        if _dedup_applicable(job):
+            _process_dedup(job, lease_lost)
+            return
         result = _compute(job)
         if lease_lost.is_set() or _stop.is_set():
             return
