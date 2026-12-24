@@ -195,9 +195,9 @@ fi
 # `ps --format json` prints `"unhealthy"`, which a `grep healthy` matches, so
 # nothing here compares text: the container is inspected and its state read.
 UPDATE_READY_TIMEOUT_SECONDS="${UPDATE_READY_TIMEOUT_SECONDS:-180}"
-# Schema that still predates this release's migration (0054). Below or equal to
+# Schema that still predates this release's migration (0055). Below or equal to
 # it, an old image is still compatible; above it, an old image must not return.
-MAX_OLD_SCHEMA=53
+MAX_OLD_SCHEMA=54
 LATEST_SCHEMA=55
 MIN_FREE_DISK_MB="${UPDATE_MIN_FREE_DISK_MB:-1024}"
 
@@ -525,7 +525,7 @@ if ! "${DOCKER_BIN}" compose --env-file .env -p "${COMPOSE_PROJECT_NAME}" -f "${
     echo "[ERROR] Container image build failed." >&2
     if [ "${SYNC_WAS_RUNNING}" -eq 1 ]; then
         # Only an old image on the old schema may come back. After a committed
-        # 0052 the previous sync refuses the schema, and starting it anyway would
+        # 0055 the previous sync refuses the schema, and starting it anyway would
         # resurrect an old writer on a database it does not understand.
         previous_schema="$(database_schema_version || true)"
         if [ -z "${previous_schema}" ]; then

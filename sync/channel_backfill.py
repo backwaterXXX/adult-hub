@@ -36,8 +36,8 @@ def reconcile_channel_names(conn, config) -> tuple[int, int]:
     "Lukayan SHOW" and the metadata audit reported every Telegram-only item as
     missing a studio it can never have. The channel label now lives in its own
     column; the rows whose studio equals their own channel label, or the handle of
-    a channel that left the configuration, move out, so real studios and explicit
-    overrides stay untouched.
+    a channel that left the configuration, move out, so real studios, explicit
+    overrides and enrichment-guarded studios stay untouched.
 
     Returns ``(labelled, cleared)``: rows that received a channel name and rows
     whose studio label was moved out.
@@ -62,6 +62,12 @@ def reconcile_channel_names(conn, config) -> tuple[int, int]:
             " AND NOT EXISTS (SELECT 1 FROM video_metadata_overrides o "
             "WHERE o.video_id = v.id AND o.fields ? 'studio')"
         )
+    # §10.2: a studio an approved enrichment batch wrote is operator-owned even
+    # when it spells exactly like the channel label; without this clause the
+    # nightly pass undid the guard it is supposed to respect.
+    if "video_metadata_enrichment_guards" in tables:
+        from common.metadata_enrichment_guard import live_guard_sql
+        override_guard += f" AND NOT {live_guard_sql('studio', row='v')}"
 
     # One statement for every channel: a per-channel loop rescanned the whole
     # table once per channel, which made the maintenance pass the slowest

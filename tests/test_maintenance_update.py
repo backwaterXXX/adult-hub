@@ -734,9 +734,9 @@ class TestMaintenanceUpdateWorkflow(unittest.TestCase):
         self.assertNotIn("run --rm --no-deps migration", calls)
 
     def test_update_does_not_restart_the_old_sync_when_the_schema_moved_on(self):
-        """After a failed build on a 54 database, an old sync must not come back."""
+        """After a failed build on a 55 database, an old sync must not come back."""
         mock_docker = make_mock_docker(
-            self.isolated_root, build_ok=False, sync_running=True, db_schema_version="54")
+            self.isolated_root, build_ok=False, sync_running=True, db_schema_version="55")
         self.init_standalone_env(mock_docker)
 
         (self.isolated_root / "docker_calls.log").write_text("")
@@ -748,8 +748,9 @@ class TestMaintenanceUpdateWorkflow(unittest.TestCase):
         self.assertIn("not restart", (res.stdout + res.stderr).lower())
 
     def test_update_restores_the_old_sync_after_a_failed_build_on_the_old_schema(self):
+        """Schema 54 is what the previous release ran on, so its sync may come back."""
         mock_docker = make_mock_docker(
-            self.isolated_root, build_ok=False, sync_running=True, db_schema_version="53")
+            self.isolated_root, build_ok=False, sync_running=True, db_schema_version="54")
         self.init_standalone_env(mock_docker)
 
         (self.isolated_root / "docker_calls.log").write_text("")
