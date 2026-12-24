@@ -42,24 +42,38 @@ DEFAULT_PILOT_STATE: dict[str, Any] = {
 }
 
 
+def _pilot_columns_present(conn: Any) -> bool:
+    """Catalog probe for the 0056 pilot columns; never raises on an old schema.
+
+    In PostgreSQL a failing SELECT aborts the whole transaction, so "an
+    unmigrated database behaves like pilot-off" cannot be implemented with
+    try/except on the data read - the read must not fail in the first place.
+    """
+    rows = conn.execute(
+        "SELECT column_name FROM information_schema.columns "
+        "WHERE table_schema = current_schema() AND table_name = 'face_cast_settings' "
+        "AND column_name IN ('pilot_enabled', 'pilot_max_applies', 'pilot_applied_count')",
+    ).fetchall()
+    return len(rows) == 3
+
+
 def read_pilot_state(conn: Any) -> dict[str, Any]:
     """Pilot columns as stored, or defaults when the schema predates 0056.
 
     Read without a lock: the quota itself is enforced by the conditional UPDATE
-    in :func:`consume_apply_quota`, never by this snapshot.
+    in :func:`consume_apply_quota`, never by this snapshot. The schema check is
+    a catalog probe, so an unmigrated database returns defaults without ever
+    leaving the caller's transaction aborted; a genuine connection failure
+    propagates instead of masquerading as pilot-off.
     """
     if conn is None or not hasattr(conn, "execute"):
         return dict(DEFAULT_PILOT_STATE)
-    try:
-        row = conn.execute(
-            "SELECT pilot_enabled, pilot_max_applies, pilot_applied_count "
-            "FROM face_cast_settings WHERE id = 1"
-        ).fetchone()
-    except Exception:
-        # An unmigrated database must behave exactly like pilot-off, not crash
-        # every face job. The failed statement only poisons a transaction once
-        # it is used for writing; callers read state before any write begins.
+    if not _pilot_columns_present(conn):
         return dict(DEFAULT_PILOT_STATE)
+    row = conn.execute(
+        "SELECT pilot_enabled, pilot_max_applies, pilot_applied_count "
+        "FROM face_cast_settings WHERE id = 1"
+    ).fetchone()
     if row is None:
         return dict(DEFAULT_PILOT_STATE)
     state = {
@@ -133,25 +147,28 @@ def apply_pilot_settings(
 def consume_apply_quota(conn: Any) -> tuple[bool, dict[str, Any]]:
     """Reserve one successful auto-apply, or refuse it under the cap.
 
-    One conditional UPDATE does the whole check: the row lock serialises
-    concurrent workers, and a job retried after a terminal ``applied`` audit row
-    is short-circuited by ``_already_recorded_auto_apply`` before it gets here.
-    The caller must run this inside the same transaction as the cast write, so
-    a rollback returns the quota by itself.
+    One conditional UPDATE does the counting, but the hard cap under
+    concurrency is a transaction contract, not a property of this statement:
+    the caller must run it inside the same transaction as the cast write and
+    must hold the ``FOR UPDATE`` (settings edit) or ``FOR SHARE`` (auto-apply
+    path) lock on the settings row, so a concurrent ``apply_pilot_settings``
+    cannot re-read the cap mid-flight. A rollback of that transaction returns
+    the quota; a revert of an applied cast deliberately does not.
     """
-    try:
-        row = conn.execute(
-            "SELECT pilot_enabled, pilot_max_applies FROM face_cast_settings WHERE id = 1"
-        ).fetchone()
-    except Exception:
-        row = None
-    if row is None or not bool(row[0]):
+    if conn is None or not hasattr(conn, "execute") or not _pilot_columns_present(conn):
         # Pilot off (or a schema that predates 0056): today's behaviour, no cap.
+        return True, {"pilot_enabled": False}
+    row = conn.execute(
+        "SELECT pilot_enabled, pilot_max_applies FROM face_cast_settings WHERE id = 1"
+    ).fetchone()
+    if row is None or not bool(row[0]):
+        # Pilot off: deliberate - disabling the pilot removes the CAP, it is not
+        # a kill switch. Writes stop via auto_mode='off' / auto_apply_enabled.
         return True, {"pilot_enabled": False}
     updated = conn.execute(
         "UPDATE face_cast_settings SET pilot_applied_count = pilot_applied_count + 1"
         " WHERE id = 1 AND pilot_enabled = TRUE"
-        "   AND (pilot_max_applies IS NULL OR pilot_applied_count < pilot_max_applies)"
+        "   AND pilot_applied_count < pilot_max_applies"
         " RETURNING pilot_applied_count, pilot_max_applies"
     ).fetchone()
     if updated is None:
@@ -258,13 +275,17 @@ def sync_shadow_verdict(
 
 
 def read_rejection_counters(conn: Any) -> dict[str, int]:
-    try:
-        rows = conn.execute(
-            "SELECT reason, count FROM face_cast_rejection_counters"
-            " WHERE count > 0 ORDER BY count DESC, reason ASC"
-        ).fetchall()
-    except Exception:
+    if conn is None or not hasattr(conn, "execute"):
         return {}
+    present = conn.execute(
+        "SELECT to_regclass('face_cast_rejection_counters')"
+    ).fetchone()[0]
+    if present is None:  # schema predates 0056: no counters, never a failed read
+        return {}
+    rows = conn.execute(
+        "SELECT reason, count FROM face_cast_rejection_counters"
+        " WHERE count > 0 ORDER BY count DESC, reason ASC"
+    ).fetchall()
     return {str(r[0]): int(r[1]) for r in rows or []}
 
 
@@ -296,6 +317,13 @@ def pilot_assessment(conn: Any) -> dict[str, Any]:
     findings: list[str] = []
     if not state["pilot_enabled"]:
         findings.append("pilot_off")
+        wanted = conn.execute(
+            "SELECT auto_mode, auto_apply_enabled FROM face_cast_settings WHERE id = 1"
+        ).fetchone()
+        if wanted is not None and str(wanted[0]) == "auto" and bool(wanted[1]):
+            # Disabling the pilot removes the hard cap but leaves writes flowing;
+            # surface that so "pilot off" is never mistaken for a kill switch.
+            findings.append("auto_still_wanted")
     else:
         if state["pilot_applies_remaining"] == 0:
             findings.append("cap_reached")

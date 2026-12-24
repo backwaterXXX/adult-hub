@@ -801,11 +801,20 @@ async def _handle_set_pilot(admin, request: Request):
             conn.rollback()
             return _err(400, "invalid_request", str(exc))
         conn.commit()
-        return {
+        response = {
             "pilot": state,
             "assessment": face_cast_pilot.pilot_assessment(conn),
             "events": _recent_setting_events(conn, limit=10),
         }
+        if not enabled:
+            # Operators reaching for "pilot off" as an emergency stop must be
+            # told it only removes the cap; writes stop via auto_mode=off/stop.
+            response["note"] = (
+                "pilot_enabled=false removes the hard cap but does not stop "
+                "auto writes; auto_mode and auto_apply_enabled are untouched. "
+                "Use auto_mode=off or POST /api/v2/phash-cast/stop to halt them."
+            )
+        return response
     finally:
         conn.close()
 
@@ -813,9 +822,12 @@ async def _handle_set_pilot(admin, request: Request):
 def _handle_dry_run(admin, limit: int, hours: int | None, source: str):
     conn = db.connect(admin.HUB_DB_URL)
     try:
-        return dry_run_recent_qualifications(
-            conn, limit=limit, hours=hours, source=source,
-        )
+        try:
+            return dry_run_recent_qualifications(
+                conn, limit=limit, hours=hours, source=source,
+            )
+        except ValueError as exc:
+            return _err(400, "invalid_request", str(exc))
     finally:
         conn.close()
 

@@ -788,6 +788,29 @@ class TestMigrationsEngine(PgTestCase):
                 " DROP COLUMN IF EXISTS artwork_width,"
                 " DROP COLUMN IF EXISTS artwork_height")
 
+    def _strip_0056_objects(self) -> None:
+        """Undo every 0056 object so the upgrade path runs the migration for real.
+
+        The squashed baseline carries the pilot schema, so fixtures built from it
+        would otherwise "upgrade" over objects that already exist (a CHECK drift
+        between baseline and m0056 would stay invisible - raport-face-pilot-review
+        -2412 B2). Restoring the job FK re-creates the v0.8.16 shape exactly.
+        """
+        with self.conn:
+            for statement in (
+                "DROP TABLE IF EXISTS face_cast_rejection_counters",
+                "ALTER TABLE public.face_cast_settings"
+                " DROP COLUMN IF EXISTS pilot_enabled,"
+                " DROP COLUMN IF EXISTS pilot_max_applies,"
+                " DROP COLUMN IF EXISTS pilot_applied_count",
+                "ALTER TABLE public.face_cast_decisions_audit ADD CONSTRAINT"
+                " face_cast_decisions_audit_job_id_fkey FOREIGN KEY (job_id)"
+                " REFERENCES public.video_phash_jobs (id) ON DELETE CASCADE",
+            ):
+                self.conn.execute(statement)
+        self.assertNotIn("pilot_enabled", db.table_columns(self.conn, "face_cast_settings"))
+        self.assertNotIn("face_cast_rejection_counters", db.table_names(self.conn))
+
     def _a_0051_database(self) -> None:
         _drop_everything(self.conn)
         self.addCleanup(recreate_database, self.conn)
@@ -798,6 +821,7 @@ class TestMigrationsEngine(PgTestCase):
         self._strip_0052_objects()
         self._strip_0053_objects()
         self._strip_0054_objects()
+        self._strip_0056_objects()
         self.assertEqual(get_migration_status(self.conn).current_version, 51)
 
     def _a_0052_database(self) -> None:
@@ -809,6 +833,7 @@ class TestMigrationsEngine(PgTestCase):
         self.assertEqual(applied[-1].version, 52)
         self._strip_0053_objects()
         self._strip_0054_objects()
+        self._strip_0056_objects()
         self.assertEqual(get_migration_status(self.conn).current_version, 52)
 
     def test_migration_0052_upgrades_0051_and_preserves_existing_proposals(self):
@@ -886,6 +911,7 @@ class TestMigrationsEngine(PgTestCase):
             applied = apply_migrations(self.conn)
         self.assertEqual(applied[-1].version, 53)
         self._strip_0054_objects()
+        self._strip_0056_objects()
         self.assertEqual(get_migration_status(self.conn).current_version, 53)
 
     def test_migration_0054_upgrades_a_0053_database_and_keeps_existing_rows(self):
@@ -923,6 +949,101 @@ class TestMigrationsEngine(PgTestCase):
         fresh = schema_snapshot(self.conn)
         self.assertEqual(upgraded, fresh,
                          "the baseline and the 0053→0054 chain must describe the same schema")
+
+    def test_pre_0056_upgrade_recreates_the_pilot_objects_identically(self):
+        """B2: the v0.8.16 (schema 54) → now path must end in exactly the fresh schema.
+
+        The fixture strips every 0056 object and restores the audit→job FK, so
+        m0056 really runs; the parity test above then compares full snapshots, and
+        this one pins the semantics the pilot code relies on.
+        """
+        self._a_0053_database()
+        with self.conn:
+            self.conn.execute(
+                "INSERT INTO videos (id, provider, title, duration)"
+                " VALUES ('v-56u', 'telegram', 'Upgrade', 600)")
+            self.conn.execute(
+                "INSERT INTO video_phash_jobs (id, video_id, algorithm_version, decoder_profile,"
+                " duration_us, submitted_by_user_id, state, job_kind, source_kind)"
+                " VALUES ('job-56u', 'v-56u', 'stash-v2', 'ffmpeg-v2', 1, 'phash-generation',"
+                "         'done', 'phash', 'phash-generation')")
+            self.conn.execute(
+                "INSERT INTO face_cast_decisions_audit (batch_id, job_id, video_id, mode,"
+                " outcome, reason, performer_id, performer_name, decided_by,"
+                " cast_before, cast_after, added_names)"
+                " VALUES ('b-56u', 'job-56u', 'v-56u', 'auto', 'applied', 'auto_applied',"
+                "         'stashdb:up', 'Up', 'test@ci',"
+                "         '[]'::jsonb, '[\"Up\"]'::jsonb, '[\"Up\"]'::jsonb)")
+        self.assertIsNotNone(self.conn.execute("SELECT 1 FROM face_cast_decisions_audit").fetchone())
+
+        apply_migrations(self.conn)
+
+        fk = self.conn.execute(
+            "SELECT count(*) FROM pg_constraint WHERE conrelid = 'face_cast_decisions_audit'::regclass"
+            " AND confrelid = 'video_phash_jobs'::regclass").fetchone()[0]
+        self.assertEqual(fk, 0, "0056 must drop the job FK by name and by reference")
+        with self.conn:
+            self.conn.execute("DELETE FROM video_phash_jobs WHERE id = 'job-56u'")
+        self.assertEqual(self.conn.execute(
+            "SELECT count(*) FROM face_cast_decisions_audit WHERE job_id = 'job-56u'").fetchone()[0],
+            1, "the upgraded database keeps the undo trail past job deletion")
+
+        def check(name):
+            row = self.conn.execute(
+                "SELECT pg_get_constraintdef(oid) FROM pg_constraint WHERE conname = %s",
+                (name,)).fetchone()
+            self.assertIsNotNone(row, name)
+            return row[0]
+
+        reason_def = check("face_cast_rejection_counters_reason_check")
+        self.assertIn("$", reason_def, "the anchored regex is the whole point of the check")
+        cap_def = check("face_cast_settings_pilot_enabled_requires_cap_check")
+        self.assertIn("pilot_max_applies", cap_def)
+        for bad in ("abc!", "x" * 65):
+            with self.assertRaises(db.IntegrityError):
+                self.conn.execute(
+                    "INSERT INTO face_cast_rejection_counters (reason) VALUES (%s)", (bad,))
+            self.conn.rollback()
+        with self.assertRaises(db.IntegrityError):
+            self.conn.execute("UPDATE face_cast_settings SET pilot_enabled = true")
+        self.conn.rollback()
+        with self.conn:
+            self.conn.execute("UPDATE face_cast_settings SET pilot_enabled = true,"
+                              " pilot_max_applies = 5")
+            self.conn.execute("INSERT INTO face_cast_rejection_counters (reason, count)"
+                              " VALUES ('manual_override_present', 1)")
+        self.assertEqual(self.conn.execute(
+            "SELECT count FROM face_cast_rejection_counters").fetchone()[0], 1)
+
+    def test_the_reserved_0055_row_is_a_leftover_this_chain_prunes(self):
+        """B1 contract as it stands BEFORE Stage 6 is merged (raport-face-pilot-review-2412).
+
+        A database whose migration bookkeeping carries 0055 (the parallel Stage 6
+        guard chain) classifies it as a leftover, not as newer: 55 <= the chain's
+        end 56, but this checkout has no 0055 step. apply_migrations therefore
+        DROPS the 55 row while leaving the Stage 6 objects and data physically in
+        place - release engineering must merge the dense chain (...54,55,56)
+        before shipping; this test documents what the current chain does so the
+        behaviour cannot regress silently.
+        """
+        from common.migrations.runner import _classify_unknown_history
+        recreate_database(self.conn)
+        self.addCleanup(recreate_database, self.conn)
+        with self.conn:
+            _record(self.conn, 55, "0055_video_metadata_enrichment_guards")
+
+        renamed, leftovers, newer = _classify_unknown_history(get_applied_migrations(self.conn))
+        self.assertEqual(renamed, [])
+        self.assertEqual(leftovers, [55], "55 sits inside the chain range, so it is a leftover")
+        self.assertEqual(newer, [], "it must NOT read as a newer release")
+        status = get_migration_status(self.conn)
+        self.assertEqual(status.unknown_versions, (55,))
+        self.assertFalse(status.schema_is_newer)
+
+        self.assertEqual(apply_migrations(self.conn), [])
+        self.assertNotIn(55, [record.version for record in get_applied_migrations(self.conn)],
+                         "the merge of Stage 6 must land before any deploy runs apply here")
+        self.assertEqual(get_migration_status(self.conn).unknown_versions, ())
 
     def test_0054_reapplies_after_a_rollback_pruned_the_stamp(self):
         """A rollback forgets 0054 but keeps its columns; re-running must not reset them."""

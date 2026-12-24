@@ -20,6 +20,8 @@ TRUSTED_CONFIRMATION_SOURCES = frozenset({
 })
 MIN_SUPPORT_FRAMES = 2
 MIN_TEMPORAL_GAP_SECONDS = 1.0
+MAX_DRY_RUN_HOURS = 8760  # one year; matches the admin cohort-window resolver
+_DRY_RUN_SOURCES = frozenset({"phash-generation", "queue"})
 MIN_GALLERY_REFERENCES = 3
 
 _PROMO_OR_COMPILATION_RE = re.compile(
@@ -271,10 +273,15 @@ def _resolve_performer(conn: Any, performer_id: str) -> tuple[str | None, set[st
 
 def _check_opt_in_eligibility(
     conn: Any, performer_id: str, video_id: str, channel_name: str | None, existing_cast: list[str],
+    *, lock: bool = True,
 ) -> str | None:
+    # ``lock`` keeps the writer's FOR SHARE read-consistency against revocations;
+    # a dry-run passes lock=False, because waiting behind an in-flight revocation
+    # would make the read-only preview block on row locks it never needs.
+    share = " FOR SHARE" if lock else ""
     perf = conn.execute(
         "SELECT opt_in_enabled, adult_verified, revoked_at "
-        "FROM face_cast_eligible_performers WHERE performer_id = %s FOR SHARE",
+        "FROM face_cast_eligible_performers WHERE performer_id = %s" + share,
         (str(performer_id),),
     ).fetchone()
     if perf is None or not bool(perf[0]) or not bool(perf[1]) or perf[2] is not None:
@@ -283,7 +290,7 @@ def _check_opt_in_eligibility(
     mat_key = f"video:{video_id}"
     mat_row = conn.execute(
         "SELECT opt_in_enabled, adult_verified, revoked_at, allow_without_existing_cast "
-        "FROM face_cast_eligible_sources WHERE source_key = %s FOR SHARE",
+        "FROM face_cast_eligible_sources WHERE source_key = %s" + share,
         (mat_key,),
     ).fetchone()
     if mat_row is None or not bool(mat_row[0]) or not bool(mat_row[1]) or mat_row[2] is not None:
@@ -293,7 +300,7 @@ def _check_opt_in_eligibility(
     chan_rows = (
         conn.execute(
             "SELECT opt_in_enabled, adult_verified, revoked_at, allow_without_existing_cast "
-            "FROM face_cast_eligible_sources WHERE source_key = ANY(%s) FOR SHARE",
+            "FROM face_cast_eligible_sources WHERE source_key = ANY(%s)" + share,
             (chan_keys,),
         ).fetchall()
         if chan_keys
@@ -746,6 +753,7 @@ def _collect_block_reason(
     job_err: str | None,
     perf_err: str | None,
     model_version: str | None,
+    lock: bool = True,
 ) -> str | None:
     video_id = str(video_row["id"])
     reason = (
@@ -754,6 +762,7 @@ def _collect_block_reason(
         or _check_temporal_support(summary, shadow_payload)
         or _check_opt_in_eligibility(
             conn, performer_id, video_id, video_row.get("channel_name"), current_cast,
+            lock=lock,
         )
         or _check_gallery_and_audit(conn, performer_id, model_version)
     )
@@ -982,6 +991,7 @@ def evaluate_cast_qualification(
     summary: dict[str, Any],
     shadow_payload: dict[str, Any],
     inputs: dict[str, Any] | None = None,
+    lock: bool = True,
 ) -> dict[str, Any]:
     """The one gate chain, shared by the auto write path and the dry-run preview.
 
@@ -990,7 +1000,10 @@ def evaluate_cast_qualification(
     reports the first verdict that stops this film or ``would_apply`` together with
     the confirming source. Recording, capping and writing stay with the caller,
     which is the only place that knows the effective mode - a dry-run and the auto
-    writer therefore cannot drift apart, because they run this same code.
+    writer therefore cannot drift apart, because they run this same code. The
+    caller still owes the mode mirroring (flags, kill switch, replay, quota state);
+    ``lock=False`` is the dry-run variant that reads the opt-in rows without row
+    locks and can therefore go stale against a concurrent revocation.
     """
     performer_id = str(summary.get("performer_id") or "").strip()
     level = str(summary.get("level") or "no_result")
@@ -1019,6 +1032,7 @@ def evaluate_cast_qualification(
         job_err=inputs["job_err"],
         perf_err=perf_err,
         model_version=model_version,
+        lock=lock,
     )
     if block_reason:
         return {**verdict, "verdict": "blocked", "reason": block_reason}
@@ -1042,7 +1056,7 @@ _DECISION_SELECT = (
 
 def _decision_payloads(
     conn: Any, *, job_id: str | None, video_id: str | None,
-) -> tuple[dict[str, Any], dict[str, Any]] | None:
+) -> tuple[dict[str, Any], dict[str, Any], str | None] | None:
     row = None
     if job_id:
         row = conn.execute(_DECISION_SELECT.format(where="job_id = %s"), (str(job_id),)).fetchone()
@@ -1052,11 +1066,12 @@ def _decision_payloads(
         return None
     summary = {"level": str(row[3] or "no_result"), "performer_id": str(row[4] or ""),
                "support": int(row[5] or 0)}
-    # Observation timestamps are not persisted, and this gate fails closed only
-    # when two or more timestamps are present; the auto writer on the same stored
-    # data behaves identically, so the dry-run stays faithful to what is recorded.
+    # Observation timestamps are not persisted (video_face_evidence stores one
+    # crop row per job), so a stored-only preview cannot re-check the temporal
+    # gap gate: with empty timestamps the gate passes, never fails. Callers that
+    # still hold the live payload should pass it in for a faithful preview.
     shadow_payload = {"model_version": str(row[2] or ""), "observations": []}
-    return summary, shadow_payload
+    return summary, shadow_payload, (str(row[0]) if row[0] is not None else None)
 
 
 def dry_run_cast_qualification(
@@ -1070,9 +1085,12 @@ def dry_run_cast_qualification(
     """What the auto path would record for one film, with nothing written.
 
     Same gate chain as ``evaluate_and_apply_face_cast`` (shared code, not shared
-    copy), but a plain read: no advisory lock, no row locks, no audit row, no
-    counters and no quota. Answers use the stored decision row when no live
-    summary is handed in.
+    copy), and the same early refusals around it: effective flags and kill
+    switch, the auto replay guard and the pilot cap state (read, never
+    consumed). A plain read: no advisory lock, no row locks, no audit row, no
+    counters and no quota - so a revocation racing this call can make the
+    answer stale until the next one. Answers use the stored decision row - and
+    the job it was recorded for - when no live summary is handed in.
     """
     if not job_id and not video_id:
         raise ValueError("dry_run_cast_qualification needs job_id or video_id")
@@ -1084,7 +1102,16 @@ def dry_run_cast_qualification(
         if payloads is None:
             return {"status": "not_found", "verdict": "blocked", "reason": "decision_not_recorded",
                     "job_id": target_job or None, "video_id": target_video or None}
-        summary, shadow_payload = payloads
+        summary, shadow_payload, stored_job = payloads
+        target_job = target_job or stored_job or ""
+    elif target_video and not target_job:
+        # A handed-in summary still needs the job the auto writer would have run
+        # under; the latest stored decision for this film is that job. Without
+        # one the gate's own "phash_job_not_done" refusal is the honest answer,
+        # so no synthetic job id is invented.
+        payloads = _decision_payloads(conn, job_id=None, video_id=target_video)
+        if payloads is not None:
+            target_job = payloads[2] or ""
     if not target_video:
         stored = conn.execute(
             "SELECT video_id FROM video_face_decisions WHERE job_id = %s", (target_job,)
@@ -1108,22 +1135,58 @@ def dry_run_cast_qualification(
                  "performers": vrow[3], "scene_match_source": vrow[4],
                  "scene_match_external_id": vrow[5], "source_text": vrow[6],
                  "source_filename": vrow[7], "performer_resolution": vrow[8]}
+
+    # Mirror everything evaluate_and_apply_face_cast checks before and after the
+    # shared chain, so a preview that says "would_apply" answers the same "yes"
+    # the writer would give under the effective flags.
+    settings = load_face_cast_settings(conn)
+    _mode, refusal = refuse_before_gates(
+        settings, None, level=str(summary.get("level") or "no_result"),
+        performer_id=str(summary.get("performer_id") or "").strip(),
+    )
+    if refusal is not None:
+        return {"status": "ok", "verdict": "blocked", "reason": refusal["reason"],
+                "job_id": target_job or None, "video_id": target_video,
+                "would_add": False, "mode": refusal.get("mode")}
+    mode = _mode
+    if mode == "off" and settings["auto_mode_wanted"] != "off":
+        return {"status": "ok", "verdict": "blocked", "reason": "kill_switch_off",
+                "job_id": target_job or None, "video_id": target_video,
+                "would_add": False, "mode": "auto" if settings["auto_mode_wanted"] == "auto" else mode}
+
     q = evaluate_cast_qualification(
         conn, video_row=video_row,
-        job_id=target_job or f"dry-run:{target_video}",
+        job_id=target_job,
         summary=summary, shadow_payload=shadow_payload,
+        lock=False,
     )
-    return {
+    verdict = q["verdict"]
+    result = {
         "status": "ok",
-        "verdict": q["verdict"],
+        "verdict": verdict,
         "reason": q["reason"],
         "job_id": target_job or None,
         "video_id": target_video,
-        "batch_id": q["batch_id"],
+        "batch_id": q["batch_id"] if target_job else None,
         "source_kind": q["source_kind"],
         "confirming_source": q.get("confirming_source"),
-        "would_add": q["verdict"] == "would_apply",
+        "would_add": verdict == "would_apply",
+        "mode": mode,
     }
+    if mode == "auto":
+        existing = _already_recorded_auto_apply(conn, target_job or "", q["performer_id"])
+        if existing is not None:
+            result.update({"verdict": existing["outcome"], "reason": existing["outcome"],
+                           "decision_id": existing["decision_id"], "would_add": False})
+            return result
+        if verdict == "would_apply" and settings.get("pilot_enabled") and (
+                settings.get("pilot_applies_remaining") is None
+                or settings["pilot_applies_remaining"] <= 0):
+            # The writer's conditional UPDATE would refuse this write; the cap is
+            # reported, never consumed, by the preview.
+            result.update({"verdict": "blocked", "reason": "pilot_apply_cap_reached",
+                           "would_add": False})
+    return result
 
 
 def dry_run_recent_qualifications(
@@ -1133,15 +1196,27 @@ def dry_run_recent_qualifications(
 
     Aggregated by verdict and gate reason so a cohort can be assessed without a
     hand-built label file; the per-item list carries ids and codes only, never a
-    name. This is the dry-run twin of the auto path: same code, so the answer is
-    the answer auto would take on this data.
+    name. This is the dry-run twin of the auto path: same code and same flag
+    mirroring, so the answer is the answer auto would take on this data.
+    ``hours`` and ``source`` are validated here, not trusted from callers.
     """
     clamped = max(1, min(200, int(limit)))
+    if hours is not None:
+        try:
+            window = int(hours)
+        except (TypeError, ValueError):
+            raise ValueError("hours must be an integer number of hours") from None
+        if not 1 <= window <= MAX_DRY_RUN_HOURS:
+            raise ValueError(f"hours must be between 1 and {MAX_DRY_RUN_HOURS}")
+    else:
+        window = None
+    if source is not None and source != "all" and source not in _DRY_RUN_SOURCES:
+        raise ValueError(f"source must be one of 'all' or {sorted(_DRY_RUN_SOURCES)}")
     where = "WHERE d.level = 'auto' AND d.performer_id IS NOT NULL"
     params: list[Any] = []
-    if hours is not None:
+    if window is not None:
         where += " AND d.created_at >= CURRENT_TIMESTAMP - make_interval(hours => %s)"
-        params.append(int(hours))
+        params.append(window)
     if source and source != "all":
         where += " AND j.source_kind = %s"
         params.append(str(source))
@@ -1156,7 +1231,8 @@ def dry_run_recent_qualifications(
         "SELECT count(*) FROM video_face_decisions d "
         "LEFT JOIN video_phash_jobs j ON j.id = d.job_id "
         "WHERE d.level = 'auto' AND d.performer_id IS NULL"
-        + (" AND d.created_at >= CURRENT_TIMESTAMP - make_interval(hours => %s)" if hours else "")
+        + (" AND d.created_at >= CURRENT_TIMESTAMP - make_interval(hours => %s)"
+           if window is not None else "")
         + (" AND j.source_kind = %s" if source and source != "all" else "")
     , tuple(params)).fetchone()
 

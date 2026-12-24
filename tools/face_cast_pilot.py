@@ -17,9 +17,16 @@ recheck) and the operator's own flags.
 
 ``--enable`` requires ``--max-applies``: a pilot without a hard cap on
 successful appends is exactly the uncapped behaviour the gate audit flagged.
-``--dry-run`` runs the same qualification chain as the writer over recent
-stored decisions and prints aggregate verdicts - no labels, no hand-built
-catalogue, and nothing is written (not even counters).
+``--disable`` removes that cap only - it is NOT a kill switch; if the flags in
+the database still say ``auto_mode=auto`` with ``auto_apply_enabled=true``,
+writes continue uncapped (``--status`` reports ``auto_still_wanted`` in that
+state). To stop writes use the admin panel / ``POST /api/v2/phash-cast/stop``
+or set ``auto_mode=off``.
+``--dry-run`` runs the same qualification chain as the writer - flags, kill
+switch, replay guard and cap state included - over recent stored decisions and
+prints aggregate verdicts; no labels, no hand-built catalogue, and nothing is
+written (not even counters). ``--hours`` must be 1..8760 and ``--source`` one
+of ``all``, ``phash-generation`` or ``queue``.
 
 ``--evaluate`` prints the automatic assessment (quota, rejection counters,
 audit/undo health) and exits non-zero when the pilot needs attention, so a

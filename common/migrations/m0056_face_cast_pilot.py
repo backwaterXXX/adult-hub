@@ -11,7 +11,9 @@ needs that v0.8.16 lacks, all fixed here without touching any live flag:
    row define the pilot: ``pilot_enabled`` (default false - enabling stays an
    explicit, event-logged operator act), ``pilot_max_applies`` and
    ``pilot_applied_count``. The write path reserves quota with a conditional
-   UPDATE, so parallel workers and job retries can never race past the cap.
+   UPDATE, so parallel workers and job retries can never race past the cap, and
+   a CHECK makes ``pilot_enabled`` without an explicit ``pilot_max_applies``
+   unrepresentable even to raw SQL.
 3. No identity-free rejection telemetry. ``face_cast_rejection_counters`` maps a
    gate reason code to a count - the table cannot hold a name or a film id by
    construction, so it is safe to keep while the per-decision audit keeps its own
@@ -69,6 +71,15 @@ STATEMENTS: tuple[str, ...] = (
     "ALTER TABLE public.face_cast_settings"
     " ADD CONSTRAINT face_cast_settings_pilot_applied_count_check"
     " CHECK (pilot_applied_count >= 0)",
+    # The API and CLI validate this too, but the invariant "enabled implies an
+    # explicit cap" must survive raw SQL as well, because consume_apply_quota
+    # counts against the cap and a NULL cap with pilot_enabled=true would
+    # silently mean "uncapped".
+    "ALTER TABLE public.face_cast_settings"
+    " DROP CONSTRAINT IF EXISTS face_cast_settings_pilot_enabled_requires_cap_check",
+    "ALTER TABLE public.face_cast_settings"
+    " ADD CONSTRAINT face_cast_settings_pilot_enabled_requires_cap_check"
+    " CHECK (NOT pilot_enabled OR pilot_max_applies IS NOT NULL)",
     # 3. Identity-free rejection telemetry. Reason codes mirror
     # common.video_face_decisions.gate_reason_code: lowercase snake case only.
     """

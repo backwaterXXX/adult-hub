@@ -2158,7 +2158,8 @@ CREATE TABLE public.face_cast_settings (
     CONSTRAINT face_cast_settings_id_check CHECK ((id = 1)),
     CONSTRAINT face_cast_settings_auto_mode_check CHECK ((auto_mode = ANY (ARRAY['off'::text, 'shadow'::text, 'auto'::text]))),
     CONSTRAINT face_cast_settings_pilot_max_applies_check CHECK (((pilot_max_applies IS NULL) OR (pilot_max_applies >= 0))),
-    CONSTRAINT face_cast_settings_pilot_applied_count_check CHECK ((pilot_applied_count >= 0))
+    CONSTRAINT face_cast_settings_pilot_applied_count_check CHECK ((pilot_applied_count >= 0)),
+    CONSTRAINT face_cast_settings_pilot_enabled_requires_cap_check CHECK (((NOT pilot_enabled) OR (pilot_max_applies IS NOT NULL)))
 );
 
 CREATE TABLE public.face_cast_setting_events (
@@ -2267,7 +2268,7 @@ CREATE TABLE public.face_cast_rejection_counters (
     reason text NOT NULL,
     count bigint DEFAULT 0 NOT NULL,
     updated_at timestamp with time zone DEFAULT CURRENT_TIMESTAMP NOT NULL,
-    CONSTRAINT face_cast_rejection_counters_reason_check CHECK ((reason ~ '^[a-z0-9_]{1,64}'::text)),
+    CONSTRAINT face_cast_rejection_counters_reason_check CHECK ((reason ~ '^[a-z0-9_]{1,64}$'::text)),
     CONSTRAINT face_cast_rejection_counters_count_check CHECK ((count >= 0))
 );
 
