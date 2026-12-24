@@ -132,6 +132,8 @@ def _resolve_block_reason(
 
 def load_face_cast_settings(conn: Any = None) -> dict[str, Any]:
     """Resolve effective settings honoring strict env kill-switches and DB runtime toggles."""
+    from common.face_cast_pilot import read_pilot_state
+
     biometric_enabled = _flag("ADULT_HUB_BIOMETRIC_ENABLED", False)
     face_shadow_enabled = _flag("PHASH_FACE_SHADOW_ENABLED", False)
     env_schedule = _flag("PHASH_SCHEDULE_FACE_ANALYSIS_ENABLED", False)
@@ -188,6 +190,9 @@ def load_face_cast_settings(conn: Any = None) -> dict[str, Any]:
         "settings_source": source,
         "updated_at": str(db_row["updated_at"]) if db_row and db_row.get("updated_at") else None,
         "updated_by": db_row.get("updated_by") if db_row else None,
+        # Pilot quota (schema 0056). Defaults keep a pre-0056 database and any
+        # settings read failure indistinguishable from "pilot off".
+        **read_pilot_state(conn),
     }
 
 

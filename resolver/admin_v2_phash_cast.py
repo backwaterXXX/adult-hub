@@ -10,7 +10,9 @@ from fastapi.responses import JSONResponse
 
 from common import db
 from common import face_cast_control
+from common import face_cast_pilot
 from common.face_cast_auto import (
+    dry_run_recent_qualifications,
     normalize_source_key,
     revert_face_cast_batch,
     revert_face_cast_decision,
@@ -348,6 +350,8 @@ def _handle_overview(admin, source: str, hours: int | None, since_days: int | No
             # candidate, name or cast list anywhere in the payload.
             "shadow": cast_stats["shadow"],
             "eligibility": {"performers": int(elig_perf or 0), "sources": int(elig_src or 0)},
+            # Pilot state, quota and the identity-free rejection counters (0056).
+            "pilot": face_cast_pilot.pilot_assessment(conn),
             "recent_setting_events": _recent_setting_events(conn, limit=10),
         }
     finally:
@@ -756,6 +760,66 @@ async def _handle_revert_batch(admin, batch_id: str, request: Request):
         conn.close()
 
 
+def _handle_get_pilot(admin):
+    conn = db.connect(admin.HUB_DB_URL)
+    try:
+        return face_cast_pilot.pilot_assessment(conn)
+    finally:
+        conn.close()
+
+
+async def _handle_set_pilot(admin, request: Request):
+    denied = admin._write_denied(request)
+    if denied:
+        return denied
+    body = await admin._json_body(request)
+    allowed = {"pilot_enabled", "pilot_max_applies", "reset_applied_count", "reason"}
+    if not isinstance(body, dict) or not set(body).issubset(allowed) or not body:
+        return _err(400, "invalid_request", "Provide pilot fields to update.")
+    enabled = body.get("pilot_enabled")
+    if not isinstance(enabled, bool):
+        return _err(400, "invalid_request", "pilot_enabled must be a boolean.")
+    max_applies = body.get("pilot_max_applies")
+    if max_applies is not None and (isinstance(max_applies, bool) or not isinstance(max_applies, int)):
+        return _err(400, "invalid_request", "pilot_max_applies must be an integer or null.")
+    reset = body.get("reset_applied_count", False)
+    if not isinstance(reset, bool):
+        return _err(400, "invalid_request", "reset_applied_count must be a boolean.")
+
+    conn = db.connect(admin.HUB_DB_URL)
+    try:
+        try:
+            state = face_cast_pilot.apply_pilot_settings(
+                conn,
+                pilot_enabled=enabled,
+                pilot_max_applies=max_applies,
+                reset_applied_count=reset,
+                actor=admin._actor(request),
+                reason=body.get("reason"),
+            )
+        except ValueError as exc:
+            conn.rollback()
+            return _err(400, "invalid_request", str(exc))
+        conn.commit()
+        return {
+            "pilot": state,
+            "assessment": face_cast_pilot.pilot_assessment(conn),
+            "events": _recent_setting_events(conn, limit=10),
+        }
+    finally:
+        conn.close()
+
+
+def _handle_dry_run(admin, limit: int, hours: int | None, source: str):
+    conn = db.connect(admin.HUB_DB_URL)
+    try:
+        return dry_run_recent_qualifications(
+            conn, limit=limit, hours=hours, source=source,
+        )
+    finally:
+        conn.close()
+
+
 def _register_control_routes(router: APIRouter, admin) -> None:
     @router.get("/api/v2/phash-cast/overview")
     def overview(
@@ -790,6 +854,35 @@ def _register_control_routes(router: APIRouter, admin) -> None:
         if denied:
             return denied
         return _handle_get_eligibility(admin, limit)
+
+    _register_pilot_routes(router, admin)
+
+
+def _register_pilot_routes(router: APIRouter, admin) -> None:
+    """The 0056 pilot surface: state, capped enable/disable, read-only dry-run."""
+
+    @router.get("/api/v2/phash-cast/pilot")
+    def get_pilot(request: Request):
+        denied = _read_denied(admin, request)
+        if denied:
+            return denied
+        return _handle_get_pilot(admin)
+
+    @router.post("/api/v2/phash-cast/pilot")
+    async def set_pilot(request: Request):
+        return await _handle_set_pilot(admin, request)
+
+    @router.get("/api/v2/phash-cast/dry-run")
+    def pilot_dry_run(
+        request: Request,
+        limit: int = 100,
+        hours: int | None = None,
+        source: str = "all",
+    ):
+        denied = _read_denied(admin, request)
+        if denied:
+            return denied
+        return _handle_dry_run(admin, limit, hours, source)
 
 
 def _register_decision_routes(router: APIRouter, admin) -> None:
