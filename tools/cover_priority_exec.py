@@ -247,6 +247,25 @@ def started_today(conn) -> int:
     return int(row[0]) if row else 0
 
 
+def _read_only_session(db, db_url: str | None, purpose: str):
+    """A connection whose session the server itself declares read only.
+
+    Autocommit is switched on before the transaction is opened so that the
+    explicit BEGIN is the statement PostgreSQL honours; the driver would
+    otherwise have started a plain transaction first and the read-only clause
+    would only have produced a warning. The flag is then confirmed from the
+    server instead of trusted.
+    """
+    conn = db.connect(db_url)
+    conn.autocommit = True
+    conn.execute(f"BEGIN READ ONLY /* cover-priority {purpose} */")
+    if str(conn.execute("SHOW transaction_read_only").fetchone()[0]) != "on":
+        conn.rollback()
+        conn.close()
+        raise RuntimeError(f"The {purpose} session is not read only")
+    return conn
+
+
 def plan_size(payload: dict, usage: dict, *, now: float, day_start: float,
               already_queued: int, per_film_bytes: int, started_all: int = 0) -> dict:
     """How many films may start today without starving the ordinary queue.
@@ -305,13 +324,10 @@ def execute(payload: dict, *, apply: bool, db_url: str | None = None) -> dict:
                                  "algorithm_version": PHASH_ALGORITHM_VERSION,
                                  "decoder_profile": PHASH_DECODER_PROFILE,
                                  "films": len(work)}
-    conn = db.connect(db_url)
+    conn = _read_only_session(db, db_url, "gate")
     try:
-        conn.execute("BEGIN READ ONLY")
         conn.execute(f"SET LOCAL statement_timeout='{GATE_SQL_TIMEOUT}'")
         conn.execute("SET LOCAL lock_timeout='5s'")
-        if str(conn.execute("SHOW transaction_read_only").fetchone()[0]) != "on":
-            raise RuntimeError("The gate session is not read only")
         ids = [item["video_id"] for item in work]
         blocked = live_gates(conn, ids)
         per_film = measured_per_film_bytes(conn)
@@ -387,13 +403,10 @@ def read_back(db_url: str | None = None) -> dict:
     from common import db
     from common.phash_backfill import PHASH_ALGORITHM_VERSION, PHASH_DECODER_PROFILE
 
-    conn = db.connect(db_url)
+    conn = _read_only_session(db, db_url, "read-back")
     try:
-        conn.execute("BEGIN READ ONLY")
         conn.execute(f"SET LOCAL statement_timeout='{GATE_SQL_TIMEOUT}'")
         conn.execute("SET LOCAL lock_timeout='5s'")
-        if str(conn.execute("SHOW transaction_read_only").fetchone()[0]) != "on":
-            raise RuntimeError("The read-back session is not read only")
         states = conn.execute(
             "SELECT state, count(*) FROM video_phash_jobs"
             " WHERE submitted_by_user_id = %s AND algorithm_version = %s"

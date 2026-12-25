@@ -221,6 +221,8 @@ class FakeConn:
         self.started = started
         self.statement = ""
         self.read_only = "on"
+        self.autocommit = False
+        self.closed = False
         self.statements: list[str] = []
 
     def execute(self, sql, params=()):
@@ -251,8 +253,11 @@ class FakeConn:
     def rollback(self) -> None:
         pass
 
-    def close(self) -> None:
+    def commit(self) -> None:
         pass
+
+    def close(self) -> None:
+        self.closed = True
 
 
 def _gate_row(video_id: str, **over) -> tuple:
@@ -262,6 +267,23 @@ def _gate_row(video_id: str, **over) -> tuple:
     for key, value in over.items():
         row[order[key]] = value
     return tuple(row)
+
+
+class Sessions(unittest.TestCase):
+    def test_the_server_is_asked_to_confirm_read_only(self) -> None:
+        conn = FakeConn(gate_rows=[])
+        db_mod = types.SimpleNamespace(connect=lambda _url: conn)
+        session = ex._read_only_session(db_mod, None, "gate")
+        self.assertIs(session, conn)
+        self.assertTrue(conn.autocommit, "BEGIN must precede the driver's own transaction")
+        self.assertEqual([s.split()[0].upper() for s in conn.statements], ["BEGIN", "SHOW"])
+        self.assertTrue(conn.statements[0].upper().startswith("BEGIN READ ONLY"))
+
+    def test_a_session_that_is_not_read_only_is_closed(self) -> None:
+        conn = FakeConn(gate_rows=[])
+        conn.read_only = "off"
+        with self.assertRaises(RuntimeError):
+            ex._read_only_session(types.SimpleNamespace(connect=lambda _url: conn), None, "gate")
 
 
 class Gates(unittest.TestCase):
@@ -360,6 +382,11 @@ class Execute(unittest.TestCase):
     def test_dry_run_writes_nothing(self) -> None:
         report = self._run(False)
         self.assertEqual(report["mode"], "dry-run")
+        self.assertTrue(self.conn.autocommit, "the explicit BEGIN has to be the one that counts")
+        self.assertTrue(self.conn.statements[0].upper().startswith("BEGIN READ ONLY"))
+        self.assertTrue(all(s.strip().lower().startswith(("select", "show", "begin", "set"))
+                            for s in self.conn.statements))
+        self.assertTrue(self.conn.closed)
         self.assertEqual(self.calls, [])
         self.assertEqual(report["queued"], 0)
         self.assertEqual(report["wave_films"], 3)
