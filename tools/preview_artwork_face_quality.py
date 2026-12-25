@@ -34,8 +34,14 @@ was inferred from URL shape and does not prove origin, so it is rejected in
 its own counter. ``has_cast`` and ``has_video_face_decision`` are explicit
 booleans: a missing flag or a non-boolean is NOT a confirmation of absence.
 
-Selection: only confirmed ``telegram_preview`` records whose both flags are
-exactly ``false`` qualify. Paths must stay inside ``--base-dir`` (no absolute
+Selection: the provenance gate is evaluated before field-shape validation, so a
+record whose origin is not a confirmed preview lands on its source rejection
+regardless of how malformed its measurement fields are (historical unmeasured
+rows are a provenance gap, not a manifest defect); ``invalid_record`` therefore
+only ever means a malformed *candidate* (non-object row, or a confirmed preview
+with unusable keys, path or declared measurements). Only confirmed
+``telegram_preview`` records whose both flags are exactly ``false`` qualify.
+Paths must stay inside ``--base-dir`` (no absolute
 paths, no ``..``, no symlinks). Selection reads each qualifying record once to
 check path safety, size and pixel limits, decodability, declared dimensions and
 SHA-256, then releases the buffer immediately; no image bytes are retained
@@ -76,7 +82,11 @@ cost, mirroring the audit's cost columns so a pilot can be priced before it
 runs. Timing is the only non-deterministic field of the report; all other
 fields are stable across runs for identical inputs. The only output is an
 aggregate JSON document on stdout: no identifiers, hashes, filenames, images
-or personal data.
+or personal data. ``rejection_diagnostics`` explains why records were dropped:
+per-source-label counts (a closed set, so an unexpected value only ever appears
+as ``other_label``), flag rejections of confirmed previews, malformed
+candidates, the historical-proxy counter, and the verified previews held back
+below the 480 px floor.
 """
 
 from __future__ import annotations
@@ -111,8 +121,12 @@ YUNET_NMS_THRESHOLD = 0.3
 YUNET_TOP_K = 5000
 MAX_MODEL_BYTES = 64 * 1024 * 1024
 
-# Every stage a record can be rejected at, in evaluation order. The counters
-# are mutually exclusive: a record is counted once, at its first failure.
+# Every stage a record can be rejected at. Non-object rows fail as
+# ``invalid_record`` before anything else; objects run the provenance gate
+# first (source, then flags) and only then field-shape validation, so a record
+# with unconfirmed origin is never misattributed to a manifest defect. The
+# counters stay mutually exclusive: a record is counted once, at its first
+# failure.
 REJECTION_STAGES = (
     "invalid_record",
     "source_historical_proxy",
@@ -130,6 +144,14 @@ REJECTION_STAGES = (
     "dimensions_mismatch",
     "placeholder_image",
 )
+
+# The known artwork_source values (sync.artwork_metadata) plus the historical
+# audit label. Any other string is reported as ``other_label`` and a
+# non-string as ``missing_or_invalid_label``, so a raw value never reaches the
+# aggregate output.
+KNOWN_SOURCE_LABELS = ("unknown", "generated_frame", "scene_poster")
+SOURCE_DIAGNOSTIC_LABELS = KNOWN_SOURCE_LABELS + (
+    "other_label", "missing_or_invalid_label")
 
 
 @dataclass(frozen=True)
@@ -202,6 +224,18 @@ def _valid_shape(record) -> bool:
     ))
 
 
+def _source_class(record) -> str:
+    """Diagnostic class of the declared source value; never echoes a raw value."""
+    source = record.get("artwork_source")
+    if source == CONFIRMED_PREVIEW_SOURCE:
+        return CONFIRMED_PREVIEW_SOURCE
+    if source == HISTORICAL_PROXY_SOURCE:
+        return HISTORICAL_PROXY_SOURCE
+    if isinstance(source, str):
+        return source if source in KNOWN_SOURCE_LABELS else "other_label"
+    return "missing_or_invalid_label"
+
+
 def _provenance_gate(record):
     """Return the rejection stage for unconfirmed provenance, else None."""
     source = record.get("artwork_source")
@@ -268,10 +302,17 @@ def _is_placeholder_bytes(data: bytes) -> bool:
 
 def inspect_record(record, base_dir: Path, *, max_file_bytes: int, max_pixels: int,
                    max_side: int):
-    """Return ``(rejection_stage, None)`` or ``(None, Candidate)`` for one record."""
-    if not _valid_shape(record):
+    """Return ``(rejection_stage, None)`` or ``(None, Candidate)`` for one record.
+
+    Non-object rows fail immediately; objects run the provenance gate first so
+    an unconfirmed origin is attributed to its source, and field-shape
+    validation only decides whether a confirmed candidate is malformed.
+    """
+    if not isinstance(record, dict):
         return "invalid_record", None
     stage = _provenance_gate(record)
+    if stage is None and not _valid_shape(record):
+        stage = "invalid_record"
     if stage is not None:
         return stage, None
     stage, data = _read_verified_bytes(base_dir, record["file_path"], max_file_bytes)
@@ -297,10 +338,31 @@ def inspect_record(record, base_dir: Path, *, max_file_bytes: int, max_pixels: i
                            long_side=long_side, bucket=_bucket_for(long_side))
 
 
+def _record_diagnostics(diagnostics: dict, stage: str, record) -> None:
+    """Attribute one rejection to its cause without echoing record values."""
+    if stage == "source_not_confirmed_preview":
+        diagnostics["unconfirmed_source_by_label"][_source_class(record)] += 1
+    elif stage == "cast_flag_unconfirmed":
+        diagnostics["flag_rejections_confirmed_preview"]["cast"] += 1
+    elif stage == "video_decision_flag_unconfirmed":
+        diagnostics["flag_rejections_confirmed_preview"]["video_face_decision"] += 1
+    elif stage == "invalid_record":
+        if isinstance(record, dict):
+            diagnostics["confirmed_preview_invalid_shape"] += 1
+        else:
+            diagnostics["non_object_records"] += 1
+
+
 def select_candidates(records, base_dir: Path, *, max_file_bytes: int,
                       max_pixels: int, max_side: int) -> dict:
     """Apply the mutually exclusive gates, bucket verified images, dedup by SHA-256."""
     exclusions = dict.fromkeys(REJECTION_STAGES, 0)
+    diagnostics = {
+        "unconfirmed_source_by_label": dict.fromkeys(SOURCE_DIAGNOSTIC_LABELS, 0),
+        "flag_rejections_confirmed_preview": {"cast": 0, "video_face_decision": 0},
+        "confirmed_preview_invalid_shape": 0,
+        "non_object_records": 0,
+    }
     buckets = {"lt_480": 0, "480_959": 0, "ge_960": 0}
     qualifying: list[Candidate] = []
     verified_films: set[str] = set()
@@ -309,6 +371,7 @@ def select_candidates(records, base_dir: Path, *, max_file_bytes: int,
                                           max_pixels=max_pixels, max_side=max_side)
         if stage is not None:
             exclusions[stage] += 1
+            _record_diagnostics(diagnostics, stage, record)
             continue
         verified_films.add(candidate.video_key)
         buckets[candidate.bucket] += 1
@@ -335,6 +398,7 @@ def select_candidates(records, base_dir: Path, *, max_file_bytes: int,
 
     return {
         "exclusions": exclusions,
+        "diagnostics": diagnostics,
         "buckets": buckets,
         "records_total": len(records),
         "films_verified": len(verified_films),
@@ -560,6 +624,17 @@ def build_report(selection, analyzed, deferred, detection, mode: str, limits: di
             "films_verified": selection["films_verified"],
         },
         "exclusions": exclusions,
+        "rejection_diagnostics": {
+            "unconfirmed_source_by_label": selection["diagnostics"]
+                ["unconfirmed_source_by_label"],
+            "flag_rejections_confirmed_preview": selection["diagnostics"]
+                ["flag_rejections_confirmed_preview"],
+            "confirmed_preview_invalid_shape": selection["diagnostics"]
+                ["confirmed_preview_invalid_shape"],
+            "non_object_records": selection["diagnostics"]["non_object_records"],
+            "historical_proxy_label": exclusions["source_historical_proxy"],
+            "verified_preview_below_resolution_floor": buckets["lt_480"],
+        },
         "verified_buckets": buckets,
         "dedup": {
             "unique_images": unique_count,
