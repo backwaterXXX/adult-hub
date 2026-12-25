@@ -7,6 +7,7 @@ import os
 import time
 from datetime import datetime
 from typing import Callable
+from zoneinfo import ZoneInfo
 
 from common import db
 from common.performer_catalog import normalize_name
@@ -15,6 +16,8 @@ from common.performer_reference_images import replace_reference_images_for_sourc
 
 logger = logging.getLogger("performer_catalog")
 ENDPOINT = os.getenv("STASHDB_API_URL", "https://stashdb.org/graphql")
+KEY_SYNCED_AT = "performer_catalog_stashdb_synced_at"
+PROJECT_TIMEZONE = ZoneInfo("Europe/Warsaw")
 
 
 def _updated_epoch(value) -> float | None:
@@ -30,6 +33,13 @@ def _updated_epoch(value) -> float | None:
     return parsed.timestamp()
 
 
+# The scheduled import walks the male segment of the catalogue only, and that
+# scope is deliberate: ``sort: UPDATED_AT`` over the male performers is a page set
+# the daily stage can afford to re-read, while the female segment is orders of
+# magnitude larger and would turn a scheduled tick into a bulk import.  Profiles
+# outside that page set - including every gallery pool profile - are re-verified by
+# their own provider id in ``sync.performer_reference_refresh`` instead, which
+# never pages through the catalogue.
 QUERY = """
 query PerformerCatalogue($page: Int!, $perPage: Int!) {
   queryPerformers(input: {gender: MALE, page: $page, per_page: $perPage, sort: UPDATED_AT, direction: DESC}) {
@@ -40,25 +50,51 @@ query PerformerCatalogue($page: Int!, $perPage: Int!) {
 """
 
 
-def sync_catalog_if_due(conn: db.Connection, *, interval_seconds: int = 86400) -> tuple[int, int] | None:
+def _last_synced_at(conn: db.Connection) -> int:
+    row = conn.execute("SELECT value FROM meta WHERE key=%s", (KEY_SYNCED_AT,)).fetchone()
+    try:
+        return int(row[0]) if row else 0
+    except (TypeError, ValueError):
+        return 0
+
+
+def is_catalog_due(conn: db.Connection, *, now: int | float | None = None,
+                   interval_seconds: int = 86400) -> bool:
+    """True when the StashDB catalogue import should run.
+
+    For the daily gate the comparison is on local calendar dates in the project
+    timezone, mirroring ``sync.fansdb_catalog_sync.is_catalog_due``: a run that
+    starts a few seconds earlier than yesterday's is still a new day.  Measured on
+    2026-12-25, the raw-seconds form of this gate lost the entire day because the
+    scheduled start landed six seconds inside the previous interval, and the stage
+    reported ``done`` without asking the provider anything.
+    """
+    last = _last_synced_at(conn)
+    if not last:
+        return True
+    now_ts = int(time.time()) if now is None else int(now)
+    if interval_seconds != 86400:
+        return (now_ts - last) >= interval_seconds
+    last_date = datetime.fromtimestamp(last, tz=PROJECT_TIMEZONE).date()
+    now_date = datetime.fromtimestamp(now_ts, tz=PROJECT_TIMEZONE).date()
+    return now_date > last_date
+
+
+def sync_catalog_if_due(conn: db.Connection, *, interval_seconds: int = 86400,
+                        now: int | float | None = None) -> tuple[int, int] | None:
     """Refresh at most daily; missing credentials or failed fetch keeps cache usable."""
     if not (os.getenv("STASHDB_API_KEY") or os.getenv("STASH_API_KEY")):
         return None
-    key = "performer_catalog_stashdb_synced_at"
-    row = conn.execute("SELECT value FROM meta WHERE key=%s", (key,)).fetchone()
-    try:
-        last = int(row[0]) if row else 0
-    except (TypeError, ValueError):
-        last = 0
-    now = int(time.time())
-    if now - last < interval_seconds:
+    now_ts = int(time.time()) if now is None else int(now)
+    if not is_catalog_due(conn, now=now_ts, interval_seconds=interval_seconds):
+        logger.debug("StashDB performer catalog skipped: not due")
         return None
     people, aliases = sync_catalog(conn)
     with conn:
         conn.execute("""
             INSERT INTO meta(key,value) VALUES(%s,%s)
             ON CONFLICT(key) DO UPDATE SET value=EXCLUDED.value
-        """, (key, str(now)))
+        """, (KEY_SYNCED_AT, str(now_ts)))
     return people, aliases
 
 

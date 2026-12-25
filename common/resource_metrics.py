@@ -30,6 +30,7 @@ class ResourceSnapshot:
     cgroup_memory_current_bytes: Optional[int]
     cgroup_memory_limit_bytes: Optional[int]
     cgroup_source: str
+    cgroup_memory_reclaimable_bytes: Optional[int] = None
 
     def to_dict(self) -> dict:
         return {
@@ -47,6 +48,7 @@ class ResourceSnapshot:
                 "cpu_limit": self.cgroup_cpu_limit,
                 "memory_current_bytes": self.cgroup_memory_current_bytes,
                 "memory_limit_bytes": self.cgroup_memory_limit_bytes,
+                "memory_reclaimable_bytes": self.cgroup_memory_reclaimable_bytes,
             },
         }
 
@@ -93,7 +95,8 @@ class ResourceSampler:
         self.wall_clock = wall_clock
         self.cpu_count = max(1, cpu_count or os.cpu_count() or 1)
 
-    def _cgroup(self) -> tuple[Optional[float], Optional[float], Optional[int], Optional[int], str]:
+    def _cgroup(self) -> tuple[Optional[float], Optional[float], Optional[int], Optional[int], str,
+                               Optional[int]]:
         root = self.cgroup_root
         try:
             cpu = _values(root / "cpu.stat")
@@ -113,7 +116,7 @@ class ResourceSampler:
             except (OSError, ValueError):
                 memory_max = None
             return (usage, limit, int(current) if current is not None else None,
-                    _reasonable_memory_limit(memory_max), "cgroup-v2")
+                    _reasonable_memory_limit(memory_max), "cgroup-v2", self._reclaimable_memory(root))
         except (OSError, ValueError, IndexError):
             pass
 
@@ -126,9 +129,35 @@ class ResourceSampler:
             memory_max = _number((root / "memory/memory.limit_in_bytes").read_text(encoding="ascii").strip())
             return (usage_raw / 1_000_000_000.0, limit,
                     int(current) if current is not None else None,
-                    _reasonable_memory_limit(memory_max), "cgroup-v1")
+                    _reasonable_memory_limit(memory_max), "cgroup-v1", None)
         except (OSError, ValueError):
-            return None, None, None, None, "unavailable"
+            return None, None, None, None, "unavailable", None
+
+    def _reclaimable_memory(self, root: Path) -> Optional[int]:
+        """Bytes the kernel can drop or write back before it would reach the OOM path.
+
+        Clean page cache plus ``slab_reclaimable``: ``file`` minus ``shmem``
+        (tmpfs has no backing file to drop back to), minus ``file_dirty`` and
+        ``file_writeback`` (those need I/O first, which is the stall this governor
+        exists to avoid), plus ``slab_reclaimable`` only — never the whole
+        ``slab``, whose unreclaimable half is as pinned as anonymous memory.
+        ``shmem`` is subtracted rather than skipped because it is a subset of
+        ``file``: counting it as reclaimable would also double-count it as
+        pressure.  A missing key means the breakdown cannot be trusted, so the
+        caller keeps the conservative raw ratio instead of assuming zero.
+        """
+        try:
+            stat = _values(root / "memory.stat")
+            wanted = ("file", "shmem", "file_dirty", "file_writeback", "slab_reclaimable")
+            values = {key: stat.get(key) for key in wanted}
+            if any(value is None for value in values.values()):
+                return None
+            reclaimable = (int(values["file"]) - int(values["shmem"])
+                           - int(values["file_dirty"]) - int(values["file_writeback"])
+                           + int(values["slab_reclaimable"]))
+        except (OSError, ValueError):
+            return None
+        return max(0, reclaimable)
 
     def _process_rss(self) -> Optional[int]:
         try:
@@ -154,7 +183,7 @@ class ResourceSampler:
         own = resource.getrusage(resource.RUSAGE_SELF)
         children = resource.getrusage(resource.RUSAGE_CHILDREN)
         rss_scale = 1 if sys.platform == "darwin" else 1024
-        cpu_seconds, cpu_limit, memory_current, memory_limit, source = self._cgroup()
+        cpu_seconds, cpu_limit, memory_current, memory_limit, source, memory_reclaimable = self._cgroup()
         return ResourceSnapshot(
             captured_monotonic=self.clock(),
             captured_wall=self.wall_clock(),
@@ -169,6 +198,7 @@ class ResourceSampler:
             cgroup_memory_current_bytes=memory_current,
             cgroup_memory_limit_bytes=memory_limit,
             cgroup_source=source,
+            cgroup_memory_reclaimable_bytes=memory_reclaimable,
         )
 
 
@@ -196,10 +226,24 @@ def cpu_utilization(before: ResourceSnapshot, after: ResourceSnapshot, *, cpu_co
 
 
 def memory_utilization(snapshot: ResourceSnapshot) -> Optional[float]:
+    """Fraction of the cgroup limit the kernel cannot reclaim before an OOM.
+
+    Clean page cache and reclaimable slab are dropped or written back under
+    pressure, so counting them kept the governor latched in its hysteresis dead
+    band on a container whose resident anonymous memory sat below ``memory_low``.
+    Only a cgroup-v2 breakdown is subtracted; without every ``memory.stat`` key
+    (v1, host, a kernel without the breakdown, a torn read) the conservative raw
+    ``current / max`` ratio is returned unchanged, and the unreclaimable view is
+    never reported above the raw one, so genuine pressure still reaches the
+    critical thresholds.
+    """
     current = snapshot.cgroup_memory_current_bytes
     limit = snapshot.cgroup_memory_limit_bytes
     if current is None or not limit or limit <= 0:
         return None
+    reclaimable = snapshot.cgroup_memory_reclaimable_bytes
+    if reclaimable is not None and 0 <= reclaimable < current:
+        return max(0.0, (current - reclaimable) / limit)
     return max(0.0, current / limit)
 
 
