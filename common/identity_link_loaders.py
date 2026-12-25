@@ -13,10 +13,13 @@ Evidence channels and their honest availability in the persisted schema today:
 * ``face_lookalike_group`` -- stored lookalike audit groups; supporting only;
 * ``profile_backlink_name_joined`` -- legacy ``performer_bios`` provider URLs;
   supporting only because the join to the peer row runs through a name;
-* ``scene_co_credit`` / ``profile_backlink_id`` -- require provider-native
-  performer ids on both sides of one scene or a stored profile backlink; the
-  current schema persists StashDB ids only (``performer_resolution``), so the
-  loaders deliberately emit none until such data exists.
+* ``scene_co_credit`` / ``profile_backlink_id`` / ``shared_provider_person_ref``
+  -- id-level assertions that no other table used to carry. The alias-fix work
+  added ``performer_identity_links`` (migration 0057) for exactly that: rows
+  acquired from persisted provider payloads stay ``proposed`` until an operator
+  confirms them, and only ``confirmed`` rows are loaded as evidence here. The
+  loaders still emit none for a pair nobody has confirmed - a name match is not
+  evidence and is never loaded as one.
 """
 
 from __future__ import annotations
@@ -213,11 +216,40 @@ def evidence_from_bios(bios: list[dict], rows: list[dict]) -> list[EvidenceRecor
     return records
 
 
+def evidence_from_identity_links(rows_by_id: dict[str, dict],
+                                 links: list[dict]) -> tuple[list[EvidenceRecord], dict]:
+    """Operator-confirmed rows of ``performer_identity_links`` as evidence records.
+
+    Only ``supports`` claims become evidence: a confirmed ``contradicts`` claim is
+    counter-evidence the conflict gate reads directly, and folding it into the
+    positive vocabulary here would invent a kind the policy does not know.
+    """
+    records: list[EvidenceRecord] = []
+    stats = {"confirmed": 0, "contradictions": 0, "inactive_row": 0}
+    for link in links:
+        left, right = str(link["left_id"]), str(link["right_id"])
+        if link.get("polarity") == "contradicts":
+            stats["contradictions"] += 1
+            continue
+        stats["confirmed"] += 1
+        if left not in rows_by_id or right not in rows_by_id:
+            stats["inactive_row"] += 1
+            continue
+        records.append(EvidenceRecord(kind=str(link["evidence_kind"]),
+                                      left_id=left, right_id=right))
+    return records, stats
+
+
 def load_identity_snapshot(conn: Any) -> dict:
     """One read-only bundle: rows, aliases, evidence records and merge map."""
     rows = load_catalog_rows(conn)
     aliases = load_alias_rows(conn)
     from common.performer_alias_names import alias_map
+    from common.performer_identity_links import (
+        STATUS_CONFIRMED,
+        iter_live_links,
+        link_counters,
+    )
     journal = load_journal_pairs(conn)
     bios = load_bios(conn)
     groups = load_lookalike_groups(conn)
@@ -225,5 +257,9 @@ def load_identity_snapshot(conn: Any) -> dict:
     evidence, journal_stats = evidence_from_journal(journal, rows)
     evidence.extend(evidence_from_lookalikes(groups, rows_by_id))
     evidence.extend(evidence_from_bios(bios, rows))
+    durable, durable_stats = evidence_from_identity_links(
+        rows_by_id, iter_live_links(conn, statuses=(STATUS_CONFIRMED,)))
+    evidence.extend(durable)
     return {"rows": rows, "alias_rows": aliases, "alias_map": alias_map(conn),
-            "evidence": evidence, "journal_stats": journal_stats}
+            "evidence": evidence, "journal_stats": journal_stats,
+            "durable_links": durable_stats, "link_counters": link_counters(conn)}

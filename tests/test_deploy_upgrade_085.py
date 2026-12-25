@@ -28,7 +28,7 @@ FRESH = """Adult Hub Database Migrations Status
 ============================================================
 Target Database: 127.0.0.1:5432/adulthub
 Current Version: 0
-Status:          56 PENDING
+Status:          57 PENDING
 """
 
 BEHIND = """Adult Hub Database Migrations Status
@@ -41,16 +41,16 @@ Status:          2 PENDING
 CURRENT = """Adult Hub Database Migrations Status
 ============================================================
 Target Database: 127.0.0.1:5432/adulthub
-Current Version: 56
+Current Version: 57
 Status:          UP TO DATE
 """
 
 NEWER = """Adult Hub Database Migrations Status
 ============================================================
 Target Database: 127.0.0.1:5432/adulthub
-Current Version: 57
+Current Version: 58
 Status:          NEWER SCHEMA - this release cannot upgrade it
-Unknown history: 57 (this release's chain ends at 56)
+Unknown history: 58 (this release's chain ends at 57)
 """
 
 UNKNOWN_HISTORY = """Adult Hub Database Migrations Status
@@ -60,6 +60,13 @@ Current Version: 52
 Status:          UP TO DATE
 Unknown history: 99 (this release's chain ends at 52)
 """
+
+#: The numbers the failure messages are expected to quote, read back out of the
+#: canned status text above. Derived rather than hardcoded so that bumping
+#: LATEST_SCHEMA and shifting these fixtures cannot leave an assertion pointing at
+#: a version no fixture reports.
+BEHIND_VERSION = parse_status(BEHIND).current
+CURRENT_VERSION = parse_status(CURRENT).current
 
 
 class FakeDocker:
@@ -215,7 +222,7 @@ class TestDeployOrder(unittest.TestCase):
         stopped = [call[1] for call in docker.calls if call[0] == "stop"]
         self.assertEqual(stopped[:3], ["sync", "resolver", "resolver-standby"])
         self.assertEqual(docker.services_started(), ["resolver-standby", "resolver", "sync"])
-        self.assertEqual(evidence["schema_before"], "behind (version 54, latest 56)")
+        self.assertEqual(evidence["schema_before"], "behind (version 54, latest 57)")
         self.assertIn("resolver=", evidence["images"])
 
     def test_a_fresh_install_migrates_without_demanding_a_backup(self):
@@ -273,12 +280,14 @@ class TestRefusals(unittest.TestCase):
 
 class TestMigrationFailures(unittest.TestCase):
     def test_a_failed_migration_leaves_the_schema_untouched_and_services_stopped(self):
-        # The independent re-read still reports 54, so the rollback is proven.
+        # The independent re-read still reports BEHIND's version, so the rollback
+        # is proven. The number is read from the fixture, not hardcoded, so the
+        # assertion cannot go stale on the next schema bump.
         docker = FakeDocker([BEHIND, BEHIND], migration_error=Failed("migrator exited 1"))
         with self.assertRaises(Failed) as caught:
             sequence(docker, confirm_upgrade=True).run()
         message = str(caught.exception)
-        self.assertIn("unchanged at 54", message)
+        self.assertIn(f"unchanged at {BEHIND_VERSION}", message)
         self.assertIn("nothing was started", message.lower())
         self.assertEqual(docker.services_started(), [])
 
@@ -337,13 +346,13 @@ class TestWriterChecksMustBeAnswerable(unittest.TestCase):
 class TestMigrationFailureIsReadBack(unittest.TestCase):
     """A2: a failed migrator says nothing about the schema; the schema does."""
 
-    def test_a_failure_that_landed_the_commit_is_reported_as_56(self):
+    def test_a_failure_that_landed_the_commit_is_reported_as_57(self):
         docker = FakeDocker([BEHIND, CURRENT], migration_error=Failed("migrator exited 1"))
         with self.assertRaises(Failed) as caught:
             sequence(docker, confirm_upgrade=True).run()
         message = str(caught.exception)
-        self.assertIn("56", message)
-        self.assertNotIn("unchanged at 54", message)
+        self.assertIn(str(CURRENT_VERSION), message)
+        self.assertNotIn(f"unchanged at {BEHIND_VERSION}", message)
         self.assertEqual(docker.names().count("schema_status"), 2)
         self.assertEqual(docker.services_started(), [])
 
@@ -354,7 +363,7 @@ class TestMigrationFailureIsReadBack(unittest.TestCase):
             sequence(docker, confirm_upgrade=True).run()
         message = str(caught.exception)
         self.assertIn("unknown", message.lower())
-        self.assertNotIn("unchanged at 54", message)
+        self.assertNotIn(f"unchanged at {BEHIND_VERSION}", message)
         self.assertEqual(docker.services_started(), [])
 
     def test_a_failure_before_the_commit_still_says_the_schema_is_unchanged(self):
@@ -362,7 +371,7 @@ class TestMigrationFailureIsReadBack(unittest.TestCase):
         with self.assertRaises(Failed) as caught:
             sequence(docker, confirm_upgrade=True).run()
         message = str(caught.exception)
-        self.assertIn("unchanged at 54", message)
+        self.assertIn(f"unchanged at {BEHIND_VERSION}", message)
         self.assertIn("nothing was started", message.lower())
 
     def test_the_migrator_output_is_kept_in_the_message(self):

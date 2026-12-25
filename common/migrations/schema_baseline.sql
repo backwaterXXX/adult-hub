@@ -648,6 +648,47 @@ CREATE TABLE public.performer_merge_journal (
     CONSTRAINT performer_merge_journal_payload_ck CHECK ((jsonb_typeof(payload) = 'object'::text))
 );
 
+CREATE TABLE public.performer_identity_links (
+    link_id bigint NOT NULL,
+    left_performer_id text NOT NULL,
+    right_performer_id text NOT NULL,
+    provider_pair text NOT NULL,
+    evidence_kind text NOT NULL,
+    polarity text DEFAULT 'supports' NOT NULL,
+    status text DEFAULT 'proposed' NOT NULL,
+    origin_table text NOT NULL,
+    origin_key text NOT NULL,
+    assertion_sha256 text NOT NULL,
+    actor text,
+    note text DEFAULT ''::text NOT NULL,
+    confirmed_at timestamp with time zone,
+    retracted_at timestamp with time zone,
+    created_at timestamp with time zone DEFAULT CURRENT_TIMESTAMP NOT NULL,
+    CONSTRAINT performer_identity_links_pkey PRIMARY KEY (link_id),
+    CONSTRAINT performer_identity_links_pair_ck CHECK ((left_performer_id < right_performer_id)),
+    CONSTRAINT performer_identity_links_provider_pair_ck CHECK ((provider_pair ~ '^[a-z]+\|[a-z]+$'::text)),
+    CONSTRAINT performer_identity_links_evidence_ck CHECK ((evidence_kind = ANY (ARRAY['scene_co_credit'::text, 'profile_backlink_id'::text, 'operator_decision'::text, 'shared_provider_person_ref'::text]))),
+    CONSTRAINT performer_identity_links_polarity_ck CHECK ((polarity = ANY (ARRAY['supports'::text, 'contradicts'::text]))),
+    CONSTRAINT performer_identity_links_status_ck CHECK ((status = ANY (ARRAY['proposed'::text, 'confirmed'::text, 'retracted'::text]))),
+    CONSTRAINT performer_identity_links_origin_ck CHECK ((btrim(origin_table) <> ''::text AND btrim(origin_key) <> ''::text)),
+    CONSTRAINT performer_identity_links_sha_ck CHECK ((assertion_sha256 ~ '^[0-9a-f]{64}$'::text)),
+    CONSTRAINT performer_identity_links_confirm_ck CHECK ((((status = 'confirmed'::text) AND (confirmed_at IS NOT NULL) AND (btrim(coalesce(actor, ''::text)) <> ''::text)) OR (status <> 'confirmed'::text))),
+    CONSTRAINT performer_identity_links_retract_ck CHECK ((((status = 'retracted'::text) AND (retracted_at IS NOT NULL)) OR (status <> 'retracted'::text)))
+);
+
+ALTER TABLE ONLY public.performer_identity_links ALTER COLUMN link_id ADD GENERATED ALWAYS AS IDENTITY (
+    SEQUENCE NAME public.performer_identity_links_link_id_seq
+    START WITH 1
+    INCREMENT BY 1
+    NO MINVALUE
+    NO MAXVALUE
+    CACHE 1
+);
+
+CREATE UNIQUE INDEX performer_identity_links_live_pair ON public.performer_identity_links USING btree (left_performer_id, right_performer_id, polarity) WHERE (status <> 'retracted'::text);
+CREATE INDEX performer_identity_links_left ON public.performer_identity_links USING btree (left_performer_id);
+CREATE INDEX performer_identity_links_right ON public.performer_identity_links USING btree (right_performer_id);
+
 CREATE TABLE public.video_face_decisions (
     job_id text NOT NULL,
     video_id text NOT NULL,

@@ -10,7 +10,11 @@ from typing import Any
 
 from common import face_cast_pilot as pilot
 from common.cast_merge import SCENE_CAST_EVIDENCE_KEY, cast_names, flatten_name
-from common.performer_alias_names import current_name
+from common.performer_identity_conflicts import (
+    CONFLICT_KINDS,
+    evaluate_identity_conflicts,
+    identity_link_evidence_enabled,
+)
 from common.performer_lookalikes import audit_freshness
 from common.phash_schedule_face import load_face_cast_settings
 
@@ -249,46 +253,15 @@ def _record_audit(
 
 
 def _resolve_performer(conn: Any, performer_id: str) -> tuple[str | None, set[str], str | None]:
-    row = conn.execute(
-        "SELECT id, name, active FROM performer_catalog WHERE id = %s",
-        (str(performer_id),),
-    ).fetchone()
-    if row is None or not bool(row[2]):
-        return None, set(), "performer_inactive_or_missing"
+    """Canonical name, asserted alias keys, and the identity-ambiguity verdict.
 
-    raw_name = str(row[1] or "").strip()
-    canonical = current_name(conn, raw_name) or raw_name
-    if not canonical:
-        return None, set(), "performer_name_missing"
-
-    alias_rows = conn.execute(
-        "SELECT alias, normalized FROM performer_catalog_aliases "
-        "WHERE performer_id = %s AND approved = TRUE",
-        (str(performer_id),),
-    ).fetchall()
-    alias_keys = {flatten_name(canonical), flatten_name(raw_name)}
-    for alias, normalized in alias_rows:
-        if alias:
-            alias_keys.add(flatten_name(alias))
-        if normalized:
-            alias_keys.add(flatten_name(normalized))
-    alias_keys.discard("")
-
-    conflict_name = conn.execute(
-        "SELECT id FROM performer_catalog "
-        "WHERE active = TRUE AND id <> %s AND lower(btrim(name)) = ANY(%s) LIMIT 1",
-        (str(performer_id), [flatten_name(canonical), flatten_name(raw_name)]),
-    ).fetchone()
-    conflict_alias = conn.execute(
-        "SELECT a.performer_id FROM performer_catalog_aliases a "
-        "JOIN performer_catalog c ON c.id = a.performer_id "
-        "WHERE c.active = TRUE AND a.approved = TRUE AND a.performer_id <> %s "
-        "AND a.normalized = ANY(%s) LIMIT 1",
-        (str(performer_id), sorted(alias_keys)),
-    ).fetchone()
-    if conflict_name is not None or conflict_alias is not None:
-        return canonical, alias_keys, "ambiguous_performer_alias"
-    return canonical, alias_keys, None
+    The conflict judgement lives in :mod:`common.performer_identity_conflicts`
+    so the writer, the read-only preview and the impact probe cannot drift, and
+    so a conflict is scored against the identity it belongs to instead of
+    against any row that happens to share a spelling.
+    """
+    report = evaluate_identity_conflicts(conn, performer_id)
+    return report["canonical"], report["alias_keys"], report["err"]
 
 
 def _check_opt_in_eligibility(
@@ -1547,6 +1520,10 @@ def independent_evidence_impact(
     routes: dict[str, int] = {}
     newly_confirmed = still_confirmed = blocked_after_legacy = 0
     missing_video = unresolved_performer = ambiguous_alias = 0
+    conflicts = {kind: 0 for kind in CONFLICT_KINDS}
+    released = {kind: 0 for kind in CONFLICT_KINDS}
+    mirrors = 0
+    truncated_rows = 0
     for video_id, performer_id in rows:
         vrow = conn.execute(_IMPACT_VIDEO_SELECT, (str(video_id),)).fetchone()
         if vrow is None:
@@ -1554,7 +1531,20 @@ def independent_evidence_impact(
             continue
         video_row = {"id": str(video_id), "scene_match_source": vrow[0],
                      "scene_match_external_id": vrow[1], "performer_resolution": vrow[2]}
-        _canonical, alias_keys, perf_err = _resolve_performer(conn, str(performer_id))
+        # The gate's own judgement, so the probe counts the same reasons the
+        # writer acts on: reported whatever the link flag decides.
+        report = evaluate_identity_conflicts(conn, str(performer_id))
+        alias_keys, perf_err = report["alias_keys"], report["err"]
+        if report["aggregate"]["truncated"]:
+            truncated_rows += 1
+        for hit in report["hits"]:
+            if hit["explained_by"] == "confirmed_identity_link":
+                released[hit["kind"]] = released.get(hit["kind"], 0) + 1
+            elif hit["explained_by"] == "name_duplicate":
+                # The alias said nothing the name collision had not already said.
+                mirrors += 1
+            elif hit["explained_by"] is None:
+                conflicts[hit["kind"]] = conflicts.get(hit["kind"], 0) + 1
         if perf_err or not alias_keys:
             # The live gate refuses this identity before confirmation; count the
             # category, never attribute a confirmation to a blocked row.
@@ -1586,6 +1576,15 @@ def independent_evidence_impact(
         "missing_video_rows": missing_video,
         "unresolved_performers": unresolved_performer,
         "ambiguous_performer_alias": ambiguous_alias,
+        # Alias-conflict attribution (alias-fix-2512): which kind of conflict
+        # still blocks and which one an operator-confirmed identity link
+        # explained. Counted whatever the link flag decided, and always
+        # aggregate-only - no row ids, no names.
+        "identity_conflicts": conflicts,
+        "identity_conflicts_released": released,
+        "identity_conflicts_self_name_mirrors": mirrors,
+        "identity_conflicts_truncated_rows": truncated_rows,
+        "identity_link_evidence": bool(identity_link_evidence_enabled()),
         "legacy": legacy,
         "v2": v2,
         "delta": {

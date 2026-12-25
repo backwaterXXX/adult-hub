@@ -38,6 +38,8 @@ SUFFICIENT_KINDS = frozenset({
     "scene_co_credit",       # both providers' scene metadata credit the rows by id
     "profile_backlink_id",   # a profile URL inside one provider names the peer id
     "operator_decision",     # an executed, unreversed merge bound the two rows
+    "shared_provider_person_ref",  # one external provider credits its own person
+                                   # id on both rows: asserted by ids, not by a name
 })
 # Corroboration only; a pair resting on these stays an abstention.
 SUPPORTING_KINDS = frozenset({
@@ -320,6 +322,22 @@ def gate_conflict_hits(target_id: str, rows_by_id: dict[str, dict],
     alias_hits = {hit for key in alias_keys for hit in alias_index.get(key, ())
                   if hit != target_id}
     return {"conflict_name": name_hits, "conflict_alias": alias_hits}
+
+
+def conflict_hits_for_connection(conn, performer_id: str, *,
+                                 use_links: bool | None = None) -> dict:
+    """The live gate's own conflict judgement, on a real connection.
+
+    :func:`gate_conflict_hits` is a re-implementation over an in-memory snapshot
+    and can only ever approximate the writer. This wrapper calls the same
+    evaluator the auto-cast gate calls (``common.performer_identity_conflicts``),
+    so a dry run reports the classification, the attribution and the verdict the
+    writer would actually produce -- including whether a durable
+    ``performer_identity_links`` record explains a hit.
+    """
+    from common.performer_identity_conflicts import evaluate_identity_conflicts
+
+    return evaluate_identity_conflicts(conn, performer_id, use_links=use_links)
 
 
 def conflict_gate_impact(targets: Iterable[str], rows: Iterable[dict],
