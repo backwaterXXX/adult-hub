@@ -799,6 +799,35 @@ def _find_independent_confirmation(
     return _find_independent_confirmation_legacy(conn, video_row, performer_id, alias_keys)
 
 
+def _video_identity(conn: Any, video_row: dict[str, Any], performer_id: str) -> dict:
+    """Allow unrelated aliases only for an independently credited, single exact id."""
+    report = evaluate_identity_conflicts(conn, performer_id)
+    if not (report.get("secondary_only") and report["err"]
+            and independent_metadata_evidence_enabled()):
+        return report
+    resolution = _json_val(video_row.get("performer_resolution"), {})
+    provider = _provider_key(video_row.get("scene_match_source"))
+    canonical = flatten_name(report["canonical"])
+    if (not isinstance(resolution, dict) or resolution.get("status") != "resolved"
+            or resolution.get("performer_ids") != [performer_id]
+            or not provider or not performer_id.startswith(provider + ":")
+            or resolution.get("source") != "fingerprint_scene"
+            or _provider_key(resolution.get("method")) != provider
+            or resolution.get(SCENE_CAST_EVIDENCE_KEY) != [report["canonical"]]
+            or not canonical):
+        return report
+    source, err = _find_independent_confirmation_v2(conn, video_row, performer_id, {canonical})
+    if err or not source or not source.startswith("scene_match:"):
+        return report
+    for hit in report["hits"]:
+        if hit["explained_by"] is None:
+            hit["explained_by"] = "independent_exact_scene_id"
+    report["err"] = None
+    report["blocking_kinds"] = []
+    report["aggregate"]["blocking"] = {}
+    return report
+
+
 def _source_revision(video_row: dict[str, Any], phash: str | None, canonical: str) -> str:
     parts = [
         str(video_row["id"]),
@@ -1182,7 +1211,8 @@ def evaluate_cast_qualification(
         return {**base, "verdict": "not_auto", "reason": "decision_not_auto",
                 "display_name": performer_id, "alias_keys": set(), "src_rev": None}
 
-    canonical, alias_keys, perf_err = _resolve_performer(conn, performer_id)
+    identity = _video_identity(conn, video_row, performer_id)
+    canonical, alias_keys, perf_err = identity["canonical"], identity["alias_keys"], identity["err"]
     display_name = canonical or performer_id
     src_rev = _source_revision(video_row, inputs["phash_fp"], display_name)
     verdict = {**base, "display_name": display_name, "alias_keys": alias_keys, "src_rev": src_rev}
@@ -1485,6 +1515,19 @@ def _impact_limit(limit: int) -> int:
         raise ValueError("limit must be an integer") from None
 
 
+def _count_identity_hits(hits: list[dict], released: dict, conflicts: dict) -> int:
+    mirrors = 0
+    for hit in hits:
+        kind = hit["kind"]
+        if hit["explained_by"] in ("confirmed_identity_link", "independent_exact_scene_id"):
+            released[kind] = released.get(kind, 0) + 1
+        elif hit["explained_by"] == "name_duplicate":
+            mirrors += 1
+        elif hit["explained_by"] is None:
+            conflicts[kind] = conflicts.get(kind, 0) + 1
+    return mirrors
+
+
 def independent_evidence_impact(
     conn: Any, *, hours: int | None = None, limit: int = _MAX_IMPACT_ROWS,
 ) -> dict[str, Any]:
@@ -1520,8 +1563,8 @@ def independent_evidence_impact(
     routes: dict[str, int] = {}
     newly_confirmed = still_confirmed = blocked_after_legacy = 0
     missing_video = unresolved_performer = ambiguous_alias = 0
-    conflicts = {kind: 0 for kind in CONFLICT_KINDS}
-    released = {kind: 0 for kind in CONFLICT_KINDS}
+    conflicts = dict.fromkeys(CONFLICT_KINDS, 0)
+    released = dict.fromkeys(CONFLICT_KINDS, 0)
     mirrors = 0
     truncated_rows = 0
     for video_id, performer_id in rows:
@@ -1533,18 +1576,10 @@ def independent_evidence_impact(
                      "scene_match_external_id": vrow[1], "performer_resolution": vrow[2]}
         # The gate's own judgement, so the probe counts the same reasons the
         # writer acts on: reported whatever the link flag decides.
-        report = evaluate_identity_conflicts(conn, str(performer_id))
+        report = _video_identity(conn, video_row, str(performer_id))
         alias_keys, perf_err = report["alias_keys"], report["err"]
-        if report["aggregate"]["truncated"]:
-            truncated_rows += 1
-        for hit in report["hits"]:
-            if hit["explained_by"] == "confirmed_identity_link":
-                released[hit["kind"]] = released.get(hit["kind"], 0) + 1
-            elif hit["explained_by"] == "name_duplicate":
-                # The alias said nothing the name collision had not already said.
-                mirrors += 1
-            elif hit["explained_by"] is None:
-                conflicts[hit["kind"]] = conflicts.get(hit["kind"], 0) + 1
+        truncated_rows += int(report["aggregate"]["truncated"])
+        mirrors += _count_identity_hits(report["hits"], released, conflicts)
         if perf_err or not alias_keys:
             # The live gate refuses this identity before confirmation; count the
             # category, never attribute a confirmation to a blocked row.

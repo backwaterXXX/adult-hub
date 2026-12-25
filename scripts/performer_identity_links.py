@@ -101,9 +101,10 @@ def main(argv: list[str] | None = None) -> int:
 
     conn = db.connect(args.db_url or _database_url())
     try:
+        if not args.apply or args.command in ("stats", "acquire"):
+            _open_read_only(conn)
         _require_table(conn)
         if args.command in ("stats", "acquire"):
-            _open_read_only(conn)
             report = _read_report(conn, limit=args.limit)
             conn.rollback()
             print(json.dumps(report, indent=2, sort_keys=True))
@@ -124,18 +125,15 @@ def main(argv: list[str] | None = None) -> int:
             raise SystemExit(f"{args.command} needs --left and --right row ids")
         if not args.actor:
             raise SystemExit(f"{args.command} needs --actor")
-        if not args.apply:
-            print(json.dumps({"mode": "dry_run", "command": args.command,
-                              "hint": "add --apply to write"}, indent=2, sort_keys=True))
-            return 0
-        if args.command == "confirm":
-            result = confirm_link(conn, args.left, args.right, actor=args.actor)
+        operation = confirm_link if args.command == "confirm" else retract_link
+        result = operation(conn, args.left, args.right, actor=args.actor, dry_run=not args.apply)
+        if args.apply:
+            conn.commit()
         else:
-            result = retract_link(conn, args.left, args.right, actor=args.actor)
-        conn.commit()
-        print(json.dumps({"mode": "write", "command": args.command, **result},
-                         indent=2, sort_keys=True))
-        if args.command == "confirm" and not result["confirmed"]:
+            conn.rollback()
+        print(json.dumps({"mode": "write" if args.apply else "dry_run",
+                          "command": args.command, **result}, indent=2, sort_keys=True))
+        if args.apply and args.command == "confirm" and not result["confirmed"]:
             # Exit non-zero when nothing was promoted, so a scripted review
             # cannot read a silent refusal as success.
             return 1

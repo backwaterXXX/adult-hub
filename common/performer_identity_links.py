@@ -15,8 +15,8 @@ Rules that keep this from becoming a second way to guess:
   abstentions;
 * every claim carries ``origin_table``, ``origin_key`` and a digest of the
   asserting payload, so it can be traced back to the row that produced it;
-* acquisition only ever writes ``proposed`` rows. A ``confirmed`` row - the only
-  kind a gate reads - requires an actor and an explicit ``confirm`` call, so
+* acquisition only ever writes ``proposed`` rows. Positive proof requires an
+  actor and an explicit ``confirm`` call. Proposed contradictions also block, so
   nothing becomes proof without a person deciding;
 * counter-evidence is stored too (``polarity='contradicts'``): a scene that
   credits both rows as two people blocks harder than silence does.
@@ -148,12 +148,14 @@ def shared_provider_person_refs(conn: Any, rows_by_id: dict[str, dict],
     """):
         stats["reference_rows"] += 1
         row_id = str(performer_id)
-        if row_id not in rows_by_id:
+        if (row_id not in rows_by_id or not str(source or "").strip()
+                or not str(source_person_id or "").strip()
+                or str(source_person_id).strip().lower() in {"none", "null", "unknown", "0"}):
             continue
         grouped[(str(source), str(source_person_id))].add(row_id)
     claims: list[dict] = []
     for (source, person_id), members in sorted(grouped.items()):
-        if len(members) < 2:
+        if len(members) != 2:
             continue
         stats["groups"] += 1
         ordered = sorted(members)
@@ -198,12 +200,8 @@ def scene_credit_claims(conn: Any, rows_by_id: dict[str, dict], *, limit: int = 
                         ) -> tuple[list[dict], dict[str, int]]:
     """Claims read out of scene resolutions that list ids of two providers.
 
-    A resolution is the hub's own record of "this provider scene credits these
-    catalogue rows". When one scene's credit list resolves to a StashDB row and a
-    FansDB row, the two rows either hold the *same* credit (one person, recorded
-    twice - a link) or two *different* credits (two people in one scene - a
-    contradiction). Which one it is comes from the scene's own credited names, so
-    no name similarity between the rows is ever used to connect them.
+    A shared name cannot prove identity. Retain only negative evidence from
+    distinct credits. Positive evidence requires independent, provider-bound ids.
     """
     stats = {"resolutions": 0, "cross_provider_ids": 0, "links": 0, "contradictions": 0,
              "undecidable": 0}
@@ -218,7 +216,10 @@ def scene_credit_claims(conn: Any, rows_by_id: dict[str, dict], *, limit: int = 
     """, (max(1, min(int(limit), 50000)),)):
         stats["resolutions"] += 1
         resolution = _resolution_payload(raw)
-        ids = [str(item) for item in (resolution.get("performer_ids") or []) if str(item or "")]
+        ids = resolution.get("performer_ids")
+        if (not isinstance(ids, list) or not all(isinstance(item, str) for item in ids)
+                or not str(source or "").strip() or not str(external_id or "").strip()):
+            continue
         providers = {provider_of(row_id) for row_id in ids} & set(CROSS_SOURCES)
         if len(providers) < 2 or len(set(ids)) < 2:
             continue
@@ -256,17 +257,14 @@ def _scene_claims_for(*, video_id: str, scene_source: str, scene_id: str, ids: l
         for right in ordered[index + 1:]:
             if left not in rows_by_id or right not in rows_by_id:
                 continue
-            if provider_of(left) == provider_of(right) or provider_of(left) not in CROSS_SOURCES:
-                if provider_of(right) not in CROSS_SOURCES:
-                    continue
+            if {provider_of(left), provider_of(right)} != CROSS_SOURCES:
+                continue
             left_keys = _row_text_keys(left, rows_by_id, alias_rows)
             right_keys = _row_text_keys(right, rows_by_id, alias_rows)
             shared = left_keys & right_keys & set(credits)
             distinct = bool(credits) and not shared and bool(left_keys & set(credits)) \
                 and bool(right_keys & set(credits))
-            if shared and len(credits) == 1:
-                polarity, kind, bucket = POLARITY_SUPPORTS, "scene_co_credit", "links"
-            elif distinct and len(credits) >= 2:
+            if distinct and len(credits) >= 2:
                 polarity, kind, bucket = POLARITY_CONTRADICTS, "scene_co_credit", "contradictions"
             else:
                 stats["undecidable"] += 1
@@ -326,7 +324,10 @@ def journal_id_claims(conn: Any, rows_by_id: dict[str, dict]) -> tuple[list[dict
 
 def _journal_pair(payload: dict, rows_by_id: dict[str, dict]) -> tuple[str, str]:
     """The two catalogue rows a recorded merge names, if it names any."""
-    for entry in payload.get("pairs") or []:
+    entries = payload.get("pairs")
+    if not isinstance(entries, list):
+        return "", ""
+    for entry in entries:
         if not isinstance(entry, dict):
             continue
         left = str(entry.get("alias_id") or entry.get("from_id") or "").strip()
@@ -404,7 +405,6 @@ def _live_link_rows(conn: Any, performer_id: str, *, statuses: tuple[str, ...]) 
         FROM {LINK_TABLE}
         WHERE (left_performer_id = %s OR right_performer_id = %s)
           AND status = ANY(%s)
-        LIMIT 200
     """, (str(performer_id), str(performer_id), list(statuses)))
 
 
@@ -416,10 +416,10 @@ def load_link_state(conn: Any, performer_id: str) -> dict[str, set[str]]:
         peer = right if str(left) == str(performer_id) else left
         if status == STATUS_PROPOSED:
             state["proposed"].add(str(peer))
-            continue
         if polarity == POLARITY_CONTRADICTS:
             state["contradicted"].add(str(peer))
-        else:
+        elif (status == STATUS_CONFIRMED and _kind in LINK_KINDS - {"scene_co_credit"}
+              and {provider_of(left), provider_of(right)} == CROSS_SOURCES):
             state["linked"].add(str(peer))
     return state
 
@@ -491,33 +491,31 @@ def record_assertions(conn: Any, assertions: list[dict], *, actor: str | None = 
     manual change: it only records a claim about two ids and its provenance.
     """
     actor = str(actor or "").strip()
-    if confirm and not actor:
-        raise ValueError("confirming an identity link needs an actor")
-    if confirm and dry_run:
-        raise ValueError("a dry run cannot confirm an identity link")
+    if confirm:
+        raise ValueError("record only proposes evidence; confirm each pair separately")
     if not dry_run and str(conn.execute("SHOW transaction_read_only").fetchone()[0]) == "on":
         raise ValueError("refusing to write inside a read-only transaction")
 
     stats = {"seen": len(assertions), "invalid": 0, "written": 0, "already_present": 0,
              "conflict_skipped": 0, "confirmed": 0, "proposed": 0}
-    contradictions = {(left, right) for left, right, polarity, status, _kind in _all_live(conn)
-                      if polarity == POLARITY_CONTRADICTS
-                      and status in (STATUS_CONFIRMED, STATUS_PROPOSED)}
+    existing = {(a, b, polarity) for a, b, polarity, _, _ in _all_live(conn)}
     for assertion in assertions:
         try:
             left, right = validate_assertion(assertion)
         except ValueError:
             stats["invalid"] += 1
             continue
-        status = STATUS_CONFIRMED if confirm else str(
-            assertion.get("status") or STATUS_PROPOSED)
+        status = STATUS_PROPOSED
         polarity = str(assertion.get("polarity") or POLARITY_SUPPORTS)
-        if status == STATUS_CONFIRMED and polarity == POLARITY_SUPPORTS \
-                and (left, right) in contradictions:
-            # Counter-evidence wins: a claim cannot be confirmed onto a pair that
-            # a scene already credits as two people.
-            stats["conflict_skipped"] += 1
+        if (assertion.get("status", status) != status
+                or (assertion["evidence_kind"] == "scene_co_credit" and polarity == POLARITY_SUPPORTS)):
+            stats["invalid"] += 1
             continue
+        key = (left, right, polarity)
+        if key in existing:
+            stats["already_present"] += 1
+            continue
+        existing.add(key)
         if dry_run:
             stats[status] += 1
             continue
@@ -548,8 +546,19 @@ def _all_live(conn: Any) -> list[tuple]:
         return []
     return _rows(conn, f"""
         SELECT left_performer_id, right_performer_id, polarity, status, evidence_kind
-        FROM {LINK_TABLE} WHERE status <> 'retracted' LIMIT 20000
+        FROM {LINK_TABLE} WHERE status <> 'retracted'
     """)
+
+
+def _pair_rows(conn: Any, left: str, right: str, *, dry_run: bool) -> list:
+    """Serialize review against record/retract and inspect every live polarity."""
+    if not dry_run:
+        conn.execute(f"LOCK TABLE {LINK_TABLE} IN SHARE ROW EXCLUSIVE MODE")
+    return _rows(conn, f"""
+        SELECT left_performer_id, right_performer_id, polarity, status, evidence_kind
+        FROM {LINK_TABLE} WHERE status <> 'retracted'
+          AND left_performer_id = %s AND right_performer_id = %s
+    """, (left, right))
 
 
 def confirm_link(conn: Any, left_id: str, right_id: str, *, actor: str,
@@ -564,19 +573,22 @@ def confirm_link(conn: Any, left_id: str, right_id: str, *, actor: str,
     if not str(actor or "").strip():
         raise ValueError("confirming an identity link needs an actor")
     left, right = pair_key(left_id, right_id)
-    live = [row for row in _all_live(conn)
-            if {str(row[0]), str(row[1])} == {left, right}]
+    live = _pair_rows(conn, left, right, dry_run=dry_run)
     polarities = {str(row[2]) for row in live}
-    result = {"candidates": len(live), "confirmed": 0,
+    result = {"candidates": len(live), "matched": 0, "confirmed": 0,
               "blocked_by_counter_evidence": 0, "writes": not dry_run}
     if not live:
         return result
-    if polarities != {POLARITY_SUPPORTS} and polarities != {POLARITY_CONTRADICTS}:
+    if {provider_of(left), provider_of(right)} != CROSS_SOURCES:
+        raise ValueError("confirmation needs one id from each provider")
+    if len(polarities) != 1 or any(
+            row[2] == POLARITY_SUPPORTS and row[4] == "scene_co_credit" for row in live):
         # Both readings of this pair are recorded; promoting either one would
         # silently pick a side of a contradiction.
         result["blocked_by_counter_evidence"] = len(live)
         return result
     polarity = POLARITY_SUPPORTS if POLARITY_SUPPORTS in polarities else POLARITY_CONTRADICTS
+    result["matched"] = sum(row[3] == STATUS_PROPOSED for row in live)
     if dry_run:
         return result
     rows = conn.execute(f"""
@@ -596,8 +608,7 @@ def retract_link(conn: Any, left_id: str, right_id: str, *, actor: str,
     if not str(actor or "").strip():
         raise ValueError("retracting an identity link needs an actor")
     left, right = pair_key(left_id, right_id)
-    live = [row for row in _all_live(conn)
-            if {str(row[0]), str(row[1])} == {left, right}]
+    live = _pair_rows(conn, left, right, dry_run=dry_run)
     if dry_run:
         return {"matched": len(live), "retracted": 0, "writes": False}
     rows = conn.execute(f"""

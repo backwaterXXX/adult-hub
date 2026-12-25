@@ -139,7 +139,7 @@ def _name_hits(conn: Any, performer_id: str, name_keys: list[str]) -> tuple[list
         (str(performer_id), name_keys, MAX_HITS_PER_PREDICATE + 1),
     ).fetchall()
     truncated = len(rows) > MAX_HITS_PER_PREDICATE
-    return [row for row in rows[:MAX_HITS_PER_PREDICATE]], truncated
+    return list(rows[:MAX_HITS_PER_PREDICATE]), truncated
 
 
 def _alias_hits(conn: Any, performer_id: str, alias_keys: list[str]) -> tuple[list, bool]:
@@ -151,7 +151,7 @@ def _alias_hits(conn: Any, performer_id: str, alias_keys: list[str]) -> tuple[li
         (str(performer_id), alias_keys, MAX_HITS_PER_PREDICATE + 1),
     ).fetchall()
     truncated = len(rows) > MAX_HITS_PER_PREDICATE
-    return [row for row in rows[:MAX_HITS_PER_PREDICATE]], truncated
+    return list(rows[:MAX_HITS_PER_PREDICATE]), truncated
 
 
 def classify_alias_hit(*, alias: Any, other_name: Any, name_hit: bool,
@@ -180,6 +180,29 @@ def _links_for(conn: Any, performer_id: str, use_links: bool) -> dict[str, set[s
     return load_link_state(conn, performer_id)
 
 
+def _partition_hits(hits: list[dict], links: dict[str, set[str]], enabled: bool) -> tuple[list, list]:
+    blocking: list[dict[str, Any]] = []
+    explained: list[dict[str, Any]] = []
+    for hit in hits:
+        peer = hit["other_row_id"]
+        if hit["kind"] == KIND_ALIAS_SELF_NAME_MIRROR:
+            hit["explained_by"] = "name_duplicate"
+            explained.append(hit)
+            continue
+        if hit["kind"] in (KIND_TRUNCATED, KIND_CONTRADICTION):
+            hit["explained_by"] = None
+            blocking.append(hit)
+            continue
+        if enabled and peer and peer in links["linked"] and peer not in links["contradicted"]:
+            hit["explained_by"] = "confirmed_identity_link"
+            explained.append(hit)
+            continue
+        hit["explained_by"] = None
+        blocking.append(hit)
+
+    return blocking, explained
+
+
 def evaluate_identity_conflicts(
     conn: Any, performer_id: str, *, use_links: bool | None = None,
 ) -> dict[str, Any]:
@@ -200,10 +223,18 @@ def evaluate_identity_conflicts(
                               "table_present": int(table_exists(conn, LINK_TABLE))}}
 
     name_rows, name_truncated = _name_hits(conn, performer_id, keys["name_keys"])
-    alias_rows, alias_truncated = _alias_hits(conn, performer_id, sorted(keys["alias_keys"]))
+    bound = {_glue(keys["canonical"]), _glue(keys["raw_name"])}
+    search = keys["alias_keys"] | (bound - {""}) if enabled else keys["alias_keys"]
+    alias_rows, alias_truncated = _alias_hits(conn, performer_id, sorted(search))
     links = _links_for(conn, performer_id, enabled)
     name_row_ids = {str(row[0]) for row in name_rows}
 
+    # An unrelated secondary alias may be ignored only by the video-aware
+    # caller after it proves this exact id and the unique canonical credit.
+    secondary_only = bool(enabled and alias_rows and not name_rows and not name_truncated
+                          and not alias_truncated and "" not in bound
+                          and keys["canonical"] == keys["raw_name"]
+                          and table_exists(conn, LINK_TABLE))
     hits: list[dict[str, Any]] = []
     if name_truncated or alias_truncated:
         hits.append({"kind": KIND_TRUNCATED, "other_row_id": ""})
@@ -211,6 +242,9 @@ def evaluate_identity_conflicts(
         hits.append({"kind": KIND_NAME, "other_row_id": str(other_id)})
     hit_rows = {str(row[0]) for row in name_rows} | {str(row[0]) for row in alias_rows}
     for other_id, alias, _normalized, other_name in alias_rows:
+        if (not _glue(alias) or not _glue(other_name) or not _normalized
+                or bound.intersection({_glue(alias), _glue(other_name), _normalized})):
+            secondary_only = False
         kind = classify_alias_hit(
             alias=alias, other_name=other_name, name_hit=str(other_id) in name_row_ids,
             surfaces=keys["surfaces"])
@@ -221,24 +255,7 @@ def evaluate_identity_conflicts(
         if other_id in hit_rows:
             hits.append({"kind": KIND_CONTRADICTION, "other_row_id": other_id})
 
-    blocking: list[dict[str, Any]] = []
-    explained: list[dict[str, Any]] = []
-    for hit in hits:
-        peer = hit["other_row_id"]
-        if hit["kind"] == KIND_ALIAS_SELF_NAME_MIRROR:
-            hit["explained_by"] = "name_duplicate"
-            explained.append(hit)
-            continue
-        if hit["kind"] in (KIND_TRUNCATED, KIND_CONTRADICTION):
-            hit["explained_by"] = None
-            blocking.append(hit)
-            continue
-        if enabled and peer and peer in links["linked"] and peer not in links["contradicted"]:
-            hit["explained_by"] = "confirmed_identity_link"
-            explained.append(hit)
-            continue
-        hit["explained_by"] = None
-        blocking.append(hit)
+    blocking, explained = _partition_hits(hits, links, enabled)
 
     def kinds(rows: list[dict[str, Any]]) -> list[str]:
         return sorted({row["kind"] for row in rows})
@@ -248,6 +265,7 @@ def evaluate_identity_conflicts(
         "canonical": keys["canonical"],
         "alias_keys": keys["alias_keys"],
         "err": AMBIGUOUS_ERROR if blocking else None,
+        "secondary_only": secondary_only and not links["contradicted"],
         "hits": hits,
         "blocking_kinds": kinds(blocking),
         "explained_kinds": kinds(explained),
