@@ -10,6 +10,11 @@ This module answers the two questions a person needs before starting a batch:
 which films are worth fingerprinting next, and what the batch will cost in
 transfer and in worker time. It never guesses: the estimates come from what past
 jobs actually read and how long they actually took.
+
+On request only, the plan can also pull forward films whose *existing* cover the
+offline detector already found a usable face on. That is an ordering hint about
+which backlog film is likeliest to pay off, never a statement about who appears
+in the image, and it is switched off by default.
 """
 
 from __future__ import annotations
@@ -19,8 +24,13 @@ from typing import Any
 
 PHASH_ALGORITHM_VERSION = "stash-phash-689a6b400625d6da2afb58a7f908c88bcdb6f8ab-v2"
 PHASH_DECODER_PROFILE = "resolver-ffmpeg-stash-v2"
-# Behind anything a person asked for (duplicate-likelihood work sits at 0/100).
+# Behind anything a person asked for (duplicate-likelihood work sits at 0/100) and
+# behind the approved cover wave (150/170), ahead of the unranked backlog.
 BACKFILL_PRIORITY = 200
+# A cover that already carries a face big enough to measure is a reason to look at
+# the film earlier inside the background band, and nothing else: it says nothing
+# about who is in the picture, so it never outranks real evidence or a person.
+USEFUL_COVER_PRIORITY = 180
 DEFAULT_DAILY_BYTE_BUDGET = 30_000_000_000
 
 ORDERS = ("popularity", "duration", "size", "id")
@@ -89,6 +99,101 @@ def candidates(conn, *, limit: int = 50, order: str = "popularity",
              "favourites": int(row[5] or 0), "views": int(row[6] or 0)} for row in rows]
 
 
+HINT_DROP_REASONS = (
+    "film_missing", "cast_present", "cover_missing", "cover_ambiguous", "cover_drift",
+)
+
+# One read answers both questions the hint needs: is the film still cast-free by
+# the planner's own definition, and is the cover the ranking measured still the one
+# the catalog declares. ``synced_files`` has no unique video row, so the digests are
+# collected as a set and more than one is treated as unconfirmed, never guessed at.
+COVER_CONFIRM_SQL = """
+    SELECT v.id,
+           coalesce(jsonb_array_length(v.performers), 0) > 0 AS has_cast,
+           s.digests
+    FROM videos v
+    LEFT JOIN (
+        SELECT video_id, array_agg(DISTINCT left(artwork_sha256, 12)) AS digests
+        FROM synced_files
+        WHERE coalesce(artwork_sha256, '') <> ''
+        GROUP BY video_id
+    ) s ON s.video_id = v.id
+    WHERE v.id = ANY(%s)
+"""
+
+
+def cover_confirmations(conn, video_ids: list[str]) -> dict[str, dict[str, Any]]:
+    """Live, per-film: whether the cast is still empty and what cover digest is declared."""
+    if not video_ids:
+        return {}
+    confirmed: dict[str, dict[str, Any]] = {}
+    for row in conn.execute(COVER_CONFIRM_SQL, (list(video_ids),)).fetchall():
+        digests = tuple(sorted(str(digest) for digest in (row[2] or ())))
+        confirmed[str(row[0])] = {"has_cast": bool(row[1]), "digests": digests}
+    return confirmed
+
+
+def hint_drop_reason(video_id: str, hint: dict[str, Any],
+                     confirmed: dict[str, dict[str, Any]]) -> str:
+    """Why this film does not get the hint today, or "" when it does."""
+    facts = confirmed.get(video_id)
+    if facts is None:
+        return "film_missing"
+    if facts["has_cast"]:
+        return "cast_present"
+    if not facts["digests"]:
+        return "cover_missing"
+    if len(facts["digests"]) > 1:
+        return "cover_ambiguous"
+    if facts["digests"][0] != hint.get("image_ref"):
+        return "cover_drift"
+    return ""
+
+
+def _hint_sort_key(film: dict[str, Any]) -> tuple:
+    """The 960 band first, then the bigger measured face, then the film id as tie-break."""
+    return (0 if film.get("cover_band") == "ge_960" else 1,
+            -int(film.get("cover_face_px") or 0),
+            str(film["video_id"]))
+
+
+def apply_cover_hint(chosen: list[dict[str, Any]], hints: dict[str, dict[str, Any]],
+                     *, confirmed: dict[str, dict[str, Any]]) -> tuple[list, dict[str, Any]]:
+    """Reorder a plan so a usable cover goes first, and say what could not be confirmed.
+
+    ``confirmed`` is the live answer for these films - cast and served cover - and it
+    is not optional: a snapshot alone never moves the queue. Films with no hint keep
+    their relative order exactly, so the base ``order`` still decides everything about
+    the backlog; only the hinted slice moves, and it moves into a queue priority that
+    stays behind every request a person made.
+    """
+    stats: dict[str, Any] = {"ranking_films": len(hints or {}), "planned": len(chosen),
+                             "hinted": 0, "priority": USEFUL_COVER_PRIORITY}
+    stats.update(dict.fromkeys(HINT_DROP_REASONS, 0))
+    hinted, plain = [], []
+    for original in chosen:
+        film = dict(original)
+        hint = (hints or {}).get(str(film["video_id"]))
+        if hint is None:
+            film["cover_useful"] = False
+            plain.append(film)
+            continue
+        reason = hint_drop_reason(str(film["video_id"]), hint, confirmed)
+        if reason:
+            film["cover_useful"] = False
+            stats[reason] += 1
+            plain.append(film)
+            continue
+        film.update({"cover_useful": True, "priority": USEFUL_COVER_PRIORITY,
+                     "cover_band": hint.get("band") or "",
+                     "cover_face_px": int(hint.get("largest_face_side_px") or 0)})
+        stats["hinted"] += 1
+        hinted.append(film)
+    hinted.sort(key=_hint_sort_key)
+    stats["unhinted"] = len(plain)
+    return hinted + plain, stats
+
+
 def history(conn, *, days: int = 30) -> dict[str, Any]:
     """What recent finished jobs actually cost, so a plan is not a guess."""
     row = conn.execute(HISTORY_SQL, (max(1, min(int(days), 3650)),)).fetchone()
@@ -118,19 +223,43 @@ def estimate(planned: int, past: dict[str, Any], *, budget: int | None = None) -
 
 
 def plan(conn, *, limit: int = 50, order: str = "popularity",
-         include_with_cast: bool = False, days: int = 30) -> dict[str, Any]:
-    """One answer: the films to queue and what queueing them costs."""
+         include_with_cast: bool = False, days: int = 30,
+         prefer_useful_cover: bool = False,
+         cover_hints: dict[str, dict[str, Any]] | None = None) -> dict[str, Any]:
+    """One answer: the films to queue and what queueing them costs.
+
+    ``prefer_useful_cover`` is the only departure from the plain ``order``: films the
+    private cover scan measured a usable face on are pulled forward inside the
+    background band. It is off by default, changes no gate, and buys nothing on its
+    own - a hint about sequence, never a claim about a person.
+    """
     chosen = candidates(conn, limit=limit, order=order, include_with_cast=include_with_cast)
     past = history(conn, days=days)
+    hint: dict[str, Any] = {"requested": bool(prefer_useful_cover), "applied": False,
+                            "priority": USEFUL_COVER_PRIORITY,
+                            "backfill_priority": BACKFILL_PRIORITY}
+    if prefer_useful_cover:
+        if not cover_hints:
+            hint["reason"] = "no_ranking_supplied"
+        else:
+            chosen, stats = apply_cover_hint(
+                chosen, cover_hints,
+                confirmed=cover_confirmations(conn, [film["video_id"] for film in chosen]))
+            hint.update(stats)
+            hint["applied"] = True
     return {"order": order, "films": len(chosen), "candidates": chosen,
-            "history": past, "estimate": estimate(len(chosen), past)}
+            "history": past, "estimate": estimate(len(chosen), past), "hint": hint}
 
 
 def enqueue(db_url: str | None, chosen: list[dict[str, Any]], *,
             algorithm_version: str = PHASH_ALGORITHM_VERSION,
             decoder_profile: str = PHASH_DECODER_PROFILE, user_id: str = "backfill",
             priority: int = BACKFILL_PRIORITY) -> dict[str, Any]:
-    """Queue the chosen films; each one keeps its own transaction and outcome."""
+    """Queue the chosen films; each one keeps its own transaction and outcome.
+
+    A film the planner ranked carries its own ``priority``; anything else keeps the
+    batch default, so a plan that hinted some films still queues the rest normally.
+    """
     from common import phash_jobs
 
     queued, existing, failed = [], [], []
@@ -140,13 +269,14 @@ def enqueue(db_url: str | None, chosen: list[dict[str, Any]], *,
                 db_url, video_id=film["video_id"],
                 duration_us=int(film["duration"]) * 1_000_000,
                 algorithm_version=algorithm_version, decoder_profile=decoder_profile,
-                user_id=user_id, priority=priority)
+                user_id=user_id, priority=int(film.get("priority", priority)))
         except Exception as exc:  # a single film must not end the batch
             failed.append({"video_id": film["video_id"], "error": type(exc).__name__})
             continue
         outcome = str(result.get("outcome") or "")
         if outcome == "queued":
-            queued.append({"video_id": film["video_id"], "outcome": outcome})
+            queued.append({"video_id": film["video_id"], "outcome": outcome,
+                           "priority": int(film.get("priority", priority))})
         else:
             # existing: already in flight, terminal: nothing left to do,
             # not_found: no such film. None of them is a queued job, and

@@ -644,6 +644,10 @@ _SAFE_KEYS = frozenset({
     "not_reached", "cancelled", "stopped_reason", "source_bytes_upper_bound", "stored_moments",
     "rows_seen", "rows_closed", "refunded_bytes", "attempts", "delay_seconds", "closed",
     "hint", "error", "privacy_guard",
+    # Moment-gain report (``common.face_moment_gain``): counts of films by ledger state.
+    "since", "films_requested", "films_known", "films_unknown_id", "buckets", "support",
+    "transfer", "eligible_now", "unique_films_with_two_or_more", "films_needing_a_look",
+    "moment_rows", "max_moments_for_one_film", "films_with_several_ledgers",
 })
 _ID_PATTERNS = (
     re.compile(r"telegram:-\d+:\d+"),   # a film identifier
@@ -669,7 +673,7 @@ def aggregates_only(payload: dict[str, Any]) -> dict[str, Any]:
 # Reason and cost tables are maps *by* name: their keys are vocabulary, not rows, so
 # they survive the allowlist as long as their values stay scalars.
 _MAP_KEYS = frozenset({"by_reason", "skipped", "states", "cost", "history", "guardian",
-                       "estimate", "reasons"})
+                       "estimate", "reasons", "buckets", "support", "transfer"})
 
 
 def _prune(value: Any, depth: int, *, key: str | None = None) -> Any:

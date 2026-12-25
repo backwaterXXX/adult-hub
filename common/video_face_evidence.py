@@ -475,6 +475,63 @@ def ledger_summary(conn, *, run_number: int | None = None) -> dict[str, Any]:
             "max_moments_for_one_job": int(per_film[0] or 0), "crop_bytes": int(row[4] or 0)}
 
 
+# One read for a whole set of films: the run each job would answer with today, plus
+# when it was written. ``store_moments`` clears a job's rows before writing, so a job
+# holds one run; grouping on the newest run keeps that an observation rather than an
+# assumption, and the age of the row is what separates an old single-crop record from
+# a measurement the new shape made.
+_FILM_LEDGER_SQL = """
+    WITH newest AS (
+        SELECT video_id, job_id, max(run_number) AS run_number
+        FROM video_face_evidence
+        WHERE video_id = ANY(%s)
+        GROUP BY video_id, job_id
+    )
+    SELECT e.video_id, e.job_id, e.run_number,
+           count(*) FILTER (WHERE e.moment_ordinal >= 1) AS moments,
+           count(*) FILTER (WHERE e.moment_ordinal = 0) AS ledger_rows,
+           min(e.created_at) AS oldest_at,
+           max(e.created_at) AS newest_at,
+           coalesce(sum(octet_length(e.image_bytes)), 0) AS crop_bytes
+    FROM video_face_evidence e
+    JOIN newest n ON n.video_id = e.video_id AND n.job_id = e.job_id
+                 AND n.run_number = e.run_number
+    GROUP BY e.video_id, e.job_id, e.run_number
+    ORDER BY e.video_id, newest_at DESC, e.run_number DESC, e.job_id
+    LIMIT %s
+"""
+
+
+def film_ledgers(conn, *, video_ids: Sequence[str],
+                 limit: int = 5000) -> list[dict[str, Any]]:
+    """The durable ledger of each asked-for film, one entry per job that wrote one.
+
+    Read-only, and deliberately narrower than ``ledger_summary``: that answers "how
+    big is the table", this answers "what does *this* film have". A film with no rows
+    is simply missing from the result - no row is the honest signal for "unknown", and
+    inventing one here would turn a blind spot into a measured zero.
+
+    The entries are unit records (film, job, run, moment count, age, crop bytes) and
+    stay inside the caller's process; a report aggregates them before printing.
+    """
+    chosen = [str(value) for value in video_ids if str(value or "").strip()]
+    if not chosen:
+        return []
+    cursor = conn.execute(_FILM_LEDGER_SQL, (chosen, max(1, min(int(limit), 50_000))))
+    columns = list(cursor.columns)
+    rows = []
+    for record in cursor.fetchall():
+        row = dict(zip(columns, record))
+        row["moments"] = int(row.get("moments") or 0)
+        row["ledger_rows"] = int(row.get("ledger_rows") or 0)
+        row["run_number"] = int(row.get("run_number") or 0)
+        row["crop_bytes"] = int(row.get("crop_bytes") or 0)
+        row["video_id"] = str(row.get("video_id") or "")
+        row["job_id"] = str(row.get("job_id") or "")
+        rows.append(row)
+    return rows
+
+
 def purge_evidence(conn, *, older_than_days: int = 90) -> int:
     """Drop evidence older than the retention window; the decisions stay.
 
