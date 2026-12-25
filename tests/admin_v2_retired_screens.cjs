@@ -3,10 +3,12 @@ const fs = require('node:fs');
 const path = require('node:path');
 const { adminV2Source, sourcesSource } = require('./helpers/admin_v2_scripts.cjs');
 
-// The 0.8.5 panel answers five questions: how big is the library, is the sync running,
+// The panel answers five questions: how big is the library, is the sync running,
 // is the backup good, what is broken, and where do I correct one film or one person.
 // Everything that used to be a screen of its own is now either a Maintenance tab, a
 // manual correction, or an operator tool that does not need a browser at all.
+// Usage is the exception: it is a section again, so only the other retired screens are
+// checked here.
 
 const template = fs.readFileSync('resolver/templates/admin_v2.html', 'utf8');
 const router = adminV2Source();
@@ -15,7 +17,7 @@ const staticDir = 'resolver/static/admin-v2';
 
 // 1. The retired controllers are gone from disk and from the page.
 const retiredScripts = ['automation.js', 'phash-cast.js', 'proposals.js', 'matching.js',
-  'performers.js', 'quality.js', 'admin-v2-usage.js'];
+  'performers.js', 'quality.js'];
 for (const name of retiredScripts) {
   assert.equal(fs.existsSync(path.join(staticDir, name)), false, `${name} must not ship`);
   assert.equal(template.includes(`assets-v2/${name}`), false, `${name} must not be loaded`);
@@ -70,8 +72,16 @@ assert.doesNotMatch(router, /setRuleEnabled|rule_enabled|--disable/, 'the panel 
 //    section that owns the work and say so.
 assert.match(router, /if \(route === 'automation'\)[\s\S]*?return '#start'/,
   '#automation lands on the overview');
-assert.match(router, /route === 'usage'[\s\S]*?return '#maintenance\?tab=status'/,
-  '#usage lands on the service state');
+// Usage was retired in 0.8.5 and restored later, so the address table must hand it back
+// untouched. Only the router part is checked: the Usage module itself tests its own route.
+const routerCore = fs.readFileSync('resolver/static/admin-v2/admin-v2-core.js', 'utf8');
+const rewriteTable = routerCore.slice(routerCore.indexOf('function legacyHashRewrite'),
+  routerCore.indexOf('function libraryHash'));
+assert.ok(rewriteTable.length > 200, 'the legacy address table is still in the router');
+assert.doesNotMatch(rewriteTable, /usage/i, '#usage is no longer rewritten to another section');
+assert.doesNotMatch(routerCore, /Usage is not part of the panel/,
+  'the retirement notice for Usage is gone with the redirect');
+assert.match(routerCore, /usage: \{ title: 'Usage'/, 'Usage is a routable section again');
 assert.match(router, /route === 'schedules'[\s\S]*?return target\('maintenance', 'schedules'\)/,
   '#schedules lands on the Maintenance schedules tab');
 assert.match(router, /route === 'jobs'[\s\S]*?return target\('maintenance', 'tasks'/,
@@ -86,5 +96,5 @@ assert.doesNotMatch(sources, /systemTab|#system/, 'Sources no longer writes Syst
 assert.match(template, /id="sourcesHistoryPane"|id="sourcesHistoryRows"/,
   'Sources keeps a run history of its own');
 
-console.log('PASS: the retired automation, queue, usage and audit screens are gone from the panel, '
-  + 'their addresses explain themselves, and the operator stops live outside the browser');
+console.log('PASS: the retired automation, queue and audit screens are gone from the panel, '
+  + 'Usage routes on its own address again, and the operator stops live outside the browser');

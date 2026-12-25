@@ -52,26 +52,29 @@ const textOf = node => `${node?.textContent || ''} ${(node?.children || []).map(
 const html = fs.readFileSync('resolver/templates/admin_v2.html', 'utf8');
 const routerSource = adminV2Source();
 
-// The panel is five sections. Everything else was either retired or folded into one of them.
+// The panel sections are the five of 0.8.5 plus the restored Usage. Everything else was
+// either retired or folded into one of them.
 assert.doesNotMatch(html, /data-view="operational"/, 'the shared operational view is gone');
 assert.deepEqual([...html.matchAll(/class="view"[^>]*data-view="([a-z]+)"/g)].map(([, name]) => name),
-  ['start', 'library', 'performers', 'sources', 'maintenance'],
-  'exactly five sections exist, in menu order');
+  ['start', 'library', 'performers', 'sources', 'usage', 'maintenance'],
+  'every section exists once, in menu order');
 assert.deepEqual([...html.matchAll(/data-route="([a-z]+)"/g)].map(([, name]) => name),
-  ['start', 'library', 'performers', 'sources', 'maintenance'],
-  'the sidebar exposes the five sections and nothing else');
-assert.doesNotMatch(html, /data-route="(?:automation|usage|jobs|schedules|system)"/,
+  ['start', 'library', 'performers', 'sources', 'usage', 'maintenance'],
+  'the sidebar exposes the sections and nothing else');
+assert.doesNotMatch(html, /data-route="(?:automation|jobs|schedules|system)"/,
   'no retired section keeps a menu entry');
-for (const gone of ['automationView', 'automationTabList', 'phashCastSettings', 'usageView',
+assert.match(html, /<a href="#usage" data-route="usage">/, 'Usage is a section of its own address');
+for (const gone of ['automationView', 'automationTabList', 'phashCastSettings',
   'librarySuggestionsPane', 'libraryMatchingPane', 'libraryProposalsPane',
   'performerReviewPane', 'performerNameMatchingPane', 'systemSectionTabs', 'fuzzyRows']) {
   assert.ok(!html.includes(`id="${gone}"`), `${gone} must not survive in the template`);
 }
 for (const script of ['automation.js', 'phash-cast.js', 'proposals.js', 'matching.js',
-  'performers.js', 'quality.js', 'admin-v2-usage.js']) {
+  'performers.js', 'quality.js']) {
   assert.ok(!html.includes(`assets-v2/${script}`), `${script} must not be loaded by the panel`);
   assert.ok(!fs.existsSync(`resolver/static/admin-v2/${script}`), `${script} must not ship either`);
 }
+assert.match(html, /assets-v2\/admin-v2-usage\.js/, 'the restored Usage module is loaded by the panel');
 assert.match(html, /id="performerDirectoryPane"/, 'People is a single directory screen');
 assert.match(html, /id="peopleTitle"/, 'the People section names itself');
 assert.deepEqual([...html.matchAll(/<a\b[^>]*data-maintenance-tab="([a-z]+)"/g)].map(([, name]) => name),
@@ -129,13 +132,13 @@ let detailDrawer = null;
 const primaryLabels = [...html.matchAll(/<a\b[^>]*data-route="[^"]+"[^>]*>([\s\S]*?)<\/a>/g)]
   .map(([, contents]) => contents.replace(/<span\b[^>]*aria-hidden="true"[^>]*>[\s\S]*?<\/span>/g, '')
     .replace(/<[^>]*>/g, '').replace(/&amp;/g, '&').trim());
-assert.ok(navLinks.length === 5, 'the menu has five entries');
+assert.ok(navLinks.length === 6, 'the menu has six entries');
 assert.deepEqual(navLinks.map(link => link.dataset.route),
-  ['start', 'library', 'performers', 'sources', 'maintenance'],
-  'the primary navigation exposes the five sections in order');
-assert.deepEqual(primaryLabels, ['Overview', 'Library', 'People', 'Sources', 'Maintenance'],
-  'the menu uses the five section names');
-for (const route of ['start', 'library', 'performers', 'sources', 'maintenance']) {
+  ['start', 'library', 'performers', 'sources', 'usage', 'maintenance'],
+  'the primary navigation exposes the sections in order');
+assert.deepEqual(primaryLabels, ['Overview', 'Library', 'People', 'Sources', 'Usage', 'Maintenance'],
+  'the menu uses the section names');
+for (const route of ['start', 'library', 'performers', 'sources', 'usage', 'maintenance']) {
   assert.match(routerSource, new RegExp(`\\b${route}:\\s*\\{\\s*title:`),
     `the router must define the ${route} destination`);
 }
@@ -495,6 +498,7 @@ const context = {
     library: ['Library', 'Library'],
     performers: ['People', 'People'],
     sources: ['Sources', 'Sources'],
+    usage: ['Usage', 'Usage'],
     maintenance: ['Maintenance', 'Maintenance'],
     'maintenance?tab=schedules': ['Maintenance', 'Maintenance'],
     'maintenance?tab=backups': ['Maintenance', 'Maintenance'],
@@ -514,7 +518,6 @@ const context = {
   const redirects = [
     ['#automation', '#start'],
     ['#automation?tab=phash-cast', '#start'],
-    ['#usage', '#maintenance?tab=status'],
     ['#schedules', '#maintenance?tab=schedules'],
     ['#jobs', '#maintenance?tab=tasks'],
     ['#jobs?tab=history', '#maintenance?tab=tasks&view=history'],
@@ -561,5 +564,5 @@ const context = {
   await flush();
   assert.equal(location.hash, settled, 'Forward returns to the canonical address without a rewrite loop');
 
-  console.log('PASS: five sections, an honest overview and retired addresses that explain themselves');
+  console.log('PASS: the sections including Usage route on their own addresses, retired ones explain themselves');
 })();

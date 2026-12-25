@@ -49,6 +49,7 @@
     library: { title: 'Library', intro: 'Find a film and, if something about it is wrong, correct that film.' },
     performers: { title: 'People', intro: 'Browse the person catalog and correct a name, the aliases or the profile.' },
     sources: { title: 'Sources', intro: 'Channels, synchronization history and Telegram accounts.' },
+    usage: { title: 'Usage', intro: 'Traffic this resolver served: declared playback, prewarm, and scanner or undeclared transfers, counted apart.' },
     maintenance: { title: 'Maintenance', intro: 'Tasks, schedules, backups, service state and devices.' }
   };
   const LIBRARY_TABS = ['videos', 'duplicates', 'quarantine'];
@@ -97,9 +98,10 @@
     renderLocation();
   }
   // Two migrations are handled here: screens that moved between sections, and the
-  // screens this release retired (Automation, the suggestion queues, Usage). A
+  // screens this panel retired (Automation and the suggestion queues). A
   // retired screen lands on the section that now owns the work, never on a module
-  // that no longer exists, and the notice says what happened.
+  // that no longer exists, and the notice says what happened. Usage is a section
+  // again, so its address resolves normally instead of being rewritten here.
   let legacyScreenNotice = '';
   const RETIRED_AUTOMATION_NOTICE =
     'Automation rules and face analysis are no longer part of the admin panel. '
@@ -118,11 +120,6 @@
     if (route === 'automation') {
       legacyScreenNotice = RETIRED_AUTOMATION_NOTICE;
       return '#start';
-    }
-    if (route === 'usage') {
-      legacyScreenNotice = 'Usage is not part of the panel any more. '
-        + 'Playback and scanner traffic cannot be told apart reliably yet, so no viewer count is shown.';
-      return '#maintenance?tab=status';
     }
     if (route === 'schedules') {
       return target('maintenance', 'schedules');
@@ -337,7 +334,7 @@
       readIssueFiltersFromUrl();
       state.issueFiltersInitialized = true;
     }
-    const VIEWS = ['start', 'library', 'performers', 'sources', 'maintenance'];
+    const VIEWS = ['start', 'library', 'performers', 'sources', 'usage', 'maintenance'];
     $$('.view[data-view]').forEach(node => {
       node.hidden = node.dataset.view !== (VIEWS.includes(state.route) ? state.route : 'start');
     });

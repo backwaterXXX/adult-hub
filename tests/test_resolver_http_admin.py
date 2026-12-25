@@ -74,6 +74,65 @@ class TestAdminSurface(ResolverHarness):
 
         self.assertEqual(response.status_code, 422)
 
+    def test_the_usage_summary_answer_is_never_cached(self):
+        module = self.load()
+        database = self.use_database(module)
+        seen = []
+
+        def summary(conn, *, days, include_internal):
+            seen.append((days, include_internal))
+            return {"days": days, "internal": include_internal, "by_kind": []}
+
+        module.usage_summary = summary
+
+        response = self.get(module, "/admin/usage/summary?days=30&internal=1")
+
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.headers["cache-control"], "no-store")
+        self.assertEqual(seen, [(30, True)], "the range and the scanner flag reach the read")
+        self.assertEqual(len(database.connections), 1)
+        self.assertTrue(database.connections[0].closed, "the summary connection is returned")
+
+    def test_a_blocked_client_gets_no_usage_summary_at_all(self):
+        module = self.load()
+        self.use_admin(module, blocked=True)
+        database = self.use_database(module)
+        module.usage_summary = lambda *_a, **_k: self.fail("a blocked client must not be served")
+
+        response = self.get(module, "/admin/usage/summary")
+
+        self.assertEqual(response.status_code, 404)
+        self.assertEqual(response.headers["cache-control"], "no-store")
+        self.assertEqual(database.connections, [])
+
+    def test_an_unusable_read_is_reported_instead_of_invented(self):
+        module = self.load()
+        self.use_admin(module)
+        self.use_database(module)
+
+        def broken(_conn, **_kwargs):
+            raise RuntimeError("resolver_usage_daily is gone")
+
+        module.usage_summary = broken
+
+        response = self.get(module, "/admin/usage/summary?days=90")
+
+        self.assertEqual(response.status_code, 503)
+        self.assertEqual(response.headers["cache-control"], "no-store")
+        self.assertEqual(response.json(), {"error": "usage summary unavailable"})
+        self.assertNotIn("resolver_usage_daily", response.text, "an internal name stays out of the answer")
+
+    def test_an_out_of_range_window_is_refused_before_the_read(self):
+        module = self.load()
+        self.use_admin(module)
+        database = self.use_database(module)
+        module.usage_summary = lambda *_a, **_k: self.fail("an invalid window must not be read")
+
+        too_big = self.get(module, "/admin/usage/summary?days=9999")
+
+        self.assertEqual(too_big.status_code, 422)
+        self.assertEqual(database.connections, [])
+
     def test_every_request_is_recorded_for_prometheus(self):
         module = self.load()
         metrics = self.use_metrics(module)

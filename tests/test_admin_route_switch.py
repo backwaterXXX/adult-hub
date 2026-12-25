@@ -38,6 +38,45 @@ class AdminRouteTests(unittest.TestCase):
             self.assertTrue(response.json()["token_required"])
             self.assertEqual(self.request("/admin/health/live").status_code, 200)
 
+    def test_usage_summary_stays_behind_the_admin_secret(self):
+        """The summary names accounts, addresses and user agents, so it is not public."""
+        basic = base64.b64encode(b"admin:test-token").decode()
+        connections = []
+
+        class Connection:
+            def close(self):
+                self.closed = True
+
+        class StubDb:
+            def connect(self, _url):
+                connection = Connection()
+                connections.append(connection)
+                return connection
+
+        def summary(_conn, *, days, include_internal):
+            return {"days": days, "internal": include_internal, "by_kind": []}
+
+        with patch.object(admin_module, "ADMIN_ACCESS_TOKEN", "test-token"), \
+             patch.object(admin_module, "ENABLE_ADMIN", True), \
+             patch.object(admin_module, "ADMIN_PUBLIC", False), \
+             patch.object(resolver_app, "db", StubDb()), \
+             patch.object(resolver_app, "usage_summary", summary):
+            unasked = self.request("/admin/usage/summary?days=30&internal=1")
+            bearer = self.request("/admin/usage/summary?days=30&internal=1",
+                                  headers={"Authorization": "Bearer test-token"})
+            password = self.request("/admin/usage/summary?days=30&internal=1",
+                                    headers={"Authorization": f"Basic {basic}"})
+
+        self.assertEqual(unasked.status_code, 401, "the summary is not a public read")
+        self.assertEqual(len(connections), 2,
+                         "the rejected request never reached the database, the two authorized ones did")
+        self.assertEqual([response.status_code for response in (bearer, password)], [200, 200])
+        self.assertEqual(bearer.json(), {"days": 30, "internal": True, "by_kind": []})
+        for response in (unasked, bearer, password):
+            self.assertEqual(response.headers.get("cache-control"), "no-store")
+        self.assertTrue(all(connection.closed for connection in connections),
+                        "and each read closed its connection again")
+
     def test_root_and_direct_admin_route_serve_v2(self):
         with patch.object(admin_module, "ADMIN_PUBLIC", False), \
              patch.object(admin_module, "ENABLE_ADMIN", True):
@@ -83,6 +122,13 @@ class AdminRouteTests(unittest.TestCase):
         self.assertEqual(response.status_code, 200)
         self.assertEqual(response.headers.get("cache-control"), "no-store")
         self.assertIn("renderOverviewCards", response.text)
+        # The restored Usage module is served with the panel that loads it.
+        usage = self.request("/admin/assets-v2/admin-v2-usage.js")
+        self.assertEqual(usage.status_code, 200)
+        self.assertEqual(usage.headers.get("cache-control"), "no-store")
+        self.assertIn("/admin/usage/summary", usage.text)
+        self.assertEqual(self.request("/admin/").text.count('data-route="usage"'), 1,
+                         "the panel offers Usage as one section")
         # The retired report asset is gone with the screen that loaded it.
         self.assertEqual(self.request("/admin/assets-v2/quality.js").status_code, 404)
 

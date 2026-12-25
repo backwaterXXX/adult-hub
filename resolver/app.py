@@ -192,7 +192,11 @@ async def require_optional_admin_token(request: Request, call_next):
     # secret.  Only those exact method/path pairs skip this middleware; the rest of
     # the admin API (including /video-phash/status and /video-phash/frames) stays
     # protected.
-    if token and (path in {"/admin", "/admin/v2"} or path.startswith("/admin/api/v2/")) \
+    # /admin/usage/summary answers the admin panel's Usage section and names client
+    # accounts, addresses and user agents, so it belongs behind the same secret even
+    # though it predates the /admin/api/v2 prefix.
+    panel_paths = {"/admin", "/admin/v2", "/admin/usage/summary"}
+    if token and (path in panel_paths or path.startswith("/admin/api/v2/")) \
             and not _is_client_phash_alias(request.url.path, request.method):
         if admin_module._admin_blocked(request):
             return JSONResponse({"error": "Admin access denied."}, status_code=403,
@@ -597,9 +601,15 @@ async def admin_usage_summary(
     days: int = Query(14, ge=1, le=3650),
     include_internal: bool = Query(False, alias="internal"),
 ):
-    """Persisted usage statistics: playback, prewarms, and internal scan traffic."""
+    """Persisted usage statistics: playback, prewarms, and internal scan traffic.
+
+    The panel route sits outside the ``/admin/api/v2`` no-store middleware, so the
+    answer opts out of caching here: a stale summary would silently restate
+    yesterday's traffic as current.
+    """
+    no_store = {"Cache-Control": "no-store"}
     if admin_module._admin_blocked(request):
-        return Response(status_code=404)
+        return Response(status_code=404, headers=no_store)
     def _summary():
         conn = db.connect(admin_module.HUB_DB_URL)
         try:
@@ -607,10 +617,11 @@ async def admin_usage_summary(
         finally:
             conn.close()
     try:
-        return JSONResponse(await asyncio.to_thread(_summary))
+        return JSONResponse(await asyncio.to_thread(_summary), headers=no_store)
     except Exception:
         logger.warning("Usage summary failed", exc_info=True)
-        return JSONResponse({"error": "usage summary unavailable"}, status_code=503)
+        return JSONResponse({"error": "usage summary unavailable"}, status_code=503,
+                            headers=no_store)
 
 
 @app.get("/metrics", include_in_schema=False)
