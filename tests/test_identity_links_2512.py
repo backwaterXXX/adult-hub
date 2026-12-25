@@ -4,6 +4,7 @@ No database, no network, no unit data: catalog rows and evidence records are
 fabricated fixtures; the loader tests use a recording fake connection.
 """
 
+import json
 import unittest
 
 from common.identity_link_loaders import (
@@ -19,6 +20,7 @@ from common.identity_links import (
     linked_pairs,
 )
 from common.performer_catalog import normalize_name
+from common.performer_identity_links import journal_id_claims
 
 
 def row(row_id, source, name, source_id="", active=True):
@@ -256,12 +258,77 @@ class LoaderTests(unittest.TestCase):
         self.assertEqual(stats["confirmed"], 1)
 
     def test_journal_multi_side_becomes_ambiguous_binding(self):
+        """Attribution is per pair, so both homonym pairs are vetoed - not counted once."""
         rows = [row("s1", "stashdb", "Lee Ray"), row("s2", "stashdb", "Lee Ray"),
                 row("f1", "fansdb", "Ray Lee")]
         evidence, stats = evidence_from_journal(
             [{"alias": "Ray Lee", "canonical": "Lee Ray", "undone": False}], rows)
         self.assertEqual({e.kind for e in evidence}, {"ambiguous_binding"})
-        self.assertEqual(stats["ambiguous_bindings"], 1)
+        self.assertEqual(sorted(e.pair_key() for e in evidence),
+                         [("f1", "s1"), ("f1", "s2")])
+        self.assertEqual(stats["ambiguous_bindings"], 2)
+        self.assertEqual(stats["confirmed"], 0)
+
+    def test_journal_unique_direction_survives_the_other_direction(self):
+        """The pair a unique reading produced is not demoted by an ambiguous one.
+
+        The reverse of the bug this replaced: one flag for the whole entry let the
+        unambiguous reading confirm the pairs the other reading produced as homonyms.
+        Each pair now carries its own verdict.
+        """
+        rows = [row("s1", "stashdb", "Alpha One"), row("f1", "fansdb", "Beta Two"),
+                row("f2", "fansdb", "Alpha One"), row("f3", "fansdb", "Alpha One"),
+                row("s2", "stashdb", "Beta Two")]
+        evidence, stats = evidence_from_journal(
+            [{"alias": "Alpha One", "canonical": "Beta Two", "undone": False}], rows)
+        self.assertEqual([(e.kind, e.pair_key()) for e in evidence],
+                         [("operator_decision", ("f1", "s1")),
+                          ("ambiguous_binding", ("f2", "s2")),
+                          ("ambiguous_binding", ("f3", "s2"))])
+        self.assertEqual((stats["confirmed"], stats["ambiguous_bindings"]), (1, 2))
+
+    def test_journal_payload_ids_bind_without_consulting_names(self):
+        """A merge recorded with its two catalogue rows is bound by those rows.
+
+        The spellings here are homonyms on both sides, so a name-bound reading could
+        not confirm anything - and it must not veto the pair the operator actually
+        merged, nor invent the pair the spellings happen to suggest.
+        """
+        rows = [row("stashdb:s1", "stashdb", "Lee Ray", "s1"),
+                row("stashdb:s2", "stashdb", "Lee Ray", "s2"),
+                row("fansdb:f1", "fansdb", "Ray Lee", "f1"),
+                row("fansdb:f2", "fansdb", "Ray Lee", "f2")]
+        payload = {"pairs": [{"alias": "Ray Lee", "canonical": "Lee Ray",
+                              "alias_id": "fansdb:f2", "canonical_id": "stashdb:s1"}]}
+        evidence, stats = evidence_from_journal(
+            [{"alias": "Ray Lee", "canonical": "Lee Ray", "undone": False,
+              "payload": payload}], rows)
+        self.assertEqual([(e.kind, e.pair_key()) for e in evidence],
+                         [("operator_decision", ("fansdb:f2", "stashdb:s1"))])
+        self.assertEqual((stats["confirmed"], stats["ambiguous_bindings"],
+                          stats["id_bound"]), (1, 0, 1))
+        collected, collected_stats = journal_id_claims(
+            FakeConn(tables={"performer_merge_journal"},
+                     results={"FROM performer_merge_journal":
+                              [("m-1", json.dumps(payload), None)]}),
+            {r["id"]: r for r in rows})
+        self.assertEqual([(c["left_id"], c["right_id"], c["evidence_kind"])
+                          for c in collected],
+                         [("fansdb:f2", "stashdb:s1", "operator_decision")])
+        self.assertEqual(collected_stats["id_bound"], 1)
+
+    def test_journal_payload_is_not_an_id_claim_without_ids(self):
+        """A name-only payload stays name-bound: no ids, no id-level link."""
+        rows = [row("stashdb:s1", "stashdb", "Lee Ray", "s1"),
+                row("fansdb:f1", "fansdb", "Ray Lee", "f1")]
+        collected, stats = journal_id_claims(
+            FakeConn(tables={"performer_merge_journal"},
+                     results={"FROM performer_merge_journal":
+                              [("m-1", {"pairs": [{"alias": "Ray Lee",
+                                                   "canonical": "Lee Ray"}]}, None)]}),
+            {r["id"]: r for r in rows})
+        self.assertEqual(collected, [])
+        self.assertEqual(stats["name_only"], 1)
 
     def test_journal_undone_unique_pair_becomes_reversal(self):
         rows = [row("s1", "stashdb", "Mary Jane"), row("f1", "fansdb", "Mary-Jane")]
@@ -292,7 +359,7 @@ class LoaderTests(unittest.TestCase):
                 "FROM performer_catalog_aliases": [("s1", "Mary Jane", "maryjane"),
                                                    ("f1", "Mary-Jane", "maryjane")],
                 "FROM performer_catalog": rows,
-                "FROM performer_merge_journal": [("Mary-Jane", "Mary Jane", None)],
+                "FROM performer_merge_journal": [("Mary-Jane", "Mary Jane", None, None)],
                 "FROM performer_bios": [],
                 "FROM performer_lookalike_exclusions": [],
                 "FROM performer_aliases": [],

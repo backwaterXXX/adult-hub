@@ -81,10 +81,10 @@ def load_journal_pairs(conn: Any) -> list[dict]:
     if not _table_exists(conn, "performer_merge_journal"):
         return []
     rows = fetch_all(conn, """
-        SELECT alias, canonical, undone_at FROM performer_merge_journal
+        SELECT alias, canonical, undone_at, payload FROM performer_merge_journal
     """)
-    return [{"alias": str(r[0] or ""), "canonical": str(r[1] or ""),
-             "undone": r[2] is not None} for r in rows]
+    return [{"alias": str(r[0] or ""), "canonical": str(r[1] or ""), "undone": r[2] is not None,
+             "payload": r[3]} for r in rows]
 
 
 def load_bios(conn: Any) -> list[dict]:
@@ -125,73 +125,91 @@ def _unique_side(index: dict[str, list[dict]], name: str, provider: str | None =
     return match
 
 
-def _journal_pairs(by_name: dict[str, list[dict]], alias: str, canonical: str) -> dict:
-    """Rows a merge entry binds, resolved within each provider side.
+def _journal_pairs(by_name: dict[str, list[dict]], alias: str, canonical: str) -> list[tuple]:
+    """Rows a merge entry binds, judged per direction and attributed per pair.
 
     The journal records spellings, not catalogue ids, so a pair is id-level evidence
-    only when each spelling picks exactly one row *of one provider* and the two rows
-    come from different providers. Judging uniqueness across both providers - the
-    old lookup - is what made the duplicate shape (one row per provider, which is
-    how a synchronized catalogue looks) unresolvable: the operator's own merge
-    decision was then discarded as a homonym for exactly the pairs it was about.
-    A spelling that matches several rows on one side is still ambiguous, and is
-    reported so the caller can veto the pair without ever binding it.
+    only when the direction it was read through picks exactly one row of each
+    provider. Judging uniqueness across both providers - the old lookup - is what
+    made the duplicate shape (one row per provider, which is how a synchronized
+    catalogue looks) unresolvable: the operator's own merge decision was then
+    discarded as a homonym for exactly the pairs it was about.
+
+    The opposite error is just as unsafe, and is what this replaced: one flag for the
+    whole entry let the unambiguous direction confirm the pairs the *other* direction
+    produced as a homonym. Each pair therefore carries its own verdict, and a pair an
+    ambiguous reading touches at all stays ambiguous, even when the other reading of
+    the same two spellings happened to be unique.
     """
-    pairs: list[tuple[dict, dict]] = []
-    unique = False
+    confirmed: list[tuple[str, str]] = []
+    ambiguous: list[tuple[str, str]] = []
+    rows: dict[tuple[str, str], tuple[dict, dict]] = {}
     for left_provider, right_provider in (("stashdb", "fansdb"), ("fansdb", "stashdb")):
         lefts = _unique_side(by_name, alias, left_provider)
         rights = _unique_side(by_name, canonical, right_provider)
         if not lefts or not rights:
             continue
-        if len(lefts) == 1 and len(rights) == 1:
-            pairs.append((lefts[0], rights[0]))
-            unique = True
-        else:
-            pairs.extend((left, right) for left in lefts for right in rights)
-    return {"pairs": [(left, right) for left, right in pairs
-                      if left["id"] != right["id"] and left["source"] != right["source"]],
-            "unique": unique}
+        reached = confirmed if len(lefts) == 1 and len(rights) == 1 else ambiguous
+        for left in lefts:
+            for right in rights:
+                if left["id"] == right["id"] or left["source"] == right["source"]:
+                    continue
+                key = tuple(sorted((left["id"], right["id"])))
+                rows.setdefault(key, (left, right))
+                if key not in reached:
+                    reached.append(key)
+    demoted = set(ambiguous)
+    confirmed = [key for key in confirmed if key not in demoted]
+    return [(*rows[key], True) for key in confirmed] + [(*rows[key], False) for key in ambiguous]
 
 
 def evidence_from_journal(journal: list[dict], rows: list[dict]) -> tuple[list[EvidenceRecord], dict]:
     """Merge decisions bound to exactly one active row per provider.
 
-    A journal pair whose alias or canonical spelling resolves to several rows of one
-    provider never confirms a link and never confirms a reversal: it vetoes the
-    affected cross pairs as homonyms instead.
+    Attribution is per pair: a spelling that resolves to several rows of one provider
+    never confirms the pair it produced, and never confirms a reversal either - such a
+    pair is vetoed as a homonym instead. A merge recorded with the two catalogue row
+    ids in its payload is bound by those ids, without consulting any spelling.
     """
-    by_name = _rows_by_name_key([row for row in rows if row["source"] in PROVIDERS])
+    from common.performer_identity_links import journal_id_pair
+
+    scoped = [row for row in rows if row["source"] in PROVIDERS]
+    by_name = _rows_by_name_key(scoped)
+    rows_by_id = {row["id"]: row for row in scoped}
     records: list[EvidenceRecord] = []
-    stats = {"journal_pairs": 0, "confirmed": 0, "reversed": 0,
-             "ambiguous_bindings": 0, "noop_or_unbound": 0}
-    seen: set[tuple[str, str]] = set()
+    stats = {"journal_pairs": 0, "confirmed": 0, "reversed": 0, "ambiguous_bindings": 0,
+             "noop_or_unbound": 0, "id_bound": 0}
+    seen: set[tuple[str, str, str]] = set()
     for entry in journal:
         alias, canonical = entry["alias"], entry["canonical"]
         if not alias or not canonical:
             continue
         stats["journal_pairs"] += 1
-        if flatten_name(alias) == flatten_name(canonical):
+        left, right = journal_id_pair(entry.get("payload"), rows_by_id)
+        if left and right:
+            pairs = [(rows_by_id[left], rows_by_id[right], True)]
+            stats["id_bound"] += 1
+        elif flatten_name(alias) == flatten_name(canonical):
             stats["noop_or_unbound"] += 1
             continue
-        sides = _journal_pairs(by_name, alias, canonical)
-        cross = sides["pairs"]
-        if not cross:
-            stats["noop_or_unbound"] += 1
-            continue
-        unique = sides["unique"]
-        if unique:
-            kind = "operator_reversal" if entry["undone"] else "operator_decision"
-            stats["reversed" if entry["undone"] else "confirmed"] += 1
         else:
-            kind = "ambiguous_binding"
-            stats["ambiguous_bindings"] += 1
-        for left, right in cross:
-            record_key = (kind, *sorted((left["id"], right["id"])))
+            pairs = _journal_pairs(by_name, alias, canonical)
+            if not pairs:
+                stats["noop_or_unbound"] += 1
+                continue
+        for left_row, right_row, unique in pairs:
+            if unique:
+                kind = "operator_reversal" if entry["undone"] else "operator_decision"
+                stats["reversed" if entry["undone"] else "confirmed"] += 1
+            else:
+                kind = "ambiguous_binding"
+                stats["ambiguous_bindings"] += 1
+            record_key = (kind, *sorted((left_row["id"], right_row["id"])))
             if record_key in seen:
                 continue
             seen.add(record_key)
-            records.append(EvidenceRecord(kind=kind, left_id=left["id"], right_id=right["id"]))
+            records.append(EvidenceRecord(kind=kind, left_id=left_row["id"],
+                                          right_id=right_row["id"]))
     return records, stats
 
 

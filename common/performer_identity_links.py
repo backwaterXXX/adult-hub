@@ -301,8 +301,7 @@ def journal_id_claims(conn: Any, rows_by_id: dict[str, dict]) -> tuple[list[dict
         ORDER BY created_at DESC LIMIT 5000
     """):
         stats["journal_rows"] += 1
-        payload = _resolution_payload(payload_raw)
-        left, right = _journal_pair(payload, rows_by_id)
+        left, right = journal_id_pair(payload_raw, rows_by_id)
         if not left or not right:
             stats["name_only"] += 1
             continue
@@ -322,9 +321,16 @@ def journal_id_claims(conn: Any, rows_by_id: dict[str, dict]) -> tuple[list[dict
     return claims, stats
 
 
-def _journal_pair(payload: dict, rows_by_id: dict[str, dict]) -> tuple[str, str]:
-    """The two catalogue rows a recorded merge names, if it names any."""
-    entries = payload.get("pairs")
+def journal_id_pair(payload: Any, rows_by_id: dict[str, dict]) -> tuple[str, str]:
+    """The two catalogue rows a recorded merge names, if it names any.
+
+    One definition, shared by the durable-link acquisition and the evidence loader,
+    so a merge that was recorded *with* row ids is bound by those ids on both sides
+    rather than re-resolved from a spelling. A payload without them is not an
+    id-level assertion: the caller falls back to name binding and inherits its
+    ambiguity rules.
+    """
+    entries = _resolution_payload(payload).get("pairs")
     if not isinstance(entries, list):
         return "", ""
     for entry in entries:

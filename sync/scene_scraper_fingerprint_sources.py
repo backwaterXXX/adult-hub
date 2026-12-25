@@ -110,7 +110,7 @@ def _fansdb_fingerprint_groups(fingerprint: str, algorithm: str, client: Any, to
       findScenesBySceneFingerprints(fingerprints: $fingerprints) {
         id title details date release_date duration
         studio { name }
-        performers { performer { name } }
+        performers { performer { id name } }
         tags { name }
         images { url }
         urls { url }
@@ -153,7 +153,7 @@ def _stashbox_fingerprint_groups(fingerprint: str, algorithm: str, client: Any, 
       findScenesBySceneFingerprints(fingerprints: $fingerprints) {
         id title details date release_date duration
         studio { name }
-        performers { performer { name } }
+        performers { performer { id name } }
         tags { name }
         images { url }
         urls { url }
@@ -262,9 +262,16 @@ def _scraped_scene_from_stashbox(
 ) -> _core.ScrapedScene:
     studio = item.get("studio") if isinstance(item.get("studio"), dict) else {}
     performers = item.get("performers") if isinstance(item.get("performers"), list) else []
-    names = [str((person.get("performer") or {}).get("name") or "").strip()
-             for person in performers
-             if isinstance(person, dict) and isinstance(person.get("performer"), dict)]
+    # Keep name and provider id paired: the credit is only as good as the position
+    # the id was reported at, and a name alone cannot identify anyone.
+    credits = [(person.get("performer") or {}) for person in performers
+               if isinstance(person, dict) and isinstance(person.get("performer"), dict)]
+    credited = [(str(perf.get("name") or "").strip(), str(perf.get("id") or "").strip())
+                for perf in credits]
+    credited = [(name, source_id) for name, source_id in credited if name]
+    names = [name for name, _ in credited]
+    performer_ids = [f"{source_prefix}:{source_id}" if source_id else ""
+                     for _, source_id in credited]
     tags = item.get("tags") if isinstance(item.get("tags"), list) else []
     images = item.get("images") if isinstance(item.get("images"), list) else []
     urls = item.get("urls") if isinstance(item.get("urls"), list) else []
@@ -275,7 +282,8 @@ def _scraped_scene_from_stashbox(
         duration=int(item.get("duration") or 0),
         poster_url=str((images[0] or {}).get("url") or "")
         if images and isinstance(images[0], dict) else "",
-        performers=[name for name in names if name],
+        performers=names,
+        performer_ids=performer_ids,
         tags=[str(tag.get("name") or "").strip()
               for tag in tags if isinstance(tag, dict) and tag.get("name")],
         studio=str(studio.get("name") or "").strip(),
