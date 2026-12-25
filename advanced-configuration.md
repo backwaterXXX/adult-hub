@@ -140,6 +140,7 @@ pHash result is still produced, and the parent records the attempt with
 | `PHASH_FACE_ANALYSIS_QUEUE` | `false` | Runs the dedicated background `face_analysis_worker` inside `resolver`. |
 | `FACE_CAST_AUTO_MODE` | `off` | Policy mode in `resolver`: `off`, `shadow`, or `auto`. `shadow` keeps the decision row plus one verdict code per film (would apply / blocked and why) and stores no crop, proposal, name, candidate id or cast list - the mode cannot be widened by a flag. A mode that cannot be read stops the run before anything is stored (`settings_unavailable`), so a transient database error never turns a measurement into a manual-review write. |
 | `FACE_CAST_AUTO_APPLY_ENABLED` | `false` | Independent kill switch in `resolver`; must be `true` before `AUTO` can write to `videos.performers`. |
+| `FACE_CAST_INDEPENDENT_METADATA_EVIDENCE` | `false` | Opt-in evidence-v2 independent-confirmation gate read per evaluation by `resolver`; `false` keeps the v0.8.17 legacy confirmation path unchanged. `true` reads real resolution schemas and provider-prefixed scene labels with provider-consistent scene id matching and excludes ML/phash/face-shadow/auto-cast/performer-duration derivatives. It never bypasses opt-in, gallery, promo, override or dry-run/auto parity gates. |
 | `FACE_ANALYSIS_RECOVERY_HOURS` | `1` | A `processing` row older than this lost its worker: it returns to the queue while its frames exist, otherwise it is closed as `failed`/`frames_missing`. |
 
 `tools/observe_face_shadow.py --since-hours 24` reports decisions per level and

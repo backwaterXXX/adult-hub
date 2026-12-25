@@ -144,6 +144,8 @@ services:
       - PHASH_ML_FRAMES_DIR=${PHASH_ML_FRAMES_DIR:-/data/cache/phash-ml-frames}
       - FACE_CAST_AUTO_MODE=${FACE_CAST_AUTO_MODE:-off}
       - FACE_CAST_AUTO_APPLY_ENABLED=${FACE_CAST_AUTO_APPLY_ENABLED:-false}
+      # Evidence-v2 independent-metadata confirmation gate (default OFF).
+      - FACE_CAST_INDEPENDENT_METADATA_EVIDENCE=${FACE_CAST_INDEPENDENT_METADATA_EVIDENCE:-false}
       - FACE_ANALYSIS_RECOVERY_HOURS=${FACE_ANALYSIS_RECOVERY_HOURS:-1}
       # Opt-in repeat-fetch measurement (Etap 3A / T1). Off unless RANGE_PROBE_ENABLED
       # is set. An empty RANGE_PROBE_DIR keeps events beside each job's range cache

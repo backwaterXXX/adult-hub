@@ -6,6 +6,7 @@ from dataclasses import replace
 from pathlib import Path
 from typing import Any, Optional, Tuple
 
+from common.cast_merge import SCENE_CAST_EVIDENCE_KEY
 from common.metadata_enrichment_guard import live_guard_fields
 
 logger = logging.getLogger(__name__)
@@ -176,6 +177,9 @@ def _scene_update_assignments(auto_values: dict, timestamp: int, provenance: tup
             "method": matched_source,
             "source": "fingerprint_scene" if matched_priority == 100 else "catalog_scene",
             "external_id": provenance[1],
+            # The scene's cast, recorded together with the scene id so the
+            # confirmation gate can tie a name claim to this exact match.
+            SCENE_CAST_EVIDENCE_KEY: [str(name) for name in auto_values["performers"]],
             "priority": matched_priority,
             "version": 1,
         }
