@@ -437,6 +437,52 @@ class OutputTest(ArtifactFixture):
         write_snapshot(snapshot, out)
         self.assertEqual(json.loads(out.read_text(encoding="utf-8")), snapshot)
 
+    def test_empty_git_placeholder_is_allowed(self):
+        (self.root / ".git").mkdir()
+        out = self.root / "panel" / "snapshot.json"
+        write_snapshot({}, out)
+        self.assertTrue(out.is_file())
+
+    def test_any_other_git_marker_blocks_even_via_a_parent_symlink(self):
+        for kind in ("HEAD", "objects", "worktree", "malformed", "dangling", "symlink"):
+            with self.subTest(kind=kind):
+                checkout = self.root / kind
+                checkout.mkdir()
+                marker = checkout / ".git"
+                if kind in ("HEAD", "objects"):
+                    marker.mkdir()
+                    (marker / kind).touch()
+                elif kind in ("worktree", "malformed"):
+                    marker.write_bytes(b"gitdir: ../repo" if kind == "worktree" else b"invalid")
+                else:
+                    target = checkout / "empty"
+                    if kind == "symlink":
+                        target.mkdir()
+                    marker.symlink_to(target)
+                link = self.root / (kind + "-alias")
+                link.symlink_to(checkout)
+                with self.assertRaises(SnapshotError):
+                    write_snapshot({}, link / "panel" / "snapshot.json")
+                self.assertFalse((checkout / "panel").exists())
+
+    def test_git_metadata_is_never_an_output_path(self):
+        for out in (self.root / ".git", self.root / ".git" / "snapshot.json"):
+            with self.assertRaises(SnapshotError):
+                write_snapshot({}, out)
+        self.assertFalse((self.root / ".git").exists())
+
+    def test_predictable_temp_symlink_is_never_opened_or_removed(self):
+        victim = self.root / "keep"
+        victim.write_bytes(b"original")
+        decoy = self.root / "snapshot.json.tmp"
+        decoy.symlink_to(victim)
+        out = self.root / "snapshot.json"
+        write_snapshot({}, out)
+        self.assertEqual(victim.read_bytes(), b"original")
+        self.assertTrue(decoy.is_symlink())
+        self.assertFalse(out.is_symlink())
+        self.assertEqual(json.loads(out.read_bytes()), {})
+
     def test_a_write_inside_the_project_tree_is_refused(self):
         inside = Path(__file__).resolve().parents[1] / "snapshot.json"
         with self.assertRaises(SnapshotError) as caught:

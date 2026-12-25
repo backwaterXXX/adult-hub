@@ -29,8 +29,10 @@ import json
 import math
 import os
 import re
+import stat
 import statistics
 import sys
+import tempfile
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Iterator
@@ -726,15 +728,27 @@ def _guard_text(text: str, key: str) -> None:
 
 def _is_checkout(path: Path) -> bool:
     git = path / ".git"
-    if git.is_dir():
-        return (git / "HEAD").exists()
-    if git.is_file():
-        return git.read_text(errors="ignore").startswith("gitdir:")
-    return False
+    # Sandboxes can mount an empty .git placeholder. Refuse every other
+    # marker, including symlinks, incomplete repositories and malformed files.
+    try:
+        mode = git.lstat().st_mode
+    except FileNotFoundError:
+        return False
+    except OSError as exc:
+        raise SnapshotError(f"cannot inspect checkout marker at {path}") from exc
+    if not stat.S_ISDIR(mode):
+        return True
+    try:
+        with os.scandir(git) as entries:
+            return next(entries, None) is not None
+    except OSError as exc:
+        raise SnapshotError(f"cannot inspect checkout directory at {path}") from exc
 
 
 def _assert_outside_repository(path: Path) -> None:
     resolved = path.parent.resolve()
+    if ".git" in resolved.parts or path.name == ".git":
+        raise SnapshotError("refusing to write a snapshot to Git metadata")
     probe = resolved
     while probe != probe.parent:
         if _is_checkout(probe):
@@ -753,8 +767,8 @@ def write_snapshot(snapshot: dict[str, Any], out: Path) -> None:
     _assert_outside_repository(out)
     out.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
     payload = json.dumps(snapshot, ensure_ascii=False, sort_keys=True, indent=2) + "\n"
-    temp = out.with_name(f"{out.name}.tmp")
-    descriptor = os.open(temp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    descriptor, temp_name = tempfile.mkstemp(dir=out.parent, prefix=".snapshot-", suffix=".tmp")
+    temp = Path(temp_name)
     try:
         with os.fdopen(descriptor, "w", encoding="utf-8") as handle:
             handle.write(payload)
