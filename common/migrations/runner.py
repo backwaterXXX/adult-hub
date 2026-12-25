@@ -100,6 +100,9 @@ from common.migrations.m0055_video_metadata_enrichment_guards import (
 from common.migrations.m0056_face_cast_pilot import (
     migration as face_cast_pilot,
 )
+from common.migrations.m0057_performer_identity_links import (
+    migration as performer_identity_links,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -162,6 +165,7 @@ MIGRATIONS: tuple[Migration, ...] = (
     synced_files_artwork_provenance,
     video_metadata_enrichment_guards,
     face_cast_pilot,
+    performer_identity_links,
 )
 
 
@@ -245,6 +249,7 @@ APPLICATION_TABLES: tuple[str, ...] = (
     "performer_lookalike_audits",
     "performer_lookalike_exclusions",
     "performer_merge_journal",
+    "performer_identity_links",
     "automation_rules",
     "automation_proposal_state",
     "automation_decisions",

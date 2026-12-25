@@ -26,11 +26,14 @@ from common.performer_profiles import get_override_fields, lock_profile_enrichme
 
 from sync.provider_common import (
     decode_http_payload,
+    empty_profile_read,
     link_aliases,
     match_by_name_or_alias,
     merge_stored_aliases,
+    normalize_provider_uuid,
     pause_between_requests,
     performer_aliases,
+    profile_read_result,
     resolve_api_token,
     store_photo,
 )
@@ -63,6 +66,57 @@ query SearchPerformers($name: String!) {
 """
 
 
+FIND_PERFORMER_QUERY = """
+query FindPerformerProfile($id: ID!) {
+  findPerformer(id: $id) {
+    id
+    urls {
+      url
+      type
+    }
+  }
+}
+"""
+
+
+def profile_endpoint() -> str:
+    """The FansDB endpoint profile reads use; callers check it before sending."""
+    return (os.environ.get("FANSDB_API_URL") or FANSDB_API_URL).strip()
+
+
+def fetch_performer_profile(source_id: str, token: Optional[str] = None,
+                            http_post: Optional[Callable] = None) -> Dict[str, object]:
+    """Read one performer's public profile references by FansDB-native id.
+
+    Returns ``{"found", "source_id", "urls", "endpoint", "error"}``, distinguishing
+    a failed read from an absent profile so the caller fails closed.  ``id`` and
+    ``urls`` only: an id-level assertion needs nothing else from a profile.
+    """
+    perf_uuid = normalize_provider_uuid(source_id)
+    if not perf_uuid:
+        return empty_profile_read(error="invalid_source_id")
+    endpoint = profile_endpoint()
+    api_token = _api_token(token)
+    if not api_token and http_post is None:
+        logger.debug("FansDB profile read skipped: %s not set", ENV_TOKEN_KEY)
+        return empty_profile_read(endpoint, "no_api_token")
+
+    headers = {
+        "User-Agent": USER_AGENT,
+        "ApiKey": api_token,
+        "Content-Type": "application/json",
+        "Accept": "application/json",
+    }
+    payload = {"query": FIND_PERFORMER_QUERY, "variables": {"id": perf_uuid}}
+    try:
+        data = _post_performer_query(headers, payload, http_post, api_url=endpoint,
+                                     follow_redirects=False)
+    except Exception as exc:
+        logger.debug("FansDB profile read failed (%s)", type(exc).__name__)
+        return empty_profile_read(endpoint, f"request_failed:{type(exc).__name__}")
+    return profile_read_result(perf_uuid, endpoint, data, logger)
+
+
 def _decode_http_payload(payload) -> Optional[dict]:
     """Best-effort conversion of an http_post result to parsed JSON."""
     return decode_http_payload(payload, logger)
@@ -72,9 +126,11 @@ def _api_token(token: Optional[str]) -> str:
     return resolve_api_token(token, ENV_TOKEN_KEY, "FANS_API_KEY")
 
 
-def _post_performer_query(headers: dict, payload: dict, http_post: Optional[Callable]):
+def _post_performer_query(headers: dict, payload: dict, http_post: Optional[Callable], *,
+                          api_url: Optional[str] = None,
+                          follow_redirects: bool = True):
     """POST the GraphQL query and return the decoded JSON response, or None."""
-    api_url = os.environ.get("FANSDB_API_URL", FANSDB_API_URL)
+    api_url = api_url or os.environ.get("FANSDB_API_URL", FANSDB_API_URL)
     if http_post is not None:
         wait_for_host_slot(api_url)
         raw = http_post(api_url, headers=headers, json=payload, timeout=TIMEOUT)
@@ -90,7 +146,7 @@ def _post_performer_query(headers: dict, payload: dict, http_post: Optional[Call
     if httpx is not None:
         resp = request_with_host_limit(
             httpx, "post", api_url, headers=headers, json=payload,
-            timeout=TIMEOUT, follow_redirects=True,
+            timeout=TIMEOUT, follow_redirects=follow_redirects,
         )
         status_code = getattr(resp, "status_code", 200)
         if status_code != 200:

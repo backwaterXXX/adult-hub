@@ -13,6 +13,10 @@ class ScrapedScene:
     duration: int = 0  # seconds
     poster_url: str = ""
     performers: List[str] = field(default_factory=list)
+    # The provider's own performer ids, positionally parallel to ``performers`` and
+    # empty where the payload carried none. Names can be shared; these ids are what
+    # ties a credit to one identity, so they must survive into the stored resolution.
+    performer_ids: List[str] = field(default_factory=list)
     tags: List[str] = field(default_factory=list)
     studio: str = ""
     external_id: str = ""

@@ -37,6 +37,12 @@ REASON_REJECTED_NAME = "rejected_name"
 
 _SPACES = re.compile(r"\s+")
 
+# The cast field a scene-applied ``performer_resolution`` records for the
+# independent-metadata confirmation gate. A dedicated key (not ``performers``)
+# keeps a default-off gate extension from changing what the live gate reads:
+# the resolution's cast claim is only consulted by the evidence-v2 path.
+SCENE_CAST_EVIDENCE_KEY = "scene_performers"
+
 
 def flatten_name(value: Any) -> str:
     """The comparison key for a cast name: case and spacing are not identity."""

@@ -10,6 +10,7 @@ from __future__ import annotations
 import json
 import logging
 import os
+import re
 import time
 from typing import List, Optional
 
@@ -67,6 +68,71 @@ def decode_http_payload(payload, log: logging.Logger) -> Optional[dict]:
     if isinstance(payload, str):
         return decode_str_payload(payload, log)
     return decode_response_object(payload, log)
+
+
+_CANONICAL_UUID_RE = re.compile(
+    r"^[0-9a-fA-F]{8}-(?:[0-9a-fA-F]{4}-){3}[0-9a-fA-F]{12}$")
+
+
+def normalize_provider_uuid(value) -> str:
+    """Canonical lowercase uuid text, or ``""`` for anything not exactly that shape.
+
+    Provider ids are read back out of profile URLs as identity assertions, so the
+    accepted shape is one canonical hyphenated uuid - no braces, no urn prefix, no
+    bare hex, nothing a caller could steer with punctuation.
+    """
+    text = str(value or "").strip()
+    return text.lower() if _CANONICAL_UUID_RE.match(text) else ""
+
+
+def empty_profile_read(endpoint: str = "", error: str = "") -> dict:
+    """A profile-read result that records that nothing was read."""
+    return {"found": False, "source_id": "", "urls": [], "endpoint": endpoint, "error": error}
+
+
+def profile_read_result(source_id: str, endpoint: str, data,
+                        log: logging.Logger) -> dict:
+    """Normalize a ``findPerformer`` reply into a profile-read result.
+
+    An absent profile and a broken read are different answers: the first is
+    evidence that nothing asserts the peer, the second proves nothing at all, so
+    every unusable reply returns an ``error`` code instead of looking like ``found``
+    is merely false. Only the payload's shape is checked here - the id it names must
+    be the id we asked about, or the reply is not about our row.
+    """
+    result = empty_profile_read(endpoint)
+    if data is None:
+        result["error"] = "rejected_or_empty_response"
+        return result
+    if not isinstance(data, dict):
+        result["error"] = "unusable_response"
+        return result
+    if data.get("errors"):
+        log.debug("Profile read returned %d GraphQL error(s)", len(data["errors"]))
+        result["error"] = "graphql_errors"
+        return result
+    body = data.get("data")
+    if not isinstance(body, dict) or "findPerformer" not in body:
+        result["error"] = "unusable_response"
+        return result
+    performer = body["findPerformer"]
+    if performer is None:
+        return result
+    if not isinstance(performer, dict):
+        result["error"] = "unusable_payload"
+        return result
+    returned = normalize_provider_uuid(performer.get("id"))
+    if returned != source_id:
+        result["error"] = "identity_mismatch"
+        return result
+    urls = performer.get("urls")
+    if not isinstance(urls, list):
+        result["error"] = "unusable_urls"
+        return result
+    result["found"] = True
+    result["source_id"] = returned
+    result["urls"] = urls
+    return result
 
 
 def resolve_api_token(token: Optional[str], env_key: str, fallback_env_key: str) -> str:

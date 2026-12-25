@@ -26,11 +26,14 @@ from common.performer_profiles import get_override_fields, lock_profile_enrichme
 
 from sync.provider_common import (
     decode_http_payload,
+    empty_profile_read,
     link_aliases,
     match_by_name_or_alias,
     merge_stored_aliases,
+    normalize_provider_uuid,
     pause_between_requests,
     performer_aliases,
+    profile_read_result,
     resolve_api_token,
     store_photo,
 )
@@ -62,6 +65,58 @@ query SearchPerformers($name: String!) {
 }
 """
 
+FIND_PERFORMER_QUERY = """
+query FindPerformerProfile($id: ID!) {
+  findPerformer(id: $id) {
+    id
+    urls {
+      url
+      type
+    }
+  }
+}
+"""
+
+
+def profile_endpoint() -> str:
+    """The StashDB endpoint profile reads use; callers check it before sending."""
+    return (os.environ.get("STASHDB_API_URL") or STASHDB_API_URL).strip()
+
+
+def fetch_performer_profile(source_id: str, token: Optional[str] = None,
+                            http_post: Optional[Callable] = None) -> Dict[str, object]:
+    """Read one performer's public profile references by StashDB-native id.
+
+    Returns ``{"found", "source_id", "urls", "endpoint", "error"}``.  A failed read
+    reports an ``error`` code instead of looking like an absent profile, so the
+    caller can fail closed rather than record "no backlink" for a payload it never
+    saw.  Only ``id`` and ``urls`` are selected: names, images and biographies are
+    irrelevant to an id-level assertion and have no business leaving the hub.
+    """
+    perf_uuid = normalize_provider_uuid(source_id)
+    if not perf_uuid:
+        return empty_profile_read(error="invalid_source_id")
+    endpoint = profile_endpoint()
+    api_token = _api_token(token)
+    if not api_token and http_post is None:
+        logger.debug("StashDB profile read skipped: %s not set", ENV_TOKEN_KEY)
+        return empty_profile_read(endpoint, "no_api_token")
+
+    headers = {
+        "User-Agent": USER_AGENT,
+        "ApiKey": api_token,
+        "Content-Type": "application/json",
+        "Accept": "application/json",
+    }
+    payload = {"query": FIND_PERFORMER_QUERY, "variables": {"id": perf_uuid}}
+    try:
+        data = _post_performer_query(headers, payload, http_post, api_url=endpoint,
+                                     follow_redirects=False)
+    except Exception as exc:
+        logger.debug("StashDB profile read failed (%s)", type(exc).__name__)
+        return empty_profile_read(endpoint, f"request_failed:{type(exc).__name__}")
+    return profile_read_result(perf_uuid, endpoint, data, logger)
+
 
 def _decode_http_payload(payload) -> Optional[dict]:
     """Best-effort conversion of an http_post result to parsed JSON."""
@@ -72,22 +127,25 @@ def _api_token(token: Optional[str]) -> str:
     return resolve_api_token(token, ENV_TOKEN_KEY, "STASH_API_KEY")
 
 
-def _post_performer_query(headers: dict, payload: dict, http_post: Optional[Callable]):
+def _post_performer_query(headers: dict, payload: dict, http_post: Optional[Callable], *,
+                          api_url: Optional[str] = None,
+                          follow_redirects: bool = True):
     """POST the GraphQL query and return the decoded JSON response, or None."""
+    endpoint = api_url or STASHDB_API_URL
     if http_post is not None:
-        wait_for_host_slot(STASHDB_API_URL)
+        wait_for_host_slot(endpoint)
         try:
-            raw = http_post(STASHDB_API_URL, headers=headers, json=payload, timeout=TIMEOUT)
+            raw = http_post(endpoint, headers=headers, json=payload, timeout=TIMEOUT)
         except TypeError:
             try:
-                raw = http_post(STASHDB_API_URL, json=payload, timeout=TIMEOUT)
+                raw = http_post(endpoint, json=payload, timeout=TIMEOUT)
             except TypeError:
-                raw = http_post(STASHDB_API_URL, json=payload)
+                raw = http_post(endpoint, json=payload)
         return _decode_http_payload(raw)
     if httpx is not None:
         resp = request_with_host_limit(
-            httpx, "post", STASHDB_API_URL, headers=headers, json=payload,
-            timeout=TIMEOUT, follow_redirects=True,
+            httpx, "post", endpoint, headers=headers, json=payload,
+            timeout=TIMEOUT, follow_redirects=follow_redirects,
         )
         if getattr(resp, "status_code", 200) == 200:
             return resp.json()

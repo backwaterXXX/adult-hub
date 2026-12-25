@@ -4,12 +4,19 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import re
 from typing import Any
 
 from common import face_cast_pilot as pilot
-from common.cast_merge import cast_names, flatten_name
-from common.performer_alias_names import current_name
+from common.cast_merge import SCENE_CAST_EVIDENCE_KEY, cast_names, flatten_name
+from common.performer_identity_conflicts import (
+    CONFLICT_KINDS,
+    KIND_ALIAS_SELF_NAME_MIRROR,
+    bound_alias_scope_enabled,
+    evaluate_identity_conflicts,
+    identity_link_evidence_enabled,
+)
 from common.performer_lookalikes import audit_freshness
 from common.phash_schedule_face import load_face_cast_settings
 
@@ -23,6 +30,25 @@ MIN_TEMPORAL_GAP_SECONDS = 1.0
 MAX_DRY_RUN_HOURS = 8760  # one year; matches the admin cohort-window resolver
 _DRY_RUN_SOURCES = frozenset({"phash-generation", "queue"})
 MIN_GALLERY_REFERENCES = 3
+
+# Independent-metadata evidence v2 (raport-face-auto-gate-2412 §8.3): the live
+# gate read resolution keys no writer produced and compared scene_match_source
+# literally, so no real row could ever confirm. The corrected reads are kept
+# behind a default-off switch so enabling the fix stays an operator decision.
+INDEPENDENT_METADATA_EVIDENCE_FLAG = "FACE_CAST_INDEPENDENT_METADATA_EVIDENCE"
+# Resolution-name keys the real writers emit (telegram parser, caption alias,
+# scene apply, plus the historical ``performers``/``names`` the gate already read).
+_RESOLUTION_NAME_KEYS = ("performers", "names", "performer_names", "raw_names",
+                         SCENE_CAST_EVIDENCE_KEY)
+_RESOLUTION_SCENE_ID_KEYS = ("external_id", "scene_external_id")
+_PROVIDER_ID_PREFIXES = ("stashdb", "theporndb", "fansdb", "tpdb")
+_EVIDENCE_V2_SCENE_DERIVED_MARKERS = ("performer_duration",)
+
+
+def independent_metadata_evidence_enabled() -> bool:
+    """Default-off: an unset flag never changes the live confirmation gate."""
+    raw = os.getenv(INDEPENDENT_METADATA_EVIDENCE_FLAG)
+    return str(raw or "").strip().lower() in {"1", "true", "yes", "on"}
 
 _PROMO_OR_COMPILATION_RE = re.compile(
     r"(?i)\b("
@@ -229,46 +255,15 @@ def _record_audit(
 
 
 def _resolve_performer(conn: Any, performer_id: str) -> tuple[str | None, set[str], str | None]:
-    row = conn.execute(
-        "SELECT id, name, active FROM performer_catalog WHERE id = %s",
-        (str(performer_id),),
-    ).fetchone()
-    if row is None or not bool(row[2]):
-        return None, set(), "performer_inactive_or_missing"
+    """Canonical name, asserted alias keys, and the identity-ambiguity verdict.
 
-    raw_name = str(row[1] or "").strip()
-    canonical = current_name(conn, raw_name) or raw_name
-    if not canonical:
-        return None, set(), "performer_name_missing"
-
-    alias_rows = conn.execute(
-        "SELECT alias, normalized FROM performer_catalog_aliases "
-        "WHERE performer_id = %s AND approved = TRUE",
-        (str(performer_id),),
-    ).fetchall()
-    alias_keys = {flatten_name(canonical), flatten_name(raw_name)}
-    for alias, normalized in alias_rows:
-        if alias:
-            alias_keys.add(flatten_name(alias))
-        if normalized:
-            alias_keys.add(flatten_name(normalized))
-    alias_keys.discard("")
-
-    conflict_name = conn.execute(
-        "SELECT id FROM performer_catalog "
-        "WHERE active = TRUE AND id <> %s AND lower(btrim(name)) = ANY(%s) LIMIT 1",
-        (str(performer_id), [flatten_name(canonical), flatten_name(raw_name)]),
-    ).fetchone()
-    conflict_alias = conn.execute(
-        "SELECT a.performer_id FROM performer_catalog_aliases a "
-        "JOIN performer_catalog c ON c.id = a.performer_id "
-        "WHERE c.active = TRUE AND a.approved = TRUE AND a.performer_id <> %s "
-        "AND a.normalized = ANY(%s) LIMIT 1",
-        (str(performer_id), sorted(alias_keys)),
-    ).fetchone()
-    if conflict_name is not None or conflict_alias is not None:
-        return canonical, alias_keys, "ambiguous_performer_alias"
-    return canonical, alias_keys, None
+    The conflict judgement lives in :mod:`common.performer_identity_conflicts`
+    so the writer, the read-only preview and the impact probe cannot drift, and
+    so a conflict is scored against the identity it belongs to instead of
+    against any row that happens to share a spelling.
+    """
+    report = evaluate_identity_conflicts(conn, performer_id)
+    return report["canonical"], report["alias_keys"], report["err"]
 
 
 def _check_opt_in_eligibility(
@@ -590,7 +585,93 @@ def _check_video_proposal_confirmation(
     return None
 
 
-def _find_independent_confirmation(
+def _external_id_identity(value: Any) -> tuple[str, str]:
+    """Split one provider prefix from a scene id: ``stashdb:abc`` -> (``stashdb``, ``abc``)."""
+    text = str(value or "").strip()
+    low = text.lower()
+    for provider in _PROVIDER_ID_PREFIXES:
+        marker = f"{provider}:"
+        if low.startswith(marker):
+            return provider, low[len(marker):].strip()
+    return "", low
+
+
+def _canonical_external_id(value: Any) -> str:
+    """Provider-local scene identifier without its explicit provider prefix."""
+    return _external_id_identity(value)[1]
+
+
+def _source_provider_hint(value: Any) -> str:
+    text = str(value or "").strip().lower()
+    if not text:
+        return ""
+    provider = text.split(":", 1)[0].strip()
+    return provider if provider in _PROVIDER_ID_PREFIXES else ""
+
+
+def _is_evidence_v2_scene_derived(*values: Any) -> bool:
+    """Scene matches found by searching with the candidate's own resolution."""
+    for val in values:
+        if val is None:
+            continue
+        blob = json.dumps(val, ensure_ascii=False) if isinstance(val, (dict, list)) else str(val)
+        low = blob.lower()
+        if any(marker in low for marker in _EVIDENCE_V2_SCENE_DERIVED_MARKERS):
+            return True
+    return False
+
+
+def _resolution_name_sets(resolution: Any) -> list[list[str]]:
+    """Cast lists a resolution recorded, across every writer schema variant.
+
+    Each set is one source's claim about the film's cast; they are kept apart
+    because a set that omits the candidate is a contradiction even when another
+    set names them.
+    """
+    sets: list[list[str]] = []
+    if not isinstance(resolution, dict):
+        return sets
+    for key in _RESOLUTION_NAME_KEYS:
+        raw = resolution.get(key)
+        if raw is None:
+            continue
+        if isinstance(raw, str):
+            raw = _json_val(raw, None)
+        if not isinstance(raw, list):
+            continue
+        names = [str(item) for item in raw if str(item or "").strip()]
+        if names:
+            sets.append(names)
+    return sets
+
+
+def _resolution_scene_link(resolution: Any) -> tuple[str, set[str], bool]:
+    """The scene id a resolution recorded, its provider hints, and any contradiction.
+
+    Scene ids are provider-local: a ThePornDB ``42`` is not the StashDB ``42``.
+    Explicit provider hints come from a prefixed id or a colon-prefixed method/
+    source label; generic labels such as ``catalog_scene`` add no hint.
+    """
+    if not isinstance(resolution, dict):
+        return "", set(), False
+    identities: list[tuple[str, str]] = []
+    for key in _RESOLUTION_SCENE_ID_KEYS:
+        value = str(resolution.get(key) or "").strip()
+        if value:
+            identities.append(_external_id_identity(value))
+    if not identities:
+        return "", set(), False
+    provider, canonical = identities[0]
+    conflicting = any(item != identities[0] for item in identities[1:])
+    hints = {provider} if provider else set()
+    for key in ("method", "source"):
+        hint = _source_provider_hint(resolution.get(key))
+        if hint:
+            hints.add(hint)
+    return canonical, hints, conflicting
+
+
+def _find_independent_confirmation_legacy(
     conn: Any,
     video_row: dict[str, Any],
     performer_id: str,
@@ -631,6 +712,160 @@ def _find_independent_confirmation(
     if matched_review:
         return matched_review, None
     return None, "no_independent_confirmation"
+
+
+def _find_independent_confirmation_v2(
+    conn: Any,
+    video_row: dict[str, Any],
+    performer_id: str,
+    alias_keys: set[str],
+) -> tuple[str | None, str | None]:
+    """Evidence-v2 confirmation: real writer schemas, provider labels, scene tie.
+
+    Same abstention rule as before - missing provenance, a contradiction or an
+    ambiguity never resolves in favour of the write - and strictly narrower on
+    every axis that could loosen independence: the scene route needs the link to
+    a trusted provider, the *same* scene the video currently carries, cast names
+    recorded with that scene, and provenance free of ML/fingerprint markers.
+    """
+    video_id = str(video_row["id"])
+    matched_review, review_conflict = _check_metadata_reviews(conn, video_id, alias_keys)
+    if review_conflict:
+        return None, "conflicting_metadata_sources"
+
+    resolution = _json_val(video_row.get("performer_resolution"), {})
+    name_sets = _resolution_name_sets(resolution)
+    matching = any(_names_match_aliases(names, alias_keys) for names in name_sets)
+    contradicting = any(
+        names and not _names_match_aliases(names, alias_keys) for names in name_sets
+    )
+    scene_src = str(video_row.get("scene_match_source") or "").strip()
+    scene_ext = str(video_row.get("scene_match_external_id") or "").strip()
+    scene_provider = _provider_key(scene_src)
+    scene_ext_provider, scene_id = _external_id_identity(scene_ext)
+    res_scene, res_providers, res_scene_conflict = _resolution_scene_link(resolution)
+    scene_provider_conflict = bool(
+        scene_provider and scene_ext_provider and scene_ext_provider != scene_provider
+    )
+    resolution_provider_conflict = bool(scene_provider) and (
+        len(res_providers) > 1
+        or any(hint != scene_provider for hint in res_providers)
+    )
+    # The resolution references a concrete scene; if that is not the scene the
+    # video carries now (same provider and id), the recorded cast does not
+    # describe this film's match.
+    stale_scene_link = bool(res_scene) and (
+        res_scene != scene_id
+        or res_scene_conflict
+        or scene_provider_conflict
+        or resolution_provider_conflict
+    )
+    confirmed = (
+        _check_cast_proposal_confirmation(conn, video_id, performer_id, alias_keys)
+        or _check_video_proposal_confirmation(conn, video_id, performer_id, alias_keys)
+    )
+    # Identity conflicts and stale scene provenance are vetoes before anything
+    # else may confirm: abstention is the answer when metadata disagrees.
+    if isinstance(resolution, dict) and str(resolution.get("status") or "").lower() == "conflict":
+        return None, "conflicting_metadata_sources"
+    if contradicting or stale_scene_link:
+        return None, "conflicting_metadata_sources"
+    if confirmed:
+        return confirmed, None
+    if (scene_provider and scene_id and isinstance(resolution, dict) and matching
+            and res_scene
+            and not _is_self_derived_text(scene_src, resolution.get("source"),
+                                          resolution.get("method"))
+            and not _is_evidence_v2_scene_derived(
+                scene_src, resolution.get("source"), resolution.get("method"))):
+        return f"scene_match:{scene_provider}:{scene_id}", None
+
+    if matched_review:
+        return matched_review, None
+    return None, "no_independent_confirmation"
+
+
+def _find_independent_confirmation(
+    conn: Any,
+    video_row: dict[str, Any],
+    performer_id: str,
+    alias_keys: set[str],
+) -> tuple[str | None, str | None]:
+    """The independent-metadata confirmation gate, shared by dry-run and auto.
+
+    The flag is read per evaluation so the preview and the writer in one process
+    always take the same branch on the same row (dry-run/auto parity).
+    """
+    if independent_metadata_evidence_enabled():
+        return _find_independent_confirmation_v2(conn, video_row, performer_id, alias_keys)
+    return _find_independent_confirmation_legacy(conn, video_row, performer_id, alias_keys)
+
+
+def _video_identity(conn: Any, video_row: dict[str, Any], performer_id: str) -> dict:
+    """Allow unrelated aliases only for an independently credited, single exact id."""
+    if not (bound_alias_scope_enabled() and identity_link_evidence_enabled()
+            and independent_metadata_evidence_enabled()):
+        return evaluate_identity_conflicts(conn, performer_id)
+    exact = _exact_scene_credit(conn, video_row, performer_id)
+    return evaluate_identity_conflicts(conn, performer_id, exact_credit=exact)
+
+
+def _credited_provider_identity(conn: Any, provider: str, source_id: str) -> str:
+    """The active catalogue row a provider's own performer id names, else ``""``.
+
+    Resolved by ``(source, source_id)`` - the columns the provider wrote - rather
+    than by treating the reference as a row id. A provider id and a local row id
+    are different things even when one row's primary key happens to be built from
+    the other, and this read must follow the provider's assertion.
+    """
+    rows = conn.execute(
+        "SELECT id FROM performer_catalog WHERE active = TRUE AND source = %s "
+        "AND source_id = %s LIMIT 2",
+        (provider, source_id),
+    ).fetchall()
+    return str(rows[0][0]) if len(rows) == 1 else ""
+
+
+def _exact_scene_credit(conn: Any, video_row: dict[str, Any], performer_id: str) -> dict | None:
+    """The single person a provider payload credited, identified by that provider's id.
+
+    Returns ``{"name", "provider", "source_id"}`` - the identity as the provider
+    stated it, not as this hub stored it - or ``None`` to abstain. Missing,
+    contradictory or name-only evidence abstains, so the alias gate keeps blocking.
+    """
+    resolution = _json_val(video_row.get("performer_resolution"), {})
+    provider = _provider_key(video_row.get("scene_match_source"))
+    names = resolution.get(SCENE_CAST_EVIDENCE_KEY) if isinstance(resolution, dict) else None
+    if not isinstance(names, list) or len(names) != 1 or not isinstance(names[0], str):
+        return None
+    canonical = flatten_name(names[0])
+    if (not isinstance(resolution, dict) or resolution.get("status") != "resolved"
+            or not provider
+            or resolution.get("source") != "fingerprint_scene"
+            or _provider_key(resolution.get("method")) != provider
+            or not canonical):
+        return None
+    # An internal binding the resolution recorded may not contradict the row under
+    # review. It is never the proof: those ids can be derived from a name, and an
+    # enrichment that guessed a row is exactly what this gate must not trust.
+    internal = resolution.get("performer_ids")
+    if (isinstance(internal, list) and internal
+            and [str(item or "") for item in internal] != [str(performer_id)]):
+        return None
+    refs = resolution.get("external_ids")
+    if not isinstance(refs, list) or len(refs) != len(names):
+        return None
+    credit_provider, _, source_id = str(refs[0] or "").strip().partition(":")
+    credit_provider = credit_provider.strip().casefold()
+    source_id = source_id.strip()
+    if credit_provider != provider or not source_id:
+        return None
+    if _credited_provider_identity(conn, credit_provider, source_id) != str(performer_id):
+        return None
+    source, err = _find_independent_confirmation_v2(conn, video_row, performer_id, {canonical})
+    if err or not source or not source.startswith("scene_match:"):
+        return None
+    return {"name": names[0], "provider": credit_provider, "source_id": source_id}
 
 
 def _source_revision(video_row: dict[str, Any], phash: str | None, canonical: str) -> str:
@@ -1016,7 +1251,8 @@ def evaluate_cast_qualification(
         return {**base, "verdict": "not_auto", "reason": "decision_not_auto",
                 "display_name": performer_id, "alias_keys": set(), "src_rev": None}
 
-    canonical, alias_keys, perf_err = _resolve_performer(conn, performer_id)
+    identity = _video_identity(conn, video_row, performer_id)
+    canonical, alias_keys, perf_err = identity["canonical"], identity["alias_keys"], identity["err"]
     display_name = canonical or performer_id
     src_rev = _source_revision(video_row, inputs["phash_fp"], display_name)
     verdict = {**base, "display_name": display_name, "alias_keys": alias_keys, "src_rev": src_rev}
@@ -1276,6 +1512,173 @@ def dry_run_recent_qualifications(
         "by_verdict": by_verdict,
         "by_reason": by_reason,
         "items": items,
+    }
+
+
+# A stored decision carries the confirmation inputs on the video row; the impact
+# read needs no cast column because it evaluates the confirmation gate only.
+_IMPACT_VIDEO_SELECT = (
+    "SELECT scene_match_source, scene_match_external_id, performer_resolution "
+    "FROM videos WHERE id = %s"
+)
+
+_MAX_IMPACT_ROWS = 10_000
+
+
+def _impact_route(confirming_source: str | None) -> str:
+    """Route + provider of a confirmation, reduced to a countable bucket."""
+    if not confirming_source:
+        return "none"
+    route = str(confirming_source.split(":", 1)[0])
+    if route == "scene_match":
+        provider = _provider_key(str(confirming_source).split(":", 2)[1] if ":" in confirming_source else "")
+        return f"scene_match:{provider}" if provider else "scene_match:trusted"
+    return route
+
+
+def _impact_window(hours: int | None) -> int | None:
+    if hours is None:
+        return None
+    try:
+        window = int(hours)
+    except (TypeError, ValueError):
+        raise ValueError("hours must be an integer number of hours") from None
+    if not 1 <= window <= MAX_DRY_RUN_HOURS:
+        raise ValueError(f"hours must be between 1 and {MAX_DRY_RUN_HOURS}")
+    return window
+
+
+def _impact_limit(limit: int) -> int:
+    try:
+        return max(1, min(_MAX_IMPACT_ROWS, int(limit)))
+    except (TypeError, ValueError):
+        raise ValueError("limit must be an integer") from None
+
+
+def _tally_identity_conflicts(report: dict[str, Any], conflicts: dict[str, int],
+                              released: dict[str, int]) -> tuple[int, int]:
+    """Fold one gate report into the probe's counters, returning (mirrors, truncated).
+
+    Counts only: the conflict kind is the whole story, so no row identity and no
+    name leaves here. A self-name mirror is tracked apart from the link releases
+    because it is verdict-neutral - it explains nothing about the pair.
+    """
+    tally = report["aggregate"]
+    for kind, count in tally["blocking"].items():
+        conflicts[kind] += count
+    mirrors = 0
+    for kind, count in tally["explained"].items():
+        if kind == KIND_ALIAS_SELF_NAME_MIRROR:
+            # The alias said nothing the name collision had not already said.
+            mirrors += count
+        else:
+            released[kind] += count
+    return mirrors, int(bool(tally["truncated"]))
+
+
+def independent_evidence_impact(
+    conn: Any, *, hours: int | None = None, limit: int = _MAX_IMPACT_ROWS,
+) -> dict[str, Any]:
+    """What the evidence-v2 gate would confirm on stored decisions — aggregates only.
+
+    Runs the legacy and the v2 confirmation gate side by side over the current
+    video rows and reports counters and reason/route buckets only: no film ids,
+    no names, no cast values leave this function. Rows whose performer identity
+    the live gate rejects before confirmation (missing/unresolved or ambiguous
+    alias) are counted separately and never attributed to either gate. Other
+    hard gates (opt-in, gallery, promo, override) remain outside this probe and
+    are measured by the dry-run twin. Everything it touches is a SELECT, so it
+    is safe inside a READ ONLY transaction and writes nothing even when the
+    operator runs it on the production catalog. ``hours`` and ``limit`` bound
+    the cohort the same way the dry-run twin does.
+    """
+    window = _impact_window(hours)
+    clamped = _impact_limit(limit)
+
+    where = "WHERE d.level = 'auto' AND d.performer_id IS NOT NULL"
+    params: list[Any] = []
+    if window is not None:
+        where += " AND d.created_at >= CURRENT_TIMESTAMP - make_interval(hours => %s)"
+        params.append(window)
+    rows = conn.execute(
+        f"SELECT d.video_id, d.performer_id FROM video_face_decisions d {where} "
+        "ORDER BY d.created_at DESC LIMIT %s",
+        (*params, clamped),
+    ).fetchall()
+
+    legacy: dict[str, int] = {}
+    v2: dict[str, int] = {}
+    routes: dict[str, int] = {}
+    newly_confirmed = still_confirmed = blocked_after_legacy = 0
+    missing_video = unresolved_performer = ambiguous_alias = 0
+    conflicts = dict.fromkeys(CONFLICT_KINDS, 0)
+    released = dict.fromkeys(CONFLICT_KINDS, 0)
+    mirrors = 0
+    truncated_rows = 0
+    for video_id, performer_id in rows:
+        vrow = conn.execute(_IMPACT_VIDEO_SELECT, (str(video_id),)).fetchone()
+        if vrow is None:
+            missing_video += 1
+            continue
+        video_row = {"id": str(video_id), "scene_match_source": vrow[0],
+                     "scene_match_external_id": vrow[1], "performer_resolution": vrow[2]}
+        # The gate's own judgement, so the probe counts the same reasons the
+        # writer acts on: reported whatever the link flag decides.
+        report = _video_identity(conn, video_row, str(performer_id))
+        alias_keys, perf_err = report["alias_keys"], report["err"]
+        row_mirrors, row_truncated = _tally_identity_conflicts(report, conflicts, released)
+        mirrors += row_mirrors
+        truncated_rows += row_truncated
+        if perf_err or not alias_keys:
+            # The live gate refuses this identity before confirmation; count the
+            # category, never attribute a confirmation to a blocked row.
+            if perf_err == "ambiguous_performer_alias":
+                ambiguous_alias += 1
+            else:
+                unresolved_performer += 1
+            continue
+        legacy_source, legacy_err = _find_independent_confirmation_legacy(
+            conn, video_row, str(performer_id), alias_keys)
+        v2_source, v2_err = _find_independent_confirmation_v2(
+            conn, video_row, str(performer_id), alias_keys)
+        legacy_key = "confirmed" if legacy_source else str(legacy_err or "abstained")
+        v2_key = "confirmed" if v2_source else str(v2_err or "abstained")
+        legacy[legacy_key] = legacy.get(legacy_key, 0) + 1
+        v2[v2_key] = v2.get(v2_key, 0) + 1
+        if v2_source:
+            routes[_impact_route(v2_source)] = routes.get(_impact_route(v2_source), 0) + 1
+            if legacy_source:
+                still_confirmed += 1
+            else:
+                newly_confirmed += 1
+        elif legacy_source:
+            # The extension may only tighten abstention; a row legacy confirmed and
+            # v2 refuses must be visible, not silently accepted.
+            blocked_after_legacy += 1
+    return {
+        "evaluated": len(rows),
+        "missing_video_rows": missing_video,
+        "unresolved_performers": unresolved_performer,
+        "ambiguous_performer_alias": ambiguous_alias,
+        # Alias-conflict attribution (alias-fix-2512): which kind of conflict
+        # still blocks and which one an operator-confirmed identity link
+        # explained. Counted whatever the link flag decided, and always
+        # aggregate-only - no row ids, no names.
+        "identity_conflicts": conflicts,
+        "identity_conflicts_released": released,
+        "identity_conflicts_self_name_mirrors": mirrors,
+        "identity_conflicts_truncated_rows": truncated_rows,
+        "identity_link_evidence": bool(identity_link_evidence_enabled()),
+        "identity_alias_scope": bool(bound_alias_scope_enabled()),
+        "legacy": legacy,
+        "v2": v2,
+        "delta": {
+            "confirmed_both": still_confirmed,
+            "newly_confirmed": newly_confirmed,
+            "tightened_to_abstain": blocked_after_legacy,
+        },
+        "v2_confirmation_routes": routes,
+        "writes": False,
     }
 
 
