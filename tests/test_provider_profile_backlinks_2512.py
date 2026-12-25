@@ -359,18 +359,22 @@ class Classification(unittest.TestCase):
         self.assertEqual(side(result["items"][0], ROW_A).same_provider_refs, 1)
         self.assertEqual(result["assertions"], [])
 
-    def test_an_unbound_id_is_reported_as_unbound_not_as_a_contradiction(self):
+    def test_an_unbound_peer_id_contradicts_the_pair_and_stays_flagged(self):
         profiles = {
             ("stashdb", ID_A): profile(ID_A, [url("fansdb", ID_D)]),
             ("fansdb", ID_B): ABSENT,
         }
         result, _calls = run_acquisition(profiles)
-        self.assertEqual(result["classes"], {CLASS_NO_EVIDENCE: 1})
-        asserting = side(result["items"][0], ROW_A)
+        item = result["items"][0]
+        asserting = side(item, ROW_A)
         self.assertEqual(asserting.asserted_known, ())
         self.assertEqual(asserting.unbound_refs, 1)
-        self.assertIn("unbound_assertion", result["items"][0].classification["flags"])
-        self.assertEqual(result["assertions"], [])
+        self.assertEqual(result["classes"], {CLASS_CONFLICT: 1})
+        self.assertFalse(item.classification["supports"])
+        self.assertTrue(item.classification["contradicts"])
+        self.assertIn("unbound_assertion", item.classification["flags"])
+        self.assertEqual([a["polarity"] for a in result["assertions"]],
+                         [POLARITY_CONTRADICTS])
 
     def test_a_side_naming_another_known_row_contradicts_the_pair(self):
         rows = rows_fixture() + [row(ROW_D, ID_D, "Bea Bb")]

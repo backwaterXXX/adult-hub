@@ -379,8 +379,12 @@ def classify_pair(left: SideReading, right: SideReading) -> dict:
     peer_from_right = left.row_id in right.asserted_known
     others = (set(left.asserted_known) - {right.row_id}) | (set(right.asserted_known)
                                                             - {left.row_id})
+    # A reference that names the peer provider but binds to no catalogue row is not
+    # silence: the profile points at somebody else, and "somebody we do not hold" is
+    # no reason to release the pair. It contradicts, and stays flagged as unbound.
+    unbound = left.unbound_refs + right.unbound_refs
     supporting = peer_from_left or peer_from_right
-    conflicting = bool(others)
+    conflicting = bool(others) or unbound > 0
     wide = len(left.asserted_known) > 1 or len(right.asserted_known) > 1
     confirming = int(peer_from_left) + int(peer_from_right)
     flags = _pair_flags(supporting=supporting, conflicting=conflicting,
