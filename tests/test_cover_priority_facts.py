@@ -9,6 +9,7 @@ from hashlib import sha256
 import os
 from pathlib import Path
 import tempfile
+from unittest import mock
 import unittest
 
 from tools import cover_priority_facts as facts
@@ -110,7 +111,7 @@ class FrameProbeTest(unittest.TestCase):
         class Stub:
             returncode, stdout, stderr = 0, "BEGIN\nSET\noff\n1\nROLLBACK\n", ""
 
-        facts.subprocess.run = lambda *a, **k: Stub()
-        with self.assertRaises(SystemExit):
-            facts.run_readonly("SELECT 1")
+        with mock.patch.object(facts.subprocess, "run", return_value=Stub()):
+            with self.assertRaises(SystemExit):
+                facts.run_readonly("SELECT 1")
 
