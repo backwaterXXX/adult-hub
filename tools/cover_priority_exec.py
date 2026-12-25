@@ -440,11 +440,11 @@ def read_back(db_url: str | None = None) -> dict:
         conn.close()
     earliest = min((row[3] for row in head if row[3] is not None), default=None)
     if hasattr(earliest, "isoformat"):
-        start = earliest.isoformat(timespec="s")
+        start = earliest.replace(microsecond=0).isoformat()
     elif earliest is None:
         start = None
     else:
-        start = datetime.fromtimestamp(float(earliest), tz=UTC).isoformat(timespec="s")
+        start = datetime.fromtimestamp(float(earliest), tz=UTC).replace(microsecond=0).isoformat()
     return {
         "by_state": {str(row[0]): int(row[1]) for row in states},
         "queued_by_kind": {f"{row[0]}@{row[1]}": int(row[2]) for row in head},
