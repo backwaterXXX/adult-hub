@@ -79,7 +79,9 @@ jobs:
         run: |
           set -euo pipefail
           for image in "${RESOLVER_IMAGE}" "${SYNC_IMAGE}"; do
-            for tool in catalog_automation face_cast_control apply_approved_cast undo_performer_merge; do
+            for tool in catalog_automation face_cast_control apply_approved_cast undo_performer_merge \
+                        face_only_analysis plan_phash_backfill cover_priority_exec \
+                        cover_useful_hint report_face_moment_gain; do
               echo "checking ${tool} inside ${image}"
               docker run --rm --network host -e DATABASE_URL="${OPERATOR_DB_URL}" \
                 "${image}" python3 "tools/${tool}.py" --help > /dev/null

@@ -584,7 +584,8 @@ class FaceCastPilotTest(PgTestCase):
                              {"would_apply": 1, "blocked": 1, "already_in_cast": 1})
             self.assertIn("promo_or_compilation_excluded", report["by_reason"])
             for item in report["items"]:
-                self.assertEqual(set(item), {"job_id", "video_id", "verdict", "reason"})
+                self.assertEqual(set(item),
+                                 {"job_id", "video_id", "verdict", "reason", "cast_action"})
 
             # nothing was written - no audit, no counters, no quota, no cast change
             audit_rows = self.conn.execute(

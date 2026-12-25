@@ -19,6 +19,14 @@ OPERATOR_TOOLS = (
     "tools/face_cast_control.py",
     "tools/apply_approved_cast.py",
     "tools/undo_performer_merge.py",
+    # Night batch and its measurement: a tool that is only in a checkout is not
+    # available from the image, and the batch has to spend the container's own
+    # transfer register - so the packaging gap must fail here, not at 01:00.
+    "tools/face_only_analysis.py",
+    "tools/plan_phash_backfill.py",
+    "tools/cover_priority_exec.py",
+    "tools/cover_useful_hint.py",
+    "tools/report_face_moment_gain.py",
 )
 
 

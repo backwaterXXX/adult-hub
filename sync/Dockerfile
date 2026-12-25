@@ -48,6 +48,14 @@ COPY tools/benchmark_catalog_search.py ./tools/benchmark_catalog_search.py
 COPY tools/backfill_telegram_file_sizes.py ./tools/backfill_telegram_file_sizes.py
 COPY tools/download_performer_artwork.py ./tools/download_performer_artwork.py
 COPY tools/cleanup_dead_streams.py ./tools/cleanup_dead_streams.py
+# Same reason as in the resolver image: the queue plan, the cover wave and the moment
+# report have to run against the production register, not against a host checkout
+# with its own second budget.
+COPY tools/face_only_analysis.py ./tools/face_only_analysis.py
+COPY tools/plan_phash_backfill.py ./tools/plan_phash_backfill.py
+COPY tools/cover_priority_exec.py ./tools/cover_priority_exec.py
+COPY tools/cover_useful_hint.py ./tools/cover_useful_hint.py
+COPY tools/report_face_moment_gain.py ./tools/report_face_moment_gain.py
 
 # Run as non-root: /data and /cache are volume-mounted read-write in
 # compose, so they are writable for appuser (the database lives in Postgres).

@@ -1025,6 +1025,15 @@ def _collect_block_reason(
     return None
 
 
+def cast_supplement_action(current_cast: list[str]) -> str:
+    """Which supplement this write is: the film's first name, or an added one.
+
+    One definition, read by the writer and by the preview, so the answer an
+    operator sees before a write is the label the audit carries after it.
+    """
+    return "cast_widened" if current_cast else "cast_first"
+
+
 def _write_or_simulate_cast(
     conn: Any,
     *,
@@ -1045,7 +1054,7 @@ def _write_or_simulate_cast(
     model_version: str | None,
 ) -> dict[str, Any]:
     cast_after = [*current_cast, display_name]
-    cast_action = "cast_widened" if current_cast else "cast_first"
+    cast_action = cast_supplement_action(current_cast)
     if mode == "shadow":
         _record_shadow_verdict(conn, job_id=job_id, verdict="would_apply",
                                reason="shadow_simulated")
@@ -1451,20 +1460,32 @@ def dry_run_cast_qualification(
         "confirming_source": q.get("confirming_source"),
         "would_add": verdict == "would_apply",
         "mode": mode,
+        # The shape of the supplement, not just that one would happen: whether this
+        # is the film's first cast name or another one, and what the film holds now.
+        "cast_before": list(q["current_cast"]),
+        "cast_action": (cast_supplement_action(q["current_cast"])
+                        if verdict == "would_apply" else None),
+        "would_add_names": ([q["display_name"]] if verdict == "would_apply"
+                            and "display_name" in q else []),
     }
     if mode == "auto":
+        def _refuse(**override: Any) -> dict[str, Any]:
+            # A refusal after the chain still ran must also take back the disclosed
+            # supplement, or the preview would describe a write it just denied.
+            result.update({"would_add": False, "cast_action": None, "would_add_names": [],
+                           **override})
+            return result
+
         existing = _already_recorded_auto_apply(conn, target_job or "", q["performer_id"])
         if existing is not None:
-            result.update({"verdict": existing["outcome"], "reason": existing["outcome"],
-                           "decision_id": existing["decision_id"], "would_add": False})
-            return result
+            return _refuse(verdict=existing["outcome"], reason=existing["outcome"],
+                           decision_id=existing["decision_id"])
         if verdict == "would_apply" and settings.get("pilot_enabled") and (
                 settings.get("pilot_applies_remaining") is None
                 or settings["pilot_applies_remaining"] <= 0):
             # The writer's conditional UPDATE would refuse this write; the cap is
             # reported, never consumed, by the preview.
-            result.update({"verdict": "blocked", "reason": "pilot_apply_cap_reached",
-                           "would_add": False})
+            return _refuse(verdict="blocked", reason="pilot_apply_cap_reached")
     return result
 
 
@@ -1530,7 +1551,11 @@ def dry_run_recent_qualifications(
         by_verdict[verdict] = by_verdict.get(verdict, 0) + 1
         by_reason[reason] = by_reason.get(reason, 0) + 1
         items.append({"job_id": str(job_id), "video_id": str(row_video_id),
-                      "verdict": verdict, "reason": None if verdict == "would_apply" else reason})
+                      "verdict": verdict, "reason": None if verdict == "would_apply" else reason,
+                      # Which supplement a "would_apply" is: writing the film's first name
+                      # needs its own consent, so the cohort view has to tell the two apart.
+                      # A code, never a name - the projection stays identity-free.
+                      "cast_action": result.get("cast_action")})
     return {
         "evaluated": len(rows),
         "skipped_no_identity_rows": int(skipped_shadow_rows[0] or 0),
