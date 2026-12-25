@@ -15,7 +15,6 @@ live count of what the catalog holds today. Four display rules keep it honest â€
   const AV = window.AdminV2 || {};
   const $ = selector => document.querySelector(selector);
   const ENDPOINT = `${AV.V2_API || '/admin/api/v2'}/ml/cover-stats`;
-  const LEVEL_TITLES = { auto: 'Auto', candidate: 'Candidate', no_result: 'No result' };
   const REASON_TITLES = {
     'candidate/single_moment_support': 'Candidate, one moment only',
     'candidate/margin_too_small': 'Candidate, margin too small',
@@ -206,7 +205,6 @@ live count of what the catalog holds today. Four display rules keep it honest â€
       return;
     }
     const outcomes = data.outcomes || {};
-    const levels = outcomes.levels || {};
     const images = outcomes.unique_images || {};
     const thresholds = data.thresholds || {};
     paint('#coverStatsOutcomes', [
