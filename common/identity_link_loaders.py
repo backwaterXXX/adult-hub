@@ -33,7 +33,10 @@ from common.identity_links import PROVIDERS, EvidenceRecord
 
 _SELECT_SHAPE = re.compile(r"^\s*(?:/\*[^*]*\*+(?:[^/*][^*]*\*+)*/\s*)*(select|with)\b",
                            re.IGNORECASE | re.DOTALL)
-_STASHDB_URL_RE = re.compile(r"stashdb\.com/performers?/([0-9a-fA-F-]{16,40})")
+# The synchronizers write stashdb.org URLs; an earlier revision of this pattern
+# only ever matched stashdb.com, so the bio channel silently produced nothing on
+# real data. Both spellings stay name-joined and supporting only.
+_STASHDB_URL_RE = re.compile(r"stashdb\.(?:org|com)/performers?/([0-9a-fA-F-]{16,40})")
 
 
 def fetch_all(conn: Any, sql: str, params: tuple = ()) -> list:
