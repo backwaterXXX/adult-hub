@@ -374,10 +374,10 @@ class Execute(unittest.TestCase):
     def tearDown(self) -> None:
         self.tmp.cleanup()
 
-    def _run(self, apply_flag: bool):
+    def _run(self, apply_flag: bool, **kwargs):
         import unittest.mock as mock
         with mock.patch.dict(sys.modules, self.fakes):
-            return ex.execute(self.payload, apply=apply_flag, db_url="unused")
+            return ex.execute(self.payload, apply=apply_flag, db_url="unused", **kwargs)
 
     def test_dry_run_writes_nothing(self) -> None:
         report = self._run(False)
@@ -390,6 +390,25 @@ class Execute(unittest.TestCase):
         self.assertEqual(self.calls, [])
         self.assertEqual(report["queued"], 0)
         self.assertEqual(report["wave_films"], 3)
+
+    def test_the_operator_batch_cap_bounds_the_day(self) -> None:
+        # The day affords 3 films here, so a two-batch ceiling must not invent more.
+        report = self._run(True, max_batches=2)
+        self.assertEqual(report["wave_films"], 3)
+        self.assertEqual(report["wave"]["operator_batch_cap"], 2)
+        self.assertEqual(len(self.calls), 3)
+
+    def test_the_operator_batch_cap_cuts_a_wave_larger_than_itself(self) -> None:
+        self.usage["remaining_bytes"] = 200_000_000_000
+        self.payload["films"] = 253
+        self.payload["work"] = self.payload["work"] + [
+            {"video_id": f"extra-{n}", "duration_us": 10, "rank": 100 + n, "owner": True}
+            for n in range(250)]
+        self.conn.gate_rows = [_gate_row(item["video_id"]) for item in self.payload["work"]]
+        self.conn.p90 = 1_000_000
+        report = self._run(True, max_batches=2)
+        self.assertEqual(report["wave_films"], 40)
+        self.assertEqual(report["wave"]["bytes_offered"], 40_000_000)
 
     def test_apply_uses_the_production_primitive_in_rank_order(self) -> None:
         report = self._run(True)

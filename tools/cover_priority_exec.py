@@ -314,7 +314,8 @@ def plan_size(payload: dict, usage: dict, *, now: float, day_start: float,
 GATE_SQL_TIMEOUT = "20s"
 
 
-def execute(payload: dict, *, apply: bool, db_url: str | None = None) -> dict:
+def execute(payload: dict, *, apply: bool, db_url: str | None = None,
+            max_batches: int | None = None) -> dict:
     from common import db, phash_jobs
     from common.phash_backfill import PHASH_ALGORITHM_VERSION, PHASH_DECODER_PROFILE
     from common.telegram_transfer_budget import budget_usage
@@ -371,6 +372,13 @@ def execute(payload: dict, *, apply: bool, db_url: str | None = None) -> dict:
                       already_queued=already, per_film_bytes=per_film,
                       started_all=started_all)
     report["already_queued_today"] = already
+    if max_batches is not None:
+        # The approved plan runs in batches so the measured cost can be checked
+        # between them; the operator states how many this run may start.
+        sized["operator_batch_cap"] = int(max_batches)
+        sized["films"] = min(int(sized["films"]),
+                              max(0, int(max_batches)) * int(payload["batch_limit"]))
+        sized["bytes_offered"] = sized["films"] * per_film
     report["wave"] = sized
     candidates = [item for item in work if item["video_id"] not in blocked][: int(sized["films"])]
     report["wave_films"] = len(candidates)
@@ -445,11 +453,13 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--exec-stdin", action="store_true",
                         help="Read the work list on stdin and drive the production queue")
     parser.add_argument("--apply", action="store_true", help="Actually queue the wave")
+    parser.add_argument("--batches", type=int,
+                        help="Start at most this many 20-film batches (exec mode)")
     args = parser.parse_args(argv)
 
     if args.exec_stdin:
         payload = json.loads(sys.stdin.read())
-        report = execute(payload, apply=args.apply)
+        report = execute(payload, apply=args.apply, max_batches=args.batches)
         if args.apply and report.get("queued"):
             report["read_back"] = read_back()
         print(json.dumps(report, sort_keys=True))
