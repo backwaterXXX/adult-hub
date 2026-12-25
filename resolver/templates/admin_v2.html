@@ -17,6 +17,7 @@
   <script defer src="/admin/assets-v2/admin-v2-people.js"></script>
   <script defer src="/admin/assets-v2/devices.js"></script>
   <script defer src="/admin/assets-v2/ml-statistics.js"></script>
+  <script defer src="/admin/assets-v2/cover-statistics.js"></script>
   <script defer src="/admin/assets-v2/admin-v2-main.js"></script>
   <script defer src="/admin/assets-v2/section-tabs.js"></script>
   <script defer src="/admin/assets-v2/jobs.js"></script>
@@ -539,6 +540,51 @@
           <details class="ml-stats-notes" id="mlStatsNotesDetails">
             <summary>About these numbers</summary>
             <div id="mlStatsNotes" class="ml-stats-notes-body"></div>
+          </details>
+        </section>
+
+        <section id="coverStatsView" class="panel operation-history-panel cover-stats-panel" aria-labelledby="coverStatsTitle">
+          <div class="panel-heading">
+            <div>
+              <p class="eyebrow">COVER ANALYSIS &middot; OFFLINE SNAPSHOT</p>
+              <h2 id="coverStatsTitle">Cover detection and matching statistics</h2>
+              <p class="page-intro">Read-only figures from a locally built cover snapshot: how many covers were measured, what YuNet found on them, how many matched a reference gallery, and why the rest did not. The snapshot is not part of a release, so a missing or old one is announced instead of shown as zeroes.</p>
+            </div>
+            <div class="ml-stats-actions"><button class="button button-quiet" type="button" id="coverStatsRefresh">Refresh</button></div>
+          </div>
+          <div id="coverStatsFeedback" class="catalog-feedback" role="status">No cover statistics loaded yet.</div>
+          <div id="coverStatsError" class="catalog-state" role="alert" hidden></div>
+          <div id="coverStatsState" class="state-banner" role="status" hidden></div>
+          <p id="coverStatsWindow" class="panel-footnote">No snapshot read yet.</p>
+          <h3 class="diagnostics-subheading">Coverage</h3>
+          <p class="page-intro">Films and unique covers are different units: several films can serve the same image, so independent evidence is counted per image.</p>
+          <div class="status-grid" id="coverStatsCoverage"></div>
+          <h3 class="diagnostics-subheading">Detections</h3>
+          <div class="status-grid" id="coverStatsDetections"></div>
+          <div class="ml-stats-split" id="coverStatsBands"></div>
+          <h3 class="diagnostics-subheading">Candidates and rejections</h3>
+          <p class="page-intro">A candidate cleared the similarity threshold on one cover. That is not an identity, not a cast decision, and not an accuracy rate.</p>
+          <div class="status-grid" id="coverStatsOutcomes"></div>
+          <div class="ml-stats-columns">
+            <section class="operation-history-panel" aria-labelledby="coverStatsReasonsTitle">
+              <h3 id="coverStatsReasonsTitle">Why films landed where they did</h3>
+              <div id="coverStatsReasons" class="operation-history-list" aria-live="polite"></div>
+            </section>
+            <section class="operation-history-panel" aria-labelledby="coverStatsScoresTitle">
+              <h3 id="coverStatsScoresTitle">Similarity spread</h3>
+              <div id="coverStatsScores" class="operation-history-list" aria-live="polite"></div>
+            </section>
+          </div>
+          <h3 class="diagnostics-subheading">Video confirmations</h3>
+          <p class="page-intro">Counted apart from candidates on purpose: a cover is one frame, so it cannot confirm itself with a second moment from the film.</p>
+          <div class="status-grid" id="coverStatsConfirmations"></div>
+          <h3 class="diagnostics-subheading">Actual writes in the catalog</h3>
+          <p class="page-intro">Read live from the catalog, separately from the snapshot. The catalog does not record which analysis wrote a row, so these are bounds and totals, never an attribution.</p>
+          <div class="status-grid" id="coverStatsWrites"></div>
+          <div id="coverStatsWriteRows" class="operation-history-list" aria-live="polite"></div>
+          <details class="ml-stats-notes" id="coverStatsNotesDetails">
+            <summary>About these numbers</summary>
+            <div id="coverStatsNotes" class="ml-stats-notes-body"></div>
           </details>
         </section>
           </div>
