@@ -36,6 +36,7 @@ import os
 from pathlib import Path
 import sys
 import time
+from datetime import UTC, datetime
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(REPO_ROOT))
@@ -423,9 +424,9 @@ def read_back(db_url: str | None = None) -> dict:
             (QUEUE_USER, PHASH_ALGORITHM_VERSION, PHASH_DECODER_PROFILE),
         ).fetchall()
         head = conn.execute(
-            "SELECT priority, count(*), min(available_at) FROM video_phash_jobs"
-            " WHERE submitted_by_user_id = %s AND state = 'queued' GROUP BY priority"
-            " ORDER BY priority", (QUEUE_USER,),
+            "SELECT job_kind, priority, count(*), min(available_at) FROM video_phash_jobs"
+            " WHERE submitted_by_user_id = %s AND state = 'queued' GROUP BY job_kind, priority"
+            " ORDER BY job_kind, priority", (QUEUE_USER,),
         ).fetchall()
         foreign = conn.execute(
             "SELECT count(*) FROM video_phash_jobs WHERE state IN ('queued','processing')"
@@ -437,10 +438,17 @@ def read_back(db_url: str | None = None) -> dict:
         raise
     finally:
         conn.close()
+    earliest = min((row[3] for row in head if row[3] is not None), default=None)
+    if hasattr(earliest, "isoformat"):
+        start = earliest.isoformat(timespec="s")
+    elif earliest is None:
+        start = None
+    else:
+        start = datetime.fromtimestamp(float(earliest), tz=UTC).isoformat(timespec="s")
     return {
         "by_state": {str(row[0]): int(row[1]) for row in states},
-        "queued_by_priority": {str(row[0]): int(row[1]) for row in head},
-        "first_available_at": (str(head[0][2]) if head and head[0][2] else None),
+        "queued_by_kind": {f"{row[0]}@{row[1]}": int(row[2]) for row in head},
+        "earliest_start_utc": start,
         "other_active_jobs": int(foreign[0]) if foreign else 0,
     }
 
@@ -453,10 +461,15 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--exec-stdin", action="store_true",
                         help="Read the work list on stdin and drive the production queue")
     parser.add_argument("--apply", action="store_true", help="Actually queue the wave")
+    parser.add_argument("--status", action="store_true",
+                        help="Read the queued wave back without queueing anything")
     parser.add_argument("--batches", type=int,
                         help="Start at most this many 20-film batches (exec mode)")
     args = parser.parse_args(argv)
 
+    if args.status:
+        print(json.dumps(read_back(), sort_keys=True))
+        return 0
     if args.exec_stdin:
         payload = json.loads(sys.stdin.read())
         report = execute(payload, apply=args.apply, max_batches=args.batches)
