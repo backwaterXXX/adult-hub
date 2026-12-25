@@ -325,7 +325,8 @@ def gate_conflict_hits(target_id: str, rows_by_id: dict[str, dict],
 
 
 def conflict_hits_for_connection(conn, performer_id: str, *,
-                                 use_links: bool | None = None) -> dict:
+                                 use_links: bool | None = None,
+                                 use_scope: bool | None = None) -> dict:
     """The live gate's own conflict judgement, on a real connection.
 
     :func:`gate_conflict_hits` is a re-implementation over an in-memory snapshot
@@ -333,11 +334,12 @@ def conflict_hits_for_connection(conn, performer_id: str, *,
     evaluator the auto-cast gate calls (``common.performer_identity_conflicts``),
     so a dry run reports the classification, the attribution and the verdict the
     writer would actually produce -- including whether a durable
-    ``performer_identity_links`` record explains a hit.
+    ``performer_identity_links`` record or the bound-alias scoping explains a hit.
     """
     from common.performer_identity_conflicts import evaluate_identity_conflicts
 
-    return evaluate_identity_conflicts(conn, performer_id, use_links=use_links)
+    return evaluate_identity_conflicts(conn, performer_id, use_links=use_links,
+                                       use_scope=use_scope)
 
 
 def conflict_gate_impact(targets: Iterable[str], rows: Iterable[dict],

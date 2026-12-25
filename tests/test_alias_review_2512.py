@@ -24,13 +24,13 @@ class ReviewTests(PgTestCase):
     def test_exact_scene_identity_only(self):
         self.fixture._fixture(twin=False, glued=False, loulou=True)
         self.assertEqual(self.fixture._preview(flag=False)["reason"], "ambiguous_performer_alias")
-        self.assertEqual(self.fixture._preview(flag=True)["verdict"], "would_apply")
-        self.assertEqual(self.fixture._apply(flag=True)["outcome"], "applied")
+        self.assertEqual(self.fixture._preview(flag=True, scope=True)["verdict"], "would_apply")
+        self.assertEqual(self.fixture._apply(flag=True, scope=True)["outcome"], "applied")
 
     def test_no_id_keeps_veto(self):
         self.fixture._fixture(twin=False, glued=False, loulou=True)
         self.conn.execute("UPDATE videos SET performer_resolution=performer_resolution - 'performer_ids'")
-        self.assertEqual(self.fixture._preview(flag=True)["reason"], "ambiguous_performer_alias")
+        self.assertEqual(self.fixture._preview(flag=True, scope=True)["reason"], "ambiguous_performer_alias")
 
     def test_homonyms_are_not_a_crosslink(self):
         self.fixture._fixture()
@@ -61,20 +61,20 @@ class ReviewTests(PgTestCase):
 
     def test_exact_credit_without_opt_in_still_refused(self):
         self.fixture._fixture(twin=False, glued=False, loulou=True, opt_in=False)
-        self.assertEqual(self.fixture._preview(flag=True)["verdict"], "blocked")
-        self.assertEqual(self.fixture._apply(flag=True)["outcome"], "blocked")
+        self.assertEqual(self.fixture._preview(flag=True, scope=True)["verdict"], "blocked")
+        self.assertEqual(self.fixture._apply(flag=True, scope=True)["outcome"], "blocked")
 
     def test_secondary_alias_cannot_confirm_itself(self):
         self.fixture._fixture(twin=False, glued=False, loulou=True)
         self.conn.execute("UPDATE videos SET performer_resolution=jsonb_set(performer_resolution,"
                           "'{scene_performers}', %s::jsonb)", (json.dumps(["Lulu"]),))
-        self.assertEqual(self.fixture._preview(flag=True)["reason"], "ambiguous_performer_alias")
-        self.assertEqual(self.fixture._apply(flag=True)["reason"], "ambiguous_performer_alias")
+        self.assertEqual(self.fixture._preview(flag=True, scope=True)["reason"], "ambiguous_performer_alias")
+        self.assertEqual(self.fixture._apply(flag=True, scope=True)["reason"], "ambiguous_performer_alias")
 
     def test_legacy_scene_support_cannot_release_homonym(self):
         self.fixture._fixture()
         self.fixture._confirm_link(seed.ALICE, seed.ALICE_TWIN, kind="scene_co_credit")
-        self.assertEqual(self.fixture._preview(flag=True)["reason"], "ambiguous_performer_alias")
+        self.assertEqual(self.fixture._preview(flag=True, scope=True)["reason"], "ambiguous_performer_alias")
 
     def test_late_counterclaim_seen_after_200_rows(self):
         self.fixture._fixture()
@@ -87,7 +87,7 @@ class ReviewTests(PgTestCase):
                    'test', i::text, repeat('a',64) FROM generate_series(1,210) i
         """, (seed.ALICE,))
         self.fixture._confirm_link(seed.ALICE, seed.ALICE_TWIN, status="proposed", polarity="contradicts")
-        self.assertEqual(self.fixture._preview(flag=True)["reason"], "ambiguous_performer_alias")
+        self.assertEqual(self.fixture._preview(flag=True, scope=True)["reason"], "ambiguous_performer_alias")
 
     def test_record_replay_preview_does_not_inflate_proposals(self):
         from common.performer_identity_links import record_assertions
@@ -102,3 +102,10 @@ class ReviewTests(PgTestCase):
             self.assertEqual((result["already_present"], result["proposed"]), (1, 0))
         forged = dict(candidate, status="confirmed")
         self.assertEqual(record_assertions(self.conn, [forged], dry_run=False)["invalid"], 1)
+
+    def test_manual_alias_on_target_blocks(self):
+        self.fixture._fixture(twin=False, glued=False, loulou=True)
+        self.conn.execute("UPDATE performer_catalog_aliases SET origin='reviewed' "
+                          "WHERE performer_id=%s AND normalized='lulu'", (seed.ALICE,))
+        self.assertEqual(self.fixture._preview(flag=True, scope=True)["reason"],
+                         "ambiguous_performer_alias")

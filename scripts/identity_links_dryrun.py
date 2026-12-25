@@ -30,9 +30,15 @@ from common.identity_links import (
 
 STATEMENT_TIMEOUT = "30s"
 LOCK_TIMEOUT = "1s"
-#: The live-gate twin evaluates one target with three indexed reads; the cap
-#: keeps a production dry run inside a bounded number of statements.
+#: The live-gate twin evaluates each target four times (one view per flag pair)
+#: with three indexed reads apiece; the cap keeps a production dry run inside a
+#: bounded number of statements.
 LIVE_GATE_TARGET_CAP = 500
+
+#: (use_links, use_scope) per reported view. ``baseline`` is production today, so
+#: the difference to any other view is the measured effect of that mechanism.
+LIVE_GATE_VIEWS = (("baseline", False, False), ("scope_only", False, True),
+                   ("links_only", True, False), ("both", True, True))
 
 
 def load_auto_targets(conn) -> list[str]:
@@ -44,25 +50,23 @@ def load_auto_targets(conn) -> list[str]:
     """).fetchall()]
 
 
-def live_gate_view(conn, targets: list[str], *, use_links: bool) -> dict:
-    """The writer's own verdict per target, with and without link attribution.
-
-    Counts only. ``without_links`` is the behaviour in production today, so the
-    difference between the two views is the measured effect of the flag - on the
-    real catalogue, not on a model of it.
-    """
+def live_gate_view(conn, targets: list[str], *, use_links: bool,
+                   use_scope: bool) -> dict:
+    """The writer's own verdict per target under one flag pair. Counts only."""
     from common.identity_links import conflict_hits_for_connection
 
-    scoped = targets[:LIVE_GATE_TARGET_CAP]
     blocking: dict[str, int] = {}
     released: dict[str, int] = {}
-    blocked_rows = mirrors = truncated_rows = 0
-    for target in scoped:
-        report = conflict_hits_for_connection(conn, target, use_links=use_links)
+    blocked_rows = mirrors = truncated_rows = scoped_rows = 0
+    for target in targets[:LIVE_GATE_TARGET_CAP]:
+        report = conflict_hits_for_connection(conn, target, use_links=use_links,
+                                             use_scope=use_scope)
         if report["err"] == "ambiguous_performer_alias":
             blocked_rows += 1
-        if report["aggregate"]["truncated"]:
+        tally = report["aggregate"]
+        if tally["truncated"]:
             truncated_rows += 1
+        scoped_rows += 1 if tally["released_by"]["unbound_alias_sync_overlap"] else 0
         for hit in report["hits"]:
             if hit["explained_by"] == "confirmed_identity_link":
                 released[hit["kind"]] = released.get(hit["kind"], 0) + 1
@@ -70,11 +74,19 @@ def live_gate_view(conn, targets: list[str], *, use_links: bool) -> dict:
                 mirrors += 1
             elif hit["explained_by"] is None:
                 blocking[hit["kind"]] = blocking.get(hit["kind"], 0) + 1
-    return {"targets": len(scoped), "targets_available": len(targets),
+    return {"targets": min(len(targets), LIVE_GATE_TARGET_CAP),
+            "targets_available": len(targets),
             "rows_blocked": blocked_rows, "blocking_kinds": dict(sorted(blocking.items())),
             "released_kinds": dict(sorted(released.items())),
             "self_name_mirrors": mirrors, "truncated_rows": truncated_rows,
-            "link_evidence": bool(use_links)}
+            "rows_scoped": scoped_rows, "link_evidence": bool(use_links),
+            "alias_scope": bool(use_scope)}
+
+
+def live_gate_views(conn, targets: list[str]) -> dict:
+    """The same target set judged under every flag pair, in one pass per view."""
+    return {name: live_gate_view(conn, targets, use_links=links, use_scope=scope)
+            for name, links, scope in LIVE_GATE_VIEWS}
 
 
 def build_report(conn) -> dict:
@@ -91,8 +103,7 @@ def build_report(conn) -> dict:
             "journal": snapshot["journal_stats"], "gate_impact": impact,
             "identity_links": {"loaded": snapshot["durable_links"],
                                "table": snapshot["link_counters"]},
-            "live_gate": {"without_links": live_gate_view(conn, targets, use_links=False),
-                          "with_links": live_gate_view(conn, targets, use_links=True)}}
+            "live_gate": live_gate_views(conn, targets)}
 
 
 def main(argv: list[str] | None = None) -> int:

@@ -23,6 +23,10 @@ classification per hit and an attribution step:
 
 * a hit that is only the twin's self-name alias stops counting as an
   independent reason (verdict-neutral: the name hit on the same row remains);
+* with ``FACE_CAST_BOUND_ALIAS_SCOPE`` on, a collision that involves neither the
+  identifier this decision binds nor a human-asserted alias stops blocking - but
+  only while the bound name belongs to exactly one active row, which is what
+  "the identification is unambiguous" means here;
 * with ``FACE_CAST_IDENTITY_LINK_EVIDENCE`` on, a hit on a row that has an
   operator-confirmed id-level link to the target is explained away; a row that
   merely *looks* similar, a proposed candidate, or a standing contradiction is
@@ -52,30 +56,56 @@ from common.performer_identity_links import (
 # flag is read per evaluation so a dry run can compare both verdicts in one pass.
 IDENTITY_LINK_EVIDENCE_FLAG = "FACE_CAST_IDENTITY_LINK_EVIDENCE"
 
+# Default-off twin of the above, for the second root cause. The alias test used to
+# hand every approved alias of the target to the predicate, so a string the cast
+# never writes could block the decision on a row the cast is not about either. With
+# this flag on, a collision that involves neither the identifier the decision binds
+# nor a human-asserted alias stops counting as an ambiguity.
+BOUND_ALIAS_SCOPE_FLAG = "FACE_CAST_BOUND_ALIAS_SCOPE"
+
 AMBIGUOUS_ERROR = "ambiguous_performer_alias"
 
 KIND_NAME = "name_duplicate"
 KIND_ALIAS_EXACT = "alias_exact"
 KIND_ALIAS_NORMALIZED_ONLY = "alias_normalized_only"
 KIND_ALIAS_SELF_NAME_MIRROR = "alias_self_name_mirror"
+KIND_ALIAS_UNBOUND = "alias_unbound_overlap"
 KIND_CONTRADICTION = "identity_contradiction"
 KIND_TRUNCATED = "conflict_set_truncated"
 
 #: Every kind a hit can be classified as, in reporting order.
 CONFLICT_KINDS = (
     KIND_NAME, KIND_ALIAS_EXACT, KIND_ALIAS_NORMALIZED_ONLY,
-    KIND_ALIAS_SELF_NAME_MIRROR, KIND_CONTRADICTION, KIND_TRUNCATED,
+    KIND_ALIAS_SELF_NAME_MIRROR, KIND_ALIAS_UNBOUND, KIND_CONTRADICTION,
+    KIND_TRUNCATED,
 )
+
+#: Origins the provider synchronizers write (``sync/performer_catalog_sync.py``,
+#: ``sync/fansdb_catalog_sync.py``). A collision on one of these is catalogue text
+#: copied from two sources, not a claim about who a person is. Every other origin -
+#: ``reviewed``, ``merge``, ``telegram_cast``, ``legacy``, ``manual`` or anything not
+#: listed here - is somebody's decision and always keeps blocking, so the set is
+#: deliberately small and fails closed.
+SYNC_ALIAS_ORIGINS = frozenset({"stashdb", "fansdb"})
 
 #: Rows per predicate before the hit set is considered too large to attribute;
 #: truncation blocks (fail closed) rather than releasing an unseen conflict.
 MAX_HITS_PER_PREDICATE = 25
 
 
+def _flag(name: str) -> bool:
+    raw = os.getenv(name)
+    return str(raw or "").strip().lower() in {"1", "true", "yes", "on"}
+
+
 def identity_link_evidence_enabled() -> bool:
     """True only when an operator opted into id-level link attribution."""
-    raw = os.getenv(IDENTITY_LINK_EVIDENCE_FLAG)
-    return str(raw or "").strip().lower() in {"1", "true", "yes", "on"}
+    return _flag(IDENTITY_LINK_EVIDENCE_FLAG)
+
+
+def bound_alias_scope_enabled() -> bool:
+    """True only when an operator opted into scoping the alias test."""
+    return _flag(BOUND_ALIAS_SCOPE_FLAG)
 
 
 def _casefold(text: Any) -> str:
@@ -106,13 +136,22 @@ def identity_keys(conn: Any, performer_id: str) -> dict[str, Any]:
         return {"present": False, "err": "performer_name_missing"}
 
     alias_rows = conn.execute(
-        "SELECT alias, normalized FROM performer_catalog_aliases "
+        "SELECT alias, normalized, origin FROM performer_catalog_aliases "
         "WHERE performer_id = %s AND approved = TRUE",
         (str(performer_id),),
     ).fetchall()
+    # The identifier this decision binds: the canonical and the written name, under
+    # both normalizations the alias predicate can match against. A collision on any
+    # other key is about a string the cast never uses. ``bound_keys`` is a *view* of
+    # the key space used to classify a hit; it must never be fed to the predicate,
+    # or the set of rows the gate looks at would change with it.
+    bound_keys = {flatten_name(canonical), flatten_name(raw_name),
+                  _glue(canonical), _glue(raw_name)}
     alias_keys = {flatten_name(canonical), flatten_name(raw_name)}
     surfaces = {canonical, raw_name}
-    for alias, normalized in alias_rows:
+    protected = {normalize_name(alias or "") for alias, _, origin in alias_rows
+                 if origin not in SYNC_ALIAS_ORIGINS}
+    for alias, normalized, _ in alias_rows:
         if alias:
             alias_keys.add(flatten_name(alias))
             surfaces.add(str(alias))
@@ -127,6 +166,8 @@ def identity_keys(conn: Any, performer_id: str) -> dict[str, Any]:
         "raw_name": raw_name,
         "name_keys": [flatten_name(canonical), flatten_name(raw_name)],
         "alias_keys": alias_keys,
+        "bound_keys": {k for k in bound_keys if k},
+        "protected": protected,
         "surfaces": {_casefold(s) for s in surfaces if _casefold(s)},
     }
 
@@ -144,7 +185,7 @@ def _name_hits(conn: Any, performer_id: str, name_keys: list[str]) -> tuple[list
 
 def _alias_hits(conn: Any, performer_id: str, alias_keys: list[str]) -> tuple[list, bool]:
     rows = conn.execute(
-        "SELECT a.performer_id, a.alias, a.normalized, c.name "
+        "SELECT a.performer_id, a.alias, a.normalized, c.name, a.origin "
         "FROM performer_catalog_aliases a JOIN performer_catalog c ON c.id = a.performer_id "
         "WHERE c.active = TRUE AND a.approved = TRUE AND a.performer_id <> %s "
         "AND a.normalized = ANY(%s) ORDER BY a.performer_id, a.normalized LIMIT %s",
@@ -180,7 +221,43 @@ def _links_for(conn: Any, performer_id: str, use_links: bool) -> dict[str, set[s
     return load_link_state(conn, performer_id)
 
 
-def _partition_hits(hits: list[dict], links: dict[str, set[str]], enabled: bool) -> tuple[list, list]:
+def _alias_hit_records(alias_rows: list, *, keys: dict[str, Any],
+                       name_row_ids: set[str]) -> list[dict[str, Any]]:
+    """Classify each alias row the predicate returned.
+
+    ``bound`` answers "is this the identifier the decision writes?"; ``origin``
+    answers "did a human claim this string as an identity?". Only a hit that is
+    neither, on a synchronizer-written alias, is about text rather than identity.
+    """
+    records: list[dict[str, Any]] = []
+    for other_id, alias, normalized, other_name, origin in alias_rows:
+        kind = classify_alias_hit(
+            alias=alias, other_name=other_name, name_hit=str(other_id) in name_row_ids,
+            surfaces=keys["surfaces"])
+        bound = (not _glue(alias) or not _glue(other_name) or not normalized
+                 or _glue(alias) in keys["protected"]
+                 or bool(keys["bound_keys"].intersection({normalized, _glue(alias), _glue(other_name)})))
+        if (not bound and kind != KIND_ALIAS_SELF_NAME_MIRROR
+                and str(origin or "") in SYNC_ALIAS_ORIGINS):
+            kind = KIND_ALIAS_UNBOUND
+        records.append({"kind": kind, "other_row_id": str(other_id), "bound": bound,
+                        "alias_origin": str(origin or "")})
+    return records
+
+
+def _attribute_hits(hits: list[dict[str, Any]], *, links: dict[str, set[str]],
+                    enabled: bool,
+                    unambiguous: bool) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    """Split the hits into the conflicts that block and the ones with a reason.
+
+    A self-name mirror reports the same fact as the name duplicate it hangs off, so
+    it never blocks on its own. Truncation and a confirmed contradiction always
+    block: an unreadable hit set proves nothing, and "these are two people" is
+    counter-evidence, not a release. An unbound collision is released only when the
+    bound identifier is unique in the catalogue (``unambiguous``) and the operator
+    opted into scoping; a link release needs a confirmed id-level record naming that
+    exact row. Everything else keeps the block.
+    """
     blocking: list[dict[str, Any]] = []
     explained: list[dict[str, Any]] = []
     for hit in hits:
@@ -188,95 +265,122 @@ def _partition_hits(hits: list[dict], links: dict[str, set[str]], enabled: bool)
         if hit["kind"] == KIND_ALIAS_SELF_NAME_MIRROR:
             hit["explained_by"] = "name_duplicate"
             explained.append(hit)
-            continue
-        if hit["kind"] in (KIND_TRUNCATED, KIND_CONTRADICTION):
+        elif hit["kind"] in (KIND_TRUNCATED, KIND_CONTRADICTION):
             hit["explained_by"] = None
             blocking.append(hit)
-            continue
-        if enabled and peer and peer in links["linked"] and peer not in links["contradicted"]:
+        elif (enabled and peer and peer in links["linked"]
+                and peer not in links["contradicted"]):
             hit["explained_by"] = "confirmed_identity_link"
             explained.append(hit)
-            continue
-        hit["explained_by"] = None
-        blocking.append(hit)
-
+        elif hit["kind"] == KIND_ALIAS_UNBOUND and unambiguous:
+            hit["explained_by"] = "unbound_alias_sync_overlap"
+            explained.append(hit)
+        else:
+            hit["explained_by"] = None
+            blocking.append(hit)
     return blocking, explained
+
+
+def _bound_identity_is_unique(hits: list[dict[str, Any]], *, truncated: bool) -> bool:
+    """True when the identifier this decision writes belongs to exactly one row.
+
+    The scoping release is only meaningful on top of that: if the canonical or
+    written name collides, or the hit set could not be read in full, the identity is
+    not unambiguous and an unrelated alias string stays a blocker.
+    """
+    if truncated:
+        return False
+    for hit in hits:
+        if hit["kind"] == KIND_NAME:
+            return False
+        if hit["kind"] in (KIND_ALIAS_EXACT, KIND_ALIAS_NORMALIZED_ONLY,
+                           KIND_ALIAS_SELF_NAME_MIRROR, KIND_CONTRADICTION,
+                           KIND_TRUNCATED):
+            return False
+    return True
 
 
 def evaluate_identity_conflicts(
     conn: Any, performer_id: str, *, use_links: bool | None = None,
+    use_scope: bool | None = None,
+    exact_credit: str | None = None,
 ) -> dict[str, Any]:
     """Every conflict hit on one catalogue row, attributed and classified.
 
-    Returns the live gate's triple (``canonical``, ``alias_keys``, ``err``) plus
-    the per-hit breakdown, so the writer, the dry-run port and the impact probe
-    all read one implementation.
+    Returns the live gate's triple (``canonical``, ``alias_keys``, ``err``) plus the
+    per-hit breakdown, so the writer, the dry-run port and the impact probe all read
+    one implementation. ``use_links`` and ``use_scope`` override the two default-off
+    flags for one evaluation, which is how the dry run reports both verdicts at once.
     """
     enabled = identity_link_evidence_enabled() if use_links is None else bool(use_links)
+    scoped = bound_alias_scope_enabled() if use_scope is None else bool(use_scope)
     keys = identity_keys(conn, performer_id)
     if not keys["present"]:
         return {"canonical": None, "alias_keys": set(), "err": keys["err"],
                 "hits": [], "blocking_kinds": [], "explained_kinds": [],
-                "released_kinds": [], "use_links": enabled,
+                "released_kinds": [], "use_links": enabled, "use_scope": scoped,
                 "aggregate": {"blocking": {}, "explained": {}, "rows_examined": 0,
                               "truncated": False, "links_consulted": 0,
                               "table_present": int(table_exists(conn, LINK_TABLE))}}
 
     name_rows, name_truncated = _name_hits(conn, performer_id, keys["name_keys"])
-    bound = {_glue(keys["canonical"]), _glue(keys["raw_name"])}
-    search = keys["alias_keys"] | (bound - {""}) if enabled else keys["alias_keys"]
+    search = keys["alias_keys"] | keys["bound_keys"] if enabled or scoped else keys["alias_keys"]
     alias_rows, alias_truncated = _alias_hits(conn, performer_id, sorted(search))
     links = _links_for(conn, performer_id, enabled)
     name_row_ids = {str(row[0]) for row in name_rows}
 
-    # An unrelated secondary alias may be ignored only by the video-aware
-    # caller after it proves this exact id and the unique canonical credit.
-    secondary_only = bool(enabled and alias_rows and not name_rows and not name_truncated
-                          and not alias_truncated and "" not in bound
-                          and keys["canonical"] == keys["raw_name"]
-                          and table_exists(conn, LINK_TABLE))
     hits: list[dict[str, Any]] = []
     if name_truncated or alias_truncated:
-        hits.append({"kind": KIND_TRUNCATED, "other_row_id": ""})
+        hits.append({"kind": KIND_TRUNCATED, "other_row_id": "", "bound": False,
+                     "alias_origin": ""})
     for other_id, _other_name in name_rows:
-        hits.append({"kind": KIND_NAME, "other_row_id": str(other_id)})
+        hits.append({"kind": KIND_NAME, "other_row_id": str(other_id), "bound": True,
+                     "alias_origin": ""})
     hit_rows = {str(row[0]) for row in name_rows} | {str(row[0]) for row in alias_rows}
-    for other_id, alias, _normalized, other_name in alias_rows:
-        if (not _glue(alias) or not _glue(other_name) or not _normalized
-                or bound.intersection({_glue(alias), _glue(other_name), _normalized})):
-            secondary_only = False
-        kind = classify_alias_hit(
-            alias=alias, other_name=other_name, name_hit=str(other_id) in name_row_ids,
-            surfaces=keys["surfaces"])
-        hits.append({"kind": kind, "other_row_id": str(other_id)})
+    hits.extend(_alias_hit_records(alias_rows, keys=keys, name_row_ids=name_row_ids))
     for other_id in sorted(links["contradicted"]):
         # A confirmed "these are two people" claim turns the overlap into proof
         # of a real homonym, and it outranks any supporting link on that row.
         if other_id in hit_rows:
-            hits.append({"kind": KIND_CONTRADICTION, "other_row_id": other_id})
+            hits.append({"kind": KIND_CONTRADICTION, "other_row_id": other_id,
+                         "bound": False, "alias_origin": ""})
 
-    blocking, explained = _partition_hits(hits, links, enabled)
+    # Catalogue-only probes cannot establish a video's independent identity.
+    scoped_proof = (scoped and enabled and exact_credit == keys["canonical"] == keys["raw_name"]
+                    and bool(_glue(exact_credit)) and table_exists(conn, LINK_TABLE)
+                    and not links["contradicted"])
+    unambiguous = scoped_proof and _bound_identity_is_unique(
+        hits, truncated=bool(name_truncated or alias_truncated))
+    blocking, explained = _attribute_hits(hits, links=links, enabled=enabled,
+                                          unambiguous=unambiguous)
 
     def kinds(rows: list[dict[str, Any]]) -> list[str]:
         return sorted({row["kind"] for row in rows})
 
-    released = [row for row in explained if row["explained_by"] == "confirmed_identity_link"]
+    def by_reason(reason: str) -> list[dict[str, Any]]:
+        return [row for row in explained if row["explained_by"] == reason]
+
+    linked = by_reason("confirmed_identity_link")
+    scoped_hits = by_reason("unbound_alias_sync_overlap")
     return {
         "canonical": keys["canonical"],
         "alias_keys": keys["alias_keys"],
         "err": AMBIGUOUS_ERROR if blocking else None,
-        "secondary_only": secondary_only and not links["contradicted"],
         "hits": hits,
         "blocking_kinds": kinds(blocking),
         "explained_kinds": kinds(explained),
-        "released_kinds": kinds(released),
+        "released_kinds": kinds(linked),
+        "scoped_kinds": kinds(scoped_hits),
         "use_links": enabled,
+        "use_scope": scoped,
         "aggregate": {
             "blocking": _count_by_kind(blocking),
             "explained": _count_by_kind(explained),
             "rows_examined": len(name_rows) + len(alias_rows),
             "truncated": bool(name_truncated or alias_truncated),
             "links_consulted": len(links["linked"]) + len(links["contradicted"]),
+            "released_by": {"confirmed_identity_link": len(linked),
+                            "unbound_alias_sync_overlap": len(scoped_hits)},
             "table_present": int(table_exists(conn, LINK_TABLE)),
         },
     }
@@ -291,7 +395,9 @@ def _count_by_kind(rows: list[dict[str, Any]]) -> dict[str, int]:
 
 def resolve_performer_identity(
     conn: Any, performer_id: str, *, use_links: bool | None = None,
+    use_scope: bool | None = None,
 ) -> tuple[str | None, set[str], str | None]:
     """The gate's own triple: ``(canonical, alias_keys, error)``."""
-    report = evaluate_identity_conflicts(conn, performer_id, use_links=use_links)
+    report = evaluate_identity_conflicts(conn, performer_id, use_links=use_links,
+                                        use_scope=use_scope)
     return report["canonical"], report["alias_keys"], report["err"]

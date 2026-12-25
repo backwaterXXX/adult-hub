@@ -36,7 +36,10 @@ import os
 from typing import Any
 
 from common import db
-from common.performer_identity_conflicts import IDENTITY_LINK_EVIDENCE_FLAG
+from common.performer_identity_conflicts import (
+    BOUND_ALIAS_SCOPE_FLAG,
+    IDENTITY_LINK_EVIDENCE_FLAG,
+)
 from common.performer_identity_links import (
     LINK_TABLE,
     assertion_stats,
@@ -75,15 +78,14 @@ def _require_table(conn: Any) -> None:
 
 def _read_report(conn: Any, *, limit: int) -> dict:
     """Aggregates for ``stats``/``acquire``; no names, no unit rows."""
-    from scripts.identity_links_dryrun import live_gate_view, load_auto_targets
+    from scripts.identity_links_dryrun import live_gate_views, load_auto_targets
 
     targets = load_auto_targets(conn)
     return {
         "link_table": link_counters(conn),
         "acquirable": assertion_stats(conn, limit=limit),
-        "gate": {"without_links": live_gate_view(conn, targets, use_links=False),
-                 "with_links": live_gate_view(conn, targets, use_links=True)},
-        "flag": IDENTITY_LINK_EVIDENCE_FLAG,
+        "gate": live_gate_views(conn, targets),
+        "flags": [IDENTITY_LINK_EVIDENCE_FLAG, BOUND_ALIAS_SCOPE_FLAG],
     }
 
 

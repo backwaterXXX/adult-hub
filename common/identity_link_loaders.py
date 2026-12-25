@@ -122,12 +122,41 @@ def _unique_side(index: dict[str, list[dict]], name: str, provider: str | None =
     return match
 
 
+def _journal_pairs(by_name: dict[str, list[dict]], alias: str, canonical: str) -> dict:
+    """Rows a merge entry binds, resolved within each provider side.
+
+    The journal records spellings, not catalogue ids, so a pair is id-level evidence
+    only when each spelling picks exactly one row *of one provider* and the two rows
+    come from different providers. Judging uniqueness across both providers - the
+    old lookup - is what made the duplicate shape (one row per provider, which is
+    how a synchronized catalogue looks) unresolvable: the operator's own merge
+    decision was then discarded as a homonym for exactly the pairs it was about.
+    A spelling that matches several rows on one side is still ambiguous, and is
+    reported so the caller can veto the pair without ever binding it.
+    """
+    pairs: list[tuple[dict, dict]] = []
+    unique = False
+    for left_provider, right_provider in (("stashdb", "fansdb"), ("fansdb", "stashdb")):
+        lefts = _unique_side(by_name, alias, left_provider)
+        rights = _unique_side(by_name, canonical, right_provider)
+        if not lefts or not rights:
+            continue
+        if len(lefts) == 1 and len(rights) == 1:
+            pairs.append((lefts[0], rights[0]))
+            unique = True
+        else:
+            pairs.extend((left, right) for left in lefts for right in rights)
+    return {"pairs": [(left, right) for left, right in pairs
+                      if left["id"] != right["id"] and left["source"] != right["source"]],
+            "unique": unique}
+
+
 def evidence_from_journal(journal: list[dict], rows: list[dict]) -> tuple[list[EvidenceRecord], dict]:
     """Merge decisions bound to exactly one active row per provider.
 
-    A journal pair whose alias or canonical spelling resolves to several rows
-    (or to rows of a single provider) never confirms a link and never confirms
-    a reversal: it vetoes the affected cross pairs as homonyms instead.
+    A journal pair whose alias or canonical spelling resolves to several rows of one
+    provider never confirms a link and never confirms a reversal: it vetoes the
+    affected cross pairs as homonyms instead.
     """
     by_name = _rows_by_name_key([row for row in rows if row["source"] in PROVIDERS])
     records: list[EvidenceRecord] = []
@@ -142,16 +171,12 @@ def evidence_from_journal(journal: list[dict], rows: list[dict]) -> tuple[list[E
         if flatten_name(alias) == flatten_name(canonical):
             stats["noop_or_unbound"] += 1
             continue
-        lefts = _unique_side(by_name, alias)
-        rights = _unique_side(by_name, canonical)
-        cross = [(left, right) for left in lefts for right in rights
-                 if left["id"] != right["id"]
-                 and left["source"] in PROVIDERS and right["source"] in PROVIDERS
-                 and left["source"] != right["source"]]
+        sides = _journal_pairs(by_name, alias, canonical)
+        cross = sides["pairs"]
         if not cross:
             stats["noop_or_unbound"] += 1
             continue
-        unique = len(lefts) == 1 and len(rights) == 1
+        unique = sides["unique"]
         if unique:
             kind = "operator_reversal" if entry["undone"] else "operator_decision"
             stats["reversed" if entry["undone"] else "confirmed"] += 1

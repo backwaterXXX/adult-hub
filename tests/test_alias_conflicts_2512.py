@@ -13,7 +13,7 @@ Four root causes make the alias gate block identities that are not ambiguous:
 
 Everything here runs on synthetic rows in the disposable test database. The
 guard cases (true homonyms, unproven twins, contradictions, missing opt-in,
-manual overrides, the default-off flag) must keep blocking, before and after.
+manual overrides, the two default-off flags) must keep blocking, before and after.
 """
 
 from __future__ import annotations
@@ -30,7 +30,9 @@ from common.face_cast_auto import (
     normalize_source_key,
 )
 from common.performer_identity_conflicts import (
+    BOUND_ALIAS_SCOPE_FLAG,
     IDENTITY_LINK_EVIDENCE_FLAG,
+    bound_alias_scope_enabled,
     evaluate_identity_conflicts,
     identity_link_evidence_enabled,
 )
@@ -60,10 +62,13 @@ class AliasConflict2512Test(PgTestCase):
             "FACE_CAST_AUTO_MODE": "auto",
             "FACE_CAST_AUTO_APPLY_ENABLED": "true",
             "FACE_CAST_INDEPENDENT_METADATA_EVIDENCE": "true",
+            IDENTITY_LINK_EVIDENCE_FLAG: "false",
+            BOUND_ALIAS_SCOPE_FLAG: "false",
         }
 
     # ---------------------------------------------------------------- seed
-    def _row(self, row_id: str, source: str, name: str, *aliases: str) -> None:
+    def _row(self, row_id: str, source: str, name: str, *aliases: str,
+             asserted: bool = False) -> None:
         self.conn.execute(
             "INSERT INTO performer_catalog (id, source, source_id, name, active) "
             "VALUES (%s, %s, %s, %s, true) ON CONFLICT (id) DO NOTHING",
@@ -71,12 +76,16 @@ class AliasConflict2512Test(PgTestCase):
         )
         from common.performer_catalog import normalize_name
 
+        # ``asserted`` marks an alias a human approved (reviewed) rather than one a
+        # synchronizer copied from the provider, which is the whole distinction the
+        # scoping release rests on.
+        origin = "reviewed" if asserted else source
         for alias in dict.fromkeys([name, *aliases]):
             self.conn.execute(
                 "INSERT INTO performer_catalog_aliases (performer_id, alias, normalized, "
                 "origin, approved) VALUES (%s, %s, %s, %s, true) "
                 "ON CONFLICT (performer_id, normalized, origin) DO NOTHING",
-                (row_id, alias, normalize_name(alias), source),
+                (row_id, alias, normalize_name(alias), origin),
             )
 
     def _eligible(self, row_id: str, *, opt_in: bool = True,
@@ -154,7 +163,7 @@ class AliasConflict2512Test(PgTestCase):
         )
 
     def _fixture(self, *, twin: bool = True, glued: bool = True, loulou: bool = False,
-                 opt_in: bool = True) -> None:
+                 opt_in: bool = True, asserted: bool = False) -> None:
         self._row(ALICE, "stashdb", "Alice Able", "Able A")
         self._video(performer_id=ALICE)
         self._gallery(ALICE)
@@ -165,13 +174,29 @@ class AliasConflict2512Test(PgTestCase):
             self._row(CARLA, "stashdb", "Carla Cruz")
             self._row(CARLA_GLUED, "fansdb", "CarlaCruz")
         if loulou:
-            self._row(LOULOU, "fansdb", "Lou Lou", "Lulu")
+            self._row(LOULOU, "fansdb", "Lou Lou", "Lulu", asserted=asserted)
             self.conn.execute(
                 "INSERT INTO performer_catalog_aliases (performer_id, alias, normalized, "
-                "origin, approved) VALUES (%s, 'Lulu', 'lulu', 'stashdb', true) "
+                "origin, approved) VALUES (%s, 'Lulu', 'lulu', %s, true) "
                 "ON CONFLICT (performer_id, normalized, origin) DO NOTHING",
-                (ALICE,),
+                (ALICE, "reviewed" if asserted else "stashdb"),
             )
+
+    def _bound_alias_of(self, row_id: str, source: str, name: str) -> None:
+        """Another row that carries this target's *name* as an alias.
+
+        The colliding key is the identifier the decision writes, so scoping must
+        never let it through.
+        """
+        from common.performer_catalog import normalize_name
+
+        self._row(row_id, source, f"Nobody {row_id.split(':')[-1]}")
+        self.conn.execute(
+            "INSERT INTO performer_catalog_aliases (performer_id, alias, normalized, "
+            "origin, approved) VALUES (%s, %s, %s, %s, true) "
+            "ON CONFLICT (performer_id, normalized, origin) DO NOTHING",
+            (row_id, name, normalize_name(name), source),
+        )
 
     def _confirm_link(self, left: str, right: str, *, status: str = "confirmed",
                       kind: str = "operator_decision",
@@ -191,15 +216,20 @@ class AliasConflict2512Test(PgTestCase):
         )
         self.conn.commit()
 
-    def _gate_env(self, *, flag: bool) -> dict:
-        return {**self.env, IDENTITY_LINK_EVIDENCE_FLAG: "true" if flag else "false"}
+    def _gate_env(self, *, flag: bool = False, scope: bool = False) -> dict:
+        return {**self.env, IDENTITY_LINK_EVIDENCE_FLAG: "true" if flag else "false",
+                BOUND_ALIAS_SCOPE_FLAG: "true" if scope else "false"}
 
-    def _preview(self, *, flag: bool, performer_id: str = ALICE) -> dict:
-        with patch.dict(os.environ, _process_env(self._gate_env(flag=flag)), clear=True):
+    def _preview(self, *, flag: bool = False, scope: bool = False,
+                 performer_id: str = ALICE) -> dict:
+        with patch.dict(os.environ,
+                        _process_env(self._gate_env(flag=flag, scope=scope)), clear=True):
             return dry_run_cast_qualification(self.conn, job_id="job-1", video_id=_VIDEO)
 
-    def _apply(self, *, flag: bool, performer_id: str = ALICE) -> dict:
-        with patch.dict(os.environ, _process_env(self._gate_env(flag=flag)), clear=True):
+    def _apply(self, *, flag: bool = False, scope: bool = False,
+               performer_id: str = ALICE) -> dict:
+        with patch.dict(os.environ,
+                        _process_env(self._gate_env(flag=flag, scope=scope)), clear=True):
             return evaluate_and_apply_face_cast(
                 self.conn, job_id="job-1", video_id=_VIDEO,
                 summary={"level": "auto", "performer_id": performer_id, "score": 0.91,
@@ -208,10 +238,27 @@ class AliasConflict2512Test(PgTestCase):
                                 "observations": [{"timestamp_s": 5.0},
                                                  {"timestamp_s": 20.0}]})
 
-    # ------------------------------------------------------------- the flag
+    # ------------------------------------------------------------- the flags
     def test_flag_defaults_to_off(self):
         with patch.dict(os.environ, _process_env(self.env), clear=True):
             self.assertFalse(identity_link_evidence_enabled())
+            self.assertFalse(bound_alias_scope_enabled())
+
+    def test_scope_flag_moves_the_writer_and_the_preview_together(self):
+        """The gate chain is shared, so the rc4 release applies to both callers."""
+        self._fixture(twin=False, glued=False, loulou=True)
+        for scope in (False, True):
+            with self.subTest(scope=scope):
+                preview = self._preview(flag=True, scope=scope)
+                applied = self._apply(flag=True, scope=scope)
+                self.assertEqual(preview["verdict"] == "blocked",
+                                 applied.get("outcome") == "blocked")
+                if scope:
+                    self.assertNotIn("ambiguous_performer_alias",
+                                     (preview["reason"], applied.get("reason")))
+                else:
+                    self.assertEqual(preview["reason"], "ambiguous_performer_alias")
+                    self.assertEqual(applied["reason"], "ambiguous_performer_alias")
 
     # ------------------------------------------- RC1: unattributed twin hit
     def test_unproven_name_twin_still_blocks(self):
@@ -320,7 +367,7 @@ class AliasConflict2512Test(PgTestCase):
 
     def test_release_requires_every_conflict_to_be_explained(self):
         """The release is conditional: any other unexplained hit keeps the block."""
-        self._fixture(twin=True, glued=True, loulou=True)
+        self._fixture(twin=True, glued=True, loulou=True, asserted=True)
         self._confirm_link(ALICE, ALICE_TWIN)
         report = evaluate_identity_conflicts(self.conn, ALICE, use_links=True)
         self.assertEqual(report["err"], "ambiguous_performer_alias")
@@ -328,9 +375,10 @@ class AliasConflict2512Test(PgTestCase):
         self.assertEqual(report["blocking_kinds"], ["alias_exact"])
 
     def test_exact_shared_alias_still_blocks(self):
-        """A real shared alias with an unrelated performer is genuine ambiguity."""
-        self._fixture(twin=False, glued=False, loulou=True)
-        report = evaluate_identity_conflicts(self.conn, ALICE, use_links=True)
+        """An alias a human approved on both rows is a genuine identity overlap."""
+        self._fixture(twin=False, glued=False, loulou=True, asserted=True)
+        report = evaluate_identity_conflicts(
+            self.conn, ALICE, use_links=True, use_scope=True)
         self.assertEqual(report["err"], "ambiguous_performer_alias")
         self.assertIn("alias_exact", report["blocking_kinds"])
 
@@ -340,8 +388,50 @@ class AliasConflict2512Test(PgTestCase):
         self._confirm_link(ALICE, ALICE_TWIN)
         report = evaluate_identity_conflicts(self.conn, ALICE, use_links=True)
         self.assertEqual(report["err"], "ambiguous_performer_alias")
-        self.assertEqual(report["blocking_kinds"], ["alias_exact"])
+        self.assertEqual(report["blocking_kinds"], ["alias_unbound_overlap"])
         self.assertIn("name_duplicate", report["released_kinds"])
+
+    # --------------------------------------- RC4: scoping the alias test
+    def test_unbound_sync_overlap_requires_exact_video_evidence(self):
+        """A catalogue-only preview cannot prove which identity a scene credits."""
+        self._fixture(twin=False, glued=False, loulou=True)
+        report = evaluate_identity_conflicts(self.conn, ALICE, use_scope=False)
+        self.assertEqual(report["err"], "ambiguous_performer_alias")
+        self.assertEqual(report["blocking_kinds"], ["alias_unbound_overlap"])
+        scoped = evaluate_identity_conflicts(self.conn, ALICE, use_scope=True)
+        self.assertEqual(scoped["err"], "ambiguous_performer_alias")
+        self.assertEqual(scoped["scoped_kinds"], [])
+        self.assertEqual(self._preview(scope=True)["reason"], "ambiguous_performer_alias")
+        self.assertEqual(self._preview(scope=True, flag=True)["verdict"], "would_apply")
+
+    def test_scoping_never_releases_while_the_bound_name_is_ambiguous(self):
+        """An unproven twin is the case the release must not touch.
+
+        The bound name has two rows, so the identification is not unambiguous and
+        the unrelated alias string keeps blocking - with both flags on.
+        """
+        self._fixture(twin=True, glued=False, loulou=True)
+        report = evaluate_identity_conflicts(
+            self.conn, ALICE, use_links=True, use_scope=True)
+        self.assertEqual(report["err"], "ambiguous_performer_alias")
+        self.assertEqual(report["blocking_kinds"], ["alias_unbound_overlap",
+                                                    "name_duplicate"])
+
+    def test_bound_key_overlap_never_releases_on_scope_alone(self):
+        """A row carrying the target's own name as an alias is the bound identifier."""
+        self._fixture(twin=False, glued=False)
+        self._bound_alias_of(LOULOU, "fansdb", "Alice Able")
+        report = evaluate_identity_conflicts(
+            self.conn, ALICE, use_links=False, use_scope=True)
+        self.assertEqual(report["err"], "ambiguous_performer_alias")
+        self.assertIn(report["blocking_kinds"], (["alias_exact"], ["alias_normalized_only"]))
+        self._confirm_link(ALICE, LOULOU)
+        proven = evaluate_identity_conflicts(
+            self.conn, ALICE, use_links=True, use_scope=True)
+        self.assertIsNone(proven["err"])
+        self.assertEqual(proven["released_kinds"], ["alias_exact"])
+        self.assertEqual(proven["scoped_kinds"], [],
+                         "the link explained it, not the scoping")
 
     # --------------------------------------------- equivalence and fail-closed
     def test_flag_off_reproduces_the_pre_fix_predicates_row_by_row(self):
