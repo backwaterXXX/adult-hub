@@ -369,11 +369,10 @@
       && (routeChanged || maintenanceTabChanged)) void window.AdminV2.loadDevices?.();
     // The ML statistics panel owns its own read, and only reads when it becomes visible.
     if (next.route === 'maintenance' && state.maintenanceTab === 'ml'
-      && (routeChanged || maintenanceTabChanged)) {
-      void window.AdminV2.loadMlStats?.();
-      // A second, separate read: a missing cover snapshot must not hide run statistics.
-      void window.AdminV2.loadCoverStats?.();
-    }
+      && (routeChanged || maintenanceTabChanged)) void window.AdminV2.loadMlStats?.();
+    // Covers load on their own read.
+    if (next.route === 'maintenance' && state.maintenanceTab === 'ml'
+      && (routeChanged || maintenanceTabChanged)) void window.AdminV2.loadCoverStats?.();
     if (next.route === 'library') {
       void loadChannelFilterOptions();
       syncFiltersFromUrl();
