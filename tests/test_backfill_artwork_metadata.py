@@ -221,6 +221,16 @@ class ClassificationTests(_MediaDirMixin, unittest.TestCase):
                                   _sha(data), 320, 180))
         self.assertEqual(outcome["verdict"], "skip")
         self.assertEqual(outcome["reason"], "measurements_consistent")
+        self.assertEqual((outcome["width"], outcome["height"]), (320, 180))
+
+    def test_eligibility_bands_use_the_longer_side_at_the_pilot_floor(self):
+        band = backfill._eligibility_band
+        self.assertEqual(band(180, 320), "lt_480")
+        self.assertEqual(band(479, 300), "lt_480")
+        self.assertEqual(band(480, 270), "480_959")
+        self.assertEqual(band(640, 360), "480_959")
+        self.assertEqual(band(959, 200), "480_959")
+        self.assertEqual(band(960, 540), "ge_960")
 
     def test_existing_measurements_conflicting_with_the_bytes_go_to_review(self):
         self._write(self.media_dir, "d.jpg", _jpeg_bytes(seed=24))
@@ -383,6 +393,43 @@ class BackfillDbTests(_MediaDirMixin, PgTestCase):
         self.assertEqual(report["content"]["duplicate_records"], 1)
         self.assertEqual(report["content"]["shared_image_groups"], 1)
         self.assertEqual(len(entries), 2)
+
+    def test_eligibility_preview_counts_verified_unknown_source_measurements_only(self):
+        big = _jpeg_bytes(1280, 720, seed=91)     # unknown, already measured
+        mid = _jpeg_bytes(640, 360, seed=92)      # unknown, planned by this scan
+        small = _jpeg_bytes(320, 180, seed=94)    # unknown, planned, below the floor
+        labeled = _jpeg_bytes(1920, 1080, seed=95)  # labeled large - never counted
+        self._seed("telegram:91:1", "one.jpg", data=big,
+                   sha=_sha(big), width=1280, height=720)
+        self._seed("telegram:92:1", "two.jpg", data=mid)
+        self._seed("telegram:93:1", "three.jpg", data=mid)  # identical bytes
+        self._seed("telegram:94:1", "four.jpg", data=small)
+        self._seed("telegram:95:1", "five.jpg", data=labeled,
+                   source="telegram_preview", sha=_sha(labeled),
+                   width=1920, height=1080)
+        report, _entries, _ = self._scan()
+        preview = report["eligibility_preview"]
+        self.assertEqual(preview["records_by_band"],
+                         {"lt_480": 1, "480_959": 2, "ge_960": 1})
+        self.assertEqual(preview["unique_contents_by_band"],
+                         {"lt_480": 1, "480_959": 1, "ge_960": 1})
+        self.assertEqual(preview["records_ge_floor"], 3)
+        self.assertEqual(preview["unique_contents_ge_floor"], 2)
+        self.assertIn("never", preview["note"])
+        self.assertEqual(report["source_resolution"]["sources_with_evidence"], 0)
+        self.assertEqual(report["source_resolution"]["source_changes_planned"], 0)
+        self.assertTrue(report["totals_consistent"])
+
+    def test_eligibility_preview_excludes_unverified_rows_and_missing_files(self):
+        data = _jpeg_bytes(1280, 720, seed=96)
+        self._seed("telegram:96:1", "six.jpg", data=data,
+                   sha="c" * 64, width=1280, height=720)  # conflict -> review
+        self._seed("telegram:97:1", "seven.jpg")  # unknown row, no file on disk
+        report, _entries, _ = self._scan()
+        preview = report["eligibility_preview"]
+        self.assertEqual(sum(preview["records_by_band"].values()), 0)
+        self.assertEqual(preview["records_ge_floor"], 0)
+        self.assertEqual(preview["unique_contents_ge_floor"], 0)
 
     def test_limit_and_cursor_resume_cover_every_row_exactly_once(self):
         for index in range(1, 4):

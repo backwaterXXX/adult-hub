@@ -58,9 +58,12 @@ The database URL must be given explicitly (``--database-url`` or
 application connection, ``.env`` or any default database.
 
 Output is one aggregate JSON document on stdout: counters, skip/review
-reasons and a cursor fingerprint - never titles, URLs, identifiers or raw
-bytes. The plan document (when ``--plan-out`` is given) is written mode 0600
-because it carries stored paths; it is an operator artifact, not a cache.
+reasons, an ``eligibility_preview`` (how much verified ``unknown``-source
+content reaches the pilot's 480 px floor, as measurement evidence only - no
+source is ever implied or changed by it) and a cursor fingerprint - never
+titles, URLs, identifiers or raw bytes. The plan document (when
+``--plan-out`` is given) is written mode 0600 because it carries stored paths;
+it is an operator artifact, not a cache.
 """
 
 from __future__ import annotations
@@ -107,6 +110,12 @@ MAX_SIDE_DEFAULT = 8192
 BUMPER_MAX_DISTANCE = 4
 PLAN_VERSION = 1
 DATABASE_URL_ENV = "ADULT_HUB_BACKFILL_DATABASE_URL"
+# Resolution bands mirror the SHADOW pilot floor in
+# tools/preview_artwork_face_quality.py: longer side, 480 px floor,
+# 960 px high band.
+RESOLUTION_FLOOR_PX = 480
+HIGH_RESOLUTION_PX = 960
+ELIGIBILITY_BANDS = ("lt_480", "480_959", "ge_960")
 
 # Every file-level rejection stage, in evaluation order. Counters are
 # mutually exclusive: a row is counted once, at its first failure.
@@ -137,6 +146,13 @@ SOURCE_RESOLUTION_NOTE = (
     "stored path + identical bytes + origin URL/message id + timestamp at "
     "publication time). Measurement backfill leaves artwork_source='unknown'; "
     "sources are never propagated between films by a shared hash."
+)
+ELIGIBILITY_PREVIEW_NOTE = (
+    "Counts only verified measurements of rows whose artwork_source is still "
+    "'unknown', bucketed by the longer image side at the pilot's 480 px floor. "
+    "It measures what bytes exist, never where they came from: no count here "
+    "is evidence of a publication source and nothing here authorizes a source "
+    "change or a media download."
 )
 
 
@@ -274,7 +290,8 @@ def classify_row(row: tuple, *, media_dir: Path, limits: MeasurementLimits,
                       and int(width) == measurement["width"]
                       and int(height) == measurement["height"])
         if consistent:
-            return {"verdict": "skip", "reason": "measurements_consistent"}
+            return {"verdict": "skip", "reason": "measurements_consistent",
+                    "width": int(width), "height": int(height)}
         return {"verdict": "review", "reason": "measurements_conflict"}
     return {"verdict": "plan", "reason": None, "video_id": video_id,
             "file_path": file_path, "measured": measurement}
@@ -329,8 +346,27 @@ def _count_content(sha: str, batch_unique: set, run_unique: dict) -> int:
     return 0
 
 
+def _eligibility_band(width: int, height: int) -> str:
+    """Band of the longer image side, aligned with the pilot's 480 px floor."""
+    long_side = max(int(width), int(height))
+    if long_side >= HIGH_RESOLUTION_PX:
+        return "ge_960"
+    if long_side >= RESOLUTION_FLOOR_PX:
+        return "480_959"
+    return "lt_480"
+
+
+def _record_eligibility(eligibility_records: dict, eligibility_contents: dict,
+                        band: str, sha: str) -> None:
+    """Count one verified unknown-source image, by record and by unique content."""
+    eligibility_records[band] += 1
+    eligibility_contents[band].add(sha)
+
+
 def _record_outcome(outcome: dict, row_sha: Optional[str], counters: dict,
-                    batch_unique: set, run_unique: dict) -> tuple:
+                    batch_unique: set, run_unique: dict,
+                    eligibility_records: Optional[dict] = None,
+                    eligibility_contents: Optional[dict] = None) -> tuple:
     """Fold one row verdict into the counters; returns ``(entry|None, duplicate)``."""
     counters["rows_scanned"] += 1
     verdict, reason = outcome["verdict"], outcome["reason"]
@@ -338,6 +374,10 @@ def _record_outcome(outcome: dict, row_sha: Optional[str], counters: dict,
         sha = outcome["measured"]["sha256"]
         counters["planned"] += 1
         counters["files_measured"] += 1
+        if eligibility_records is not None and eligibility_contents is not None:
+            _record_eligibility(eligibility_records, eligibility_contents,
+                                _eligibility_band(outcome["measured"]["width"],
+                                                  outcome["measured"]["height"]), sha)
         duplicate = _count_content(sha, batch_unique, run_unique)
         entry = {"file_path": outcome["file_path"], "video_id": outcome["video_id"],
                  "expected": {"artwork_source": ARTWORK_SOURCE_UNKNOWN,
@@ -352,6 +392,10 @@ def _record_outcome(outcome: dict, row_sha: Optional[str], counters: dict,
         duplicate = 0
         if reason == "measurements_consistent":
             counters["files_measured"] += 1
+            if eligibility_records is not None and eligibility_contents is not None:
+                _record_eligibility(eligibility_records, eligibility_contents,
+                                    _eligibility_band(outcome["width"], outcome["height"]),
+                                    str(row_sha))
             duplicate = _count_content(str(row_sha), batch_unique, run_unique)
         return None, duplicate
     counters["review_total"] += 1
@@ -376,6 +420,8 @@ def run_scan(database_url: str, media_dir: Path, *, limits: MeasurementLimits,
     entries: list = []
     batch_unique: set = set()
     run_unique: dict = {}
+    eligibility_records: dict = dict.fromkeys(ELIGIBILITY_BANDS, 0)
+    eligibility_contents: dict = {band: set() for band in ELIGIBILITY_BANDS}
     duplicate_records = 0
     cursor = cursor_after
     complete = False
@@ -397,8 +443,10 @@ def run_scan(database_url: str, media_dir: Path, *, limits: MeasurementLimits,
             for row in batch:
                 outcome = classify_row(row, media_dir=media_dir, limits=limits,
                                        bumper_hashes=bumper_hashes)
-                entry, duplicate = _record_outcome(outcome, row[3], counters,
-                                                   batch_unique, run_unique)
+                entry, duplicate = _record_outcome(
+                    outcome, row[3], counters, batch_unique, run_unique,
+                    eligibility_records=eligibility_records,
+                    eligibility_contents=eligibility_contents)
                 duplicate_records += duplicate
                 if entry is not None:
                     entries.append(entry)
@@ -432,6 +480,19 @@ def run_scan(database_url: str, media_dir: Path, *, limits: MeasurementLimits,
         },
         "source_resolution": {"sources_with_evidence": 0, "source_changes_planned": 0,
                               "note": SOURCE_RESOLUTION_NOTE},
+        "eligibility_preview": {
+            "note": ELIGIBILITY_PREVIEW_NOTE,
+            "resolution_bands_px": {"side": "longer image side",
+                                    "floor": RESOLUTION_FLOOR_PX,
+                                    "high": HIGH_RESOLUTION_PX},
+            "records_by_band": dict(eligibility_records),
+            "unique_contents_by_band": {band: len(eligibility_contents[band])
+                                        for band in ELIGIBILITY_BANDS},
+            "records_ge_floor": (eligibility_records["480_959"]
+                                 + eligibility_records["ge_960"]),
+            "unique_contents_ge_floor": len(eligibility_contents["480_959"]
+                                            | eligibility_contents["ge_960"]),
+        },
         "cursor": {
             # Fingerprint only: raw stored paths never appear on stdout. The
             # resume value lives in the 0600 --cursor-out file and the plan.

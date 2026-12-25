@@ -241,6 +241,88 @@ class GateTests(Base):
         self.assertEqual(pixel_cut["exclusions"]["pixel_limit_exceeded"], 1)
 
 
+class RejectionDiagnosticsTests(Base):
+    """Root-cause counters: source rejections must not hide inside invalid_record."""
+
+    def _select(self, records):
+        return select_candidates(records, self.base, max_file_bytes=2 ** 23,
+                                 max_pixels=20_000_000, max_side=8192)
+
+    def test_legacy_unmeasured_rows_reject_on_source_not_shape(self):
+        big = _jpeg_bytes(1280, 720, 5)
+        self.write("legacy.jpg", big)
+        unmeasured = {
+            "video_key": "film-legacy", "file_path": "legacy.jpg",
+            "artwork_source": "unknown", "artwork_sha256": None,
+            "artwork_width": None, "artwork_height": None,
+            "has_cast": False, "has_video_face_decision": False,
+        }
+        other_labels = self.record("legacy.jpg", big, video_key="film-b",
+                                   artwork_width=None, artwork_height=None,
+                                   source="scene_poster")
+        weird = self.record("legacy.jpg", big, video_key="film-c", source="some-label")
+        missing_key = {k: v for k, v in self.record("legacy.jpg", big,
+                                                    video_key="film-d").items()
+                       if k != "artwork_source"}
+        selection = self._select([unmeasured, other_labels, weird, missing_key])
+        self.assertEqual(selection["exclusions"]["invalid_record"], 0)
+        self.assertEqual(selection["exclusions"]["source_not_confirmed_preview"], 4)
+        by_label = selection["diagnostics"]["unconfirmed_source_by_label"]
+        self.assertEqual(by_label["unknown"], 1)
+        self.assertEqual(by_label["scene_poster"], 1)
+        self.assertEqual(by_label["other_label"], 1)
+        self.assertEqual(by_label["missing_or_invalid_label"], 1)
+        self.assertEqual(sum(by_label.values()), 4)
+
+    def test_confirmed_preview_missing_measurements_stays_invalid_and_flagged(self):
+        big = _jpeg_bytes(1000, 600, 6)
+        self.write("c.jpg", big)
+        record = self.record("c.jpg", big, artwork_width=None, artwork_height=None)
+        selection = self._select([record, "not-an-object"])
+        self.assertEqual(selection["exclusions"]["invalid_record"], 2)
+        diagnostics = selection["diagnostics"]
+        self.assertEqual(diagnostics["confirmed_preview_invalid_shape"], 1)
+        self.assertEqual(diagnostics["non_object_records"], 1)
+        self.assertEqual(sum(diagnostics["unconfirmed_source_by_label"].values()), 0)
+
+    def test_historical_proxy_and_flag_and_below_floor_diagnostics(self):
+        big = _jpeg_bytes(1280, 720, 7)
+        small = _jpeg_bytes(320, 180, 8)
+        self.write("p.jpg", big)
+        self.write("s.jpg", small)
+        records = [
+            self.record("p.jpg", big, video_key="film-h", source="telegram_proxy"),
+            self.record("p.jpg", big, video_key="film-c", has_cast=True),
+            self.record("p.jpg", big, video_key="film-v",
+                        has_video_face_decision="false"),
+            self.record("s.jpg", small, video_key="film-s"),
+        ]
+        selection = self._select(records)
+        diagnostics = selection["diagnostics"]
+        self.assertEqual(selection["exclusions"]["source_historical_proxy"], 1)
+        self.assertEqual(diagnostics["flag_rejections_confirmed_preview"],
+                         {"cast": 1, "video_face_decision": 1})
+        self.assertEqual(selection["buckets"]["lt_480"], 1)
+        self.assertEqual(selection["qualifying_records"], 0)
+        report = analyze(records, self.base, mode="validate-only")
+        rejection_report = report["rejection_diagnostics"]
+        self.assertEqual(rejection_report["historical_proxy_label"], 1)
+        self.assertEqual(rejection_report["verified_preview_below_resolution_floor"], 1)
+        self.assertTrue(report["totals_consistent"])
+
+    def test_report_never_echoes_raw_source_values(self):
+        big = _jpeg_bytes(960, 540, 9)
+        self.write("z.jpg", big)
+        secret = "secret-label-xyz"
+        report = analyze([self.record("z.jpg", big, source=secret)], self.base,
+                         mode="validate-only")
+        rendered = json.dumps(report, sort_keys=True)
+        self.assertNotIn(secret, rendered)
+        self.assertEqual(
+            report["rejection_diagnostics"]["unconfirmed_source_by_label"]["other_label"],
+            1)
+
+
 class BucketAndDedupTests(Base):
     def test_longer_side_bucket_boundaries_and_lt480_skip(self):
         small = _jpeg_bytes(479, 100, 9)
