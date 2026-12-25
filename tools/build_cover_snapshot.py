@@ -724,11 +724,20 @@ def _guard_text(text: str, key: str) -> None:
         raise SnapshotError(f"{key} is not a 12-hex model pin")
 
 
+def _is_checkout(path: Path) -> bool:
+    git = path / ".git"
+    if git.is_dir():
+        return (git / "HEAD").exists()
+    if git.is_file():
+        return git.read_text(errors="ignore").startswith("gitdir:")
+    return False
+
+
 def _assert_outside_repository(path: Path) -> None:
     resolved = path.parent.resolve()
     probe = resolved
     while probe != probe.parent:
-        if (probe / ".git").exists():
+        if _is_checkout(probe):
             raise SnapshotError(f"refusing to write a snapshot inside a checkout: {probe}")
         probe = probe.parent
     for root in (Path.cwd().resolve(), Path(__file__).resolve().parents[1]):
