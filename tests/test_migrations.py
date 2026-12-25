@@ -1090,14 +1090,14 @@ class TestMigrationsEngine(PgTestCase):
         self.assertFalse(status.schema_is_newer)
         self.assertTrue(status.is_up_to_date)
 
-    def test_a_renamed_identity_step_is_rerun_not_pruned(self):
-        """A 57 row stamped under a foreign name stays history and re-runs the step.
+    def test_a_renamed_identity_step_is_rerun_under_its_real_name(self):
+        """A 57 row stamped under a foreign name is re-run, and its objects survive.
 
         The merged release ships 0057 itself, so the face-moments placeholder
         (refuse a reserved row) is superseded: the chain now knows the number, an
-        unexplained name below the head classifies as renamed, and the idempotent
-        m0057 re-run re-stamps it under the real name without dropping the old row's
-        objects.
+        unexplained name at that number classifies as renamed, and the runner
+        re-stamps the step under its real name. Only the bookkeeping row is
+        replaced; every step is idempotent, so the objects stay in place.
         """
         recreate_database(self.conn)
         self.addCleanup(recreate_database, self.conn)
@@ -1110,15 +1110,17 @@ class TestMigrationsEngine(PgTestCase):
         self.assertEqual((renamed, leftovers, newer), ([57], [], []))
         status = get_migration_status(self.conn)
         self.assertFalse(status.schema_is_newer)
-        self.assertEqual([m.version for m in status.pending], [57])
+        self.assertEqual(status.unknown_versions, (57,))
 
         applied = apply_migrations(self.conn)
         self.assertEqual([m.version for m in applied], [57])
         self.assertEqual(
             sorted(record.name for record in get_applied_migrations(self.conn)
                    if record.version == 57),
-            ["0057_from_the_identity_branch", "0057_performer_identity_links"],
-            "the rerun adds its own stamp instead of erasing the other branch's")
+            ["0057_performer_identity_links"],
+            "the rerun re-stamps the renamed row under the chain's own name")
+        self.assertIn("performer_identity_links", db.table_names(self.conn),
+                      "the re-run replaced the bookkeeping row, not the table")
 
     def _strip_0058_objects(self) -> None:
         """Put ``video_face_evidence`` back into the shape v0.8.17 shipped with.
@@ -1307,14 +1309,15 @@ class TestMigrationsEngine(PgTestCase):
         recreate_database(self.conn)
         self.addCleanup(recreate_database, self.conn)
         self._strip_0057_objects()
+        self._strip_0058_objects()
         with self.conn:
             self.conn.execute(
-                f"DELETE FROM {SCHEMA_MIGRATIONS_TABLE} WHERE version = 57")
+                f"DELETE FROM {SCHEMA_MIGRATIONS_TABLE} WHERE version IN (57, 58)")
         self.assertEqual(get_migration_status(self.conn).current_version, 56)
 
         applied = apply_migrations(self.conn)
 
-        self.assertEqual([m.version for m in applied], [57])
+        self.assertEqual([m.version for m in applied], [57, 58])
         self.assertEqual(apply_migrations(self.conn), [], "a second run has nothing to do")
         self.assertIn("performer_identity_links", db.table_names(self.conn))
         self.assertEqual(
