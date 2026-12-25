@@ -28,8 +28,10 @@ class ReviewTests(PgTestCase):
         self.assertEqual(self.fixture._apply(flag=True, scope=True)["outcome"], "applied")
 
     def test_no_id_keeps_veto(self):
+        """A credit that names nobody's provider id cannot release the block."""
         self.fixture._fixture(twin=False, glued=False, loulou=True)
-        self.conn.execute("UPDATE videos SET performer_resolution=performer_resolution - 'performer_ids'")
+        self.conn.execute("UPDATE videos SET performer_resolution=performer_resolution "
+                          "- 'performer_ids' - 'external_ids'")
         self.assertEqual(self.fixture._preview(flag=True, scope=True)["reason"], "ambiguous_performer_alias")
 
     def test_homonyms_are_not_a_crosslink(self):

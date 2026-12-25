@@ -125,12 +125,17 @@ def identity_keys(conn: Any, performer_id: str) -> dict[str, Any]:
     alias apart from a collision produced by gluing.
     """
     row = conn.execute(
-        "SELECT id, name, active FROM performer_catalog WHERE id = %s",
+        "SELECT id, name, active, source, source_id FROM performer_catalog WHERE id = %s",
         (str(performer_id),),
     ).fetchone()
     if row is None or not bool(row[2]):
         return {"present": False, "err": "performer_inactive_or_missing"}
     raw_name = str(row[1] or "").strip()
+    # The provider's own identity for this row, which is what a scene credit asserts.
+    # Kept separate from ``id``: a catalogue primary key is a local detail, and a
+    # release that compares one must compare the other, not the string form.
+    source = str(row[3] or "").strip().casefold()
+    source_id = str(row[4] or "").strip()
     canonical = current_name(conn, raw_name) or raw_name
     if not canonical:
         return {"present": False, "err": "performer_name_missing"}
@@ -164,6 +169,8 @@ def identity_keys(conn: Any, performer_id: str) -> dict[str, Any]:
         "err": None,
         "canonical": canonical,
         "raw_name": raw_name,
+        "source": source,
+        "source_id": source_id,
         "name_keys": [flatten_name(canonical), flatten_name(raw_name)],
         "alias_keys": alias_keys,
         "bound_keys": {k for k in bound_keys if k},
@@ -300,10 +307,31 @@ def _bound_identity_is_unique(hits: list[dict[str, Any]], *, truncated: bool) ->
     return True
 
 
+def _credit_binds_target(credit: Any, keys: dict) -> bool:
+    """True when a scene credit names *this* row with the provider's own identifier.
+
+    The name half is the existing condition and stays: the credited cast must spell
+    the row's own canonical name. The id half is the point - a matching spelling is
+    not an identity, so the provider that reported the credit must be this row's
+    provider and the id it reported must be this row's provider id. Nothing is
+    inferred from a name here, which is what keeps an enrichment that guessed a row
+    from ever releasing a block.
+    """
+    if not isinstance(credit, dict):
+        return False
+    name = str(credit.get("name") or "")
+    if name != keys["canonical"] or name != keys["raw_name"] or not _glue(name):
+        return False
+    provider = str(credit.get("provider") or "").strip().casefold()
+    source_id = str(credit.get("source_id") or "").strip()
+    return bool(provider and source_id and provider == keys["source"]
+                and source_id == keys["source_id"])
+
+
 def evaluate_identity_conflicts(
     conn: Any, performer_id: str, *, use_links: bool | None = None,
     use_scope: bool | None = None,
-    exact_credit: str | None = None,
+    exact_credit: dict | None = None,
 ) -> dict[str, Any]:
     """Every conflict hit on one catalogue row, attributed and classified.
 
@@ -311,6 +339,10 @@ def evaluate_identity_conflicts(
     per-hit breakdown, so the writer, the dry-run port and the impact probe all read
     one implementation. ``use_links`` and ``use_scope`` override the two default-off
     flags for one evaluation, which is how the dry run reports both verdicts at once.
+    ``exact_credit`` is the identity a provider payload credited this row with, as
+    ``{"name", "provider", "source_id"}`` from
+    :func:`face_cast_auto._exact_scene_credit`; a bare name, or an older plain string,
+    is not an id-level credit and releases nothing.
     """
     enabled = identity_link_evidence_enabled() if use_links is None else bool(use_links)
     scoped = bound_alias_scope_enabled() if use_scope is None else bool(use_scope)
@@ -346,8 +378,8 @@ def evaluate_identity_conflicts(
                          "bound": False, "alias_origin": ""})
 
     # Catalogue-only probes cannot establish a video's independent identity.
-    scoped_proof = (scoped and enabled and exact_credit == keys["canonical"] == keys["raw_name"]
-                    and bool(_glue(exact_credit)) and table_exists(conn, LINK_TABLE)
+    scoped_proof = (scoped and enabled and _credit_binds_target(exact_credit, keys)
+                    and table_exists(conn, LINK_TABLE)
                     and not links["contradicted"])
     unambiguous = scoped_proof and _bound_identity_is_unique(
         hits, truncated=bool(name_truncated or alias_truncated))

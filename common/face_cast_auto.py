@@ -810,7 +810,29 @@ def _video_identity(conn: Any, video_row: dict[str, Any], performer_id: str) -> 
     return evaluate_identity_conflicts(conn, performer_id, exact_credit=exact)
 
 
-def _exact_scene_credit(conn: Any, video_row: dict[str, Any], performer_id: str) -> str | None:
+def _credited_provider_identity(conn: Any, provider: str, source_id: str) -> str:
+    """The active catalogue row a provider's own performer id names, else ``""``.
+
+    Resolved by ``(source, source_id)`` - the columns the provider wrote - rather
+    than by treating the reference as a row id. A provider id and a local row id
+    are different things even when one row's primary key happens to be built from
+    the other, and this read must follow the provider's assertion.
+    """
+    rows = conn.execute(
+        "SELECT id FROM performer_catalog WHERE active = TRUE AND source = %s "
+        "AND source_id = %s LIMIT 2",
+        (provider, source_id),
+    ).fetchall()
+    return str(rows[0][0]) if len(rows) == 1 else ""
+
+
+def _exact_scene_credit(conn: Any, video_row: dict[str, Any], performer_id: str) -> dict | None:
+    """The single person a provider payload credited, identified by that provider's id.
+
+    Returns ``{"name", "provider", "source_id"}`` - the identity as the provider
+    stated it, not as this hub stored it - or ``None`` to abstain. Missing,
+    contradictory or name-only evidence abstains, so the alias gate keeps blocking.
+    """
     resolution = _json_val(video_row.get("performer_resolution"), {})
     provider = _provider_key(video_row.get("scene_match_source"))
     names = resolution.get(SCENE_CAST_EVIDENCE_KEY) if isinstance(resolution, dict) else None
@@ -818,16 +840,32 @@ def _exact_scene_credit(conn: Any, video_row: dict[str, Any], performer_id: str)
         return None
     canonical = flatten_name(names[0])
     if (not isinstance(resolution, dict) or resolution.get("status") != "resolved"
-            or resolution.get("performer_ids") != [performer_id]
-            or not provider or not performer_id.startswith(provider + ":")
+            or not provider
             or resolution.get("source") != "fingerprint_scene"
             or _provider_key(resolution.get("method")) != provider
             or not canonical):
         return None
+    # An internal binding the resolution recorded may not contradict the row under
+    # review. It is never the proof: those ids can be derived from a name, and an
+    # enrichment that guessed a row is exactly what this gate must not trust.
+    internal = resolution.get("performer_ids")
+    if (isinstance(internal, list) and internal
+            and [str(item or "") for item in internal] != [str(performer_id)]):
+        return None
+    refs = resolution.get("external_ids")
+    if not isinstance(refs, list) or len(refs) != len(names):
+        return None
+    credit_provider, _, source_id = str(refs[0] or "").strip().partition(":")
+    credit_provider = credit_provider.strip().casefold()
+    source_id = source_id.strip()
+    if credit_provider != provider or not source_id:
+        return None
+    if _credited_provider_identity(conn, credit_provider, source_id) != str(performer_id):
+        return None
     source, err = _find_independent_confirmation_v2(conn, video_row, performer_id, {canonical})
     if err or not source or not source.startswith("scene_match:"):
         return None
-    return names[0]
+    return {"name": names[0], "provider": credit_provider, "source_id": source_id}
 
 
 def _source_revision(video_row: dict[str, Any], phash: str | None, canonical: str) -> str:

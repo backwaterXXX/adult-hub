@@ -158,8 +158,26 @@ def _plan_metadata_changes(candidates: dict, current_values: dict, overrides: di
     return auto_values, review_changes
 
 
+_CREDIT_PROVIDERS = frozenset({"stashdb", "fansdb", "theporndb"})
+
+
+def _scene_credit_ids(matched_source: str, names: list, performer_ids: Any) -> list:
+    """Provider-declared performer ids, kept in the order the payload reported them.
+
+    An id is only worth persisting while it lines up with the name it was credited
+    beside and was reported by the provider this scene match came from. Otherwise
+    the credit degrades to a name, and a name identifies nobody.
+    """
+    provider = str(matched_source or "").strip().casefold().split(":", 1)[0]
+    refs = [str(ref or "").strip() for ref in (performer_ids or [])]
+    if provider not in _CREDIT_PROVIDERS or len(refs) != len(names) or not any(refs):
+        return []
+    kept = [ref if ref.startswith(f"{provider}:") else "" for ref in refs]
+    return kept if any(kept) else []
+
+
 def _scene_update_assignments(auto_values: dict, timestamp: int, provenance: tuple, matched_source: str,
-                              matched_priority: int) -> Tuple[list, list]:
+                              matched_priority: int, performer_ids: Any = None) -> Tuple[list, list]:
     assignments = []
     params = []
     for field in ("title", "plot", "studio", "date_released", "performers", "tags", "thumbnail"):
@@ -183,6 +201,12 @@ def _scene_update_assignments(auto_values: dict, timestamp: int, provenance: tup
             "priority": matched_priority,
             "version": 1,
         }
+        credit_ids = _scene_credit_ids(
+            matched_source, resolution[SCENE_CAST_EVIDENCE_KEY], performer_ids)
+        if credit_ids:
+            # Same legacy shape the telegram parser writes: a JSON array of strings,
+            # positionally parallel to the cast, empty where the payload said nothing.
+            resolution["external_ids"] = credit_ids
         assignments.append("performer_resolution=%s::jsonb")
         params.append(_core.json.dumps(resolution, ensure_ascii=False))
     return assignments, params
@@ -270,7 +294,8 @@ def _apply_matched_scene(conn: Any, media_dir: Path, video_id: str, matched: Scr
 
     provenance = _core._scene_match_provenance(matched)
     assignments, params = _scene_update_assignments(auto_values, timestamp, provenance, matched_source,
-                                                    matched_priority)
+                                                    matched_priority,
+                                                    getattr(matched, "performer_ids", None))
     params.append(video_id)
     conn.execute(f"UPDATE videos SET {','.join(assignments)} WHERE id=%s", params)
     if auto_values or matched.poster_url:

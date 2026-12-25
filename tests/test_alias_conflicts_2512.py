@@ -128,10 +128,16 @@ class AliasConflict2512Test(PgTestCase):
             "ON CONFLICT (audit_key) DO NOTHING",
         )
 
-    def _video(self, *, performer_id: str = ALICE) -> None:
+    def _video(self, *, performer_id: str = ALICE,
+               external_ids: list | None = None) -> None:
+        # ``performer_ids`` is this hub's internal binding, ``external_ids`` is the
+        # provider's own id for the credited person. The fixture writes both in the
+        # shape the writers produce; only the provider id can carry identity proof.
         resolution = {"status": "resolved", "method": "stashdb:oshash",
                       "source": "fingerprint_scene", "external_id": "sc-1",
-                      "scene_performers": ["Alice Able"], "performer_ids": [performer_id]}
+                      "scene_performers": ["Alice Able"], "performer_ids": [performer_id],
+                      "external_ids": ([performer_id] if external_ids is None
+                                       else list(external_ids))}
         self.conn.execute(
             "INSERT INTO videos (id, provider, title, channel_name, duration, performers, "
             "categories, tags, scene_match_source, scene_match_external_id, performer_resolution) "
