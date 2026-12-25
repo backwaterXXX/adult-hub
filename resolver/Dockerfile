@@ -50,6 +50,14 @@ COPY tools/build_performer_reference_galleries.py ./tools/build_performer_refere
 COPY tools/audit_reference_galleries.py ./tools/audit_reference_galleries.py
 COPY tools/benchmark_reference_gallery_identity.py ./tools/benchmark_reference_gallery_identity.py
 COPY tools/find_performer_lookalikes.py ./tools/find_performer_lookalikes.py
+# The face-only batch and its measurements belong in the image too: they spend the
+# transfer register and the range cache that only this container's tenant owns, so a
+# host checkout would silently budget the same bytes twice.
+COPY tools/face_only_analysis.py ./tools/face_only_analysis.py
+COPY tools/plan_phash_backfill.py ./tools/plan_phash_backfill.py
+COPY tools/cover_priority_exec.py ./tools/cover_priority_exec.py
+COPY tools/cover_useful_hint.py ./tools/cover_useful_hint.py
+COPY tools/report_face_moment_gain.py ./tools/report_face_moment_gain.py
 
 EXPOSE 8090
 
