@@ -23,6 +23,7 @@ import unittest
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
+from common.deploy_upgrade import LATEST_SCHEMA as HEAD
 UPDATE_SCRIPT = ROOT / "scripts" / "update.sh"
 SETUP_SCRIPT = ROOT / "scripts" / "setup.sh"
 # The release the repository is on: setup.sh copies this file, so the update
@@ -79,17 +80,17 @@ def make_mock_docker(
     auth_resp = "exit 0" if auth_check_ok else "exit 1"
     daemon_resp = "exit 0" if daemon_ok else "echo 'Cannot connect to daemon' >&2; exit 1"
     status_payloads = {
-        "current": "Current Version: 57\nStatus:          UP TO DATE",
+        "current": f"Current Version: {HEAD}\nStatus:          UP TO DATE",
         "behind": "Current Version: 54\nStatus:          2 PENDING",
-        "fresh": "Current Version: 0\nStatus:          57 PENDING",
-        "newer": ("Current Version: 58\n"
+        "fresh": f"Current Version: 0\nStatus:          {HEAD} PENDING",
+        "newer": (f"Current Version: {HEAD + 1}\n"
                   "Status:          NEWER SCHEMA - this release cannot upgrade it\n"
-                  "Unknown history: 58 (this release's chain ends at 57)"),
+                  f"Unknown history: {HEAD + 1} (this release's chain ends at {HEAD})"),
         "unknown_history": ("Current Version: 54\n"
                             "Status:          UP TO DATE\n"
-                            "Unknown history: 99 (this release's chain ends at 57)"),
+                            f"Unknown history: 99 (this release's chain ends at {HEAD})"),
         "missing_status": "Current Version: 54\n",
-        "inconsistent": "Current Version: 57\nStatus:          3 PENDING",
+        "inconsistent": f"Current Version: {HEAD}\nStatus:          3 PENDING",
         "unreadable": "Traceback: could not connect to server",
     }
     schema_status_resp = status_stdout if status_stdout is not None else status_payloads[schema_status]
@@ -449,7 +450,7 @@ class TestMaintenanceUpdateWorkflow(unittest.TestCase):
             self.isolated_root, auth_check_ok=True, resolver_healthy=True,
             schema_status="behind",
             status_sequence=[(0, "Current Version: 54\nStatus:          2 PENDING"),
-                             (0, "Current Version: 57\nStatus:          UP TO DATE")])
+                             (0, f"Current Version: {HEAD}\nStatus:          UP TO DATE")])
         self.init_standalone_env(mock_docker)
 
         (self.isolated_root / "docker_calls.log").write_text("")
@@ -548,7 +549,7 @@ class TestMaintenanceUpdateWorkflow(unittest.TestCase):
         mock_docker = make_mock_docker(
             self.isolated_root, resolver_running=True, schema_status="behind",
             status_sequence=[(0, "Current Version: 54\nStatus:          2 PENDING"),
-                             (0, "Current Version: 57\nStatus:          UP TO DATE")])
+                             (0, f"Current Version: {HEAD}\nStatus:          UP TO DATE")])
         self.init_standalone_env(mock_docker)
 
         (self.isolated_root / "docker_calls.log").write_text("")
@@ -734,9 +735,9 @@ class TestMaintenanceUpdateWorkflow(unittest.TestCase):
         self.assertNotIn("run --rm --no-deps migration", calls)
 
     def test_update_does_not_restart_the_old_sync_when_the_schema_moved_on(self):
-        """After a failed build on a 57 database, an old sync must not come back."""
+        """After a failed build on a head database, an old sync must not come back."""
         mock_docker = make_mock_docker(
-            self.isolated_root, build_ok=False, sync_running=True, db_schema_version="57")
+            self.isolated_root, build_ok=False, sync_running=True, db_schema_version=str(HEAD))
         self.init_standalone_env(mock_docker)
 
         (self.isolated_root / "docker_calls.log").write_text("")
@@ -843,7 +844,8 @@ class TestMaintenanceUpdateWorkflow(unittest.TestCase):
         self.assertEqual(calls_log.read_text(), "")
 
     def test_update_requires_fresh_backup_confirmation_for_schema_upgrade(self):
-        """54 -> 57 requires CONFIRM_SCHEMA_UPGRADE=1, without pretending to verify the backup."""
+        f"""54 -> {HEAD} requires CONFIRM_SCHEMA_UPGRADE=1, without pretending to verify
+        the backup."""
         mock_docker = make_mock_docker(
             self.isolated_root, sync_running=True, resolver_running=True,
             schema_status="behind",
@@ -869,7 +871,7 @@ class TestMaintenanceUpdateWorkflow(unittest.TestCase):
         mock_docker = make_mock_docker(
             self.isolated_root, schema_status="behind",
             status_sequence=[(0, "Current Version: 54\nStatus:          2 PENDING"),
-                             (0, "Current Version: 57\nStatus:          UP TO DATE")])
+                             (0, f"Current Version: {HEAD}\nStatus:          UP TO DATE")])
         self.init_standalone_env(mock_docker)
         calls_log = self.isolated_root / "docker_calls.log"
         calls_log.write_text("")
@@ -901,11 +903,11 @@ class TestMaintenanceUpdateWorkflow(unittest.TestCase):
         self.assertIn("up -d --no-build resolver sync", calls)
 
     def test_update_fresh_schema_migrates_without_backup_confirmation(self):
-        """A fresh schema is not the 54 -> 57 upgrade gate."""
+        f"""A fresh schema is not the 54 -> {HEAD} upgrade gate."""
         mock_docker = make_mock_docker(
             self.isolated_root, schema_status="fresh",
-            status_sequence=[(0, "Current Version: 0\nStatus:          57 PENDING"),
-                             (0, "Current Version: 57\nStatus:          UP TO DATE")])
+            status_sequence=[(0, f"Current Version: 0\nStatus:          {HEAD} PENDING"),
+                             (0, f"Current Version: {HEAD}\nStatus:          UP TO DATE")])
         self.init_standalone_env(mock_docker)
         calls_log = self.isolated_root / "docker_calls.log"
         calls_log.write_text("")
@@ -958,9 +960,9 @@ class TestMaintenanceUpdateWorkflow(unittest.TestCase):
         calls_log = self.isolated_root / "docker_calls.log"
         bad_statuses = {
             "missing Status line": "Current Version: 54\n",
-            "inconsistent 57 with pending": "Current Version: 57\nStatus:          3 PENDING",
+            f"inconsistent {HEAD} with pending": f"Current Version: {HEAD}\nStatus:          3 PENDING",
             "unknown history": ("Current Version: 54\nStatus:          UP TO DATE\n"
-                                "Unknown history: 99 (this release's chain ends at 57)"),
+                                f"Unknown history: 99 (this release's chain ends at {HEAD})"),
         }
         for label, status_text in bad_statuses.items():
             with self.subTest(case=label):
@@ -978,10 +980,10 @@ class TestMaintenanceUpdateWorkflow(unittest.TestCase):
 
     def test_update_after_failed_or_timed_out_migration_probes_new_image_schema(self):
         behind = "Current Version: 54\nStatus:          2 PENDING"
-        current = "Current Version: 57\nStatus:          UP TO DATE"
+        current = f"Current Version: {HEAD}\nStatus:          UP TO DATE"
         for label, exit_code, probe, expected in (
-            ("failed after commit", 1, current, "schema 57"),
-            ("timeout after commit", 124, current, "schema 57"),
+            ("failed after commit", 1, current, f"schema {HEAD}"),
+            ("timeout after commit", 124, current, f"schema {HEAD}"),
             ("probe unreadable", 1, "Traceback: connection refused", "schema is unknown"),
         ):
             with self.subTest(case=label):
@@ -1050,7 +1052,7 @@ class TestMaintenanceUpdateWorkflow(unittest.TestCase):
         mock_docker = make_mock_docker(
             self.isolated_root, schema_status="behind",
             status_sequence=[(0, "Current Version: 54\nStatus:          2 PENDING"),
-                             (0, "Current Version: 57\nStatus:          UP TO DATE")])
+                             (0, f"Current Version: {HEAD}\nStatus:          UP TO DATE")])
         self.init_standalone_env(mock_docker)
         env = os.environ.copy()
         env.update({

@@ -124,17 +124,28 @@ def score_frames(frames: list[FrameObservation], galleries: dict[str, tuple[floa
     return scored
 
 
-def _distinct_moments(timestamps: list[float], gap: float) -> int:
-    """Count supports that are at least ``gap`` seconds apart."""
+def select_moment_timestamps(timestamps: list[float], gap: float) -> list[float]:
+    """The stamps that are separate moments of the film, oldest first.
+
+    This is the selection the support count is built from, exposed so the durable
+    evidence ledger applies the *same* walk instead of inventing its own: two
+    implementations of "one second apart" drift, and a drift here would mean a
+    reviewer certifying moments the matcher never counted.
+    """
     if gap <= 0:
-        return len(timestamps)
-    moments = 0
+        return sorted(float(stamp) for stamp in timestamps)
+    moments: list[float] = []
     last = None
-    for timestamp in sorted(timestamps):
+    for timestamp in sorted(float(stamp) for stamp in timestamps):
         if last is None or timestamp - last >= gap:
-            moments += 1
+            moments.append(timestamp)
             last = timestamp
     return moments
+
+
+def _distinct_moments(timestamps: list[float], gap: float) -> int:
+    """Count supports that are at least ``gap`` seconds apart."""
+    return len(select_moment_timestamps(timestamps, gap))
 
 
 def decide(frames: list[FrameObservation], galleries: dict[str, tuple[float, ...]], *,

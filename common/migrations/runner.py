@@ -103,6 +103,9 @@ from common.migrations.m0056_face_cast_pilot import (
 from common.migrations.m0057_performer_identity_links import (
     migration as performer_identity_links,
 )
+from common.migrations.m0058_face_evidence_moments import (
+    migration as face_evidence_moments,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -166,6 +169,10 @@ MIGRATIONS: tuple[Migration, ...] = (
     video_metadata_enrichment_guards,
     face_cast_pilot,
     performer_identity_links,
+    # 0057 is the identity-links migration from `qoder/alias-backlink-2512`; 0058 is
+    # numbered after it so the merged chain reads 56, 57, 58 with no gap. The
+    # reservation below still refuses to prune a 57 row that predates this tree.
+    face_evidence_moments,
 )
 
 
@@ -370,6 +377,14 @@ def _epoch(value) -> float | None:
     return None
 
 
+RESERVED_MIGRATION_VERSIONS: dict[int, str] = {
+    # Declared here: a number a parallel branch owns that this chain must neither
+    # reuse nor prune. The merged release ships 0057 (identity links) and 0058
+    # (moment ledger) in one chain, so nothing is spoken for below the head right
+    # now; the mechanism stays because branches mint steps in parallel.
+}
+
+
 def _classify_unknown_history(
     applied: list[MigrationRecord],
 ) -> tuple[list[int], list[int], list[int]]:
@@ -386,7 +401,9 @@ def _classify_unknown_history(
     ``newer`` — rows stamped at or after the baseline and above the end of the
     chain: the database was migrated by a release that ships more migrations
     than this one. Refusing is the only safe answer, because this release cannot
-    know what those rows did to the schema.
+    know what those rows did to the schema. A row on a number in
+    ``RESERVED_MIGRATION_VERSIONS`` joins it for the same reason even though the
+    number is below the head.
     """
     known = {(migration.version, migration.name) for migration in MIGRATIONS}
     known_versions = {migration.version for migration in MIGRATIONS}
@@ -404,14 +421,21 @@ def _classify_unknown_history(
     for record in unknown:
         if record.version in known_versions:
             renamed.append(record.version)
+            continue
+        stamp = _epoch(record.applied_at)
+        predates_baseline = (baseline_at is not None and stamp is not None
+                             and stamp < baseline_at)
+        if record.version in RESERVED_MIGRATION_VERSIONS and not predates_baseline:
+            # A reserved number below the head would otherwise read as pre-squash
+            # history and be pruned, which would let a later release re-run a step
+            # whose objects are already in the database.
+            newer.append(record.version)
         elif record.version <= end_of_chain:
             leftovers.append(record.version)
+        elif predates_baseline:
+            leftovers.append(record.version)
         else:
-            stamp = _epoch(record.applied_at)
-            if baseline_at is not None and stamp is not None and stamp < baseline_at:
-                leftovers.append(record.version)
-            else:
-                newer.append(record.version)
+            newer.append(record.version)
     return sorted(renamed), sorted(leftovers), sorted(newer)
 
 
@@ -423,10 +447,16 @@ def _unknown_history(applied: list[MigrationRecord]) -> list[int]:
 
 def _newer_schema_history(versions: list[int]) -> RuntimeError:
     end_of_chain = MIGRATIONS[-1].version if MIGRATIONS else 0
+    reserved = [version for version in versions if version in RESERVED_MIGRATION_VERSIONS]
+    detail = ""
+    if reserved:
+        detail = " " + ", ".join(
+            f"{version} is reserved by {RESERVED_MIGRATION_VERSIONS[version]}, which this "
+            "release does not ship yet" for version in reserved) + "."
     return RuntimeError(
         "Schema history belongs to a newer release: "
         f"schema_migrations records {', '.join(str(version) for version in versions)}, "
-        f"past the end of this release's chain ({end_of_chain}). Nothing was changed and "
+        f"past the end of this release's chain ({end_of_chain}).{detail} Nothing was changed and "
         "no row was removed. Start the release that created this database, or restore a "
         "dump written by this release; do not delete schema_migrations rows by hand - the "
         "rows are bookkeeping for objects and data that stay in place."

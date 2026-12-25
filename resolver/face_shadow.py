@@ -26,6 +26,7 @@ decision it copied.
 from __future__ import annotations
 
 import base64
+import hashlib
 import logging
 import os
 import time
@@ -38,12 +39,13 @@ from common.performer_gallery_matching import (
     FrameObservation,
     MatchSettings,
     decide,
+    score_frames,
 )
 from common.performer_gallery_index import decision_inputs
 from common.phash_schedule_face import UNKNOWN_MODE, VALID_AUTO_MODES
 from common.video_cast_proposals import upsert_proposal
 from common.video_face_decisions import FaceDecisionRecord, record_decision
-from common.video_face_evidence import store_evidence as store_face_evidence
+from common.video_face_evidence import certify_moments, store_moments
 from common.video_face_observations import (
     FrameInput,
     observe_frames,
@@ -242,39 +244,149 @@ def _supporting_observation(shadow_payload: dict[str, Any],
     return max(candidates, key=lambda item: int(item.get("box_min_side") or 0))
 
 
+def _decoded_crop(source: dict[str, Any]) -> bytes | None:
+    payload = source.get("crop_base64")
+    if not payload:
+        return None
+    try:
+        return base64.b64decode(str(payload), validate=True)
+    except (TypeError, ValueError):
+        return None
+
+
+def _supporting_moments(shadow_payload: dict[str, Any], summary: dict[str, Any],
+                        galleries: dict[str, tuple[float, ...]] | None,
+                        settings: MatchSettings | None = None
+                        ) -> tuple[list[dict[str, Any]], dict[str, Any]]:
+    """The moments the decision counted, with the one crop it already kept.
+
+    ``decide`` counted support from the frames whose best gallery hit was the
+    claimed performer and whose score reached the threshold, so the ledger is
+    rebuilt from exactly that set: a different person in the same film is not a
+    second moment for this claim, and no timestamp is recorded that the support
+    counter would not have counted.
+
+    Data minimisation is the point of the split. Exactly one moment keeps its
+    picture - the frame the score came from, which is what the reviewer is shown -
+    and every other moment is recorded as its timestamp plus the digest of the crop
+    bytes that were already in hand during detection. A second moment therefore
+    costs bookkeeping, not a second stored face and not an embedding.
+    """
+    active = settings or MatchSettings()
+    performer_id = str(summary.get("performer_id") or "")
+    raw = [item for item in shadow_payload.get("observations") or [] if isinstance(item, dict)]
+    by_stamp: dict[float, dict[str, Any]] = {}
+    for item in raw:
+        try:
+            by_stamp.setdefault(round(float(item.get("timestamp")), 3), item)
+        except (TypeError, ValueError):
+            continue
+
+    supporting = [entry for entry in (score_frames(_reconstruct_observations(raw), galleries, active)
+                                      if galleries else [])
+                  if str(entry.get("performer_id") or "") == performer_id
+                  and float(entry.get("score") or 0.0) >= active.threshold]
+    unverified = not supporting
+    if unverified:
+        # No galleries to check person consistency against - the gallery load can
+        # legitimately be empty for a film - so every face the payload kept is
+        # offered, and the ledger says the consistency is unverified rather than
+        # quietly counting a stranger's frame as a second moment. The size floor is
+        # applied here because ``score_frames`` is the code that normally does it.
+        supporting = [{"timestamp": stamp, "detector_score": item.get("detector_score")}
+                      for stamp, item in by_stamp.items()
+                      if int(item.get("box_min_side") or 0) >= active.minimum_face_side]
+
+    items = []
+    for entry in supporting:
+        stamp = round(float(entry["timestamp"]), 3)
+        source = by_stamp.get(stamp) or {}
+        crop = _decoded_crop(source)
+        items.append({
+            "timestamp": stamp,
+            "box_min_side": source.get("box_min_side", entry.get("box_min_side")),
+            "detector_score": source.get("detector_score", entry.get("detector_score")),
+            "image_bytes": crop,
+            "image_sha256": None if crop is None else hashlib.sha256(crop).hexdigest(),
+        })
+    moments = certify_moments(items, gap=active.minimum_frame_gap_seconds)
+
+    # One picture per run: the frame the score came from, chosen by the same rule
+    # the review screen has always used.
+    chosen = _supporting_observation(shadow_payload, summary, galleries)
+    retained = None
+    if chosen is not None:
+        try:
+            retained = round(float(chosen.get("timestamp")), 3)
+        except (TypeError, ValueError):
+            retained = None
+    for entry in moments["moments"]:
+        if entry["timestamp_seconds"] != retained:
+            entry["image_bytes"] = None
+            entry["crop_available"] = False
+    return moments["moments"], {
+        "certified": len(moments["moments"]),
+        "dropped": moments["dropped"],
+        "truncated": moments["truncated"],
+        "claimed_support": int(summary.get("support") or 0),
+        "person_consistency": "verified" if not unverified else "unverified",
+        "retained_moment": retained,
+    }
+
+
 def store_evidence(db_url: str | None, job_id: str, shadow_payload: dict[str, Any],
                    summary: dict[str, Any], *, galleries: dict[str, tuple[float, ...]] | None = None,
-                   logger: logging.Logger | None = None) -> bool:
-    """Keep the face behind a named decision; a failure never fails the pHash job."""
+                   logger: logging.Logger | None = None,
+                   settings: MatchSettings | None = None) -> bool:
+    """Keep the moments behind a named decision; a failure never fails the pHash job.
+
+    A run that certified no independent moment still writes its ledger, so "this
+    film was measured and holds one moment" stays readable apart from "nothing was
+    ever recorded". The whole ledger lands in one transaction: a job that dies
+    halfway leaves the previous run's evidence intact rather than a film whose crop
+    was deleted with nothing written in its place.
+    """
     log = logger or LOGGER
     performer_id = summary.get("performer_id")
     if summary.get("level") not in PROPOSAL_LEVELS or not performer_id:
         return False
-    observation = _supporting_observation(shadow_payload, summary, galleries)
-    if observation is None:
+    video = str(shadow_payload.get("video_id") or "").strip()
+    if not str(job_id or "").strip() or not video:
         return False
     try:
-        image = base64.b64decode(str(observation["crop_base64"]), validate=True)
-    except (ValueError, KeyError):
+        moments, ledger = _supporting_moments(shadow_payload, summary, galleries, settings)
+    except Exception as exc:
+        # Building the ledger reads the payload the detector produced; a malformed
+        # observation must cost the evidence, never the job that is already decided.
+        log.warning("Face shadow job %s evidence not stored (%s)", job_id, type(exc).__name__)
         return False
     try:
         conn = db.connect(db_url)
-        try:
-            store_face_evidence(
-                conn, job_id=str(job_id),
-                video_id=str(shadow_payload.get("video_id") or ""),
-                timestamp_seconds=float(observation.get("timestamp") or 0.0),
-                box_min_side=int(observation.get("box_min_side") or 0),
-                detector_score=observation.get("detector_score"),
-                image_bytes=image,
-                model_version=str(shadow_payload.get("model_version") or "unknown"),
-            )
-            conn.commit()
-        finally:
-            conn.close()
     except Exception as exc:
         log.warning("Face shadow job %s evidence not stored (%s)", job_id, type(exc).__name__)
         return False
+    try:
+        with conn:
+            result = store_moments(
+                conn, job_id=str(job_id), video_id=video, moments=moments,
+                model_version=str(shadow_payload.get("model_version") or "unknown"),
+            )
+    except Exception as exc:
+        conn.rollback()
+        log.warning("Face shadow job %s evidence not stored (%s)", job_id, type(exc).__name__)
+        return False
+    finally:
+        conn.close()
+    if ledger["certified"] and ledger["certified"] < ledger["claimed_support"]:
+        # The decision counted more moments than the ledger can show. That is an
+        # integrity finding about this measurement, and it is reported, not hidden.
+        log.warning("Face shadow job %s evidence ledger thin: certified=%d claimed_support=%d"
+                    " person_consistency=%s dropped=%s",
+                    job_id, ledger["certified"], ledger["claimed_support"],
+                    ledger["person_consistency"], ledger["dropped"])
+    log.info("Face shadow job %s evidence run=%d moments=%d crops=%d",
+             job_id, result["run_number"], result["independent_moment_count"],
+             result["crops_retained"])
     return True
 
 
@@ -722,7 +834,8 @@ def evaluate_face_shadow(
     store_decision(db_url, job_id, shadow_payload, summary, settings=settings, logger=log,
                    mode=mode)
     if shadow_artifacts_allowed("evidence", mode=mode):
-        store_evidence(db_url, job_id, shadow_payload, summary, galleries=galleries, logger=log)
+        store_evidence(db_url, job_id, shadow_payload, summary, galleries=galleries, logger=log,
+                       settings=settings)
     else:
         log.info("Face shadow job %s keeps the decision only; no crop is stored in SHADOW", job_id)
     auto_cast = apply_auto_cast_if_enabled(db_url, job_id, shadow_payload, summary,

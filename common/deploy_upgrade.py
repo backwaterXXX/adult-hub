@@ -39,8 +39,10 @@ from pathlib import Path
 from typing import Callable, Iterable, Sequence
 
 # The last migration this release carries. `tests/test_deploy_upgrade_085.py`
-# asserts it equals the real chain, so this copy cannot drift silently.
-LATEST_SCHEMA = 57
+# asserts it equals the real chain, and that scripts/update.sh keeps the same
+# number, so this copy cannot drift silently. The shipped chain now reads 56, 57,
+# 58: identity links landed beside the moment ledger.
+LATEST_SCHEMA = 58
 
 EXIT_OK = 0
 EXIT_REFUSED = 2

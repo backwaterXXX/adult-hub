@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import base64
+import hashlib
 import io
 import json
 import subprocess
@@ -46,6 +47,16 @@ class _FakeConn:
         name = self.performer_name
         return SimpleNamespace(fetchone=lambda: (name,) if name else None,
                                fetchall=lambda: [])
+
+    # The evidence ledger is written inside one transaction, so a fake that cannot
+    # be used as a context manager hides the write instead of recording it.
+    def __enter__(self):
+        return self
+
+    def __exit__(self, exc_type, _exc, _tb):
+        if exc_type is None:
+            self.committed = True
+        return False
 
     def rollback(self) -> None:
         self.rolled_back = True
@@ -735,15 +746,24 @@ class TestFaceMatchEvidence(unittest.TestCase):
         crop = base64.b64decode(observation["crop_base64"])
         self.assertTrue(crop.startswith(b"\xff\xd8"))
 
+    _EVIDENCE_COLUMNS = ("job_id", "run_number", "moment_ordinal", "video_id",
+                         "timestamp_seconds", "box_min_side", "detector_score",
+                         "image_bytes", "image_sha256", "model_version")
+
+    def _ledger(self, conn):
+        """Every inserted moment as a mapping, in the order the writer used."""
+        return [dict(zip(self._EVIDENCE_COLUMNS, call[1]))
+                for call in conn.calls if "INSERT INTO video_face_evidence" in call[0]]
+
     def test_the_decision_moment_picks_the_picture_not_the_largest_face(self):
         conn = _RecordingConn()
         payload = {"video_id": "telegram:1", "model_version": "m1", "status": "ok",
                    "frames": {"frames_in": 2},
                    "observations": [
-                       {"timestamp": 5.0, "box_min_side": 40,
-                        "crop_base64": base64.b64encode(b"small").decode()},
+                       {"timestamp": 5.0, "box_min_side": 200,
+                        "crop_base64": base64.b64encode(b"larger").decode()},
                        {"timestamp": 9.0, "box_min_side": 120, "detector_score": 0.9,
-                        "crop_base64": base64.b64encode(b"large").decode()},
+                        "crop_base64": base64.b64encode(b"scored").decode()},
                    ]}
         summary = {"level": "auto", "reason": "unambiguous", "performer_id": "stashdb:x",
                    "score": 0.9, "margin": 0.4, "support": 2, "timestamp": 9.0,
@@ -754,16 +774,26 @@ class TestFaceMatchEvidence(unittest.TestCase):
 
         self.assertTrue(stored)
         self.assertTrue(conn.committed)
-        insert = [call for call in conn.calls if "INSERT INTO video_face_evidence" in call[0]]
-        self.assertEqual(len(insert), 1)
-        params = insert[0][1]
-        self.assertEqual(params[0], "p-job")
-        self.assertEqual(params[1], "telegram:1")
-        self.assertEqual(params[2], 9.0)
-        self.assertEqual(params[3], 120)
-        self.assertEqual(params[4], 0.9)
-        self.assertEqual(params[5], b"large")
-        self.assertEqual(params[7], "m1")
+        rows = self._ledger(conn)
+        # Both moments survive, so the film no longer looks like a one-moment case.
+        self.assertEqual([row["timestamp_seconds"] for row in rows], [5.0, 9.0])
+        self.assertEqual([row["moment_ordinal"] for row in rows], [1, 2])
+        self.assertEqual({row["run_number"] for row in rows}, {1})
+        self.assertEqual({row["job_id"] for row in rows}, {"p-job"})
+        self.assertEqual({row["video_id"] for row in rows}, {"telegram:1"})
+        self.assertEqual({row["model_version"] for row in rows}, {"m1"})
+        # Exactly one picture: the frame the score came from, not the bigger face.
+        with_bytes = [row for row in rows if row["image_bytes"] is not None]
+        self.assertEqual([row["timestamp_seconds"] for row in with_bytes], [9.0])
+        self.assertEqual(with_bytes[0]["image_bytes"], b"scored")
+        self.assertEqual(with_bytes[0]["box_min_side"], 120)
+        self.assertEqual(with_bytes[0]["detector_score"], 0.9)
+        self.assertEqual([row["box_min_side"] for row in rows], [200, 120])
+        # The moment without a picture is still identifiable: the digest of the
+        # bytes that were in hand survives, the bytes themselves do not.
+        self.assertEqual([row["image_sha256"] for row in rows],
+                         [hashlib.sha256(b"larger").hexdigest(),
+                          hashlib.sha256(b"scored").hexdigest()])
 
     def test_a_bigger_face_does_not_win_over_the_moment_the_score_came_from(self):
         """A scene holds several people; only one of them produced the number."""
@@ -779,9 +809,14 @@ class TestFaceMatchEvidence(unittest.TestCase):
         with patch.object(face_shadow.db, "connect", return_value=conn):
             face_shadow.store_evidence("unused", "p-job", payload, summary)
 
-        insert = [call for call in conn.calls if "INSERT INTO video_face_evidence" in call[0]]
-        self.assertEqual(insert[0][1][5], b"matched")
-        self.assertEqual(insert[0][1][2], 9.0)
+        rows = self._ledger(conn)
+        shown = [row for row in rows if row["image_bytes"] is not None]
+        self.assertEqual([row["image_bytes"] for row in shown], [b"matched"])
+        self.assertEqual([row["timestamp_seconds"] for row in shown], [9.0])
+        # The bystander's frame was a moment the run saw, so it is recorded - but
+        # without a second picture of a person nobody claimed on.
+        self.assertEqual([row["timestamp_seconds"] for row in rows if not row["image_bytes"]],
+                         [5.0])
 
     def test_without_a_moment_the_closest_gallery_match_is_shown(self):
         conn = _RecordingConn()
@@ -797,8 +832,11 @@ class TestFaceMatchEvidence(unittest.TestCase):
             face_shadow.store_evidence("unused", "p-job", payload, summary,
                                        galleries={"stashdb:x": (1.0, 0.0)})
 
-        insert = [call for call in conn.calls if "INSERT INTO video_face_evidence" in call[0]]
-        self.assertEqual(insert[0][1][5], b"matched")
+        rows = self._ledger(conn)
+        # Only the frame that actually reaches the claimed performer is a moment
+        # for this claim; the bystander at 5.0 scores 0.0 against the gallery.
+        self.assertEqual([row["timestamp_seconds"] for row in rows], [9.0])
+        self.assertEqual([row["image_bytes"] for row in rows], [b"matched"])
 
     def test_a_decision_that_names_nobody_keeps_no_face(self):
         conn = _RecordingConn()
@@ -810,14 +848,44 @@ class TestFaceMatchEvidence(unittest.TestCase):
         self.assertFalse(stored)
         self.assertEqual(conn.calls, [])
 
-    def test_a_named_decision_without_a_crop_keeps_nothing(self):
+    def test_a_face_too_small_to_count_records_a_measured_zero(self):
+        """No usable frame is a measurement, not a missing record.
+
+        The old table could only hold a crop, so a run without one wrote nothing
+        and later read back as "never recorded". The ledger writes its zero row
+        instead, which is what keeps absent and zero apart.
+        """
         conn = _RecordingConn()
         payload = {"video_id": "telegram:1", "observations": [{"timestamp": 1.0, "box_min_side": 10}]}
         summary = {"level": "candidate", "performer_id": "stashdb:x"}
 
         with patch.object(face_shadow.db, "connect", return_value=conn):
-            self.assertFalse(face_shadow.store_evidence("unused", "p-job", payload, summary))
-        self.assertEqual(conn.calls, [])
+            self.assertTrue(face_shadow.store_evidence("unused", "p-job", payload, summary))
+
+        rows = self._ledger(conn)
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(rows[0]["moment_ordinal"], 0)
+        self.assertIsNone(rows[0]["timestamp_seconds"])
+        self.assertIsNone(rows[0]["image_bytes"])
+
+    def test_a_moment_without_a_picture_is_still_a_moment(self):
+        """Availability is recorded per moment; a missing crop is not a missing moment."""
+        conn = _RecordingConn()
+        payload = {"video_id": "telegram:1", "observations": [
+            {"timestamp": 4.0, "box_min_side": 96},
+            {"timestamp": 31.0, "box_min_side": 88,
+             "crop_base64": base64.b64encode(b"scored").decode()},
+        ]}
+        summary = {"level": "auto", "performer_id": "stashdb:x", "support": 2, "timestamp": 31.0}
+
+        with patch.object(face_shadow.db, "connect", return_value=conn):
+            self.assertTrue(face_shadow.store_evidence("unused", "p-job", payload, summary))
+
+        rows = self._ledger(conn)
+        self.assertEqual([row["timestamp_seconds"] for row in rows], [4.0, 31.0])
+        self.assertEqual([row["image_bytes"] for row in rows], [None, b"scored"])
+        self.assertIsNone(rows[0]["image_sha256"])
+        self.assertEqual(rows[1]["image_sha256"], hashlib.sha256(b"scored").hexdigest())
 
     def test_a_storage_failure_is_reported_not_raised(self):
         class _Broken(_RecordingConn):
@@ -831,6 +899,27 @@ class TestFaceMatchEvidence(unittest.TestCase):
         with patch.object(face_shadow.db, "connect", return_value=_Broken()):
             self.assertFalse(face_shadow.store_evidence(
                 "unused", "p-job", payload, {"level": "auto", "performer_id": "p"}))
+
+    def test_a_ledger_that_cannot_be_built_costs_the_evidence_not_the_job(self):
+        """Building the moments reads detector output, so it can fail too.
+
+        The promise of ``store_evidence`` is that a failure never fails the pHash
+        job, and the moment walk is the part that touches unvalidated payload
+        material - so it is guarded the same way the write is.
+        """
+        conn = _RecordingConn()
+        payload = {"video_id": "telegram:1", "observations": [
+            {"timestamp": 1.0, "box_min_side": 96}]}
+
+        def explode(*_args, **_kwargs):
+            raise RuntimeError("bad observation")
+
+        with patch.object(face_shadow.db, "connect", return_value=conn), \
+                patch.object(face_shadow, "certify_moments", explode):
+            self.assertFalse(face_shadow.store_evidence(
+                "unused", "p-job", payload, {"level": "auto", "performer_id": "p", "support": 2}))
+
+        self.assertEqual(conn.calls, [])
 
     def test_the_proposal_remembers_the_job_behind_it(self):
         conn = _RecordingConn(performer_name="Dante Colle")

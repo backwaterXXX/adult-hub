@@ -18,6 +18,7 @@ from common.face_cast_auto import (
     revert_face_cast_decision,
 )
 from common.phash_schedule_face import load_face_cast_settings
+from common.video_face_evidence import load_moment_ledger, store_moments
 from pg_helper import PgTestCase
 from resolver import admin_v2_phash_cast
 
@@ -51,6 +52,7 @@ class FaceCastPilotTest(PgTestCase):
         run_id: str = "run-1",
         confirm_stashdb: bool = True,
         with_decision_row: bool = False,
+        evidence: list[float] | None = None,
     ) -> None:
         self.conn.execute(
             "INSERT INTO videos (id, provider, title, channel_name, duration, performers, "
@@ -128,7 +130,28 @@ class FaceCastPilotTest(PgTestCase):
                 "30, 2, 1, 0, 0, 27) ON CONFLICT (job_id) DO NOTHING",
                 (job_id, video_id, self.MODEL, performer_id),
             )
+        if evidence:
+            self._record_moments(job_id, video_id, evidence)
         self.conn.commit()
+
+    def _record_moments(
+        self,
+        job_id: str,
+        video_id: str,
+        stamps: list[float],
+        *,
+        run_number: int | None = None,
+        recorded_zero: bool = True,
+    ) -> dict:
+        """The durable ledger a real run would have left for this film."""
+        moments = [{"timestamp_seconds": stamp, "box_min_side": 96, "detector_score": 0.8,
+                    "image_bytes": ("crop-%s" % stamp).encode()
+                    if index == len(stamps) else None}
+                   for index, stamp in enumerate(stamps, start=1)]
+        with self.conn:
+            return store_moments(self.conn, job_id=job_id, video_id=video_id,
+                                 moments=moments, run_number=run_number,
+                                 model_version=self.MODEL, recorded_zero=recorded_zero)
 
     def _summary(self, *, performer_id: str = "stashdb:alice") -> dict:
         return {"level": "auto", "performer_id": performer_id, "score": 0.91,
@@ -510,11 +533,13 @@ class FaceCastPilotTest(PgTestCase):
 
     def test_dry_run_shares_the_gate_chain_and_writes_nothing(self):
         self._seed_ready_environment(job_id="job-d1", video_id="telegram:-100:20:1",
-                                     with_decision_row=True)
+                                     with_decision_row=True, evidence=[5.0, 20.0])
         self._seed_ready_environment(job_id="job-d2", video_id="telegram:-100:20:2",
-                                     title="Behind The Scenes", with_decision_row=True)
+                                     title="Behind The Scenes", with_decision_row=True,
+                                     evidence=[5.0, 20.0])
         self._seed_ready_environment(job_id="job-d3", video_id="telegram:-100:20:3",
-                                     existing_cast=["Alice Able"], with_decision_row=True)
+                                     existing_cast=["Alice Able"], with_decision_row=True,
+                                     evidence=[5.0, 20.0])
 
         # rapport-face-pilot-review-2412 B4: with the flags off, the preview must
         # refuse exactly where the writer refuses (mode_off), not claim would_apply.
@@ -622,7 +647,7 @@ class FaceCastPilotTest(PgTestCase):
 
     def test_video_id_only_preview_resolves_the_stored_job(self):
         self._seed_ready_environment(job_id="job-v1", video_id="telegram:-100:20:7",
-                                     with_decision_row=True)
+                                     with_decision_row=True, evidence=[5.0, 20.0])
         with patch.dict(os.environ, _process_env(self._env("auto", "true")), clear=True):
             preview = dry_run_cast_qualification(self.conn, video_id="telegram:-100:20:7")
         self.assertEqual(preview["job_id"], "job-v1")
@@ -646,11 +671,42 @@ class FaceCastPilotTest(PgTestCase):
             self.conn.rollback()
             self.assertEqual((written["outcome"], written["reason"]),
                              ("blocked", "insufficient_temporal_gap"))
-            # documented limitation: video_face_evidence stores one crop row per
-            # job, so timestamps are not persisted and a stored-only preview of
-            # this same job vacuously passes the gap gate - live payloads needed
-            stored_only = dry_run_cast_qualification(self.conn, job_id="job-t1")
-        self.assertNotEqual(stored_only["reason"], "insufficient_temporal_gap")
+            # the writer rolled back, so this film has no ledger at all: the
+            # preview says it cannot tell, which is a different answer from the
+            # measured zero below and neither one is a silent pass
+            unrecorded = dry_run_cast_qualification(self.conn, job_id="job-t1")
+            self.assertEqual((unrecorded["verdict"], unrecorded["reason"]),
+                             ("blocked", "evidence_moments_absent"))
+
+        # A run that certified one instant twice records one moment, and the
+        # stored-only preview reads the gap failure off the ledger instead of
+        # passing because no timestamps were persisted.
+        self._seed_ready_environment(job_id="job-t2", video_id="telegram:-100:20:8",
+                                     with_decision_row=True, evidence=[5.0])
+        self._seed_ready_environment(job_id="job-t3", video_id="telegram:-100:20:9",
+                                     with_decision_row=True, evidence=[5.0, 20.0])
+        with patch.dict(os.environ, _process_env(self._env("auto", "true")), clear=True):
+            single = dry_run_cast_qualification(self.conn, job_id="job-t2")
+            self.assertEqual((single["verdict"], single["reason"]),
+                             ("blocked", "insufficient_temporal_gap"))
+            separated = dry_run_cast_qualification(self.conn, job_id="job-t3")
+            self.assertEqual(separated["verdict"], "would_apply")
+
+    def test_a_measured_zero_is_not_the_same_as_no_data(self):
+        self._seed_ready_environment(job_id="job-z1", video_id="telegram:-100:20:10",
+                                     with_decision_row=True)
+        self._record_moments("job-z1", "telegram:-100:20:10", [])
+        with patch.dict(os.environ, _process_env(self._env("auto", "true")), clear=True):
+            zero = dry_run_cast_qualification(self.conn, job_id="job-z1")
+        self.assertEqual((zero["verdict"], zero["reason"]),
+                         ("blocked", "insufficient_temporal_gap"))
+        # and the two states stay distinguishable in the ledger itself
+        ledger_zero = load_moment_ledger(self.conn, "job-z1")
+        self.assertEqual(ledger_zero["status"], "zero")
+        self.assertEqual(ledger_zero["independent_moment_count"], 0)
+        ledger_absent = load_moment_ledger(self.conn, "job-nope")
+        self.assertEqual(ledger_absent["status"], "absent")
+        self.assertIsNone(ledger_absent["independent_moment_count"])
 
     def test_dry_run_previews_the_cap_without_consuming_it(self):
         self._seed_ready_environment(job_id="job-k1", video_id="telegram:-100:20:5")
@@ -789,7 +845,7 @@ class FaceCastPilotTest(PgTestCase):
     def test_admin_pilot_and_dry_run_endpoints(self):
         client = self._client()
         self._seed_ready_environment(job_id="job-p1", video_id="telegram:-100:20:1",
-                                     with_decision_row=True)
+                                     with_decision_row=True, evidence=[5.0, 20.0])
 
         got = client.get("/api/v2/phash-cast/pilot")
         self.assertEqual(got.status_code, 200)

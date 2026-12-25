@@ -1,6 +1,6 @@
 """Ordering, refusal and failure contracts for the 0.8.5 deploy sequence.
 
-The sequence is what stops an old writer from surviving the step to schema 52,
+The sequence is what stops an old writer from surviving the step to a newer schema,
 so every scenario here is about order and refusal, not about Docker itself: the
 runner is a stub that records calls and returns canned `migrate_db.py status`
 text.
@@ -8,6 +8,7 @@ text.
 
 from __future__ import annotations
 
+import re
 import subprocess
 import unittest
 from pathlib import Path
@@ -23,12 +24,16 @@ from common.deploy_upgrade import (
 
 ROCKET = "sha256:" + "a" * 64
 SYNC_ID = "sha256:" + "b" * 64
+# Canned `migrate_db.py status` text, written against the head this release carries:
+# a bump to the chain must not quietly turn CURRENT into BEHIND in these fixtures.
+HEAD = deploy.LATEST_SCHEMA
+NEWER_HEAD = HEAD + 1
 
-FRESH = """Adult Hub Database Migrations Status
+FRESH = f"""Adult Hub Database Migrations Status
 ============================================================
 Target Database: 127.0.0.1:5432/adulthub
 Current Version: 0
-Status:          57 PENDING
+Status:          {HEAD} PENDING
 """
 
 BEHIND = """Adult Hub Database Migrations Status
@@ -38,19 +43,19 @@ Current Version: 54
 Status:          2 PENDING
 """
 
-CURRENT = """Adult Hub Database Migrations Status
+CURRENT = f"""Adult Hub Database Migrations Status
 ============================================================
 Target Database: 127.0.0.1:5432/adulthub
-Current Version: 57
+Current Version: {HEAD}
 Status:          UP TO DATE
 """
 
-NEWER = """Adult Hub Database Migrations Status
+NEWER = f"""Adult Hub Database Migrations Status
 ============================================================
 Target Database: 127.0.0.1:5432/adulthub
-Current Version: 58
+Current Version: {NEWER_HEAD}
 Status:          NEWER SCHEMA - this release cannot upgrade it
-Unknown history: 58 (this release's chain ends at 57)
+Unknown history: {NEWER_HEAD} (this release's chain ends at {HEAD})
 """
 
 UNKNOWN_HISTORY = """Adult Hub Database Migrations Status
@@ -206,6 +211,14 @@ class TestStatusParsing(unittest.TestCase):
 
         self.assertEqual(MIGRATIONS[-1].version, deploy.LATEST_SCHEMA)
 
+    def test_update_script_agrees_with_the_deploy_constant(self):
+        """Two copies of the head, one decision: `make update` and `make deploy` must
+        not disagree about which schema counts as current (raport-face-moments-2512)."""
+        script = Path(__file__).resolve().parents[1] / "scripts" / "update.sh"
+        match = re.search(r"^LATEST_SCHEMA=(\d+)$", script.read_text(encoding="utf-8"), re.MULTILINE)
+        self.assertIsNotNone(match, "scripts/update.sh must declare LATEST_SCHEMA")
+        self.assertEqual(int(match.group(1)), deploy.LATEST_SCHEMA)
+
 
 class TestDeployOrder(unittest.TestCase):
     def test_writers_stop_before_the_schema_is_read_and_migrated(self):
@@ -222,7 +235,7 @@ class TestDeployOrder(unittest.TestCase):
         stopped = [call[1] for call in docker.calls if call[0] == "stop"]
         self.assertEqual(stopped[:3], ["sync", "resolver", "resolver-standby"])
         self.assertEqual(docker.services_started(), ["resolver-standby", "resolver", "sync"])
-        self.assertEqual(evidence["schema_before"], "behind (version 54, latest 57)")
+        self.assertEqual(evidence["schema_before"], f"behind (version 54, latest {HEAD})")
         self.assertIn("resolver=", evidence["images"])
 
     def test_a_fresh_install_migrates_without_demanding_a_backup(self):
@@ -346,13 +359,13 @@ class TestWriterChecksMustBeAnswerable(unittest.TestCase):
 class TestMigrationFailureIsReadBack(unittest.TestCase):
     """A2: a failed migrator says nothing about the schema; the schema does."""
 
-    def test_a_failure_that_landed_the_commit_is_reported_as_57(self):
+    def test_a_failure_that_landed_the_commit_is_reported_as_the_head(self):
         docker = FakeDocker([BEHIND, CURRENT], migration_error=Failed("migrator exited 1"))
         with self.assertRaises(Failed) as caught:
             sequence(docker, confirm_upgrade=True).run()
         message = str(caught.exception)
-        self.assertIn(str(CURRENT_VERSION), message)
-        self.assertNotIn(f"unchanged at {BEHIND_VERSION}", message)
+        self.assertIn(str(HEAD), message)
+        self.assertNotIn("unchanged at 54", message)
         self.assertEqual(docker.names().count("schema_status"), 2)
         self.assertEqual(docker.services_started(), [])
 

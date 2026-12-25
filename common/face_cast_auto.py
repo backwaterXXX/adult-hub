@@ -314,6 +314,16 @@ def _check_opt_in_eligibility(
 def _check_temporal_support(summary: dict[str, Any], shadow_payload: dict[str, Any]) -> str | None:
     if int(summary.get("support") or 0) < MIN_SUPPORT_FRAMES:
         return "insufficient_support"
+    ledger = shadow_payload.get("evidence_ledger")
+    if isinstance(ledger, dict):
+        # A replay reads the durable moments. Absent means nothing was ever recorded,
+        # which is not a pass: the gate cannot say the film held two separated
+        # moments, so it says it does not know.
+        if ledger.get("status") == "absent":
+            return "evidence_moments_absent"
+        certified = ledger.get("independent_moment_count")
+        if certified is not None and int(certified) < MIN_SUPPORT_FRAMES:
+            return "insufficient_temporal_gap"
     timestamps: list[float] = []
     for obs in shadow_payload.get("observations") or []:
         if not isinstance(obs, dict):
@@ -1290,6 +1300,26 @@ _DECISION_SELECT = (
 )
 
 
+def evidence_replay(conn: Any, job_id: str, model_version: Any) -> dict[str, Any]:
+    """The gate input rebuilt from what the run left behind.
+
+    The frame directory is gone by the time a stored decision is replayed, so the
+    evidence ledger is the only durable record of *when* the faces appeared. Reading
+    it - instead of handing the gate an empty observation list, which it can only
+    pass - is what makes a replay mean something. ``observations`` carries the
+    certified stamps so the production gap rule still runs on real numbers, and
+    ``evidence_ledger`` carries the absent/zero distinction.
+    """
+    from common.video_face_evidence import load_moment_ledger
+
+    ledger = load_moment_ledger(conn, job_id)
+    return {"model_version": str(model_version or ""),
+            "observations": [{"timestamp_seconds": item["timestamp_seconds"]}
+                             for item in ledger["moments"]
+                             if item["timestamp_seconds"] is not None],
+            "evidence_ledger": ledger}
+
+
 def _decision_payloads(
     conn: Any, *, job_id: str | None, video_id: str | None,
 ) -> tuple[dict[str, Any], dict[str, Any], str | None] | None:
@@ -1302,12 +1332,8 @@ def _decision_payloads(
         return None
     summary = {"level": str(row[3] or "no_result"), "performer_id": str(row[4] or ""),
                "support": int(row[5] or 0)}
-    # Observation timestamps are not persisted (video_face_evidence stores one
-    # crop row per job), so a stored-only preview cannot re-check the temporal
-    # gap gate: with empty timestamps the gate passes, never fails. Callers that
-    # still hold the live payload should pass it in for a faithful preview.
-    shadow_payload = {"model_version": str(row[2] or ""), "observations": []}
-    return summary, shadow_payload, (str(row[0]) if row[0] is not None else None)
+    stored_job = str(row[0]) if row[0] is not None else None
+    return summary, evidence_replay(conn, stored_job or "", row[2]), stored_job
 
 
 def _dry_run_resolve_targets(
@@ -1497,8 +1523,7 @@ def dry_run_recent_qualifications(
                    "support": int(support or 0)}
         result = dry_run_cast_qualification(
             conn, job_id=str(job_id), video_id=str(row_video_id),
-            summary=summary, shadow_payload={"model_version": str(model_version or ""),
-                                             "observations": []},
+            summary=summary, shadow_payload=evidence_replay(conn, str(job_id), model_version),
         )
         verdict = str(result["verdict"])
         reason = str(result.get("reason") or "would_apply")
