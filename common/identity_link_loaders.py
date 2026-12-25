@@ -1,0 +1,229 @@
+"""Read-only loaders feeding :mod:`common.identity_links` from the hub database.
+
+Every statement here is a plain SELECT.  The dry-run CLI owns the transaction
+and opens it ``READ ONLY`` with a statement timeout; nothing in this module may
+write, lock for update, or call a service.
+
+Evidence channels and their honest availability in the persisted schema today:
+
+* ``operator_decision`` / ``operator_reversal`` -- the executed merge journal
+  (``performer_merge_journal``) plus the alias->canonical map; the only channel
+  that can confirm links from current data, and only when each side resolves to
+  exactly one active row of each provider;
+* ``face_lookalike_group`` -- stored lookalike audit groups; supporting only;
+* ``profile_backlink_name_joined`` -- legacy ``performer_bios`` provider URLs;
+  supporting only because the join to the peer row runs through a name;
+* ``scene_co_credit`` / ``profile_backlink_id`` -- require provider-native
+  performer ids on both sides of one scene or a stored profile backlink; the
+  current schema persists StashDB ids only (``performer_resolution``), so the
+  loaders deliberately emit none until such data exists.
+"""
+
+from __future__ import annotations
+
+import re
+from collections import defaultdict
+from typing import Any
+
+from common.cast_merge import flatten_name
+from common.identity_links import PROVIDERS, EvidenceRecord
+
+_SELECT_SHAPE = re.compile(r"^\s*(?:/\*[^*]*\*+(?:[^/*][^*]*\*+)*/\s*)*(select|with)\b",
+                           re.IGNORECASE | re.DOTALL)
+_STASHDB_URL_RE = re.compile(r"stashdb\.com/performers?/([0-9a-fA-F-]{16,40})")
+
+
+def fetch_all(conn: Any, sql: str, params: tuple = ()) -> list:
+    """Execute a guarded SELECT and return its rows."""
+    if not _SELECT_SHAPE.match(sql):
+        raise ValueError("identity link loaders are read-only; refusing non-SELECT statement")
+    return list(conn.execute(sql, params).fetchall())
+
+
+def _table_exists(conn: Any, table: str) -> bool:
+    row = conn.execute("SELECT to_regclass(%s)", (f"public.{table}",)).fetchone()
+    return bool(row and row[0] is not None)
+
+
+def load_catalog_rows(conn: Any) -> list[dict]:
+    """All active catalog rows; :func:`identity_links.index_rows` scopes per use.
+
+    The gate port must see every active row (including other providers) to
+    reproduce conflicts faithfully, while the duplicate analysis itself filters
+    to the two providers under audit.
+    """
+    rows = fetch_all(conn, """
+        SELECT id, source, source_id, name, active
+        FROM performer_catalog
+        WHERE active = TRUE
+    """)
+    return [{"id": str(r[0]), "source": str(r[1]), "source_id": str(r[2] or ""),
+             "name": str(r[3] or ""), "active": bool(r[4])} for r in rows]
+
+
+def load_alias_rows(conn: Any) -> list[dict]:
+    rows = fetch_all(conn, """
+        SELECT performer_id, alias, normalized
+        FROM performer_catalog_aliases
+        WHERE approved = TRUE
+    """)
+    return [{"performer_id": str(r[0]), "alias": str(r[1] or ""),
+             "normalized": str(r[2] or "")} for r in rows]
+
+
+def load_journal_pairs(conn: Any) -> list[dict]:
+    if not _table_exists(conn, "performer_merge_journal"):
+        return []
+    rows = fetch_all(conn, """
+        SELECT alias, canonical, undone_at FROM performer_merge_journal
+    """)
+    return [{"alias": str(r[0] or ""), "canonical": str(r[1] or ""),
+             "undone": r[2] is not None} for r in rows]
+
+
+def load_bios(conn: Any) -> list[dict]:
+    if not _table_exists(conn, "performer_bios"):
+        return []
+    rows = fetch_all(conn, """
+        SELECT name, stashdb_url, pbc_url FROM performer_bios
+    """)
+    return [{"name": str(r[0] or ""), "stashdb_url": str(r[1] or ""),
+             "pbc_url": str(r[2] or "")} for r in rows]
+
+
+def load_lookalike_groups(conn: Any) -> dict[str, list[str]]:
+    if not _table_exists(conn, "performer_lookalike_exclusions"):
+        return {}
+    groups: dict[str, list[str]] = defaultdict(list)
+    for performer_id, group_label in fetch_all(conn, """
+        SELECT performer_id, group_label FROM performer_lookalike_exclusions
+    """):
+        groups[str(group_label)].append(str(performer_id))
+    return dict(groups)
+
+
+def _rows_by_name_key(rows: list[dict]) -> dict[str, list[dict]]:
+    index: dict[str, list[dict]] = defaultdict(list)
+    for row in rows:
+        key = flatten_name(row["name"])
+        if key:
+            index[key].append(row)
+    return dict(index)
+
+
+def _unique_side(index: dict[str, list[dict]], name: str, provider: str | None = None,
+                 ) -> list[dict]:
+    """Rows a name resolves to; caller treats len != 1 as an ambiguous binding."""
+    match = [row for row in index.get(flatten_name(name), ())
+             if provider is None or row["source"] == provider]
+    return match
+
+
+def evidence_from_journal(journal: list[dict], rows: list[dict]) -> tuple[list[EvidenceRecord], dict]:
+    """Merge decisions bound to exactly one active row per provider.
+
+    A journal pair whose alias or canonical spelling resolves to several rows
+    (or to rows of a single provider) never confirms a link and never confirms
+    a reversal: it vetoes the affected cross pairs as homonyms instead.
+    """
+    by_name = _rows_by_name_key([row for row in rows if row["source"] in PROVIDERS])
+    records: list[EvidenceRecord] = []
+    stats = {"journal_pairs": 0, "confirmed": 0, "reversed": 0,
+             "ambiguous_bindings": 0, "noop_or_unbound": 0}
+    seen: set[tuple[str, str]] = set()
+    for entry in journal:
+        alias, canonical = entry["alias"], entry["canonical"]
+        if not alias or not canonical:
+            continue
+        stats["journal_pairs"] += 1
+        if flatten_name(alias) == flatten_name(canonical):
+            stats["noop_or_unbound"] += 1
+            continue
+        lefts = _unique_side(by_name, alias)
+        rights = _unique_side(by_name, canonical)
+        cross = [(left, right) for left in lefts for right in rights
+                 if left["id"] != right["id"]
+                 and left["source"] in PROVIDERS and right["source"] in PROVIDERS
+                 and left["source"] != right["source"]]
+        if not cross:
+            stats["noop_or_unbound"] += 1
+            continue
+        unique = len(lefts) == 1 and len(rights) == 1
+        if unique:
+            kind = "operator_reversal" if entry["undone"] else "operator_decision"
+            stats["reversed" if entry["undone"] else "confirmed"] += 1
+        else:
+            kind = "ambiguous_binding"
+            stats["ambiguous_bindings"] += 1
+        for left, right in cross:
+            record_key = (kind, *sorted((left["id"], right["id"])))
+            if record_key in seen:
+                continue
+            seen.add(record_key)
+            records.append(EvidenceRecord(kind=kind, left_id=left["id"], right_id=right["id"]))
+    return records, stats
+
+
+def evidence_from_lookalikes(groups: dict[str, list[str]],
+                             rows_by_id: dict[str, dict]) -> list[EvidenceRecord]:
+    """Same lookalike group, different providers: supporting evidence only."""
+    records: list[EvidenceRecord] = []
+    for members in groups.values():
+        active = [rows_by_id[m] for m in members
+                  if m in rows_by_id and rows_by_id[m]["source"] in PROVIDERS]
+        for left in active:
+            for right in active:
+                if left["id"] < right["id"] and left["source"] != right["source"]:
+                    records.append(EvidenceRecord(kind="face_lookalike_group",
+                                                  left_id=left["id"], right_id=right["id"]))
+    return records
+
+
+def _extract_source_id(url: str, pattern: re.Pattern) -> str:
+    match = pattern.search(url or "")
+    return match.group(1) if match else ""
+
+
+def evidence_from_bios(bios: list[dict], rows: list[dict]) -> list[EvidenceRecord]:
+    """Legacy bio URLs bind a *name* to one provider's id; supporting only.
+
+    The peer row is reached through the bio name, so the join is name-mediated
+    and cannot confirm a duplicate on its own.  ``pbc_url`` points at a third
+    provider and stays out of scope here.
+    """
+    scoped = [row for row in rows if row["source"] in PROVIDERS]
+    by_name = _rows_by_name_key(scoped)
+    by_source_id = {(row["source"], row["source_id"]): row for row in scoped if row["source_id"]}
+    records: list[EvidenceRecord] = []
+    seen: set[tuple[str, str]] = set()
+    for bio in bios:
+        stash_id = _extract_source_id(bio["stashdb_url"], _STASHDB_URL_RE)
+        hit = by_source_id.get(("stashdb", stash_id)) if stash_id else None
+        if hit is None:
+            continue
+        for other in _unique_side(by_name, bio["name"]):
+            if other["source"] == hit["source"]:
+                continue
+            key = tuple(sorted((hit["id"], other["id"])))
+            if key in seen:
+                continue
+            seen.add(key)
+            records.append(EvidenceRecord(kind="profile_backlink_name_joined",
+                                          left_id=hit["id"], right_id=other["id"]))
+    return records
+
+
+def load_identity_snapshot(conn: Any) -> dict:
+    """One read-only bundle: rows, aliases, evidence records and merge map."""
+    rows = load_catalog_rows(conn)
+    aliases = load_alias_rows(conn)
+    from common.performer_alias_names import alias_map
+    journal = load_journal_pairs(conn)
+    bios = load_bios(conn)
+    groups = load_lookalike_groups(conn)
+    rows_by_id = {row["id"]: row for row in rows}
+    evidence, journal_stats = evidence_from_journal(journal, rows)
+    evidence.extend(evidence_from_lookalikes(groups, rows_by_id))
+    evidence.extend(evidence_from_bios(bios, rows))
+    return {"rows": rows, "alias_rows": aliases, "alias_map": alias_map(conn),
+            "evidence": evidence, "journal_stats": journal_stats}
