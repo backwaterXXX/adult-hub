@@ -31,6 +31,7 @@
   <script defer src="/admin/assets-v2/maintenance.js"></script>
   <script defer src="/admin/assets-v2/quarantine.js"></script>
   <script defer src="/admin/assets-v2/schedules.js"></script>
+  <script defer src="/admin/assets-v2/admin-v2-usage.js"></script>
 </head>
 <body>
   <a class="skip-link" href="#main-content">Skip to main content</a>
@@ -46,6 +47,7 @@
         <a href="#library" data-route="library"><span class="nav-icon" aria-hidden="true">▤</span>Library</a>
         <a href="#performers" data-route="performers"><span class="nav-icon" aria-hidden="true">♙</span>People</a>
         <a href="#sources" data-route="sources"><span class="nav-icon" aria-hidden="true">◉</span>Sources</a>
+        <a href="#usage" data-route="usage"><span class="nav-icon" aria-hidden="true">▮</span>Usage</a>
         <a href="#maintenance" data-route="maintenance"><span class="nav-icon" aria-hidden="true">⚙</span>Maintenance</a>
       </nav>
       <div class="sidebar-bottom">
@@ -268,6 +270,137 @@
             </section>
           </dialog>
         </div>
+        </section>
+
+        <section class="view" data-view="usage" hidden aria-labelledby="usagePageTitle">
+          <div class="page-heading"><div><p class="eyebrow">USAGE</p><h1 id="usagePageTitle">Usage</h1><p class="page-intro">Traffic this resolver served: declared playback, prewarms, and scanner or undeclared transfers. The three are counted apart and a missing measurement is shown as no data, never as zero.</p></div></div>
+            <section id="usageView" class="panel operation-history-panel usage-panel" aria-label="Usage">
+              <div class="panel-heading usage-heading">
+                <div class="usage-controls">
+                  <div class="usage-control-row">
+                    <span class="usage-updated" id="usageUpdated"></span>
+                    <label class="usage-range" for="usageDays">Range<select id="usageDays"><option value="7">7 days</option><option value="14">14 days</option><option value="30">30 days</option><option value="90">90 days</option><option value="365">1 year</option><option value="3650">10 years</option></select></label>
+                    <label class="usage-filter" for="usageUser">User<select id="usageUser"><option value="">All users</option></select></label>
+                    <label class="usage-filter" for="usagePlatform">Player<select id="usagePlatform"><option value="">All players</option><option value="tv">TV</option><option value="mobile">Mobile</option><option value="web">Web player</option><option value="desktop">Desktop</option><option value="other">Other</option></select></label>
+                    <label class="usage-filter" for="usageChannel">Channel<select id="usageChannel"><option value="">All channels</option></select></label>
+                    <label class="usage-filter" for="usageMetric">Metric<select id="usageMetric"><option value="bytes">Transfer</option><option value="requests">Requests</option></select></label>
+                    <button class="button button-quiet" type="button" id="usageInternalToggle" aria-pressed="false">Show scans &amp; undeclared</button>
+                    <button class="button button-quiet" type="button" id="usageRefresh">Refresh</button>
+                  </div>
+                  <small class="usage-retention">Detailed events are kept for 14 days; daily totals are retained.</small>
+                </div>
+              </div>
+              <p class="usage-retention" id="usageCaveats">Scanner traffic and playback nobody declared are kept apart from the play counts, and an unreported value is no data rather than a zero.</p>
+              <p class="usage-feedback" id="usageFeedback" role="status" aria-live="polite">Loading usage…</p>
+              <div id="usageCards" class="usage-cards"></div>
+              <div id="usageKinds" class="usage-kind-strip"></div>
+              <div class="usage-legend" data-usage-legend></div>
+              <div class="usage-charts">
+                <section class="usage-chart-block usage-chart-daily" aria-labelledby="usageDailyTitle">
+                  <h3 class="usage-chart-title" id="usageDailyTitle">Daily traffic<span class="usage-chart-note">Bytes over the selected range.</span></h3>
+                  <svg id="usageChart" class="usage-chart" role="img" aria-label="Daily traffic by kind"></svg>
+                </section>
+                <div class="usage-chart-pair">
+                  <section class="usage-chart-block" aria-labelledby="usageHourlyTitle">
+                    <h3 class="usage-chart-title" id="usageHourlyTitle">Last 48 hours<span class="usage-chart-note">Fixed rolling window in hourly steps, independent of the range.</span></h3>
+                    <svg id="usageHourlyChart" class="usage-chart" role="img" aria-label="Hourly traffic by kind"></svg>
+                  </section>
+                  <section class="usage-chart-block" aria-labelledby="usageHourOfDayTitle">
+                    <h3 class="usage-chart-title" id="usageHourOfDayTitle">Hour of day<span class="usage-chart-note">Events from the last 14 days in the selected range, by hour of day, UTC.</span></h3>
+                    <svg id="usageHourOfDayChart" class="usage-chart" role="img" aria-label="Traffic by hour of day"></svg>
+                  </section>
+                </div>
+                <section class="usage-chart-block usage-heatmap-block" aria-labelledby="usageHeatmapTitle">
+                  <h3 class="usage-chart-title" id="usageHeatmapTitle">Activity by weekday and hour<span class="usage-chart-note" id="usageHeatmapNote">Recent activity by hour of day, UTC.</span></h3>
+                  <div class="usage-heatmap-scroll"><div id="usageHeatmap" class="usage-heatmap" role="grid" aria-label="Activity heatmap by weekday and UTC hour"></div></div>
+                  <div class="usage-heatmap-key" aria-hidden="true"><span>Less</span><i class="usage-heat-cell usage-heat-cell-key" style="--heat-level: 0%"></i><i class="usage-heat-cell usage-heat-cell-key" style="--heat-level: 35%"></i><i class="usage-heat-cell usage-heat-cell-key" style="--heat-level: 100%"></i><span>More</span></div>
+                </section>
+              </div>
+              <section class="usage-table-block" aria-labelledby="usageQualityTitle">
+                <h3 class="usage-section-title" id="usageQualityTitle">Playback quality</h3>
+                <p class="usage-chart-note">Reported by the player, not measured by the server, and only for clients that send reports.</p>
+                <p class="usage-chart-note" id="usageQualityNote">Player reports from authenticated clients, limited to the last 14 days. Only devices that report appear, so a gap is no data rather than a zero.</p>
+                <div id="usageQualityWrap" class="table-wrap" hidden>
+                  <table class="video-table usage-quality-table">
+                    <thead><tr>
+                      <th><button class="table-sort-button" type="button" data-usage-sort="quality:device">Device <span class="table-sort-indicator" aria-hidden="true">↕</span></button></th>
+                      <th class="numeric" aria-sort="descending"><button class="table-sort-button" type="button" data-usage-sort="quality:sessions">Sessions <span class="table-sort-indicator" aria-hidden="true">↓</span></button></th>
+                      <th class="numeric"><button class="table-sort-button" type="button" data-usage-sort="quality:firstFrame">First frame p50 / p95 <span class="table-sort-indicator" aria-hidden="true">↕</span></button></th>
+                      <th class="numeric"><button class="table-sort-button" type="button" data-usage-sort="quality:rebuffer">Rebuffers · time <span class="table-sort-indicator" aria-hidden="true">↕</span></button></th>
+                      <th class="numeric"><button class="table-sort-button" type="button" data-usage-sort="quality:seek">Seek resumes · avg <span class="table-sort-indicator" aria-hidden="true">↕</span></button></th>
+                      <th class="numeric"><button class="table-sort-button" type="button" data-usage-sort="quality:instant">Instant seeks <span class="table-sort-indicator" aria-hidden="true">↕</span></button></th>
+                      <th class="numeric"><button class="table-sort-button" type="button" data-usage-sort="quality:dropped">Dropped frames <span class="table-sort-indicator" aria-hidden="true">↕</span></button></th>
+                    </tr></thead>
+                    <tbody id="usageQuality"></tbody>
+                  </table>
+                </div>
+                <p class="usage-empty" id="usageQualityEmpty" hidden>No playback quality reports in the last 14 days.</p>
+              </section>
+              <section class="usage-table-block" aria-labelledby="usageClientsTitle">
+                <h3 class="usage-section-title" id="usageClientsTitle">Clients</h3>
+                <p class="usage-chart-note">A name appears only when one account owns the device; a shared or unpaired device is listed without one. The filters above change the charts, not this table.</p>
+                <div id="usageClientsWrap" class="table-wrap" hidden>
+                  <table class="video-table usage-clients-table">
+                    <thead><tr>
+                      <th id="usageClientNameCol"><button class="table-sort-button" type="button" data-usage-sort="clients:client">Client <span class="table-sort-indicator" aria-hidden="true">↕</span></button></th>
+                      <th class="numeric"><button class="table-sort-button" type="button" data-usage-sort="clients:playback">Playback · traffic <span class="table-sort-indicator" aria-hidden="true">↕</span></button></th>
+                      <th class="numeric"><button class="table-sort-button" type="button" data-usage-sort="clients:prewarm">Prewarm · requests <span class="table-sort-indicator" aria-hidden="true">↕</span></button></th>
+                      <th class="numeric" aria-sort="descending"><button class="table-sort-button" type="button" data-usage-sort="clients:total">Total · traffic <span class="table-sort-indicator" aria-hidden="true">↓</span></button></th>
+                      <th><button class="table-sort-button" type="button" data-usage-sort="clients:lastSeen">Last seen <span class="table-sort-indicator" aria-hidden="true">↕</span></button></th>
+                    </tr></thead>
+                    <tbody id="usageClients"></tbody>
+                  </table>
+                </div>
+                <p class="usage-empty" id="usageClientsEmpty" hidden>No traffic from any client in this range.</p>
+              </section>
+              <section class="usage-table-block" aria-labelledby="usageVideosTitle">
+                <h3 class="usage-section-title" id="usageVideosTitle">Playback traffic</h3>
+                <p class="usage-chart-note">Declared playback only: scanner transfers and transfers nobody declared are excluded, so this is a floor, not a total.</p>
+                <div id="usageVideosWrap" class="table-wrap" hidden>
+                  <table class="video-table usage-videos-table">
+                    <thead><tr>
+                      <th><button class="table-sort-button" type="button" data-usage-sort="videos:video">Video <span class="table-sort-indicator" aria-hidden="true">↕</span></button></th>
+                      <th class="numeric"><button class="table-sort-button" type="button" data-usage-sort="videos:requests">Requests <span class="table-sort-indicator" aria-hidden="true">↕</span></button></th>
+                      <th class="numeric" aria-sort="descending"><button class="table-sort-button" type="button" data-usage-sort="videos:bytes">Traffic <span class="table-sort-indicator" aria-hidden="true">↓</span></button></th>
+                      <th><button class="table-sort-button" type="button" data-usage-sort="videos:lastSeen">Last played <span class="table-sort-indicator" aria-hidden="true">↕</span></button></th>
+                    </tr></thead>
+                    <tbody id="usageVideos"></tbody>
+                  </table>
+                </div>
+                <p class="usage-empty" id="usageVideosEmpty" hidden>No playback traffic in this range.</p>
+              </section>
+              <section class="usage-table-block" aria-labelledby="usageChannelsTitle">
+                <h3 class="usage-section-title" id="usageChannelsTitle">Top channels</h3>
+                <p class="usage-chart-note">Declared playback only, ten highest by transfer.</p>
+                <div id="usageChannelsWrap" class="table-wrap" hidden>
+                  <table class="video-table usage-channels-table">
+                    <thead><tr>
+                      <th><button class="table-sort-button" type="button" data-usage-sort="channels:channel">Channel <span class="table-sort-indicator" aria-hidden="true">↕</span></button></th>
+                      <th class="numeric"><button class="table-sort-button" type="button" data-usage-sort="channels:requests">Requests <span class="table-sort-indicator" aria-hidden="true">↕</span></button></th>
+                      <th class="numeric" aria-sort="descending"><button class="table-sort-button" type="button" data-usage-sort="channels:bytes">Traffic <span class="table-sort-indicator" aria-hidden="true">↓</span></button></th>
+                    </tr></thead>
+                    <tbody id="usageChannels"></tbody>
+                  </table>
+                </div>
+                <p class="usage-empty" id="usageChannelsEmpty" hidden>No playback traffic in this range.</p>
+              </section>
+              <section class="usage-table-block" aria-labelledby="usageErrorsTitle">
+                <h3 class="usage-section-title" id="usageErrorsTitle">Failed requests</h3>
+                <p class="usage-chart-note">Failures the resolver recorded in this range. A request that never reached it is absent, not counted as success.</p>
+                <div id="usageErrorsWrap" class="table-wrap" hidden>
+                  <table class="video-table usage-errors-table">
+                    <thead><tr>
+                      <th><button class="table-sort-button" type="button" data-usage-sort="errors:status">Status <span class="table-sort-indicator" aria-hidden="true">↕</span></button></th>
+                      <th><button class="table-sort-button" type="button" data-usage-sort="errors:kind">Kind <span class="table-sort-indicator" aria-hidden="true">↕</span></button></th>
+                      <th><button class="table-sort-button" type="button" data-usage-sort="errors:reason">Reason <span class="table-sort-indicator" aria-hidden="true">↕</span></button></th>
+                      <th class="numeric" aria-sort="descending"><button class="table-sort-button" type="button" data-usage-sort="errors:requests">Requests <span class="table-sort-indicator" aria-hidden="true">↓</span></button></th>
+                    </tr></thead>
+                    <tbody id="usageErrors"></tbody>
+                  </table>
+                </div>
+                <p class="usage-empty" id="usageErrorsEmpty" hidden>No failed requests in this range.</p>
+              </section>
+            </section>
         </section>
 
         <section class="view" data-view="maintenance" hidden aria-labelledby="maintenancePageTitle">
