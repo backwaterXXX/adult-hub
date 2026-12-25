@@ -217,11 +217,18 @@ def _row_gate(provider, duration, playable, has_cast, has_decision, complete,
 
 
 def measured_per_film_bytes(conn, *, days: int = MEASURE_WINDOW_DAYS) -> int:
-    """p90 of what finished fingerprints actually read, so the wave is priced."""
+    """p90 of what a finished film actually cost, fingerprint pass and thumbnail pass together.
+
+    Pricing only the phash row halves the bill: the paired thumbnail row reads the
+    stream again, and the measured medians of the two kinds are close (61 vs 69 MB).
+    """
     row = conn.execute(
-        "SELECT percentile_cont(0.9) WITHIN GROUP (ORDER BY bytes_read)"
-        " FROM video_phash_jobs WHERE job_kind='phash' AND state='done'"
-        "   AND bytes_read > 0 AND finished_at >= CURRENT_TIMESTAMP - make_interval(days => %s)",
+        "SELECT percentile_cont(0.9) WITHIN GROUP (ORDER BY read_bytes) FROM ("
+        "  SELECT video_id, sum(bytes_read) AS read_bytes FROM video_phash_jobs"
+        "   WHERE job_kind IN ('phash', 'thumbnail') AND state = 'done' AND bytes_read > 0"
+        "     AND finished_at >= CURRENT_TIMESTAMP - make_interval(days => %s)"
+        "   GROUP BY video_id"
+        "  HAVING bool_or(job_kind = 'phash')) priced",
         (max(1, int(days)),),
     ).fetchone()
     return int(row[0]) if row and row[0] else 0
