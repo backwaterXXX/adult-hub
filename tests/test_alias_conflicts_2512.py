@@ -167,6 +167,18 @@ class AliasConflict2512Test(PgTestCase):
             "30, 0, 0, 0, 0, 30) ON CONFLICT DO NOTHING",
             (_VIDEO, _MODEL, performer_id),
         )
+        # Since 0058 the preview replays the gate input from the durable moment
+        # ledger, and an absent ledger reads as "does not know", not as a pass.
+        # The two separated stamps mirror the shadow payload the writer tests use.
+        from common.video_face_evidence import store_moments
+        with self.conn:
+            store_moments(
+                self.conn, job_id="job-1", video_id=_VIDEO,
+                moments=[{"timestamp_seconds": 5.0, "box_min_side": 96,
+                          "detector_score": 0.8},
+                         {"timestamp_seconds": 20.0, "box_min_side": 96,
+                          "detector_score": 0.8, "image_bytes": b"crop-20"}],
+                model_version=_MODEL)
 
     def _fixture(self, *, twin: bool = True, glued: bool = True, loulou: bool = False,
                  opt_in: bool = True, asserted: bool = False) -> None:
