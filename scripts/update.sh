@@ -195,11 +195,15 @@ fi
 # `ps --format json` prints `"unhealthy"`, which a `grep healthy` matches, so
 # nothing here compares text: the container is inspected and its state read.
 UPDATE_READY_TIMEOUT_SECONDS="${UPDATE_READY_TIMEOUT_SECONDS:-180}"
-# Schema that still predates this release's migrations (0055 and 0056). Below
+# Schema that still predates this release's migrations (0055, 0056 and 0058). Below
 # or equal to it, an old image is still compatible; above it, an old image must
 # not return.
 MAX_OLD_SCHEMA=54
-LATEST_SCHEMA=56
+# Must stay the head of common/migrations/runner.py MIGRATIONS: a database that is
+# UP TO DATE at a higher version than this would otherwise read as "newer" and be
+# refused at startup. 57 belongs to the identity branch and is skipped here, so the
+# head of the merged chain is 58 either way.
+LATEST_SCHEMA=58
 MIN_FREE_DISK_MB="${UPDATE_MIN_FREE_DISK_MB:-1024}"
 
 compose_standalone() {

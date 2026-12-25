@@ -40,6 +40,7 @@ sys.path.insert(0, str(REPO_ROOT))
 from common import db  # noqa: E402 - the checkout is added to sys.path above
 from common.performer_gallery_index import decision_inputs  # noqa: E402
 from common.proposals import decide_proposal, list_proposals, revert_proposal  # noqa: E402
+from common.video_face_evidence import load_moment_ledger  # noqa: E402
 from resolver.face_analysis_entry import analyse  # noqa: E402
 from resolver.face_shadow import evaluate_face_shadow  # noqa: E402
 from sync.video_fingerprints import ml_frame_manifest_path  # noqa: E402
@@ -183,10 +184,20 @@ def main() -> int:
              "payload_name": (row["payload"] or {}).get("performer_name")}
             for row in pending
         ]
-        evidence = target.execute(
-            "SELECT count(*) FROM video_face_evidence WHERE job_id = %s",
-            (args.job_id,)).fetchone()[0]
-        report["stages"]["evidence_rows"] = int(evidence)
+        # raport-face-moments-2512: one row used to mean one crop per job, so a count
+        # could not tell "no data" from "measured zero" nor show the moments the run
+        # actually certified. The ledger answers all three.
+        ledger = load_moment_ledger(target, args.job_id)
+        report["stages"]["evidence"] = {
+            "rows": len(ledger["moments"]),
+            "run_number": ledger["run_number"],
+            "status": ledger["status"],
+            "independent_moments": ledger["independent_moment_count"],
+            "crops_retained": ledger["crops_retained"],
+            "crops_missing": ledger["crops_missing"],
+            "moment_timestamps": [item["timestamp_seconds"] for item in ledger["moments"]],
+        }
+        report["stages"]["evidence_rows"] = len(ledger["moments"])
         if not pending:
             report["verdict"] = "no proposal: the decision did not name a performer"
             print(json.dumps(report, indent=2, sort_keys=True))

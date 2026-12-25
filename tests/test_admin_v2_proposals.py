@@ -13,6 +13,12 @@ from starlette.responses import JSONResponse
 from resolver import admin_v2_proposals
 
 
+# One row of the evidence ledger, in the order common.video_face_evidence selects it:
+# run, moment, film, position in the film, box, detector score, bytes, digest, model,
+# written at. A rerun is a new run; a second moment is a new ordinal in the same run.
+_LEDGER_ROW = (1, 1, "telegram:1:2:3", 412.5, 96, 0.93, b"\xff\xd8crop", "a" * 64, "m1", None)
+
+
 class _Cursor:
     def __init__(self, rows=()) -> None:
         self._rows = list(rows)
@@ -36,7 +42,7 @@ class _Conn:
         self.reference_url: str | None = None
         self.reference_urls: list[str] = []
         self.catalog_image: str | None = None
-        self.evidence: tuple | None = None
+        self.evidence: list[tuple] | None = None
         self.poster: bytes | None = None
         self.approved: list[tuple] = []
         self.catalog: dict[str, str] = {}
@@ -56,7 +62,11 @@ class _Conn:
         if "FROM video_phash_thumbnails" in statement:
             return [] if self.poster is None else [(self.poster,)]
         if "FROM video_face_evidence" in statement:
-            return [] if self.evidence is None else [self.evidence]
+            # one row per certified moment now, and a probe for the newest attempt
+            rows = list(self.evidence or ())
+            if "max(run_number)" in statement:
+                return [(max(row[0] for row in rows) if rows else None,)]
+            return rows
         if "SELECT video_id, performer_id, decision_job_id" in statement:
             return [] if self.target is None else [self.target]
         return None
@@ -231,8 +241,7 @@ class ProposalPanelTests(unittest.TestCase):
     def test_evidence_shows_the_reference_photo_and_the_compared_face(self):
         self.conn.target = ("telegram:1:2:3", "stashdb:a", "p-job-1")
         self.conn.reference_url = "https://stashdb.org/images/ref.jpg"
-        self.conn.evidence = ("p-job-1", "telegram:1:2:3", 412.5, 96, 0.93,
-                              b"\xff\xd8crop", "a" * 64, "m1", None)
+        self.conn.evidence = [_LEDGER_ROW]
         client, _ = _client(self.conn)
 
         response = client.get("/api/v2/proposals/prop-1/evidence")
@@ -284,14 +293,54 @@ class ProposalPanelTests(unittest.TestCase):
     def test_the_kept_crop_wins_over_the_poster(self):
         self.conn.target = ("telegram:1:2:3", "stashdb:a", "p-job-1")
         self.conn.poster = b"\xff\xd8poster"
-        self.conn.evidence = ("p-job-1", "telegram:1:2:3", 412.5, 96, 0.93,
-                              b"\xff\xd8crop", "a" * 64, "m1", None)
+        self.conn.evidence = [_LEDGER_ROW]
         client, _ = _client(self.conn)
 
         body = client.get("/api/v2/proposals/prop-1/evidence").json()
 
         self.assertEqual(body["frame"]["source"], "match")
         self.assertEqual(body["frame"]["timestamp_seconds"], 412.5)
+
+    def test_the_screen_reports_every_moment_the_run_certified(self):
+        # One picture is shown, but the claim under review is that the film held the
+        # same person at separated moments, so the screen has to say how many there
+        # were and which attempt recorded them (raport-face-moments-2512).
+        self.conn.target = ("telegram:1:2:3", "stashdb:a", "p-job-1")
+        self.conn.evidence = [
+            _LEDGER_ROW,
+            (1, 2, "telegram:1:2:3", 780.0, 88, 0.71, None, "b" * 64, "m1", None),
+        ]
+        client, _ = _client(self.conn)
+
+        body = client.get("/api/v2/proposals/prop-1/evidence").json()
+
+        self.assertEqual(body["evidence_status"], "recorded")
+        self.assertEqual(body["evidence_run"], 1)
+        self.assertEqual(body["independent_moments"], 2)
+        self.assertEqual([item["moment_ordinal"] for item in body["moments"]], [1, 2])
+        self.assertEqual([item["has_crop"] for item in body["moments"]], [True, False])
+        self.assertEqual([item["timestamp_seconds"] for item in body["moments"]], [412.5, 780.0])
+        self.assertEqual(body["frame"]["source"], "match")
+
+    def test_a_measured_zero_is_not_reported_as_missing_data(self):
+        self.conn.target = ("telegram:1:2:3", "stashdb:a", "p-job-1")
+        self.conn.evidence = [(1, 0, "telegram:1:2:3", None, 0, None, None, None, "m1", None)]
+        client, _ = _client(self.conn)
+
+        body = client.get("/api/v2/proposals/prop-1/evidence").json()
+
+        self.assertEqual(body["evidence_status"], "zero")
+        self.assertEqual(body["independent_moments"], 0)
+        self.assertEqual(body["moments"], [])
+
+    def test_a_job_that_recorded_nothing_is_absent_not_zero(self):
+        self.conn.target = ("telegram:1:2:3", "stashdb:a", "p-job-1")
+        client, _ = _client(self.conn)
+
+        body = client.get("/api/v2/proposals/prop-1/evidence").json()
+
+        self.assertEqual(body["evidence_status"], "absent")
+        self.assertIsNone(body["independent_moments"])
 
     def test_evidence_of_an_unknown_proposal_is_not_found(self):
         client, _ = _client(self.conn)

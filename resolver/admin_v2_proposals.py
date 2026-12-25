@@ -190,7 +190,7 @@ def _route_evidence(router, admin):
                                       status_code=403)
         try:
             from common import db
-            from common.video_face_evidence import load_evidence
+            from common.video_face_evidence import load_evidence, load_moment_ledger
 
             def build():
                 conn = db.connect(admin.HUB_DB_URL)
@@ -201,6 +201,7 @@ def _route_evidence(router, admin):
                     video_id, performer_id, job_id = row[0], row[1], row[2]
                     reference_urls, reference_source = _reference_urls(conn, performer_id)
                     evidence = load_evidence(conn, job_id) if job_id else None
+                    ledger = load_moment_ledger(conn, job_id or "")
                     poster = None
                     if evidence is None:
                         # A proposal made before the crop was kept still needs a
@@ -237,7 +238,18 @@ def _route_evidence(router, admin):
                         "reference_url": reference_urls[0] if reference_urls else None,
                         "reference_urls": reference_urls[:REFERENCE_LIMIT],
                         "reference_source": reference_source, "frame": frame,
-                        "has_reference": bool(reference_urls), "has_frame": frame is not None}
+                        "has_reference": bool(reference_urls), "has_frame": frame is not None,
+                        # raport-face-moments-2512: the reviewer is shown one picture, but
+                        # the claim being validated is about separated moments of the film.
+                        # The ledger says which attempt produced it, how many moments it
+                        # certified, and whether that is a measured zero or no data at all.
+                        "evidence_status": ledger["status"],
+                        "evidence_run": ledger["run_number"],
+                        "independent_moments": ledger["independent_moment_count"],
+                        "moments": [{"moment_ordinal": item["moment_ordinal"],
+                                     "timestamp_seconds": item["timestamp_seconds"],
+                                     "has_crop": item["crop_available"]}
+                                    for item in ledger["moments"]]}
 
             payload = await admin.asyncio.to_thread(build)
         except Exception:

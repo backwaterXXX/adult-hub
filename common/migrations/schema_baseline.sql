@@ -1148,17 +1148,22 @@ CREATE TABLE public.video_phash_provenance (
 CREATE TABLE public.video_face_evidence (
     job_id text NOT NULL,
     video_id text NOT NULL,
-    timestamp_seconds real NOT NULL,
-    box_min_side integer NOT NULL,
+    timestamp_seconds real,
+    box_min_side integer DEFAULT 0,
     detector_score real,
-    image_bytes bytea NOT NULL,
-    image_sha256 text NOT NULL,
+    image_bytes bytea,
+    image_sha256 text,
     model_version text,
     created_at timestamp with time zone DEFAULT CURRENT_TIMESTAMP NOT NULL,
+    run_number integer DEFAULT 1 NOT NULL,
+    moment_ordinal smallint DEFAULT 1 NOT NULL,
     CONSTRAINT video_face_evidence_box_ck CHECK ((box_min_side >= 0)),
     CONSTRAINT video_face_evidence_image_ck CHECK (((octet_length(image_bytes) >= 1) AND (octet_length(image_bytes) <= 200000))),
-    CONSTRAINT video_face_evidence_sha_ck CHECK ((image_sha256 ~ '^[0-9a-f]{64}$'::text)),
-    CONSTRAINT video_face_evidence_timestamp_ck CHECK ((timestamp_seconds >= (0)::double precision))
+    CONSTRAINT video_face_evidence_sha_ck CHECK (((image_sha256 IS NULL) OR (image_sha256 ~ '^[0-9a-f]{64}$'::text))),
+    CONSTRAINT video_face_evidence_timestamp_ck CHECK ((timestamp_seconds IS NULL) OR (timestamp_seconds >= (0)::double precision)),
+    CONSTRAINT video_face_evidence_run_ck CHECK ((run_number >= 1) AND (run_number <= 100000)),
+    CONSTRAINT video_face_evidence_ordinal_ck CHECK (((moment_ordinal >= 0) AND (moment_ordinal <= 32))),
+    CONSTRAINT video_face_evidence_shape_ck CHECK ((((moment_ordinal = 0) AND (timestamp_seconds IS NULL) AND (image_bytes IS NULL) AND (image_sha256 IS NULL)) OR ((moment_ordinal >= 1) AND (timestamp_seconds IS NOT NULL))))
 );
 
 CREATE TABLE public.video_phash_thumbnails (
@@ -1532,7 +1537,7 @@ ALTER TABLE ONLY public.video_phash_provenance
 ALTER TABLE ONLY public.video_phash_thumbnails
     ADD CONSTRAINT video_phash_thumbnails_pkey PRIMARY KEY (video_id);
 ALTER TABLE ONLY public.video_face_evidence
-    ADD CONSTRAINT video_face_evidence_pkey PRIMARY KEY (job_id);
+    ADD CONSTRAINT video_face_evidence_pkey PRIMARY KEY (job_id, run_number, moment_ordinal);
 ALTER TABLE ONLY public.video_face_evidence
     ADD CONSTRAINT video_face_evidence_job_fkey FOREIGN KEY (job_id) REFERENCES public.video_phash_jobs(id) ON DELETE CASCADE;
 
@@ -1972,6 +1977,10 @@ CREATE INDEX idx_video_cast_proposals_unapplied ON public.video_cast_proposals U
 CREATE INDEX idx_video_cast_proposals_job ON public.video_cast_proposals USING btree (decision_job_id) WHERE (decision_job_id IS NOT NULL);
 
 CREATE INDEX idx_video_face_evidence_video ON public.video_face_evidence USING btree (video_id, created_at DESC);
+
+CREATE INDEX idx_video_face_evidence_moments ON public.video_face_evidence USING btree (job_id, run_number, timestamp_seconds);
+
+CREATE INDEX idx_video_face_evidence_video_run ON public.video_face_evidence USING btree (video_id, run_number DESC, moment_ordinal);
 
 CREATE INDEX idx_video_cast_proposal_events_proposal ON public.video_cast_proposal_events USING btree (proposal_id, created_at DESC);
 

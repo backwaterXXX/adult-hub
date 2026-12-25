@@ -1,92 +1,491 @@
-"""The face a match compared, kept so a reviewer can see what the machine saw.
+"""The faces a match compared, kept so a reviewer can see what the machine saw.
 
-A decision that names a performer is a claim about a face that existed for a few
-seconds inside a temporary directory. Without that face the reviewer has only a
-cosine and a name, and approving it means approving a number. This module keeps
-one cropped face per decision: small enough to store beside the decision, bounded
-enough that a runaway worker cannot fill the disk, and deletable on its own
-schedule because it is biometric data about a film, not catalog metadata.
+A decision that names a performer is a claim about faces that existed for a few
+seconds inside a temporary directory. Without those faces the reviewer has only a
+cosine and a name, and approving it means approving a number. This module keeps the
+moments the decision was counted from: bounded enough that a runaway worker cannot
+fill the disk, and deletable on its own schedule because it is biometric data about
+a film, not catalog metadata.
 
-Nothing here decides anything: it stores the crop the detector box produced and
-reads it back for the review screen.
+The table used to be keyed on the job, so one row meant one crop and a decision
+that counted twenty moments left exactly one row behind. That made the support
+number unverifiable once the frame directory was gone, and it let a stored-only
+replay of the auto-cast gate check its temporal rule against an empty list - a
+check that passes by having nothing to fail on. One row now means one moment of
+one run, and a run that found no independent moment says so instead of being
+indistinguishable from a run that never recorded anything.
+
+Data minimisation is the reason the ledger is mostly *not* pictures. A run keeps
+the single crop it kept before - the frame the score came from - and records the
+other moments as a timestamp plus the digest of bytes that were already in hand
+during detection. No second face image and no embedding is written here.
+
+Nothing in this module decides anything: it stores what the detector saw and reads
+it back for the review screen and for validation.
 """
 
 from __future__ import annotations
 
 import hashlib
-from typing import Any
+from typing import Any, Iterable, Sequence
+
+from common.performer_gallery_matching import select_moment_timestamps
 
 # A cropped face at 200 px is tens of kilobytes; anything near this limit is not
 # a crop and is refused rather than stored.
 MAX_EVIDENCE_BYTES = 200_000
+# A job analyses at most ``DEFAULT_ML_MAX_FRAMES`` frames, so a certified moment
+# list this long means the writer is broken rather than the video being busy.
+MAX_MOMENTS_PER_RUN = 32
+# Frame extraction stamps the cover as moment 0.0 when the "frame" is the picture
+# the film's poster already is; counting it would rate the cover as proof of the
+# film containing that face.
+COVER_SENTINEL_SECONDS = 0.0
+
+# Three answers, and the middle one is not the first. ``absent`` means no ledger
+# was ever recorded, so the number of independent moments is unknown and must stay
+# ``None``; ``zero`` means a run measured the frames and certified nothing.
+LEDGER_ABSENT = "absent"
+LEDGER_ZERO = "zero"
+LEDGER_RECORDED = "recorded"
+
+_TIMESTAMP_KEYS = ("timestamp", "timestamp_seconds", "timestamp_s", "time_s", "ts")
+_SHA_KEYS = ("image_sha256", "crop_sha256", "sha256")
+
+# Order of the ledger read, kept next to the code that unpacks it so a new column
+# cannot silently shift every index below it.
+_LEDGER_FIELDS = ("run_number", "moment_ordinal", "video_id", "timestamp_seconds",
+                  "box_min_side", "detector_score", "image_bytes", "image_sha256",
+                  "model_version", "created_at")
+_LEDGER_SELECT = "SELECT " + ", ".join(_LEDGER_FIELDS) + \
+    " FROM video_face_evidence WHERE job_id = %s AND run_number = %s ORDER BY moment_ordinal"
 
 
 class EvidenceError(ValueError):
     """The crop cannot be stored as it is."""
 
 
-def store_evidence(conn, *, job_id: str, video_id: str, timestamp_seconds: float,
-                   box_min_side: int, image_bytes: bytes, detector_score: float | None = None,
-                   model_version: str | None = None) -> bool:
-    """Keep the crop for one decision; a rerun replaces it instead of stacking up."""
+def _first(mapping: dict[str, Any], keys: Sequence[str]) -> Any:
+    for key in keys:
+        if mapping.get(key) is not None:
+            return mapping[key]
+    return None
+
+
+def _digest(data: bytes) -> str:
+    return hashlib.sha256(data).hexdigest()
+
+
+def _sha_value(value: Any) -> str | None:
+    text = str(value or "").strip().lower()
+    return text if len(text) == 64 and all(c in "0123456789abcdef" for c in text) else None
+
+
+def _note(dropped: dict[str, int], reason: str) -> None:
+    dropped[reason] = dropped.get(reason, 0) + 1
+
+
+def _stamp_of(raw: dict[str, Any]) -> tuple[str, float]:
+    """The frame's position in the film, or the reason the row does not have one."""
+    stamp = _first(raw, _TIMESTAMP_KEYS)
+    if stamp is None:
+        return "without_timestamp", 0.0
+    try:
+        moment = float(stamp)
+    except (TypeError, ValueError):
+        return "without_timestamp", 0.0
+    if not moment == moment:  # NaN is not a position in the film
+        return "timestamp_not_a_number", 0.0
+    return "", moment
+
+
+def _excluded_bytes(sha: str, cover: str | None, known_gallery: set[str],
+                    seen_sha: set[str]) -> str:
+    """Why these bytes are not a new statement about the film, or ``""``."""
+    if cover and sha.startswith(cover[:12]):
+        return "cover_bytes"
+    if sha in known_gallery:
+        return "gallery_reference"
+    if sha in seen_sha:
+        return "repeated_frame_bytes"
+    return ""
+
+
+def _screen_frames(items: Iterable[dict[str, Any]], *, cover: str | None,
+                   known_gallery: set[str], dropped: dict[str, int]) -> list[dict[str, Any]]:
+    """The rows that are frames of this film at all, in the order they arrived.
+
+    The cover (a sentinel stamp, or bytes that begin with the cover's digest) and a
+    gallery reference that leaked into the film are not evidence about the film, and
+    bytes already counted are not a second statement. Dropping the repeats before the
+    time walk is what stops a duplicate from consuming a moment.
+    """
+    seen_sha: set[str] = set()
+    usable: list[dict[str, Any]] = []
+    for raw in items or ():
+        if not isinstance(raw, dict):
+            _note(dropped, "not_an_observation")
+            continue
+        reason, moment = _stamp_of(raw)
+        if reason:
+            _note(dropped, reason)
+            continue
+        if moment <= COVER_SENTINEL_SECONDS:
+            _note(dropped, "cover_sentinel")
+            continue
+        sha = _sha_value(_first(raw, _SHA_KEYS))
+        if sha is not None:
+            reason = _excluded_bytes(sha, cover, known_gallery, seen_sha)
+            if reason:
+                _note(dropped, reason)
+                continue
+            seen_sha.add(sha)
+        usable.append({"timestamp_seconds": round(moment, 3), "image_sha256": sha, "raw": raw})
+    return usable
+
+
+def _distinct_instants(usable: list[dict[str, Any]],
+                       dropped: dict[str, int]) -> list[dict[str, Any]]:
+    """One row per instant: the same moment twice is one moment, whatever the bytes."""
+    seen_stamp: set[float] = set()
+    unique: list[dict[str, Any]] = []
+    for item in usable:
+        if item["timestamp_seconds"] in seen_stamp:
+            _note(dropped, "same_instant")
+            continue
+        seen_stamp.add(item["timestamp_seconds"])
+        unique.append(item)
+    return unique
+
+
+def _spaced_apart(unique: list[dict[str, Any]], gap: float,
+                  dropped: dict[str, int]) -> list[dict[str, Any]]:
+    """The stamps the production support rule counts, oldest first.
+
+    With distinct stamps the selection is a membership test, so the ledger cannot
+    certify a moment the matcher would not have counted.
+    """
+    keep = set(select_moment_timestamps([item["timestamp_seconds"] for item in unique], gap))
+    accepted: list[dict[str, Any]] = []
+    for item in sorted(unique, key=lambda entry: entry["timestamp_seconds"]):
+        if item["timestamp_seconds"] in keep:
+            accepted.append(item)
+        else:
+            _note(dropped, "too_close_to_previous")
+    return accepted
+
+
+def _crop_of(raw: dict[str, Any]) -> bytes | None:
+    image = raw.get("image_bytes")
+    if not isinstance(image, (bytes, bytearray)) or not image:
+        return None
+    return None if len(image) > MAX_EVIDENCE_BYTES else bytes(image)
+
+
+def _moment_rows(accepted: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    moments: list[dict[str, Any]] = []
+    for index, item in enumerate(accepted, start=1):
+        raw = item["raw"]
+        crop = _crop_of(raw)
+        box = raw.get("box_min_side")
+        score = raw.get("detector_score")
+        moments.append({
+            "moment_ordinal": index,
+            "timestamp_seconds": item["timestamp_seconds"],
+            "image_sha256": item["image_sha256"] or (_digest(crop) if crop else None),
+            "crop_available": crop is not None,
+            "box_min_side": None if box is None else max(0, int(box)),
+            "detector_score": None if score is None else float(score),
+            "image_bytes": crop,
+        })
+    return moments
+
+
+def certify_moments(items: Iterable[dict[str, Any]], *, gap: float,
+                    cover_sha256: str | None = None,
+                    gallery_sha256s: Iterable[str] | None = None) -> dict[str, Any]:
+    """Reduce raw observations to moments that each prove something on their own.
+
+    Four things are not independent evidence, however many rows the detector
+    produced: the cover (sentinel stamp, or bytes that begin with the cover's
+    digest), a gallery reference that leaked into the film, the same frame seen
+    twice, and a frame too close in time to the one before it. Duplicates are
+    dropped before the time walk so they cannot consume a moment, and the walk is
+    the production one from ``performer_gallery_matching`` - the ledger and the
+    support counter therefore cannot disagree about what a moment is.
+
+    Returns ``moments`` (at most ``MAX_MOMENTS_PER_RUN``, ordered by timestamp, each
+    numbered from 1), ``dropped`` (why everything else is not a moment) and
+    ``truncated``.
+    """
+    known_gallery = {_sha_value(item) for item in (gallery_sha256s or ())}
+    dropped: dict[str, int] = {}
+    usable = _screen_frames(items, cover=_sha_value(cover_sha256),
+                            known_gallery=known_gallery, dropped=dropped)
+    accepted = _spaced_apart(_distinct_instants(usable, dropped), gap, dropped)
+    truncated = len(accepted) > MAX_MOMENTS_PER_RUN
+    if truncated:
+        _note(dropped, "beyond_storage_bound")
+    return {"moments": _moment_rows(accepted[:MAX_MOMENTS_PER_RUN]),
+            "dropped": dropped, "truncated": truncated}
+
+
+def _resolve_run_number(conn, job: str, run_number: int | None) -> int:
+    if run_number is not None:
+        value = int(run_number)
+        if value < 1:
+            raise EvidenceError("run_number must be at least 1")
+        return value
+    row = conn.execute(
+        "SELECT coalesce(max(run_number), 0) FROM video_face_evidence WHERE job_id = %s",
+        (job,),
+    ).fetchone()
+    return int((row[0] if row else 0) or 0) + 1
+
+
+def store_moments(conn, *, job_id: str, video_id: str, moments: Sequence[dict[str, Any]],
+                  run_number: int | None = None, model_version: str | None = None,
+                  recorded_zero: bool = True) -> dict[str, Any]:
+    """Replace one job's evidence ledger with the moments of this run, atomically.
+
+    The caller owns the transaction: the old rows and the new ones swap inside a
+    single statement batch, so a failure leaves the previous run's ledger exactly
+    as it was instead of a film with its crop deleted and no replacement. A run
+    that certified nothing writes one ``moment_ordinal = 0`` row when
+    ``recorded_zero`` is set, which is what makes a measured zero readable later.
+    """
     job = str(job_id or "").strip()
     video = str(video_id or "").strip()
     if not job or not video:
         raise EvidenceError("Evidence needs the job and the film it came from")
-    if not isinstance(image_bytes, (bytes, bytearray)) or not image_bytes:
+    rows = list(moments or ())
+    if len(rows) > MAX_MOMENTS_PER_RUN:
+        raise EvidenceError(f"A run cannot record more than {MAX_MOMENTS_PER_RUN} moments")
+    run = _resolve_run_number(conn, job, run_number)
+    model = None if model_version is None else str(model_version)[:200]
+
+    # Only the newest run is kept, so the row count per film stays bounded the way
+    # it was before; ``run_number`` says which attempt these bytes came from.
+    conn.execute("DELETE FROM video_face_evidence WHERE job_id = %s", (job,))
+    if not rows:
+        if recorded_zero:
+            # The zero is a measurement, so it is written with the same statement
+            # shape as a moment: a reader cannot mistake an unbound parameter for an
+            # absent value.
+            conn.execute(
+                "INSERT INTO video_face_evidence (job_id, run_number, moment_ordinal, video_id,"
+                " timestamp_seconds, box_min_side, detector_score, image_bytes, image_sha256,"
+                " model_version)"
+                " VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s)",
+                (job, run, 0, video, None, 0, None, None, None, model),
+            )
+        return {"job_id": job, "video_id": video, "run_number": run,
+                "status": LEDGER_ZERO if recorded_zero else LEDGER_ABSENT,
+                "independent_moment_count": 0 if recorded_zero else None,
+                "crops_retained": 0}
+
+    for index, moment in enumerate(rows, start=1):
+        stamp = moment.get("timestamp_seconds")
+        try:
+            stamp_value = max(0.0, float(stamp))
+        except (TypeError, ValueError):
+            raise EvidenceError("A moment needs a film timestamp") from None
+        image = moment.get("image_bytes")
+        data = None if image is None else bytes(image)
+        if data is not None and not data:
+            data = None
+        if data is not None and len(data) > MAX_EVIDENCE_BYTES:
+            raise EvidenceError("Evidence image is too large")
+        digest = _sha_value(moment.get("image_sha256")) or (_digest(data) if data else None)
+        if data is None and digest is None and moment.get("crop_available"):
+            raise EvidenceError("A moment marked available has no bytes to show")
+        box = moment.get("box_min_side")
+        score = moment.get("detector_score")
+        conn.execute(
+            "INSERT INTO video_face_evidence (job_id, run_number, moment_ordinal, video_id,"
+            " timestamp_seconds, box_min_side, detector_score, image_bytes, image_sha256,"
+            " model_version)"
+            " VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s)"
+            " ON CONFLICT (job_id, run_number, moment_ordinal) DO UPDATE SET"
+            " timestamp_seconds = EXCLUDED.timestamp_seconds,"
+            " box_min_side = EXCLUDED.box_min_side,"
+            " detector_score = EXCLUDED.detector_score,"
+            " image_bytes = EXCLUDED.image_bytes,"
+            " image_sha256 = EXCLUDED.image_sha256,"
+            " model_version = EXCLUDED.model_version",
+            (job, run, int(moment.get("moment_ordinal") or index), video, stamp_value,
+             0 if box is None else max(0, int(box)),
+             None if score is None else float(score), data, digest, model),
+        )
+    crops = sum(1 for moment in rows if moment.get("image_bytes"))
+    return {"job_id": job, "video_id": video, "run_number": run, "status": LEDGER_RECORDED,
+            "independent_moment_count": len(rows), "crops_retained": crops}
+
+
+def store_evidence(conn, *, job_id: str, video_id: str, timestamp_seconds: float,
+                   box_min_side: int, image_bytes: bytes, detector_score: float | None = None,
+                   model_version: str | None = None, run_number: int | None = None,
+                   record_ledger: bool = True) -> bool:
+    """Keep the one crop of one decision, as the review screen has always asked.
+
+    Kept as the single-picture entry point: it writes the same ledger the batch
+    writer does, with exactly one certified moment, so a caller that only has the
+    frame behind the score still lands on the new key instead of a table that
+    cannot hold a second row. ``record_ledger=False`` skips the write when the
+    moment would be the cover sentinel, which is not proof of anything.
+    """
+    try:
+        stamp = float(timestamp_seconds)
+    except (TypeError, ValueError) as exc:
+        raise EvidenceError("Evidence needs a film timestamp") from exc
+    if not record_ledger or stamp <= COVER_SENTINEL_SECONDS:
+        return False
+    data = image_bytes
+    if not isinstance(data, (bytes, bytearray)) or not data:
         raise EvidenceError("Evidence image is empty")
-    data = bytes(image_bytes)
     if len(data) > MAX_EVIDENCE_BYTES:
         raise EvidenceError("Evidence image is too large")
-    digest = hashlib.sha256(data).hexdigest()
-    conn.execute(
-        """
-        INSERT INTO video_face_evidence
-            (job_id, video_id, timestamp_seconds, box_min_side, detector_score,
-             image_bytes, image_sha256, model_version)
-        VALUES (%s, %s, %s, %s, %s, %s, %s, %s)
-        ON CONFLICT (job_id) DO UPDATE SET
-            video_id = EXCLUDED.video_id,
-            timestamp_seconds = EXCLUDED.timestamp_seconds,
-            box_min_side = EXCLUDED.box_min_side,
-            detector_score = EXCLUDED.detector_score,
-            image_bytes = EXCLUDED.image_bytes,
-            image_sha256 = EXCLUDED.image_sha256,
-            model_version = EXCLUDED.model_version,
-            created_at = CURRENT_TIMESTAMP
-        """,
-        (job, video, max(0.0, float(timestamp_seconds)), max(0, int(box_min_side)),
-         None if detector_score is None else float(detector_score), data, digest,
-         None if model_version is None else str(model_version)[:200]),
+    result = store_moments(
+        conn, job_id=job_id, video_id=video_id, run_number=run_number,
+        model_version=model_version,
+        moments=[{"moment_ordinal": 1, "timestamp_seconds": stamp,
+                  "box_min_side": max(0, int(box_min_side)),
+                  "detector_score": detector_score, "image_bytes": bytes(data),
+                  "crop_available": True}],
     )
-    return True
+    return bool(result["independent_moment_count"])
 
 
-def load_evidence(conn, job_id: str) -> dict[str, Any] | None:
-    """The crop stored for one decision, or None when it was never kept."""
+def load_evidence(conn, job_id: str, *, run_number: int | None = None
+                  ) -> dict[str, Any] | None:
+    """The crop stored for one decision, or None when it was never kept.
+
+    A job now holds one row per moment, so the picture the reviewer is shown is the
+    row that has bytes, preferring the earliest certified moment when several do.
+    The returned mapping gains ``run_number`` and ``moment_ordinal`` and keeps every
+    key it had before, so an existing caller reads the same shape it always did.
+    """
     if not str(job_id or "").strip():
         return None
+    ledger = load_moment_ledger(conn, job_id, run_number=run_number)
+    for moment in ledger["moments"]:
+        if moment["crop_available"]:
+            return {"job_id": str(job_id), "video_id": ledger["video_id"],
+                    "timestamp_seconds": moment["timestamp_seconds"],
+                    "box_min_side": moment["box_min_side"],
+                    "detector_score": moment["detector_score"],
+                    "image_bytes": moment["image_bytes"],
+                    "image_sha256": moment["image_sha256"],
+                    "model_version": ledger["model_version"],
+                    "created_at": ledger["created_at"],
+                    "run_number": ledger["run_number"],
+                    "moment_ordinal": moment["moment_ordinal"]}
+    return None
+
+
+def load_moment_ledger(conn, job_id: str, *, run_number: int | None = None
+                       ) -> dict[str, Any]:
+    """Every moment one job recorded, with the unknown/zero split preserved.
+
+    ``status`` is ``absent`` when nothing was ever written - then
+    ``independent_moment_count`` is ``None``, because a missing row is not a
+    measurement of zero - and ``zero`` when a run wrote its ledger and certified
+    nothing. ``crops_missing`` counts certified moments whose bytes were deliberately
+    not kept - one picture per run is the rule - so a reviewer can tell a thin sample
+    from a moment that was never measured.
+    """
+    job = str(job_id or "").strip()
+    empty = {"job_id": job, "video_id": None, "run_number": None, "status": LEDGER_ABSENT,
+             "independent_moment_count": None, "crops_retained": 0, "crops_missing": 0,
+             "moments": [], "model_version": None, "created_at": None}
+    if not job:
+        return empty
+    wanted = None if run_number is None else int(run_number)
+    if wanted is None:
+        row = conn.execute(
+            "SELECT max(run_number) FROM video_face_evidence WHERE job_id = %s", (job,),
+        ).fetchone()
+        if row is None or row[0] is None:
+            return empty
+        wanted = int(row[0])
+    rows = conn.execute(_LEDGER_SELECT, (job, wanted)).fetchall()
+    if not rows:
+        return empty
+    moments = [{"moment_ordinal": int(row[1]),
+                "timestamp_seconds": None if row[3] is None else float(row[3]),
+                "box_min_side": None if row[4] is None else int(row[4]),
+                "detector_score": None if row[5] is None else float(row[5]),
+                "crop_available": row[6] is not None,
+                "image_bytes": None if row[6] is None else bytes(row[6]),
+                "image_sha256": None if row[7] is None else str(row[7])}
+               for row in rows if int(row[1]) >= 1]
+    ledger_only = all(int(row[1]) == 0 for row in rows)
+    return {
+        "job_id": job,
+        "video_id": str(rows[0][2]),
+        "run_number": wanted,
+        "status": LEDGER_ZERO if ledger_only else LEDGER_RECORDED,
+        "independent_moment_count": len(moments),
+        "crops_retained": sum(1 for item in moments if item["crop_available"]),
+        "crops_missing": sum(1 for item in moments if not item["crop_available"]),
+        "moments": moments,
+        "model_version": rows[0][8],
+        "created_at": rows[0][9],
+    }
+
+
+def recorded_moment_timestamps(conn, job_id: str, *, run_number: int | None = None
+                               ) -> list[float]:
+    """The stamps of the certified moments, empty when nothing was recorded.
+
+    Shaped like the ``observations`` list the auto-cast gate already walks, so a
+    stored-only replay can apply the production temporal rule to real stamps
+    instead of to nothing. Callers that must tell "no ledger" from "zero moments"
+    read ``load_moment_ledger``; this helper is for the gate, which only needs the
+    stamps and asks the ledger for the status.
+    """
+    return [float(item["timestamp_seconds"])
+            for item in load_moment_ledger(conn, job_id, run_number=run_number)["moments"]
+            if item["timestamp_seconds"] is not None]
+
+
+def ledger_summary(conn, *, run_number: int | None = None) -> dict[str, Any]:
+    """Aggregate the ledger: how many films really hold several moments.
+
+    Read-only and deliberately coarse - counts and one digest-length figure, never
+    a film id, a person or a path.
+    """
+    where = "" if run_number is None else "WHERE run_number = %s"
+    args: tuple[Any, ...] = () if run_number is None else (int(run_number),)
     row = conn.execute(
-        "SELECT job_id, video_id, timestamp_seconds, box_min_side, detector_score,"
-        "       image_bytes, image_sha256, model_version, created_at"
-        "  FROM video_face_evidence WHERE job_id = %s",
-        (str(job_id).strip(),),
+        f"SELECT count(DISTINCT job_id), count(*) FILTER (WHERE moment_ordinal = 0),"
+        f"       count(*) FILTER (WHERE moment_ordinal >= 1),"
+        f"       count(DISTINCT job_id) FILTER (WHERE moment_ordinal >= 2),"
+        f"       coalesce(sum(octet_length(image_bytes)), 0)"
+        f" FROM video_face_evidence {where}",
+        args,
     ).fetchone()
-    if row is None:
-        return None
-    return {"job_id": str(row[0]), "video_id": str(row[1]),
-            "timestamp_seconds": float(row[2]), "box_min_side": int(row[3]),
-            "detector_score": None if row[4] is None else float(row[4]),
-            "image_bytes": bytes(row[5]), "image_sha256": str(row[6]),
-            "model_version": row[7], "created_at": row[8]}
+    per_film = conn.execute(
+        f"SELECT max(moments) FROM (SELECT count(*) FILTER (WHERE moment_ordinal >= 1) AS moments"
+        f" FROM video_face_evidence {where} GROUP BY job_id, run_number) AS per_job",
+        args,
+    ).fetchone()
+    return {"jobs": int(row[0] or 0), "ledger_rows": int(row[1] or 0),
+            "moment_rows": int(row[2] or 0), "jobs_with_two_or_more_moments": int(row[3] or 0),
+            "max_moments_for_one_job": int(per_film[0] or 0), "crop_bytes": int(row[4] or 0)}
 
 
 def purge_evidence(conn, *, older_than_days: int = 90) -> int:
-    """Drop crops older than the retention window; the decisions stay."""
+    """Drop evidence older than the retention window; the decisions stay.
+
+    Age is the run's own ``created_at``. Because a rerun now writes a new run
+    instead of updating the old row in place, a film that keeps being re-analysed
+    no longer resets its clock forever.
+    """
     days = max(1, min(int(older_than_days), 3650))
     cursor = conn.execute(
         "DELETE FROM video_face_evidence"
-        " WHERE created_at < now() - make_interval(days => %s)"
+        " WHERE created_at < CURRENT_TIMESTAMP - make_interval(days => %s)"
         " RETURNING job_id",
         (days,),
     )
