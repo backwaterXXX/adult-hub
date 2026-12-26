@@ -115,18 +115,22 @@ class MlRunStatisticsTest(PgTestCase):
     def _decision(self, job_id: str, video_id: str, *, created: float, level: str, reason: str,
                   score=None, threshold: float = 0.62, frames_in: int = 30,
                   without_face: int = 0, multiple: int = 0, small: int = 0, invalid: int = 0,
-                  usable: int = 8, performer_id=None, auto_gate=None) -> None:
+                  usable: int = 8, performer_id=None, auto_gate=None,
+                  analysis_job_id: str | None = None) -> None:
         self.conn.execute(
             """
-            INSERT INTO video_face_decisions (job_id, video_id, model_version, threshold,
-                required_margin, level, reason, performer_id, score, score_margin, support,
+            INSERT INTO video_face_decisions (job_id, phash_job_id, analysis_job_id, video_id,
+                model_version,
+                threshold, required_margin, level, reason, performer_id, score, score_margin,
+                support,
                 frames_in, frames_without_face, frames_multiple_faces, frames_small_face,
                 frames_invalid, faces_usable, created_at, auto_gate, auto_gate_reason)
-            VALUES (%s, %s, 'face-v1', %s, 0.05, %s, %s, %s, %s, 0.01, 3,
+            VALUES (%s, %s, %s, %s, 'face-v1', %s, 0.05, %s, %s, %s, %s, 0.01, 3,
                 %s, %s, %s, %s, %s, %s, to_timestamp(%s), %s,
                 CASE WHEN %s THEN 'gate_threshold' ELSE NULL END)
             """,
-            (job_id, video_id, threshold, level, reason, performer_id, score,
+            (job_id, None if analysis_job_id else job_id, analysis_job_id, video_id,
+             threshold, level, reason, performer_id, score,
              frames_in, without_face, multiple, small, invalid, usable, created,
              auto_gate, auto_gate is not None))
 
@@ -247,6 +251,36 @@ class MlRunStatisticsTest(PgTestCase):
         self.assertEqual(scheduled["jobs"]["failed"], 0)
         self.assertEqual(manual["transfer"]["jobs"], 1)
         self.assertEqual(manual["decisions"]["total"], 1)
+
+    def test_a_face_only_decision_is_counted_under_the_channel_that_ran_it(self):
+        """raport-review59-2612 B7: the decisions card has two possible parents.
+
+        A ``fo-…`` id never appears in ``video_phash_jobs`` - a face-only look at a film whose
+        fingerprint was already current mints no job - so the channel filter, which reads the
+        parent row's ``source_kind``, dropped every one of them. The same card without a
+        channel did name those films, which is how the panel came to report fewer decided
+        films than it had decided on.
+        """
+        self._full_fixture()
+        scheduled = self._read(period="24h", channel="phash-generation")["decisions"]
+        manual = self._read(period="24h", channel="queue")["decisions"]
+        everything = self._read(period="24h")["decisions"]["total"]
+
+        self._video("telegram:-100:2612:ml-fo")
+        self._job("fo-2612-ml", "telegram:-100:2612:ml-fo", created=_at(1),
+                  source_kind="phash-generation")
+        self._decision("fo-2612-ml", "telegram:-100:2612:ml-fo", created=_at(1), level="auto",
+                       reason="identity", score=0.8, analysis_job_id="fo-2612-ml")
+        self.conn.commit()
+
+        after = self._read(period="24h", channel="phash-generation")["decisions"]
+        self.assertEqual(after["total"], scheduled["total"] + 1,
+                         "the face-only film joins the channel that analysed it")
+        self.assertEqual(after["films"], scheduled["films"] + 1)
+        self.assertEqual(self._read(period="24h")["decisions"]["total"], everything + 1,
+                         "the unfiltered card never hid it in the first place")
+        self.assertEqual(self._read(period="24h", channel="queue")["decisions"]["total"],
+                         manual["total"], "and it stays out of a channel that did not run it")
 
     def test_queue_is_the_current_state_not_a_period_sum(self):
         self._full_fixture()

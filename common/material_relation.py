@@ -19,6 +19,7 @@ caller can explain the answer without a query, and a test can pin every branch.
 
 from __future__ import annotations
 
+import json
 import re
 from typing import Any
 
@@ -216,3 +217,119 @@ def relation_between(conn, left_id: str, right_id: str) -> dict[str, Any]:
     except Exception:  # a missing visual table must not decide a relation
         confirmed = False
     return classify(left, right, visual_confirmed=confirmed)
+
+
+# --- Confirmed duplicate losers -------------------------------------------------
+#
+# ``video_duplicate_decisions`` records that a hide put one film (``loser_id``) behind
+# another (``keeper_id``). It does not say the two are the same material: the hide could
+# have rested on a fingerprint inside the near band, which this module names SIMILAR, and
+# a similar film can still carry a performer no other row has. Only ``identical`` may
+# stand in for another row, so only an ``identical`` loser may be left out of a scan.
+#
+# The read below carries every column ``classify`` needs and nothing else, and the verdict
+# is ``classify`` itself: the same pure function the metadata routes ask, so a queue can
+# never disagree with an inheritance.
+
+_PAIR_FIELDS = ("duration", "title", "source_text", "source_filename",
+                "scene_match_source", "scene_match_external_id", "phash")
+
+ACTIVE_DUPLICATE_PAIR_SQL = """
+    SELECT d.loser_id, d.keeper_id, d.evidence,
+           lv.duration, lv.title, lv.source_text, lv.source_filename,
+           lv.scene_match_source, lv.scene_match_external_id, lp.fingerprint,
+           kv.duration, kv.title, kv.source_text, kv.source_filename,
+           kv.scene_match_source, kv.scene_match_external_id, kp.fingerprint
+    FROM video_duplicate_decisions d
+    JOIN videos lv ON lv.id = d.loser_id
+    JOIN videos kv ON kv.id = d.keeper_id
+    LEFT JOIN LATERAL (
+        SELECT f.fingerprint
+        FROM video_fingerprints f
+        JOIN video_phash_provenance pr ON pr.video_id = f.video_id
+             AND pr.fingerprint = f.fingerprint AND pr.generator_version = %s
+        WHERE f.video_id = lv.id AND f.algorithm = 'PHASH'
+        LIMIT 1
+    ) lp ON TRUE
+    LEFT JOIN LATERAL (
+        SELECT f.fingerprint
+        FROM video_fingerprints f
+        JOIN video_phash_provenance pr ON pr.video_id = f.video_id
+             AND pr.fingerprint = f.fingerprint AND pr.generator_version = %s
+        WHERE f.video_id = kv.id AND f.algorithm = 'PHASH'
+        LIMIT 1
+    ) kp ON TRUE
+    WHERE d.state = 'active' AND d.keeper_id <> d.loser_id
+"""
+
+
+def _pair_side(video_id: Any, values: Any) -> dict[str, Any]:
+    """One side of a pair, in the shape ``classify`` reads."""
+    row: dict[str, Any] = {"id": str(video_id)}
+    row.update(zip(_PAIR_FIELDS, values))
+    return row
+
+
+def _decision_is_visually_confirmed(evidence: Any) -> bool:
+    """Whether the hide recorded a strict visual-sequence proof for this pair.
+
+    ``classify`` cannot re-derive a visual comparison from columns, so the one fact the
+    decision was entitled to record is taken from the decision. Anything that does not
+    parse as that proof counts as unconfirmed, which keeps the film in the queue.
+    """
+    from common.duplicate_evidence import VISUAL_POLICY
+
+    if isinstance(evidence, str):
+        try:
+            evidence = json.loads(evidence)
+        except ValueError:
+            return False
+    if not isinstance(evidence, dict):
+        return False
+    return (str(evidence.get("type") or "") == "visual_sequence"
+            and str(evidence.get("policy") or "") == VISUAL_POLICY)
+
+
+def active_duplicate_pairs(conn, *, generator_version: str | None = None
+                           ) -> list[dict[str, str]]:
+    """Every live hide as ``{loser_id, keeper_id, relation, reason}``, from one read.
+
+    A quarantine row is not a pair: its ``keeper_id`` is the film itself, so there is no
+    keeper to speak for it and it is left out rather than treated as its own duplicate.
+    A keeper a merge retired drops out with the join, and a merge that re-points a loser
+    to a surviving keeper changes the pair read here - which is what lets an undone or
+    re-pointed decision qualify its film again without a second bookkeeping pass.
+    """
+    from common.duplicate_evidence import PHASH_GENERATOR
+
+    stamp = generator_version or PHASH_GENERATOR
+    pairs: list[dict[str, str]] = []
+    for row in conn.execute(ACTIVE_DUPLICATE_PAIR_SQL, (stamp, stamp)).fetchall():
+        loser = _pair_side(row[0], row[3:10])
+        keeper = _pair_side(row[1], row[10:17])
+        verdict = classify(loser, keeper,
+                           visual_confirmed=_decision_is_visually_confirmed(row[2]))
+        pairs.append({"loser_id": str(row[0]), "keeper_id": str(row[1]),
+                      "relation": str(verdict["relation"]),
+                      "reason": str(verdict["reason"])})
+    return pairs
+
+
+def duplicate_relation_counts(conn, **kwargs) -> dict[str, int]:
+    """How the active hides split across relations: the numbers a plan quotes."""
+    counts: dict[str, int] = {}
+    for pair in active_duplicate_pairs(conn, **kwargs):
+        counts[pair["relation"]] = counts.get(pair["relation"], 0) + 1
+    return counts
+
+
+def confirmed_duplicate_loser_ids(conn, **kwargs) -> set[str]:
+    """Films an active decision hides under a keeper of provably identical material.
+
+    A scan of these films answers a question the catalog has already answered: nothing
+    a viewer can reach changes. Anything this module cannot call ``identical`` - a near
+    fingerprint, another cut, a clip, a compilation, a decision a person undid - stays
+    out of this set, and so stays in the queue.
+    """
+    return {pair["loser_id"] for pair in active_duplicate_pairs(conn, **kwargs)
+            if pair["relation"] == IDENTICAL}

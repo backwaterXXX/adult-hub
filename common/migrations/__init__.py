@@ -2,7 +2,12 @@
 
 from __future__ import annotations
 
-from common.migrations.base import Migration, MigrationRecord, MigrationStatus
+from common.migrations.base import (
+    Migration,
+    MigrationRecord,
+    MigrationStatus,
+    RevertUnavailable,
+)
 from common.migrations.runner import (
     APPLICATION_TABLES,
     AUTH_TABLES,
@@ -13,6 +18,8 @@ from common.migrations.runner import (
     get_applied_migrations,
     get_migration_status,
     recreate_database,
+    reversible_through,
+    revert_migrations,
 )
 
 __all__ = [
@@ -28,4 +35,7 @@ __all__ = [
     "get_applied_migrations",
     "get_migration_status",
     "recreate_database",
+    "reversible_through",
+    "revert_migrations",
+    "RevertUnavailable",
 ]

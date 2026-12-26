@@ -48,6 +48,11 @@ CROP = base64.b64encode(bytes.fromhex(
 )).decode("ascii")
 
 
+# A second, different picture: two observations that carry the *same* crop are the
+# same frame seen twice, and the ledger certifies one moment from them.
+CROP_ALT = base64.b64encode(base64.b64decode(CROP) + b"\x01").decode("ascii")
+
+
 class ShadowModeReadFailureTest(PgTestCase):
     """What a run may write when the mode is unknown, and who limits it."""
 
@@ -164,10 +169,18 @@ class ShadowModeReadFailureTest(PgTestCase):
         # A rival gallery is what makes the margin real.
         return {"stashdb:alice": VECTOR, "stashdb:bob": RIVAL}, set()
 
-    def _run(self, job_id: str = "j31") -> dict:
+    def _run(self, job_id: str = "j31", payload: dict | None = None) -> dict:
         return face_shadow.evaluate_face_shadow(
-            self.db_url, job_id, self._payload(), gallery_loader=self._galleries,
+            self.db_url, job_id, self._payload() if payload is None else payload,
+            gallery_loader=self._galleries,
         )
+
+    @classmethod
+    def _two_moment_payload(cls) -> dict:
+        """The qualifying match, with one distinct picture per certified moment."""
+        payload = cls._payload()
+        payload["observations"][1]["crop_base64"] = CROP_ALT
+        return payload
 
     # -- fault injection --------------------------------------------------
 
@@ -398,7 +411,9 @@ class ShadowModeReadFailureTest(PgTestCase):
         self._seed_ready_environment()
         self._settings("auto")
         with patch.dict(os.environ, self._env(apply_enabled="true"), clear=True):
-            summary = self._run()
+            # rapport-review59-2612 B3: the write is graded on the durable ledger, so
+            # this run has to leave the two moments it claims - one picture each.
+            summary = self._run(payload=self._two_moment_payload())
         self.conn.rollback()
 
         self.assertEqual(self._cast(), ["Alice Able"], "AUTO lost its cast write")

@@ -135,6 +135,7 @@ Configure these opt-in variables only when enabling server-side or worker-upload
 | `PHASH_SERVER_TIMEOUT_SECONDS` | `1200` | Timeout per server pHash extraction task (20 minutes). |
 | `PHASH_SERVER_BYTES_PER_SECOND` | `2097152` | Download rate limit during active stream extraction (2 MB/s). |
 | `PHASH_SERVER_IDLE_BYTES_PER_SECOND` | `10000000` | Download rate limit during idle extraction (10 MB/s). |
+| `PHASH_RESOLVER_URL` | `""` | Resolver address an extraction process fetches its byte ranges through. Unset falls back to `RESOLVER_API_URL`, then to `http://127.0.0.1:8090` — loopback is correct inside `resolver` only, so `sync` needs one of the first two (`tools/face_only_analysis.py` refuses a run whose address does not answer). Only `http(s)://host[:port][/admin]` with a well-formed host is accepted: no credentials, query, fragment or other path, port within 1–65535, and an IPv6 literal bracketed and parsing (`http://[::1]:8090`). A refused address reports `resolver_url_invalid` or `resolver_url_unsupported` and never prints the value; an address that only redirects counts as not answering, because extraction asks for status 206 and never follows a redirect. |
 | `PHASH_ACCEPTED_DECODER_PROFILES` | `""` | Comma-separated list of allowed decoder profile identifiers. |
 
 #### Scheduled Face Analysis & Reversible Auto-Cast (0.8.2+, Default OFF)

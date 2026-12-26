@@ -159,11 +159,11 @@ class AliasConflict2512Test(PgTestCase):
             (_VIDEO, _FP),
         )
         self.conn.execute(
-            "INSERT INTO video_face_decisions (job_id, video_id, model_version, threshold, "
+            "INSERT INTO video_face_decisions (job_id, phash_job_id, video_id, model_version, threshold, "
             "required_margin, level, reason, performer_id, score, score_margin, support, "
             "frames_in, frames_without_face, frames_multiple_faces, frames_small_face, "
             "frames_invalid, faces_usable) "
-            "VALUES ('job-1', %s, %s, 0.4, 0.1, 'auto', 'matched', %s, 0.91, 0.25, 3, "
+            "VALUES ('job-1', 'job-1', %s, %s, 0.4, 0.1, 'auto', 'matched', %s, 0.91, 0.25, 3, "
             "30, 0, 0, 0, 0, 30) ON CONFLICT DO NOTHING",
             (_VIDEO, _MODEL, performer_id),
         )

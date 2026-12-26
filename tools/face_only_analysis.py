@@ -21,6 +21,11 @@ this process afterwards; without it the rows wait for the deployed worker. Every
 printed number is an aggregate - no film, person or path leaves this process - and
 ``--cancel-run`` closes the rows of an abandoned run together with the transfer they
 already cost.
+
+The extraction this files reads its byte ranges through the resolver's admin surface, so
+the address has to be one *this* container can reach: ``PHASH_RESOLVER_URL``, else
+``RESOLVER_API_URL``, else loopback - which is the resolver itself and never the sync
+image. A run whose address does not answer is refused before the first byte.
 """
 
 from __future__ import annotations
@@ -39,7 +44,9 @@ if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
 from common import db  # noqa: E402 - the checkout is added to sys.path above
+from common import extraction_causes as causes  # noqa: E402
 from common import face_only_analysis as face_only  # noqa: E402
+from common import phash_endpoint  # noqa: E402
 from common.phash_backfill import estimate as transfer_estimate  # noqa: E402
 from common.phash_backfill import history  # noqa: E402
 from common.telegram_transfer_budget import budget_usage  # noqa: E402
@@ -48,7 +55,9 @@ MAX_TIMEOUT_SECONDS = 1200
 MAX_BYTE_BUDGET = 1024 * 1024 * 1024
 STOP = threading.Event()
 
-# The subprocess reports these; they map onto the reason vocabulary of the module.
+# The subprocess reports these; they map onto the reason vocabulary of the module. A
+# catch-all code additionally carries a cause (``generation_failed:resolver_unreachable``),
+# because nineteen identical reasons could not say what was wrong on the night of 0.8.20.
 ERROR_REASONS = {
     "daily_transfer_budget_exhausted": "daily_transfer_budget_exhausted",
     "transfer_budget_unavailable": "transfer_budget_unavailable",
@@ -93,6 +102,9 @@ def _clamped_settings() -> dict:
         # Two sightings at neighbouring positions, one is not support.
         "ml_extra_samples": _int_env("PHASH_ML_EXTRA_SAMPLES", 1, 0, 1),
         "cache_dir": os.environ.get("PHASH_RANGE_CACHE_DIR", "/data/cache/phash-ranges"),
+        # The tool may run in either container, and only this process knows which
+        # address its own network can reach; the child is told, not left to guess.
+        "resolver_url": phash_endpoint.admin_base(),
     }
 
 
@@ -101,6 +113,7 @@ def _payload(video_id: str, duration: int, frames_dir: str, cache_id: str,
     return {
         "video_id": video_id, "duration_us": int(duration) * 1_000_000,
         "job_kind": "phash", "cache_dir": settings["cache_dir"], "cache_id": cache_id,
+        "resolver_url": settings["resolver_url"],
         "byte_budget": settings["byte_budget"],
         "timeout_seconds": settings["timeout_seconds"],
         "playback_bytes_per_second": settings["playback_bytes_per_second"],
@@ -119,18 +132,22 @@ def _run_extraction(payload: dict, settings: dict) -> dict:
         text=True, start_new_session=True, cwd=str(REPO_ROOT),
     )
     try:
-        raw, _stderr = process.communicate(json.dumps(payload),
-                                           timeout=settings["timeout_seconds"] + 30)
+        raw, stderr = process.communicate(json.dumps(payload),
+                                          timeout=settings["timeout_seconds"] + 30)
     except subprocess.TimeoutExpired:
         _kill(process)
         process.communicate()
         return {"ok": False, "reason": "timeout"}
     if process.returncode != 0:
-        return {"ok": False, "reason": "generation_failed"}
+        # The child died before it could report. Its stderr says why, but only as a
+        # pattern: the matched text never leaves this function.
+        return {"ok": False, "error_code": "generation_failed",
+                "error_cause": causes.from_stderr(stderr, returncode=process.returncode)}
     try:
         return json.loads(raw or "{}")
     except ValueError:
-        return {"ok": False, "reason": "generation_failed"}
+        return {"ok": False, "error_code": "generation_failed",
+                "error_cause": causes.from_stdout(raw)}
 
 
 def _kill(process: subprocess.Popen) -> None:
@@ -157,8 +174,9 @@ def extractor(settings: dict):
         result = _run_extraction(payload, settings)
         if not result.get("ok"):
             code = str(result.get("error_code") or result.get("reason") or "")
+            reason = ERROR_REASONS.get(code, code or "extraction_failed")
             return {"ok": False, "bytes_read": int(result.get("bytes_read") or 0),
-                    "reason": ERROR_REASONS.get(code, code or "extraction_failed")}
+                    "reason": causes.reason_for(reason, result.get("error_cause"))}
         return {"ok": True, "bytes_read": int(result.get("bytes_read") or 0),
                 "frames_written": len(load_frames(frames_dir))}
 
@@ -203,17 +221,36 @@ def _analysis_guard(db_url: str | None) -> tuple[bool, str]:
     return True, mode
 
 
-def _refused(reason: str, summary: dict, *, ledger: dict | None = None) -> dict:
+def _refused(reason: str, summary: dict, *, ledger: dict | None = None,
+             hint: str | None = None) -> dict:
     """A run that costs nothing says why, in the same shape as one that ran."""
     eligible = int(summary.get("eligible") or 0)
     output: dict = {"ok": False, "mode": "refused", "eligible": eligible,
                     "films_scanned": summary.get("films_scanned"),
                     "by_reason": {reason: eligible},
-                    "hint": ("set FACE_ONLY_ANALYSIS_ENABLED=true to spend transfer"
-                             if reason == "disabled" else reason)}
+                    "hint": hint or ("set FACE_ONLY_ANALYSIS_ENABLED=true to spend transfer"
+                                     if reason == "disabled" else reason)}
     if ledger is not None:
         output["guardian"] = ledger
     return output
+
+
+def _endpoint_guard() -> tuple[str, str]:
+    """An empty string, or the reason a run cannot reach its extraction address and a hint.
+
+    The extraction child fetches its ranges over HTTP from the resolver, and which
+    address works depends on the container this runs in. On the night of 0.8.20 the
+    sync side reached for loopback and spent nineteen films on one bare reason, so a
+    dead address is named before the first byte rather than after the last film. The
+    hint may say how the address is reached, never which address that is.
+    """
+    base = phash_endpoint.admin_base()
+    answer = phash_endpoint.probe(base)
+    if answer == phash_endpoint.REACHABLE:
+        return "", ""
+    return causes.reason_for("generation_failed", answer), (
+        f"no answer from the resolver address ({phash_endpoint.shape(base)});"
+        " set PHASH_RESOLVER_URL or RESOLVER_API_URL (nothing spent)")
 
 
 def _run_worker(conn, passes: int) -> dict:
@@ -224,6 +261,8 @@ def _run_worker(conn, passes: int) -> dict:
         return {"reason": "worker_disabled", "processed": 0, "states": {}}
     states: dict[str, int] = {}
     processed = 0
+    unwritten = 0
+    unattributed = 0
     for _ in range(max(0, int(passes))):
         if STOP.is_set():
             break
@@ -233,7 +272,16 @@ def _run_worker(conn, passes: int) -> dict:
         processed += 1
         key = str(outcome.get("state") or "unknown")
         states[key] = states.get(key, 0) + 1
-    return {"reason": None, "processed": processed, "states": states}
+        if outcome.get("reason") == "ledger_unwritten":
+            # The film was measured and the records were refused: counted here so the
+            # run cannot print ok for a pass that kept nothing.
+            unwritten += 1
+        elif outcome.get("state") == "done" and not (outcome.get("ledger") or {}).get("run_token"):
+            # A closed row whose ledger cannot name the run that wrote it is the same
+            # failure wearing a different hat, so it is refused just as loudly.
+            unattributed += 1
+    return {"reason": None, "processed": processed, "states": states,
+            "ledger_unwritten": unwritten, "ledger_unattributed": unattributed}
 
 
 def cancel_run(db_url: str | None, run_id: str, *, reason: str) -> dict:
@@ -262,13 +310,16 @@ def cancel_run(db_url: str | None, run_id: str, *, reason: str) -> dict:
             "rows_closed": closed, "reason": f"cancelled:{reason}", "refunded_bytes": 0}
 
 
-def _gate(conn, facts: list[dict], args, settings: dict,
-          db_url: str | None) -> tuple[dict | None, dict]:
+def _gate(conn, facts: list[dict], args, settings: dict, db_url: str | None,
+          *, duplicate_losers_skipped: int = 0) -> tuple[dict | None, dict]:
     """Everything that must be true before a single byte is requested."""
     past = history(conn)
     summary = face_only.summarise(
         facts, include_cast=args.include_cast, retry_terminal=args.retry_terminal,
         estimate=lambda planned: transfer_estimate(planned, past))
+    if duplicate_losers_skipped:
+        # Reachable films this scan declined because a duplicate decision hides them.
+        summary["duplicate_losers_skipped"] = int(duplicate_losers_skipped)
     if not args.execute:
         return {"ok": True, "mode": "dry-run", **face_only.aggregates_only(summary)}, summary
     if not _enabled():
@@ -276,18 +327,34 @@ def _gate(conn, facts: list[dict], args, settings: dict,
     allowed, guard = _analysis_guard(db_url)
     if not allowed:
         return _refused(guard, summary), summary
+    unreachable, hint = _endpoint_guard()
+    if unreachable:
+        return _refused(unreachable, summary, hint=hint), summary
     affordable, ledger = _budget_guard(conn, settings)
     return (None if affordable else _refused("daily_transfer_budget_exhausted", summary,
                                              ledger=ledger)), summary
 
 
 def report(db_url: str | None, args) -> dict:
+    try:
+        settings = _clamped_settings()
+    except phash_endpoint.EndpointError as exc:
+        # An address that cannot be used is a configuration answer, not a crash: the
+        # token says which of the two accepted variables is wrong, never its content.
+        return _refused(exc.reason, {}, hint="configured resolver address is unusable")
     conn = db.connect(db_url)
-    settings = _clamped_settings()
     try:
         conn.execute("SELECT set_config('statement_timeout', %s, true)", ("90s",))
-        facts = face_only.cohort(conn, video_ids=args.video_id or None, limit=args.limit)
-        refusal, summary = _gate(conn, facts, args, settings, db_url)
+        # A named film is asked for on purpose, and --include-duplicate-losers is the
+        # operator's own opt-out; neither is a verdict about the material.
+        hidden = [] if (args.video_id or args.include_duplicate_losers) else sorted(
+            face_only.confirmed_duplicate_losers(conn))
+        facts = face_only.cohort(conn, video_ids=args.video_id or None, limit=args.limit,
+                                 confirmed_duplicates=hidden)
+        skipped = face_only.confirmed_duplicate_films_in_scope(
+            conn, confirmed_duplicates=hidden) if hidden else 0
+        refusal, summary = _gate(conn, facts, args, settings, db_url,
+                                 duplicate_losers_skipped=skipped)
         conn.rollback()
         if refusal is not None:
             return refusal
@@ -312,6 +379,13 @@ def _execute(conn, facts: list[dict], args, settings: dict, summary: dict) -> di
     if args.via_worker:
         output["worker"] = _run_worker(conn, args.worker_passes)
         conn.commit()
+        lost = int(output["worker"].get("ledger_unwritten") or 0)
+        unattributed = int(output["worker"].get("ledger_unattributed") or 0)
+        if lost or unattributed:
+            output["ok"] = False
+            output["reason"] = "ledger_unwritten" if lost else "ledger_unattributed"
+            output["ledger_unwritten"] = lost
+            output["ledger_unattributed"] = unattributed
     return output
 
 
@@ -331,6 +405,8 @@ def main(argv: list[str] | None = None) -> int:
                         help="Worker cycles to run with --via-worker")
     parser.add_argument("--include-cast", action="store_true",
                         help="Also look at films that already have cast")
+    parser.add_argument("--include-duplicate-losers", action="store_true",
+                        help="Also scan films a duplicate decision hides behind a keeper")
     parser.add_argument("--retry-terminal", action="store_true",
                         help="Renew rows that already finished, failed or were skipped")
     parser.add_argument("--run-id", help="Tag the rows of this run (defaults to the pid)")

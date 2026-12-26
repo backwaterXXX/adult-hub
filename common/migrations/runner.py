@@ -18,7 +18,12 @@ from datetime import datetime
 from typing import Any
 
 from common import db
-from common.migrations.base import Migration, MigrationRecord, MigrationStatus
+from common.migrations.base import (
+    Migration,
+    MigrationRecord,
+    MigrationStatus,
+    RevertUnavailable,
+)
 from common.migrations.m0001_baseline import migration as baseline
 from common.migrations.m0002_catalog_sort_indexes import migration as catalog_sort_indexes
 from common.migrations.m0003_performer_stats import migration as performer_stats
@@ -106,6 +111,12 @@ from common.migrations.m0057_performer_identity_links import (
 from common.migrations.m0058_face_evidence_moments import (
     migration as face_evidence_moments,
 )
+from common.migrations.m0059_face_ledger_job_identity import (
+    migration as face_ledger_job_identity,
+)
+from common.migrations.m0060_face_run_attribution import (
+    migration as face_run_attribution,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -170,9 +181,17 @@ MIGRATIONS: tuple[Migration, ...] = (
     face_cast_pilot,
     performer_identity_links,
     # 0057 is the identity-links migration from `qoder/alias-backlink-2512`; 0058 is
-    # numbered after it so the merged chain reads 56, 57, 58 with no gap. The
-    # reservation below still refuses to prune a 57 row that predates this tree.
+    # numbered after it so the merged chain reads 56, 57, 58 with no gap, and 0059
+    # follows them. The reservation below still refuses to prune a 57 row that
+    # predates this tree.
     face_evidence_moments,
+    # The night scan of 25.12 lost every face-only ledger write to the single
+    # phash-job foreign key; 0059 names both possible parents.
+    face_ledger_job_identity,
+    # 0059 made the ledger name its task; 0060 makes it name the *run*, which is what
+    # lets a re-run tell its own rows from the history it reads back, and defers a
+    # retry in the queue instead of inside the row lock that held it.
+    face_run_attribution,
 )
 
 
@@ -590,6 +609,98 @@ def apply_migrations(
                 logger.info("Applied migration %04d: %s successfully.", migration.version, migration.name)
 
             return applied_now
+        finally:
+            conn.execute("SELECT pg_advisory_unlock(%s)", (MIGRATION_LOCK_ID,))
+            conn.commit()
+    finally:
+        if owned:
+            conn.close()
+
+
+def reversible_through(migrations: tuple[Migration, ...] = MIGRATIONS) -> int:
+    """Lowest schema version this chain can be rolled back to.
+
+    A step with no ``revert_fn`` ends the rollback, because the honest alternative -
+    skipping it and leaving the schema half-way - produces exactly the state an operator
+    cannot reason about: history saying 58 and tables saying 60. The baseline is never
+    reversible; unbuilding the whole schema is ``recreate_database``, which says so out
+    loud instead of pretending it is a downgrade.
+    """
+    return max((migration.version for migration in migrations if not migration.is_reversible),
+               default=baseline.version)
+
+
+def revert_migrations(
+    conn_or_url: db.Connection | str | None = None,
+    *,
+    to_version: int,
+    **kwargs: Any,
+) -> list[MigrationRecord]:
+    """Roll the schema back to ``to_version``, newest step first, under the migration lock.
+
+    Every rule here is a refusal, because a rollback is the operation nobody practises:
+
+    * ``to_version`` must be at or above ``reversible_through()`` - a step this chain
+      cannot undo is never skipped over;
+    * the baseline is not undone (``to_version`` below it is an error, not a drop);
+    * each version being dropped must be recorded in this database *under the name this
+      chain knows*, so a history row this release cannot name is not silently deleted;
+    * one step is one transaction: ``down`` and its ``schema_migrations`` delete commit
+      together, so a failed revert leaves the version recorded and the schema whole.
+
+    Extra keyword arguments reach every ``revert_fn`` - migration 0059 needs an explicit
+    ``drop_face_only_ledgers=True`` consent to delete rows schema 58 cannot hold.
+    """
+    target = int(to_version)
+    floor = reversible_through()
+    if target < baseline.version:
+        raise ValueError(
+            f"The squashed baseline (version {baseline.version}) is not reversible;"
+            " rebuilding a schema is recreate_database(), not a downgrade")
+    if target < floor:
+        raise RevertUnavailable(
+            f"Rollback to {target} is not supported: this chain can only revert down to"
+            f" {floor}, and the steps below it have no declared rollback")
+    conn, owned = _resolve_connection(conn_or_url)
+    reverted: list[MigrationRecord] = []
+    try:
+        # The same lock the forward path holds: a container that migrates while another
+        # one reverts would leave both reading a schema the other is changing.
+        conn.execute("SELECT pg_advisory_lock(%s)", (MIGRATION_LOCK_ID,))
+        conn.commit()
+        try:
+            ensure_schema_migrations_table(conn)
+            chain = {migration.version: migration for migration in MIGRATIONS}
+            recorded = {record.version: record for record in get_applied_migrations(conn)}
+            for version in sorted((v for v in recorded if v > target), reverse=True):
+                migration = chain.get(version)
+                if migration is None:
+                    raise RevertUnavailable(
+                        f"Schema version {version} is not in this release's chain;"
+                        " it cannot be reverted by code that does not know it")
+                if not migration.is_reversible:
+                    raise RevertUnavailable(
+                        f"Migration {version:04d} ({migration.name}) has no rollback;"
+                        f" rollback stops at version {version}")
+                record = recorded[version]
+                if record.name != migration.name:
+                    raise RevertUnavailable(
+                        f"Schema version {version} is recorded as {record.name!r} but this"
+                        f" chain knows it as {migration.name!r}; refusing to run a"
+                        " rollback against a history this release cannot read")
+                logger.info("Reverting migration %04d: %s...", migration.version,
+                            migration.name)
+                with conn:
+                    migration.down(conn, **kwargs)
+                    conn.execute(
+                        f"DELETE FROM {SCHEMA_MIGRATIONS_TABLE} WHERE version = %s",
+                        (version,),
+                    )
+                db.clear_table_columns_cache()
+                reverted.append(record)
+                logger.info("Reverted migration %04d: %s successfully.", migration.version,
+                            migration.name)
+            return reverted
         finally:
             conn.execute("SELECT pg_advisory_unlock(%s)", (MIGRATION_LOCK_ID,))
             conn.commit()

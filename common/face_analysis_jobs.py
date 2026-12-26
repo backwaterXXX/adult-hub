@@ -42,25 +42,29 @@ def enqueue(
     source_kind: str = "queue",
     run_id: str | None = None,
     trigger_mode: str = "queue",
+    error: str | None = None,
 ) -> dict[str, Any]:
     """Say that this job's frames still need scoring.
 
     A re-run of the same pHash job replaces the row: the frames of the previous
     attempt were deleted with its directory, so keeping the old row would point at
-    a path that no longer exists.
+    a path that no longer exists. ``error`` carries why a row is being filed for work
+    that was already attempted, so the queue says what the last run left owed.
     """
     row = conn.execute(
         "INSERT INTO video_face_analysis_jobs"
-        " (job_id, video_id, frames_dir, state, source_kind, run_id, trigger_mode)"
-        " VALUES (%s, %s, %s, 'queued', %s, %s, %s)"
+        " (job_id, video_id, frames_dir, state, source_kind, run_id, trigger_mode, error)"
+        " VALUES (%s, %s, %s, 'queued', %s, %s, %s, %s)"
         " ON CONFLICT (job_id) DO UPDATE SET frames_dir = EXCLUDED.frames_dir,"
-        " state = 'queued', attempts = 0, error = NULL, level = NULL, reason = NULL,"
+        " state = 'queued', attempts = 0, error = EXCLUDED.error, level = NULL,"
+        " reason = NULL,"
         " source_kind = EXCLUDED.source_kind, run_id = EXCLUDED.run_id,"
         " trigger_mode = EXCLUDED.trigger_mode,"
-        " started_at = NULL, finished_at = NULL, updated_at = clock_timestamp()"
+        " started_at = NULL, finished_at = NULL, available_at = clock_timestamp(),"
+        " updated_at = clock_timestamp()"
         " RETURNING job_id, state",
         (str(job_id), str(video_id), str(frames_dir), str(source_kind or "queue"), run_id,
-         str(trigger_mode or "queue")),
+         str(trigger_mode or "queue"), error or None),
     ).fetchone()
     return {"job_id": str(row[0]), "state": str(row[1]), "queued": True}
 
@@ -69,12 +73,17 @@ def claim_next(conn) -> dict[str, Any] | None:
     """Take one queued analysis, or None when there is nothing waiting.
 
     ``SKIP LOCKED`` keeps two workers from scoring the same frames: the second one
-    moves on to the next row instead of waiting for the first.
+    moves on to the next row instead of waiting for the first. A row waiting out a
+    retry backoff is not "waiting for a worker" - it is not available yet, and taking it
+    would spend an attempt seconds after the failure that asked for the delay. The
+    comparison is ``clock_timestamp()`` for the same reason the rest of this module is:
+    a worker that holds one transaction open between polls would otherwise keep seeing
+    the moment it started.
     """
     row = conn.execute(
         "SELECT job_id, video_id, frames_dir, attempts, source_kind, run_id, trigger_mode"
         " FROM video_face_analysis_jobs"
-        " WHERE state = 'queued'"
+        " WHERE state = 'queued' AND available_at <= clock_timestamp()"
         " ORDER BY created_at"
         " FOR UPDATE SKIP LOCKED"
         " LIMIT 1"
@@ -113,12 +122,17 @@ def finish(conn, job_id: str, *, state: str, level: str | None = None,
     return row is not None
 
 
-def abandon(conn, job_id: str, *, error: str) -> None:
-    """Put a claimed row back in the queue after a worker-side failure."""
+def abandon(conn, job_id: str, *, error: str, delay_seconds: float = 0.0) -> None:
+    """Put a claimed row back in the queue after a worker-side failure.
+
+    ``delay_seconds`` defers the retry in the row rather than in a sleep: the backoff is
+    when the next worker may take it, and nothing has to hold anything open meanwhile.
+    """
     conn.execute(
         "UPDATE video_face_analysis_jobs SET state = 'queued', error = %s,"
+        " available_at = clock_timestamp() + (%s * INTERVAL '1 second'),"
         " updated_at = clock_timestamp() WHERE job_id = %s AND state = 'processing'",
-        (error, str(job_id)),
+        (error, max(0.0, float(delay_seconds)), str(job_id)),
     )
 
 
@@ -178,7 +192,8 @@ def recover_processing(conn, *, hours: int = 1, limit: int = 200) -> dict[str, i
             conn.execute(
                 "UPDATE video_face_analysis_jobs SET state = 'queued',"
                 " started_at = NULL, error = 'recovered_after_worker_loss',"
-                " updated_at = clock_timestamp() WHERE job_id = %s",
+                " available_at = clock_timestamp(), updated_at = clock_timestamp()"
+                " WHERE job_id = %s",
                 (str(job_id),),
             )
             requeued += 1

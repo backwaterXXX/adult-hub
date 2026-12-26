@@ -29,7 +29,10 @@ from __future__ import annotations
 import hashlib
 from typing import Any, Iterable, Sequence
 
+from common import face_job_identity
+from common.face_run_attribution import normalize_run_token
 from common.performer_gallery_matching import select_moment_timestamps
+from common.queue_primitives import advisory_xact_lock
 
 # A cropped face at 200 px is tens of kilobytes; anything near this limit is not
 # a crop and is refused rather than stored.
@@ -56,9 +59,16 @@ _SHA_KEYS = ("image_sha256", "crop_sha256", "sha256")
 # cannot silently shift every index below it.
 _LEDGER_FIELDS = ("run_number", "moment_ordinal", "video_id", "timestamp_seconds",
                   "box_min_side", "detector_score", "image_bytes", "image_sha256",
-                  "model_version", "created_at")
+                  "model_version", "created_at", "run_token")
 _LEDGER_SELECT = "SELECT " + ", ".join(_LEDGER_FIELDS) + \
     " FROM video_face_evidence WHERE job_id = %s AND run_number = %s ORDER BY moment_ordinal"
+# The same rows, asked for by the run that wrote them. The newest run and this run are
+# only the same thing when nothing has re-run the job in between, and after a re-run they
+# are not: the caller holding a token wants its own attempt, not whatever is on top.
+_LEDGER_RUN_SELECT = ("SELECT " + ", ".join(_LEDGER_FIELDS) +
+                      " FROM video_face_evidence WHERE job_id = %s AND run_token = %s"
+                      " AND run_number = (SELECT max(run_number) FROM video_face_evidence"
+                      " WHERE job_id = %s AND run_token = %s) ORDER BY moment_ordinal")
 
 
 class EvidenceError(ValueError):
@@ -243,21 +253,69 @@ def _resolve_run_number(conn, job: str, run_number: int | None) -> int:
     return int((row[0] if row else 0) or 0) + 1
 
 
+def ledger_lock_key(job_id: str) -> str:
+    """The advisory lock one job's ledger writes must serialise on."""
+    return f"face-evidence-ledger:{str(job_id).strip()}"
+
+
+def _moment_values(moment: dict[str, Any], index: int) -> tuple[Any, ...]:
+    """One moment's storage values, refused here if they cannot be a row."""
+    stamp = moment.get("timestamp_seconds")
+    try:
+        stamp_value = max(0.0, float(stamp))
+    except (TypeError, ValueError):
+        raise EvidenceError("A moment needs a film timestamp") from None
+    image = moment.get("image_bytes")
+    data = None if image is None else bytes(image)
+    if data is not None and not data:
+        data = None
+    if data is not None and len(data) > MAX_EVIDENCE_BYTES:
+        raise EvidenceError("Evidence image is too large")
+    digest = _sha_value(moment.get("image_sha256")) or (_digest(data) if data else None)
+    if data is None and digest is None and moment.get("crop_available"):
+        raise EvidenceError("A moment marked available has no bytes to show")
+    box = moment.get("box_min_side")
+    score = moment.get("detector_score")
+    return (int(moment.get("moment_ordinal") or index), stamp_value,
+            0 if box is None else max(0, int(box)),
+            None if score is None else float(score), data, digest)
+
+
 def store_moments(conn, *, job_id: str, video_id: str, moments: Sequence[dict[str, Any]],
                   run_number: int | None = None, model_version: str | None = None,
-                  recorded_zero: bool = True) -> dict[str, Any]:
+                  recorded_zero: bool = True,
+                  run_token: str | None = None) -> dict[str, Any]:
     """Replace one job's evidence ledger with the moments of this run, atomically.
 
     The caller owns the transaction: the old rows and the new ones swap inside a
     single statement batch, so a failure leaves the previous run's ledger exactly
-    as it was instead of a film with its crop deleted and no replacement. A run
-    that certified nothing writes one ``moment_ordinal = 0`` row when
-    ``recorded_zero`` is set, which is what makes a measured zero readable later.
+    as it was instead of a film with its crop deleted and no replacement. The task
+    that owns the ledger is resolved first (``common.face_job_identity``), so a run
+    whose job id no registry holds writes nothing at all. A run that certified
+    nothing writes one ``moment_ordinal = 0`` row when ``recorded_zero`` is set,
+    which is what makes a measured zero readable later.
+
+    Two things keep a re-run of the same task from being mistaken for the run that
+    is happening now. The rows carry ``run_token``, so ``load_moment_ledger`` can be
+    asked for *this* attempt's moments rather than "whatever the newest rows are"; and
+    the whole write serialises on one advisory lock per job, because ``max(run_number)
+    + 1`` is a read - two workers that both read it before either committed picked the
+    same number, and each other's rows landed in the same run. The lock is transaction
+    scoped and the transaction is short: it is held for the swap, never across a retry
+    sleep or a detector run.
     """
     job = str(job_id or "").strip()
     video = str(video_id or "").strip()
     if not job or not video:
         raise EvidenceError("Evidence needs the job and the film it came from")
+    token = normalize_run_token(run_token)
+    advisory_xact_lock(conn, ledger_lock_key(job))
+    # Asked before anything is deleted: a ledger that cannot name its task leaves the
+    # previous run's rows intact instead of trading them for nothing.
+    parents = face_job_identity.resolve(conn, job)
+    if parents["video_id"] and parents["video_id"] != video:
+        raise EvidenceError(
+            f"Evidence {job} names film {video} but its task belongs to {parents['video_id']}")
     rows = list(moments or ())
     if len(rows) > MAX_MOMENTS_PER_RUN:
         raise EvidenceError(f"A run cannot record more than {MAX_MOMENTS_PER_RUN} moments")
@@ -273,52 +331,42 @@ def store_moments(conn, *, job_id: str, video_id: str, moments: Sequence[dict[st
             # shape as a moment: a reader cannot mistake an unbound parameter for an
             # absent value.
             conn.execute(
-                "INSERT INTO video_face_evidence (job_id, run_number, moment_ordinal, video_id,"
-                " timestamp_seconds, box_min_side, detector_score, image_bytes, image_sha256,"
-                " model_version)"
-                " VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s)",
-                (job, run, 0, video, None, 0, None, None, None, model),
+                "INSERT INTO video_face_evidence (job_id, phash_job_id, analysis_job_id,"
+                " run_number, moment_ordinal, video_id, timestamp_seconds, box_min_side,"
+                " detector_score, image_bytes, image_sha256, model_version, run_token)"
+                " VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)",
+                (job, parents["phash_job_id"], parents["analysis_job_id"],
+                 run, 0, video, None, 0, None, None, None, model, token),
             )
         return {"job_id": job, "video_id": video, "run_number": run,
+                "run_token": token,
+                "registry": parents["registry"],
                 "status": LEDGER_ZERO if recorded_zero else LEDGER_ABSENT,
                 "independent_moment_count": 0 if recorded_zero else None,
                 "crops_retained": 0}
 
     for index, moment in enumerate(rows, start=1):
-        stamp = moment.get("timestamp_seconds")
-        try:
-            stamp_value = max(0.0, float(stamp))
-        except (TypeError, ValueError):
-            raise EvidenceError("A moment needs a film timestamp") from None
-        image = moment.get("image_bytes")
-        data = None if image is None else bytes(image)
-        if data is not None and not data:
-            data = None
-        if data is not None and len(data) > MAX_EVIDENCE_BYTES:
-            raise EvidenceError("Evidence image is too large")
-        digest = _sha_value(moment.get("image_sha256")) or (_digest(data) if data else None)
-        if data is None and digest is None and moment.get("crop_available"):
-            raise EvidenceError("A moment marked available has no bytes to show")
-        box = moment.get("box_min_side")
-        score = moment.get("detector_score")
+        ordinal, stamp_value, box_side, score_value, data, digest = _moment_values(moment, index)
         conn.execute(
-            "INSERT INTO video_face_evidence (job_id, run_number, moment_ordinal, video_id,"
-            " timestamp_seconds, box_min_side, detector_score, image_bytes, image_sha256,"
-            " model_version)"
-            " VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s)"
+            "INSERT INTO video_face_evidence (job_id, phash_job_id, analysis_job_id,"
+            " run_number, moment_ordinal, video_id, timestamp_seconds, box_min_side,"
+            " detector_score, image_bytes, image_sha256, model_version, run_token)"
+            " VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)"
             " ON CONFLICT (job_id, run_number, moment_ordinal) DO UPDATE SET"
             " timestamp_seconds = EXCLUDED.timestamp_seconds,"
             " box_min_side = EXCLUDED.box_min_side,"
             " detector_score = EXCLUDED.detector_score,"
             " image_bytes = EXCLUDED.image_bytes,"
             " image_sha256 = EXCLUDED.image_sha256,"
-            " model_version = EXCLUDED.model_version",
-            (job, run, int(moment.get("moment_ordinal") or index), video, stamp_value,
-             0 if box is None else max(0, int(box)),
-             None if score is None else float(score), data, digest, model),
+            " model_version = EXCLUDED.model_version,"
+            " run_token = EXCLUDED.run_token",
+            (job, parents["phash_job_id"], parents["analysis_job_id"],
+             run, ordinal, video, stamp_value, box_side, score_value, data, digest, model,
+             token),
         )
     crops = sum(1 for moment in rows if moment.get("image_bytes"))
-    return {"job_id": job, "video_id": video, "run_number": run, "status": LEDGER_RECORDED,
+    return {"job_id": job, "video_id": video, "run_number": run, "run_token": token,
+            "registry": parents["registry"], "status": LEDGER_RECORDED,
             "independent_moment_count": len(rows), "crops_retained": crops}
 
 
@@ -383,8 +431,8 @@ def load_evidence(conn, job_id: str, *, run_number: int | None = None
     return None
 
 
-def load_moment_ledger(conn, job_id: str, *, run_number: int | None = None
-                       ) -> dict[str, Any]:
+def load_moment_ledger(conn, job_id: str, *, run_number: int | None = None,
+                       run_token: str | None = None) -> dict[str, Any]:
     """Every moment one job recorded, with the unknown/zero split preserved.
 
     ``status`` is ``absent`` when nothing was ever written - then
@@ -393,24 +441,37 @@ def load_moment_ledger(conn, job_id: str, *, run_number: int | None = None
     nothing. ``crops_missing`` counts certified moments whose bytes were deliberately
     not kept - one picture per run is the rule - so a reviewer can tell a thin sample
     from a moment that was never measured.
+
+    ``run_token`` restricts the read to the rows that run wrote: no token, no ledger,
+    even when the job has a full history underneath it. That is the question a run has
+    to ask about itself ("did *I* leave evidence"), and it is the one ``run_number``
+    cannot answer, because a run number belongs to whichever attempt numbered itself
+    last.
     """
     job = str(job_id or "").strip()
+    token = normalize_run_token(run_token)
     empty = {"job_id": job, "video_id": None, "run_number": None, "status": LEDGER_ABSENT,
              "independent_moment_count": None, "crops_retained": 0, "crops_missing": 0,
-             "moments": [], "model_version": None, "created_at": None}
+             "moments": [], "model_version": None, "created_at": None, "run_token": None}
     if not job:
         return empty
-    wanted = None if run_number is None else int(run_number)
-    if wanted is None:
-        row = conn.execute(
-            "SELECT max(run_number) FROM video_face_evidence WHERE job_id = %s", (job,),
-        ).fetchone()
-        if row is None or row[0] is None:
+    if token is not None:
+        rows = conn.execute(_LEDGER_RUN_SELECT, (job, token, job, token)).fetchall()
+        if not rows:
             return empty
-        wanted = int(row[0])
-    rows = conn.execute(_LEDGER_SELECT, (job, wanted)).fetchall()
-    if not rows:
-        return empty
+        wanted = int(rows[0][0])
+    else:
+        wanted = None if run_number is None else int(run_number)
+        if wanted is None:
+            row = conn.execute(
+                "SELECT max(run_number) FROM video_face_evidence WHERE job_id = %s", (job,),
+            ).fetchone()
+            if row is None or row[0] is None:
+                return empty
+            wanted = int(row[0])
+        rows = conn.execute(_LEDGER_SELECT, (job, wanted)).fetchall()
+        if not rows:
+            return empty
     moments = [{"moment_ordinal": int(row[1]),
                 "timestamp_seconds": None if row[3] is None else float(row[3]),
                 "box_min_side": None if row[4] is None else int(row[4]),
@@ -431,21 +492,24 @@ def load_moment_ledger(conn, job_id: str, *, run_number: int | None = None
         "moments": moments,
         "model_version": rows[0][8],
         "created_at": rows[0][9],
+        "run_token": None if rows[0][10] is None else str(rows[0][10]),
     }
 
 
-def recorded_moment_timestamps(conn, job_id: str, *, run_number: int | None = None
-                               ) -> list[float]:
+def recorded_moment_timestamps(conn, job_id: str, *, run_number: int | None = None,
+                               run_token: str | None = None) -> list[float]:
     """The stamps of the certified moments, empty when nothing was recorded.
 
     Shaped like the ``observations`` list the auto-cast gate already walks, so a
     stored-only replay can apply the production temporal rule to real stamps
     instead of to nothing. Callers that must tell "no ledger" from "zero moments"
     read ``load_moment_ledger``; this helper is for the gate, which only needs the
-    stamps and asks the ledger for the status.
+    stamps and asks the ledger for the status. Pass ``run_token`` to bound the answer
+    to one attempt - a gate that counted another run's frames is not a gate.
     """
     return [float(item["timestamp_seconds"])
-            for item in load_moment_ledger(conn, job_id, run_number=run_number)["moments"]
+            for item in load_moment_ledger(conn, job_id, run_number=run_number,
+                                           run_token=run_token)["moments"]
             if item["timestamp_seconds"] is not None]
 
 

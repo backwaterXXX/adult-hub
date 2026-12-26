@@ -1026,6 +1026,21 @@ class TestScheduledResolverRace(unittest.TestCase):
         def fake_enqueue(conn, **kwargs):
             queue_records.append(kwargs)
             return {"queued": True, "job_id": kwargs["planned_job_id"], "frames": 1}
+        # rapport-review59-2612 B4: "ok" is no longer a payload field another job may
+        # reuse - the inline run has to show the records it wrote. setUp stubs the whole
+        # shadow step out, so this test supplies the one thing the reuse rule reads: the
+        # run's own readable ledger.
+        written = {"level": "candidate", "reason": "margin_too_small",
+                   "performer_id": None, "run_token": "run-inline",
+                   "ledger": {"decision": True, "decision_level": "candidate",
+                              "evidence": "recorded", "stored_moments": 2,
+                              "unreadable": False, "unwritten": [],
+                              "run_token": "run-inline"}}
+
+        def shadow(job, result):
+            result["face_shadow_decision"] = dict(written)
+            result["face_shadow_unwritten"] = []
+
         def compute(job):
             self.compute_calls.append((job["id"], job.get("_dedup_variant")))
             fp, bytes_read = self.stub(
@@ -1047,7 +1062,7 @@ class TestScheduledResolverRace(unittest.TestCase):
         ), patch.object(self.worker, "_compute", side_effect=compute), patch(
             "common.phash_schedule_face.enqueue_scheduled_face_analysis",
             side_effect=fake_enqueue,
-        ):
+        ), patch.object(self.worker, "_log_face_shadow", side_effect=shadow):
             resolver = threading.Thread(target=self._run_resolver, args=(resolver_outcome,))
             resolver.start()
             self.assertTrue(self.stub.entered.wait(3))
@@ -1072,6 +1087,58 @@ class TestScheduledResolverRace(unittest.TestCase):
         counters = phash_dedup.snapshot_counters(self.root)
         self.assertEqual(counters["claims_acquired"], 1)
         self.assertEqual(counters["claims_reused"], 1)
+
+    def test_an_inline_shadow_that_cannot_report_is_not_reused_by_scheduled_faces(self):
+        # rapport-review59-2612 B4: a fingerprint whose face step never said what it
+        # wrote is not an answer another job may inherit - it has to make its own faces.
+        queue_records = []
+        def fake_enqueue(conn, **kwargs):
+            queue_records.append(kwargs)
+            return {"queued": True, "job_id": kwargs["planned_job_id"], "frames": 1}
+
+        def shadow(job, result):
+            result["face_shadow_decision"] = None
+            result["face_shadow_unwritten"] = ["decision"]
+
+        def compute(job):
+            self.compute_calls.append((job["id"], job.get("_dedup_variant")))
+            fp, bytes_read = self.stub(
+                job["video_id"], job["duration_us"] / 1_000_000,
+                role="resolver", variant=job.get("_dedup_variant"),
+            )
+            return {
+                "ok": True, "fingerprint": fp, "bytes_read": bytes_read, "thumbnail": None,
+                "face_shadow": {"status": "ok", "frames": {"frames_in": 25}},
+            }
+        resolver_outcome = {}
+        scheduled_outcome = {}
+        self.stub.release.clear()
+        with self._env(
+            True,
+            PHASH_FACE_SHADOW_ENABLED="true",
+            ADULT_HUB_BIOMETRIC_ENABLED="true",
+            PHASH_SCHEDULE_FACE_ANALYSIS_ENABLED="true",
+        ), patch.object(self.worker, "_compute", side_effect=compute), patch(
+            "common.phash_schedule_face.enqueue_scheduled_face_analysis",
+            side_effect=fake_enqueue,
+        ), patch.object(self.worker, "_log_face_shadow", side_effect=shadow):
+            resolver = threading.Thread(target=self._run_resolver, args=(resolver_outcome,))
+            resolver.start()
+            self.assertTrue(self.stub.entered.wait(3))
+            scheduled = threading.Thread(target=self._run_scheduled, args=(scheduled_outcome,))
+            scheduled.start()
+            self.assertTrue(wait_until(
+                lambda: phash_dedup.snapshot_counters(self.root).get("waits_started", 0) >= 1
+            ))
+            self.stub.release.set()
+            resolver.join(5)
+            scheduled.join(5)
+        self.assertFalse(resolver.is_alive())
+        self.assertFalse(scheduled.is_alive())
+        self.assertNotIn("error", resolver_outcome)
+        self.assertEqual([role for role, _ in self.stub.calls], ["resolver", "scheduled"],
+                         "the scheduled job inherited an unverifiable face result")
+        self.assertEqual(self.store.counters()["reservations"], 2)
 
     def test_resolver_inline_shadow_failure_is_not_reused_by_scheduled_faces(self):
         frames_before = set(os.listdir(self.frames_root))

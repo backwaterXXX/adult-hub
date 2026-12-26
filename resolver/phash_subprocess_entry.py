@@ -12,6 +12,8 @@ import json
 import signal
 import sys
 
+from common import extraction_causes
+from common.phash_endpoint import EndpointError, admin_base
 from common.telegram_transfer_budget import (
     DailyTelegramTransferBudgetExceeded,
     DailyTelegramTransferBudgetUnavailable,
@@ -106,7 +108,10 @@ def _run_phash_payload(payload: dict) -> dict:
     ml_kwargs, shadow_state = _ml_kwargs(payload, kind)
     kwargs = {
         "byte_budget": payload["byte_budget"], "timeout_seconds": payload["timeout_seconds"],
-        "resolver_url": "http://127.0.0.1:8090/admin",
+        # The address belongs to the container running this process: loopback inside
+        # the resolver, the stack address inside sync. A fixed loopback URL made every
+        # sync-side extraction fail without a reason (raport-night-release-0820 4.9).
+        "resolver_url": admin_base(payload.get("resolver_url")),
         "max_bytes_per_second": phash_transfer_rate,
         "allow_rate_above_configured": True,
         "cache_dir": payload["cache_dir"], "cache_id": payload["cache_id"],
@@ -120,33 +125,44 @@ def _run_phash_payload(payload: dict) -> dict:
     return _success_response(output, kind, shadow_state)
 
 
+# Every failure the extraction can raise, in the answer the parent expects. The order is
+# significant: TimeoutError is a subclass of OSError, so it has to be named first.
+_FAILURES = (
+    (DailyTelegramTransferBudgetExceeded, "daily_transfer_budget_exhausted", False),
+    (DailyTelegramTransferBudgetUnavailable, "transfer_budget_unavailable", False),
+    (PlaybackDeferred, "playback_deferred", False),
+    (SourceUnavailableDeferred, "source_unavailable", False),
+    (FingerprintBudgetExceeded, "byte_budget_exhausted", False),
+    (TimeoutError, "timeout", True),
+    (OSError, "source_unavailable", True),
+    (ValueError, "invalid_video", False),
+)
+
+
+def _failure_answer(exc: BaseException) -> dict:
+    if isinstance(exc, EndpointError):
+        # A misconfiguration is not a film's fault: it is not retryable, and the reason
+        # is a token describing the address rather than the address itself.
+        return {"ok": False, "error_code": exc.reason, "retryable": False}
+    for error_type, code, retryable in _FAILURES:
+        if isinstance(exc, error_type):
+            return {"ok": False, "error_code": code, "retryable": retryable}
+    return {
+        "ok": False, "error_code": "generation_failed", "retryable": True,
+        # A token from a closed vocabulary, so a batch can say what broke without
+        # repeating an exception that names the film, the path or the address.
+        "error_cause": extraction_causes.from_exception(exc),
+        "error_detail": extraction_causes.sanitize_detail(f"{type(exc).__name__}: {exc}"),
+    }
+
+
 def main() -> None:
     signal.signal(signal.SIGTERM, _handle_sigterm)
     payload = json.load(sys.stdin)
     try:
         print(json.dumps(_run_phash_payload(payload)))
-    except DailyTelegramTransferBudgetExceeded:
-        print(json.dumps({"ok": False, "error_code": "daily_transfer_budget_exhausted", "retryable": False}))
-    except DailyTelegramTransferBudgetUnavailable:
-        print(json.dumps({"ok": False, "error_code": "transfer_budget_unavailable", "retryable": False}))
-    except PlaybackDeferred:
-        print(json.dumps({"ok": False, "error_code": "playback_deferred", "retryable": False}))
-    except SourceUnavailableDeferred:
-        print(json.dumps({"ok": False, "error_code": "source_unavailable", "retryable": False}))
-    except FingerprintBudgetExceeded:
-        print(json.dumps({"ok": False, "error_code": "byte_budget_exhausted", "retryable": False}))
-    except TimeoutError:
-        print(json.dumps({"ok": False, "error_code": "timeout", "retryable": True}))
-    except OSError:
-        print(json.dumps({"ok": False, "error_code": "source_unavailable", "retryable": True}))
-    except ValueError:
-        print(json.dumps({"ok": False, "error_code": "invalid_video", "retryable": False}))
     except Exception as exc:
-        detail = f"{type(exc).__name__}: {exc}"
-        print(json.dumps({
-            "ok": False, "error_code": "generation_failed", "retryable": True,
-            "error_detail": detail[:2000],
-        }))
+        print(json.dumps(_failure_answer(exc)))
 
 
 if __name__ == "__main__":

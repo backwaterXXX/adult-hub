@@ -15,6 +15,12 @@ On request only, the plan can also pull forward films whose *existing* cover the
 offline detector already found a usable face on. That is an ordering hint about
 which backlog film is likeliest to pay off, never a statement about who appears
 in the image, and it is switched off by default.
+
+Films an active duplicate decision hides under a keeper of identical material are left
+out before the batch size is applied: the catalog answers for them with another row, so a
+fingerprint of one is transfer spent on a film no viewer can reach. The verdict is
+``common.material_relation``'s and never this module's, and a near match, another cut, a
+clip or an undone decision leaves the film in the backlog.
 """
 
 from __future__ import annotations
@@ -64,6 +70,19 @@ CANDIDATE_SQL = """
              WHERE j.video_id = v.id AND j.state IN ('queued', 'processing'))
 """
 
+# Appended only when there is something to exclude. Films an active duplicate decision
+# hides under a keeper of identical material are not backlog: the catalog already answers
+# for them, and every byte spent on one is spent on a film no viewer can reach. The set
+# comes from ``common.material_relation``, never from this predicate.
+DUPLICATE_LOSER_CLAUSE = "      AND NOT (v.id = ANY(%s))\n"
+
+
+def duplicate_loser_ids(conn) -> list[str]:
+    """The films an active decision hides under provably identical material."""
+    from common import material_relation
+
+    return sorted(material_relation.confirmed_duplicate_loser_ids(conn))
+
 HISTORY_SQL = """
     SELECT count(*) AS jobs,
            coalesce(avg(bytes_read), 0) AS avg_bytes,
@@ -85,15 +104,32 @@ def daily_budget() -> int:
 
 
 def candidates(conn, *, limit: int = 50, order: str = "popularity",
-               include_with_cast: bool = False) -> list[dict[str, Any]]:
-    """The next films to fingerprint, in the order they should be queued."""
+               include_with_cast: bool = False,
+               skip_confirmed_duplicates: bool = True,
+               confirmed_duplicates: list[str] | None = None) -> list[dict[str, Any]]:
+    """The next films to fingerprint, in the order they should be queued.
+
+    ``skip_confirmed_duplicates`` removes the already-hidden half of the backlog before
+    ``LIMIT``, so a batch of twenty is twenty films a viewer can still reach rather than
+    twenty minus whatever a dedup pass retired. Pass ``confirmed_duplicates`` to reuse one
+    read across several selections; pass the flag as false to plan the whole backlog
+    including its duplicate losers.
+    """
     if order not in _ORDER_SQL:
         raise ValueError(f"Unsupported order: {order}")
-    rows = conn.execute(
-        CANDIDATE_SQL + " ORDER BY " + _ORDER_SQL[order] + " LIMIT %s",
-        (bool(include_with_cast), PHASH_ALGORITHM_VERSION + ":" + PHASH_DECODER_PROFILE,
-         max(1, min(int(limit), 5000))),
-    ).fetchall()
+    if confirmed_duplicates is None and skip_confirmed_duplicates:
+        confirmed_duplicates = duplicate_loser_ids(conn)
+    excluded = sorted({str(value) for value in (confirmed_duplicates or [])}) \
+        if skip_confirmed_duplicates else []
+    sql = CANDIDATE_SQL
+    params: list[Any] = [bool(include_with_cast),
+                         PHASH_ALGORITHM_VERSION + ":" + PHASH_DECODER_PROFILE]
+    if excluded:
+        sql += DUPLICATE_LOSER_CLAUSE
+        params.append(excluded)
+    sql += " ORDER BY " + _ORDER_SQL[order] + " LIMIT %s"
+    params.append(max(1, min(int(limit), 5000)))
+    rows = conn.execute(sql, tuple(params)).fetchall()
     return [{"video_id": row[0], "title": row[1], "duration": int(row[2] or 0),
              "channel_name": row[3], "file_size_bytes": row[4],
              "favourites": int(row[5] or 0), "views": int(row[6] or 0)} for row in rows]
@@ -225,15 +261,23 @@ def estimate(planned: int, past: dict[str, Any], *, budget: int | None = None) -
 def plan(conn, *, limit: int = 50, order: str = "popularity",
          include_with_cast: bool = False, days: int = 30,
          prefer_useful_cover: bool = False,
-         cover_hints: dict[str, dict[str, Any]] | None = None) -> dict[str, Any]:
+         cover_hints: dict[str, dict[str, Any]] | None = None,
+         skip_confirmed_duplicates: bool = True) -> dict[str, Any]:
     """One answer: the films to queue and what queueing them costs.
 
     ``prefer_useful_cover`` is the only departure from the plain ``order``: films the
     private cover scan measured a usable face on are pulled forward inside the
     background band. It is off by default, changes no gate, and buys nothing on its
     own - a hint about sequence, never a claim about a person.
+
+    The plan also says what it declined: ``duplicate_losers_known`` is every film the
+    catalog hides under an identical keeper, and ``duplicate_losers_in_window`` is how
+    many of them this batch would have spent transfer on had they not been skipped.
     """
-    chosen = candidates(conn, limit=limit, order=order, include_with_cast=include_with_cast)
+    confirmed = duplicate_loser_ids(conn) if skip_confirmed_duplicates else []
+    chosen = candidates(conn, limit=limit, order=order, include_with_cast=include_with_cast,
+                        skip_confirmed_duplicates=skip_confirmed_duplicates,
+                        confirmed_duplicates=confirmed)
     past = history(conn, days=days)
     hint: dict[str, Any] = {"requested": bool(prefer_useful_cover), "applied": False,
                             "priority": USEFUL_COVER_PRIORITY,
@@ -247,8 +291,19 @@ def plan(conn, *, limit: int = 50, order: str = "popularity",
                 confirmed=cover_confirmations(conn, [film["video_id"] for film in chosen]))
             hint.update(stats)
             hint["applied"] = True
+    skipped = 0
+    if confirmed:
+        # One unfiltered pass over the same window is what turns "we skip some" into a
+        # number: it is the transfer this run does not pay.
+        window = candidates(conn, limit=limit, order=order,
+                            include_with_cast=include_with_cast,
+                            skip_confirmed_duplicates=False)
+        marked = set(confirmed)
+        skipped = sum(1 for film in window if str(film["video_id"]) in marked)
     return {"order": order, "films": len(chosen), "candidates": chosen,
-            "history": past, "estimate": estimate(len(chosen), past), "hint": hint}
+            "history": past, "estimate": estimate(len(chosen), past), "hint": hint,
+            "duplicate_losers_known": len(confirmed),
+            "duplicate_losers_in_window": skipped}
 
 
 def enqueue(db_url: str | None, chosen: list[dict[str, Any]], *,

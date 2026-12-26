@@ -18,15 +18,36 @@ class MigrationRecord:
 
 @dataclass
 class Migration:
-    """Executable migration step."""
+    """Executable migration step.
+
+    ``apply_fn`` moves the schema forward and is required. ``revert_fn`` undoes
+    exactly that step and is optional: a step that cannot be undone without losing
+    data says so by not having one, and ``runner.revert_migrations`` refuses to
+    promise a rollback through it.
+    """
 
     version: int
     name: str
     description: str
     apply_fn: Callable[..., None]
+    revert_fn: Callable[..., None] | None = None
 
     def apply(self, conn: Any, **kwargs) -> None:
         self.apply_fn(conn, **kwargs)
+
+    def down(self, conn: Any, **kwargs) -> None:
+        if self.revert_fn is None:
+            raise RevertUnavailable(
+                f"Migration {self.version:04d} ({self.name}) has no rollback")
+        self.revert_fn(conn, **kwargs)
+
+    @property
+    def is_reversible(self) -> bool:
+        return self.revert_fn is not None
+
+
+class RevertUnavailable(RuntimeError):
+    """This release cannot roll the schema back past the step that raised."""
 
 
 @dataclass(frozen=True)

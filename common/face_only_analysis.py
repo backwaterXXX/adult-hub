@@ -30,6 +30,14 @@ objects are used: the per-film byte budget and the shared daily Telegram ledger
 ``common.phash_jobs`` with the same delay ladder, and the frames-directory rules
 of ``common.phash_schedule_face`` - which means the worker's own stale/orphan
 purge reclaims anything this route abandons.
+
+A film an active duplicate decision hides under a keeper of identical material is left
+out of the scan before the batch is cut, because the catalog already answers for it: the
+download would buy moments for a film no viewer can open. ``common.material_relation``
+owns that verdict and nothing near it qualifies, so a similar film, another cut, a clip, a
+retired keeper or a decision a person undid keeps its place in the queue. Films named with
+``video_ids`` are read whatever the decision table says, so an operator can still ask about
+one film on purpose.
 """
 
 from __future__ import annotations
@@ -39,10 +47,10 @@ import json
 import logging
 import os
 import re
-import time
 import uuid
 from typing import Any, Callable
 
+from common import extraction_causes
 from common.face_analysis_jobs import TERMINAL_STATES, abandon, finish
 from common.phash_backfill import PHASH_ALGORITHM_VERSION, PHASH_DECODER_PROFILE
 from common.phash_jobs import MAX_ATTEMPTS
@@ -65,6 +73,10 @@ FRAMES_PREFIX = "ml-frames-"
 MAX_COHORT_SCAN = 5000
 
 REASONS: dict[str, str] = {
+    "ledger_unwritten": "the decision or the moments could not be stored",
+    # A closed row whose ledger names no run of this job: the same loss as an unwritten
+    # ledger wearing a ``done`` hat, so the report says which run it cannot attribute.
+    "ledger_unattributed": "the row finished but its ledger names no run of this job",
     "eligible": "fingerprint complete, no kept moments, safe to look now",
     "not_telegram": "no videos row, a non-telegram provider or a missing stream route",
     "duration_unknown": "no duration to sample, so the frame positions cannot be derived",
@@ -98,6 +110,18 @@ REASONS: dict[str, str] = {
     "disabled": "the face-only opt-in is off, so nothing was read or written",
     "cancelled": "the run was stopped between films",
 }
+# A failed extraction child says which part failed, from the closed vocabulary in
+# ``common.extraction_causes``: nineteen bare ``generation_failed`` rows in the v0.8.20
+# night batch could not be told apart. The keys stay in step with that module, and a
+# token is the only part of a failure a report is allowed to carry.
+REASONS.update({f"generation_failed:{cause}": f"the extraction failed - {text}"
+                for cause, text in extraction_causes.CAUSES.items()
+                if cause != extraction_causes.UNCLASSIFIED})
+REASONS.update({
+    "resolver_url_invalid": "the configured resolver address is not an http(s) URL",
+    "resolver_url_unsupported": ("the configured resolver address carries credentials or a "
+                                 "path this route cannot use"),
+})
 
 
 def generator_version(
@@ -195,14 +219,25 @@ _SCOPE_COMPLETE_ONLY = (
     " WHERE pr3.video_id = v.id AND pr3.generator_version = %s"
     " AND pr3.fingerprint = f3.fingerprint)"
 )
+# Counted with the cohort's own scope predicate, so a plan can name the films it
+# declined instead of just returning fewer of them.
+IN_SCOPE_COUNT_SQL = "SELECT count(*) FROM videos v WHERE {scope}"
 
 
 def cohort(conn, *, video_ids: list[str] | None = None, limit: int = 300,
-           version: str | None = None, complete_only: bool = True) -> list[dict[str, Any]]:
+           version: str | None = None, complete_only: bool = True,
+           skip_confirmed_duplicates: bool = True,
+           confirmed_duplicates: list[str] | None = None) -> list[dict[str, Any]]:
     """The films this route may speak for, with the facts each gate needs.
 
     Read-only by construction: one SELECT, no writes, and no join wider than the
     per-film sublinks the plan has to answer anyway.
+
+    ``skip_confirmed_duplicates`` drops films an active duplicate decision hides under a
+    keeper of identical material before ``LIMIT`` is applied, so the batch spends its
+    transfer on films that are still reachable. A film named by ``video_ids`` is never
+    dropped: whoever named it asked for it, and an ordering hint is not a verdict. Pass
+    ``confirmed_duplicates`` to answer several scans from one read.
     """
     stamp = version or generator_version()
     chosen = [str(value) for value in video_ids] if video_ids else None
@@ -211,6 +246,11 @@ def cohort(conn, *, video_ids: list[str] | None = None, limit: int = 300,
     if chosen is not None:
         where.append("v.id = ANY(%s)")
         scope_params.append(chosen)
+    elif skip_confirmed_duplicates:
+        excluded = sorted(_confirmed_duplicates(conn, confirmed_duplicates))
+        if excluded:
+            where.append("NOT (v.id = ANY(%s))")
+            scope_params.append(excluded)
     params = (stamp, list(LIVE_PHASH_KINDS), list(ACTIVE_STATES), list(ACTIVE_STATES),
               FACE_ONLY_SOURCE, *scope_params, max(1, min(int(limit), MAX_COHORT_SCAN)))
     cursor = conn.execute(COHORT_SQL.format(scope=" AND ".join(where)), params)
@@ -218,6 +258,38 @@ def cohort(conn, *, video_ids: list[str] | None = None, limit: int = 300,
     # only parameterises positional ``%s``, so the column names come from the cursor.
     columns = list(cursor.columns)
     return [dict(zip(columns, row)) for row in cursor.fetchall()]
+
+
+def confirmed_duplicate_losers(conn) -> set[str]:
+    """Films an active decision hides under material ``common.material_relation`` calls
+    identical. Exposed so one read can answer a scan, a count and a report together."""
+    from common import material_relation
+
+    return material_relation.confirmed_duplicate_loser_ids(conn)
+
+
+def _confirmed_duplicates(conn, supplied: list[str] | None) -> set[str]:
+    """The caller's set if it has one, otherwise the catalog's answer in one read."""
+    if supplied is not None:
+        return {str(value) for value in supplied}
+    return confirmed_duplicate_losers(conn)
+
+
+def confirmed_duplicate_films_in_scope(conn, *, version: str | None = None,
+                                       complete_only: bool = True,
+                                       confirmed_duplicates: list[str] | None = None
+                                       ) -> int:
+    """How many films this scan would have read, and did not, because they are hidden."""
+    excluded = sorted(_confirmed_duplicates(conn, confirmed_duplicates))
+    if not excluded:
+        return 0
+    stamp = version or generator_version()
+    scope = _SCOPE_COMPLETE_ONLY if complete_only else _SCOPE_ANY
+    row = conn.execute(
+        IN_SCOPE_COUNT_SQL.format(scope=f"{scope} AND v.id = ANY(%s)"),
+        ([stamp] if complete_only else []) + [excluded],
+    ).fetchone()
+    return int(row[0] or 0) if row else 0
 
 
 def _truth(value: Any) -> bool:
@@ -323,16 +395,28 @@ def summarise(facts: list[dict[str, Any]], *, include_cast: bool = False,
 def plan(conn, *, video_ids: list[str] | None = None, limit: int = 300,
          include_cast: bool = False, retry_terminal: bool = False,
          complete_only: bool = True,
+         skip_confirmed_duplicates: bool = True,
          estimate: Callable[[int], dict[str, Any]] | None = None) -> dict[str, Any]:
     """The dry-run answer: what would run, what would not, and what it would cost.
 
     Aggregates only. Film and person identifiers stay in the caller's process, so a
     plan can be pasted into a report without leaking a single row.
+
+    ``duplicate_losers_skipped`` is counted over the same scope the cohort was read
+    from, so a plan reports the films it declined to download rather than leaving their
+    absence to be inferred from a smaller ``films_scanned``.
     """
-    return summarise(cohort(conn, video_ids=video_ids, limit=limit,
-                            complete_only=complete_only),
-                     include_cast=include_cast, retry_terminal=retry_terminal,
-                     estimate=estimate)
+    confirmed = None if (video_ids or not skip_confirmed_duplicates) else \
+        sorted(_confirmed_duplicates(conn, None))
+    facts = cohort(conn, video_ids=video_ids, limit=limit, complete_only=complete_only,
+                   skip_confirmed_duplicates=skip_confirmed_duplicates,
+                   confirmed_duplicates=confirmed)
+    result = summarise(facts, include_cast=include_cast, retry_terminal=retry_terminal,
+                       estimate=estimate)
+    if confirmed is not None:
+        result["duplicate_losers_skipped"] = confirmed_duplicate_films_in_scope(
+            conn, complete_only=complete_only, confirmed_duplicates=confirmed)
+    return result
 
 
 def _plain(value: Any) -> Any:
@@ -438,6 +522,21 @@ def enqueue(conn, *, video_id: str, frames_dir: str, run_id: str | None = None,
             "stale_frames_dir": stale_frames_dir}
 
 
+def face_only_film(conn, job_id: str) -> str | None:
+    """The film a face-only analysis row belongs to, or None when it is not one.
+
+    A ``fo-…`` id is the identity of a queue row and of nothing else, so anything that
+    has to know "which film was looked at, and by which task" asks here instead of
+    matching the prefix by hand.
+    """
+    row = conn.execute(
+        "SELECT video_id FROM video_face_analysis_jobs"
+        " WHERE job_id = %s AND source_kind = %s",
+        (str(job_id or ""), FACE_ONLY_SOURCE),
+    ).fetchone()
+    return None if row is None or row[0] is None else str(row[0])
+
+
 def defer_for_playback(conn, job_id: str) -> bool:
     """Yield to a viewer without charging the attempt, as ``phash_jobs`` does.
 
@@ -447,30 +546,40 @@ def defer_for_playback(conn, job_id: str) -> bool:
     row = conn.execute(
         "UPDATE video_face_analysis_jobs SET state = 'queued',"
         " attempts = GREATEST(attempts - 1, 0), started_at = NULL, error = NULL,"
-        " updated_at = clock_timestamp() WHERE job_id = %s AND state = 'processing'"
+        " available_at = clock_timestamp(), updated_at = clock_timestamp()"
+        " WHERE job_id = %s AND state = 'processing'"
         " RETURNING job_id",
         (str(job_id),),
     ).fetchone()
     return row is not None
 
 
-def retry_or_exhaust(conn, job: dict[str, Any], *, error: str,
-                     sleep: Callable[[float], None] = time.sleep) -> dict[str, Any]:
+def retry_or_exhaust(conn, job: dict[str, Any], *, error: str) -> dict[str, Any]:
     """Retry with the pHash ladder, or close the row when the ceiling is reached.
 
-    The analysis queue has no ``available_at`` column and this route adds no
-    migration, so the backoff is waited for by the caller still holding the work
-    rather than deferred in the table. A row nobody holds stays ``queued`` and the
-    worker's own claim order picks it up again.
+    The backoff is written into ``available_at`` and this function returns without
+    waiting: the caller still holds the transaction that claimed the row, so a sleep here
+    was a row lock held for two minutes, and a worker killed during it left the row
+    ``processing`` - invisible to ``claim_next``, and only reclaimed by the recovery pass
+    an hour later. The row goes back to ``queued`` now, the caller's commit releases it,
+    and the claim order simply does not see it until the delay has passed.
+
+    The write is committed here rather than left to the caller, because this is the one
+    decision of the attempt that must not be undone by its death: a worker killed between
+    this return and the caller's cleanup used to lose its own retry, and the row sat
+    ``processing`` until the recovery pass. Nothing else is outstanding in the transaction
+    - the claim was committed before the run started, and a run that reached this point
+    wrote no ledger row it would want back.
     """
     attempts = int(job.get("attempts") or 0)
     job_id = str(job["job_id"])
     if attempts >= MAX_ATTEMPTS:
         finish(conn, job_id, state="failed", reason="attempts_exhausted", error=error)
+        conn.commit()
         return {"state": "failed", "reason": "attempts_exhausted", "attempts": attempts}
     delay = RETRY_DELAY_SECONDS[min(max(attempts - 1, 0), len(RETRY_DELAY_SECONDS) - 1)]
-    abandon(conn, job_id, error=error)
-    sleep(delay)
+    abandon(conn, job_id, error=error, delay_seconds=delay)
+    conn.commit()
     return {"state": "queued", "reason": error, "attempts": attempts,
             "delay_seconds": delay}
 
@@ -644,10 +753,14 @@ _SAFE_KEYS = frozenset({
     "not_reached", "cancelled", "stopped_reason", "source_bytes_upper_bound", "stored_moments",
     "rows_seen", "rows_closed", "refunded_bytes", "attempts", "delay_seconds", "closed",
     "hint", "error", "privacy_guard",
+    # A worker cycle that could not keep its ledger: a count, never an identifier.
+    "ledger_unwritten", "ledger_unattributed",
     # Moment-gain report (``common.face_moment_gain``): counts of films by ledger state.
     "since", "films_requested", "films_known", "films_unknown_id", "buckets", "support",
     "transfer", "eligible_now", "unique_films_with_two_or_more", "films_needing_a_look",
     "moment_rows", "max_moments_for_one_film", "films_with_several_ledgers",
+    # Selection scope: how many reachable films a duplicate skip removed, never which.
+    "duplicate_losers_skipped", "duplicate_losers_known", "duplicate_losers_in_window",
 })
 _ID_PATTERNS = (
     re.compile(r"telegram:-\d+:\d+"),   # a film identifier

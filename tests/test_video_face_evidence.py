@@ -10,10 +10,13 @@ from __future__ import annotations
 
 import hashlib
 import io
+import threading
 import unittest
 
 from PIL import Image
 
+from common import db
+from common.face_run_attribution import new_run_token
 from common.image_utils import face_crop_jpeg
 from common.performer_gallery_matching import MatchSettings, _distinct_moments
 from common.video_face_evidence import (
@@ -341,6 +344,78 @@ class MomentLedgerTest(_SeededJob):
         self.assertEqual(load_moment_ledger(self.conn, JOB, run_number=7)["run_number"], 7)
         self.assertIsNone(load_moment_ledger(self.conn, JOB, run_number=2)["video_id"])
 
+    def test_two_runs_that_write_at_the_same_time_never_share_one_run(self):
+        """raport-review59-2612 B6: the run number is chosen under a lock, not in the dark.
+
+        ``max(run_number) + 1`` is a read, so two writers of one job that both looked before
+        either committed landed in run 1 and overwrote each other's ordinals - the ledger
+        then held a "run" mixing two attempts, which is exactly what a re-run of the night
+        scan had to be able to prove it did not do. Both writers race here on purpose; the
+        swap serialises, so the answer is two distinct run numbers and a ledger that belongs
+        to whichever of them was last. Only the newest run is kept by design, so the other
+        attempt loses its rows - and a reader that asks for it by token is told "absent",
+        which is the version of the truth a losing attempt has to accept.
+        """
+        tokens = [new_run_token(), new_run_token()]
+        stamps = [(5.0, 20.0, 44.0), (7.0, 31.0)]
+        started = threading.Barrier(3)
+
+        def writer(index: int) -> None:
+            conn = db.connect(self.db_url)
+            try:
+                started.wait(timeout=30)  # both inside store_moments, near-simultaneously
+                with conn:
+                    results.append(store_moments(
+                        conn, job_id=JOB, video_id=VIDEO, run_token=tokens[index],
+                        moments=self._moments(*stamps[index])))
+                conn.commit()
+            finally:
+                conn.close()
+
+        results: list[dict] = []
+        threads = [threading.Thread(target=writer, args=(index,)) for index in (0, 1)]
+        for thread in threads:
+            thread.start()
+        started.wait(timeout=30)
+        for thread in threads:
+            thread.join(timeout=30)
+        self.assertFalse([t for t in threads if t.is_alive()], "a writer is still holding")
+
+        self.assertEqual(len(results), 2)
+        self.assertEqual(sorted(int(result["run_number"]) for result in results), [1, 2],
+                         "two concurrent runs cannot be handed the same run number")
+        self.assertEqual(sorted(str(result["run_token"]) for result in results),
+                         sorted(tokens))
+        winner_token = str(self.conn.execute(
+            "SELECT run_token FROM video_face_evidence WHERE job_id = %s"
+            " ORDER BY run_number DESC, moment_ordinal LIMIT 1", (JOB,)).fetchone()[0])
+        rows = self.conn.execute(
+            "SELECT run_number, run_token, moment_ordinal, timestamp_seconds"
+            " FROM video_face_evidence ORDER BY moment_ordinal").fetchall()
+        self.assertEqual({str(row[1]) for row in rows}, {winner_token},
+                         "the ledger that is left names one attempt, not a merge of two runs")
+        winner = tokens.index(winner_token)
+        losing = 1 - winner
+        winning = next(result for result in results
+                       if str(result["run_token"]) == winner_token)
+        self.assertEqual({int(row[0]) for row in rows}, {int(winning["run_number"])},
+                         "every surviving row carries the run its writer was told it had")
+        self.assertEqual([int(row[2]) for row in rows], list(range(1, len(stamps[winner]) + 1)),
+                         "no ordinal of the other attempt survived between these")
+        self.assertEqual([float(row[3]) for row in rows], sorted(stamps[winner]))
+
+        ledger = load_moment_ledger(self.conn, JOB)
+        self.assertEqual(str(ledger["run_token"]), winner_token)
+        self.assertEqual([float(item["timestamp_seconds"]) for item in ledger["moments"]],
+                         sorted(stamps[winner]))
+        overwritten = load_moment_ledger(self.conn, JOB, run_token=tokens[losing])
+        self.assertEqual(
+            (overwritten["status"], overwritten["independent_moment_count"],
+             overwritten["run_token"]),
+            ("absent", None, None),
+            "the attempt whose rows were replaced reads back nothing of its own, so it "
+            "cannot certify a cast it did not leave")
+
     def test_a_half_written_run_leaves_the_previous_ledger_alone(self):
         store_moments(self.conn, job_id=JOB, video_id=VIDEO,
                       moments=self._moments(5.0, 20.0, with_crop=20.0))
@@ -385,13 +460,14 @@ class MomentLedgerTest(_SeededJob):
 
     def test_rows_left_by_the_old_shape_read_as_one_moment(self):
         # An upgrade from v0.8.17 leaves a row with the defaults run 1 / ordinal 1; the
-        # reader must treat it as the one moment it is, not as a missing ledger.
+        # reader must treat it as the one moment it is, not as a missing ledger. Since
+        # 0059 every ledger row also names the task it came from.
         with self.conn:
             self.conn.execute(
-                "INSERT INTO video_face_evidence (job_id, video_id, timestamp_seconds,"
-                " box_min_side, image_bytes, image_sha256, model_version)"
-                " VALUES (%s, %s, 88.5, 70, %s, %s, 'buffalo_l')",
-                (JOB, VIDEO, b"legacy-jpeg", _sha(b"legacy-jpeg")))
+                "INSERT INTO video_face_evidence (job_id, phash_job_id, video_id,"
+                " timestamp_seconds, box_min_side, image_bytes, image_sha256,"
+                " model_version) VALUES (%s, %s, %s, 88.5, 70, %s, %s, 'buffalo_l')",
+                (JOB, JOB, VIDEO, b"legacy-jpeg", _sha(b"legacy-jpeg")))
         ledger = load_moment_ledger(self.conn, JOB)
         self.assertEqual(ledger["status"], "recorded")
         self.assertEqual(ledger["independent_moment_count"], 1)

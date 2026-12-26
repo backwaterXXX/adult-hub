@@ -8,8 +8,9 @@ Three things had to be demonstrated rather than argued, so they are asserted her
 * frames that the fingerprint run already downloaded are not downloaded again - the
   second pass asks the source for nothing, because the range-cache identity is the
   split phash job's own;
-* a film that does not qualify is skipped with one reason and no row, and the
-  standard analysis worker consumes a ``face-only`` row without being changed.
+* a film that does not qualify is skipped with one reason and no row, and the standard
+  analysis worker closes a ``face-only`` row like any other - keeping its ledger gate,
+  which refuses to call a job finished that stored nothing.
 
 The database class needs ``TEST_DATABASE_URL`` pointing at a disposable cluster (it
 skips otherwise); the transfer class needs neither a database nor a network.
@@ -21,6 +22,7 @@ import json
 import os
 from pathlib import Path
 import tempfile
+from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
@@ -417,7 +419,7 @@ class FaceOnlyQueueTest(PgTestCase):
 
     # ------------------------------------------------------- the standard worker
 
-    def test_the_standard_worker_consumes_a_face_only_row_without_being_changed(self):
+    def test_the_standard_worker_closes_a_face_only_row_like_any_other(self):
         import resolver.face_analysis_worker as worker
 
         self._run()
@@ -453,6 +455,59 @@ class FaceOnlyQueueTest(PgTestCase):
             "SELECT count(*) FROM video_performers WHERE video_id = %s",
             (READY,)).fetchone()[0]), 0)
         self.assertEqual(self._state(READY)[0], "done")
+
+    def test_a_face_only_row_that_stored_no_ledger_is_not_allowed_to_look_finished(self):
+        """The night scan's shape: the scoring ran, the ledger write was refused."""
+        import resolver.face_analysis_worker as worker
+
+        self._run()
+        self.conn.commit()
+        frames_dir = self._rows()[0]["frames_dir"]
+        job = worker.claim_next(self.conn)
+        payload = {"status": "ok", "video_id": READY, "model_version": "stub-1",
+                   "frames": {"frames_in": 25}, "observations": []}
+        stop = SimpleNamespace(wait=lambda _seconds: None, is_set=lambda: False)
+        thin = {"level": "candidate", "reason": "unambiguous",
+                "ledger": {"stored_moments": 0, "unwritten": ["decision", "evidence"]}}
+        with patch.object(worker, "_stop", stop), \
+                patch.object(worker, "analyse_frames", return_value=payload), \
+                patch.object(worker, "evaluate_face_shadow", return_value=thin):
+            outcome = worker.process_one(self.conn, job)
+        self.conn.commit()
+
+        self.assertEqual((outcome["state"], outcome["reason"]),
+                         ("queued", "ledger_unwritten"))
+        self.assertEqual(self._state(READY)[::2],
+                         ("queued", "ledger_unwritten:decision+evidence"))
+        self.assertTrue(Path(frames_dir).exists(),
+                        "the retry was sent away from the frames it still needs")
+        self.assertEqual(int(self.conn.execute(
+            "SELECT count(*) FROM video_cast_proposals WHERE video_id = %s",
+            (READY,)).fetchone()[0]), 0, "a refused ledger reached the reviewer anyway")
+
+        # The second attempt is a normal row again: it closes, and only then loses its
+        # frames. raport-review59-2612 B5 - the wait is the row's ``available_at``, so the
+        # row is queued and unclaimed rather than held in a sleep inside a lock.
+        self.assertIsNone(worker.claim_next(self.conn),
+                          "a deferred retry may not be taken before its backoff")
+        self.conn.execute(
+            "UPDATE video_face_analysis_jobs SET available_at = available_at"
+            " - INTERVAL '40 seconds' WHERE job_id = %s", (job["job_id"],))
+        self.conn.commit()
+        retry = worker.claim_next(self.conn)
+        self.assertEqual(retry["job_id"], job["job_id"])
+        self.assertEqual(retry["attempts"], 2, "the row was not counted as a second attempt")
+        with patch.object(worker, "_stop", stop), \
+                patch.object(worker, "analyse_frames", return_value=payload), \
+                patch.object(worker, "evaluate_face_shadow",
+                             return_value={"level": "candidate", "reason": "unambiguous",
+                                           "ledger": {"stored_moments": 2, "unwritten": []}}):
+            healed = worker.process_one(self.conn, retry)
+        self.conn.commit()
+
+        self.assertEqual(healed["state"], "done")
+        self.assertEqual(self._state(READY), ("done", "unambiguous", None))
+        self.assertFalse(Path(frames_dir).exists(), "the frames outlived their row")
 
     def test_the_worker_takes_a_face_only_row_even_with_the_schedule_switch_off(self):
         """The route is separate from the scheduled pipeline, so that flag cannot strand it."""

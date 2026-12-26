@@ -197,6 +197,16 @@ class FakeFace:
     embedding: tuple[float, ...]
 
 
+# The writers below are stubs, so nothing really lands in a table. The consequences
+# (auto-cast, proposal) are gated on the read-back, and this module measures the order of
+# the calls - so the read-back is answered the way a run that wrote everything answers it.
+_LEDGER_WRITTEN = {"decision": True, "decision_level": "auto",
+                   "decision_video_id": "telegram:-100:9:1", "decision_run_token": "run-1",
+                   "evidence": "recorded", "stored_moments": 2,
+                   "evidence_video_id": "telegram:-100:9:1", "evidence_run_token": "run-1",
+                   "run_token": "run-1", "unreadable": False, "job_id": "job-1"}
+
+
 class _FakeConn:
     def __init__(self, performer_name: str | None = "Jane") -> None:
         self.performer_name = performer_name
@@ -258,6 +268,8 @@ class EvaluateWiringTest(unittest.TestCase):
                               side_effect=lambda *a, **k: calls.append("proposal")), \
                  patch.object(face_shadow, "apply_auto_cast_if_enabled",
                               side_effect=lambda *a, **k: calls.append("auto")), \
+                 patch.object(face_shadow, "ledger_state",
+                              side_effect=lambda *a, **k: dict(_LEDGER_WRITTEN)), \
                  patch("resolver.face_shadow.db.connect", return_value=_FakeConn()), \
                  patch.dict(os.environ, env, clear=False):
                 result = face_shadow.evaluate_face_shadow(
