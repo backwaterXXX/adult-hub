@@ -7,6 +7,7 @@ builds both images and runs the tools inside them with no source bind mount.
 
 from __future__ import annotations
 
+import fnmatch
 import re
 import unittest
 from pathlib import Path
@@ -27,6 +28,9 @@ OPERATOR_TOOLS = (
     "tools/cover_priority_exec.py",
     "tools/cover_useful_hint.py",
     "tools/report_face_moment_gain.py",
+    # The trial reconciler has to answer the same question the batch spent its
+    # budget on, from the container that owns the transfer register.
+    "tools/verify_shadow_trial.py",
 )
 
 
@@ -78,6 +82,57 @@ class OperatorToolsInImages(unittest.TestCase):
             with self.subTest(dockerfile=dockerfile):
                 self.assertNotIn("COPY tools/ ./tools/", text,
                                  "images stay minimal: list the tools, do not copy the tree")
+
+
+def _copied_tools(dockerfile: Path) -> set[str]:
+    return set(re.findall(r"^COPY (tools/\S+) \./\1$",
+                          dockerfile.read_text(encoding="utf-8"), re.MULTILINE))
+
+
+def _imported_tool_modules(tool: Path) -> set[str]:
+    source = tool.read_text(encoding="utf-8")
+    names = set(re.findall(r"^(?:from|import) tools\.([A-Za-z_0-9]+)\b", source, re.MULTILINE))
+    return {f"tools/{name}.py" for name in names}
+
+
+class OperatorToolContext(unittest.TestCase):
+    """A COPY line only ships what the build context still carries."""
+
+    def test_copied_tools_exist_and_survive_dockerignore(self):
+        ignored = [line.strip() for line in
+                   (ROOT / ".dockerignore").read_text(encoding="utf-8").splitlines()
+                   if line.strip() and not line.strip().startswith("#")
+                   and not line.strip().endswith("/")]
+        for dockerfile in ("resolver/Dockerfile", "sync/Dockerfile"):
+            for src in sorted(_copied_tools(ROOT / dockerfile)):
+                with self.subTest(dockerfile=dockerfile, tool=src):
+                    self.assertTrue((ROOT / src).is_file(), f"{src} is COPYd but not in the tree")
+                    self.assertFalse(
+                        [pat for pat in ignored
+                         if fnmatch.fnmatch(Path(src).name, pat)
+                         or fnmatch.fnmatch(src, pat)],
+                        f".dockerignore would drop {src} from the build context")
+
+
+class OperatorToolImports(unittest.TestCase):
+    def test_a_tool_dependency_is_not_left_out_of_the_image(self):
+        for dockerfile in ("resolver/Dockerfile", "sync/Dockerfile"):
+            copied = _copied_tools(ROOT / dockerfile)
+            for tool in OPERATOR_TOOLS:
+                for dep in sorted(_imported_tool_modules(ROOT / tool)):
+                    with self.subTest(dockerfile=dockerfile, tool=tool, dep=dep):
+                        self.assertIn(dep, copied, f"{tool} imports {dep}, {dockerfile} omits it")
+
+
+class OperatorToolCiCoverage(unittest.TestCase):
+    def test_ci_answers_help_for_every_operator_tool_in_both_images(self):
+        workflow = (ROOT / ".github" / "workflows" / "tests.yml").read_text(encoding="utf-8")
+        loops = re.findall(r"^\s*for tool in (.*?)\s*do\b", workflow, re.MULTILINE | re.DOTALL)
+        self.assertTrue(loops, "the CI job must still exercise the operator tools")
+        named = {stem for block in loops
+                 for stem in block.replace("\\", " ").replace(";", " ").split()}
+        self.assertEqual(sorted({Path(tool).stem for tool in OPERATOR_TOOLS} - named), [],
+                         "a tool nobody runs with --help inside an image is unproven")
 
 
 if __name__ == "__main__":

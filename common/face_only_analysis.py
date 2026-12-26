@@ -761,6 +761,8 @@ _SAFE_KEYS = frozenset({
     "moment_rows", "max_moments_for_one_film", "films_with_several_ledgers",
     # Selection scope: how many reachable films a duplicate skip removed, never which.
     "duplicate_losers_skipped", "duplicate_losers_known", "duplicate_losers_in_window",
+    # The batch this run was asked for - a count, so the paced supply stays auditable.
+    "max_films",
 })
 _ID_PATTERNS = (
     re.compile(r"telegram:-\d+:\d+"),   # a film identifier

@@ -18,6 +18,7 @@
   <script defer src="/admin/assets-v2/devices.js"></script>
   <script defer src="/admin/assets-v2/ml-statistics.js"></script>
   <script defer src="/admin/assets-v2/cover-statistics.js"></script>
+  <script defer src="/admin/assets-v2/ml-catalog-coverage.js"></script>
   <script defer src="/admin/assets-v2/admin-v2-main.js"></script>
   <script defer src="/admin/assets-v2/section-tabs.js"></script>
   <script defer src="/admin/assets-v2/jobs.js"></script>
@@ -541,6 +542,37 @@
             <summary>About these numbers</summary>
             <div id="mlStatsNotes" class="ml-stats-notes-body"></div>
           </details>
+        </section>
+
+        <section id="mlCoverageView" class="panel operation-history-panel" aria-labelledby="mlCoverageTitle">
+          <div class="panel-heading">
+            <div>
+              <p class="eyebrow">CATALOG COVERAGE &middot; LIFETIME</p>
+              <h2 id="mlCoverageTitle">Catalog coverage</h2>
+              <p class="page-intro">How much of the catalog the face pipeline has answered, measured against the films the scan can still be pointed at. Period figures stay in ML run statistics above; this panel counts unique films once, whatever the job and decision tables say about them.</p>
+            </div>
+            <div class="ml-stats-actions"><button class="button button-quiet" type="button" id="mlCoverageRefresh">Refresh</button></div>
+          </div>
+          <div id="mlCoverageFeedback" class="catalog-feedback" role="status">No coverage read yet.</div>
+          <div id="mlCoverageError" class="catalog-state" role="alert" hidden></div>
+          <div id="mlCoverageNotice" class="state-banner" hidden role="status"></div>
+          <p id="mlCoverageWindow" class="panel-footnote">No coverage read.</p>
+          <h3 class="diagnostics-subheading">Unique films and what is left</h3>
+          <p class="page-intro">Films an active decision hides behind provably identical material are removed from the denominator, exactly as the queue removes them; a near fingerprint, another cut or a clip stays in. A result that was not stored is not progress.</p>
+          <div class="status-grid" id="mlCoverageProgress"></div>
+          <div class="ml-stats-columns">
+            <div id="mlCoverageDedup" class="operation-history-list" aria-live="polite"></div>
+            <div id="mlCoveragePersons" class="operation-history-list" aria-live="polite"></div>
+          </div>
+          <h3 class="diagnostics-subheading">Cast changes, proposals and shadow answers</h3>
+          <p class="page-intro">A catalog write, a proposal waiting for a person and a shadow answer are three different facts. Only the first changed anything.</p>
+          <div class="status-grid" id="mlCoverageCast"></div>
+          <div id="mlCoverageRelevance" class="operation-history-list" aria-live="polite"></div>
+          <h3 class="diagnostics-subheading">Tempo, transfer and the estimate they support</h3>
+          <p class="page-intro">The rate is the one this period measured; nothing measured means no estimate, and an unknown backlog is not a finished one.</p>
+          <div class="status-grid" id="mlCoverageTempo"></div>
+          <div id="mlCoverageGaps" class="operation-history-list" aria-live="polite"></div>
+          <details class="ml-stats-notes"><summary>About these numbers</summary><div id="mlCoverageNotes" class="ml-stats-notes-body"></div></details>
         </section>
 
         <section id="coverStatsView" class="panel operation-history-panel cover-stats-panel" aria-labelledby="coverStatsTitle">

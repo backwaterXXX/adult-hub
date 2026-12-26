@@ -40,6 +40,7 @@ import sys
 import threading
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
+STANDING_MAX_FILMS = 20
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
@@ -310,6 +311,21 @@ def cancel_run(db_url: str | None, run_id: str, *, reason: str) -> dict:
             "rows_closed": closed, "reason": f"cancelled:{reason}", "refunded_bytes": 0}
 
 
+def _paced_max_films(conn) -> int:
+    """The batch this run asks for: the standing 20, or the paced one when the profile is on.
+
+    ``main`` only calls this when ``--max-films`` was absent, so a flag still wins, and the
+    profile is off by default - an untouched run asks for exactly what it always asked for.
+    Nothing here decides whether a film may be paid for: ``_gate`` and the per-film budget
+    inside ``face_only.run`` stop the run on their own terms whatever the number says.
+    """
+    try:
+        from common import face_pace
+        return face_pace.batch_for(conn, base_batch=STANDING_MAX_FILMS)
+    except Exception:  # a missing or broken profile is the standing batch, never a crash
+        return STANDING_MAX_FILMS
+
+
 def _gate(conn, facts: list[dict], args, settings: dict, db_url: str | None,
           *, duplicate_losers_skipped: int = 0) -> tuple[dict | None, dict]:
     """Everything that must be true before a single byte is requested."""
@@ -358,6 +374,8 @@ def report(db_url: str | None, args) -> dict:
         conn.rollback()
         if refusal is not None:
             return refusal
+        if getattr(args, "max_films", None) is None:
+            args.max_films = _paced_max_films(conn)
         return _execute(conn, facts, args, settings, summary)
     except Exception as exc:
         conn.rollback()
@@ -374,7 +392,8 @@ def _execute(conn, facts: list[dict], args, settings: dict, summary: dict) -> di
                           cancel_requested=STOP.is_set)
     conn.commit()
     output = {"ok": True, "mode": "execute", "run_id": run_id,
-              "planned": summary.get("eligible"), "cost": summary.get("cost")}
+              "planned": summary.get("eligible"), "cost": summary.get("cost"),
+              "max_films": int(args.max_films)}
     output.update(face_only.aggregates_only(tally))
     if args.via_worker:
         output["worker"] = _run_worker(conn, args.worker_passes)
@@ -393,8 +412,10 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__,
                                      formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--limit", type=int, default=300, help="Films to scan (1-5000)")
-    parser.add_argument("--max-films", type=int, default=20,
-                        help="Films to extract in one run (batch discipline)")
+    parser.add_argument("--max-films", type=int, default=None,
+                        help="Films to extract in one run (batch discipline; the standing "
+                             f"{STANDING_MAX_FILMS}, or the paced batch when the face pace "
+                             "profile is on)")
     parser.add_argument("--video-id", action="append", default=[],
                         help="Restrict to these films (repeatable)")
     parser.add_argument("--execute", action="store_true",
@@ -416,7 +437,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--db-url", help="Database URL (defaults to DATABASE_URL)")
     args = parser.parse_args(argv)
     args.limit = max(1, min(int(args.limit), face_only.MAX_COHORT_SCAN))
-    args.max_films = max(0, int(args.max_films))
+    if args.max_films is not None:
+        args.max_films = max(0, int(args.max_films))
     args.worker_passes = max(0, min(int(args.worker_passes), 500))
 
     signal.signal(signal.SIGTERM, lambda *_a: STOP.set())

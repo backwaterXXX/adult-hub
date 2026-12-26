@@ -81,7 +81,8 @@ jobs:
           for image in "${RESOLVER_IMAGE}" "${SYNC_IMAGE}"; do
             for tool in catalog_automation face_cast_control apply_approved_cast undo_performer_merge \
                         face_only_analysis plan_phash_backfill cover_priority_exec \
-                        cover_useful_hint report_face_moment_gain; do
+                        cover_useful_hint report_face_moment_gain \
+                        verify_shadow_trial; do
               echo "checking ${tool} inside ${image}"
               docker run --rm --network host -e DATABASE_URL="${OPERATOR_DB_URL}" \
                 "${image}" python3 "tools/${tool}.py" --help > /dev/null
