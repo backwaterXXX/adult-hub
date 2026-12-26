@@ -123,12 +123,12 @@ class FaceCastPilotTest(PgTestCase):
         )
         if with_decision_row:
             self.conn.execute(
-                "INSERT INTO video_face_decisions (job_id, video_id, model_version, threshold, "
+                "INSERT INTO video_face_decisions (job_id, phash_job_id, video_id, model_version, threshold, "
                 "required_margin, level, reason, performer_id, score, support, frames_in, "
                 "frames_without_face, frames_multiple_faces, frames_small_face, frames_invalid, "
-                "faces_usable) VALUES (%s, %s, %s, 0.7, 0.1, 'auto', 'auto_match', %s, 0.91, 3, "
+                "faces_usable) VALUES (%s, %s, %s, %s, 0.7, 0.1, 'auto', 'auto_match', %s, 0.91, 3, "
                 "30, 2, 1, 0, 0, 27) ON CONFLICT (job_id) DO NOTHING",
-                (job_id, video_id, self.MODEL, performer_id),
+                (job_id, job_id, video_id, self.MODEL, performer_id),
             )
         if evidence:
             self._record_moments(job_id, video_id, evidence)
@@ -255,7 +255,7 @@ class FaceCastPilotTest(PgTestCase):
     # ------------------------------------------------------------- durability
 
     def test_audit_survives_phash_job_deletion_but_not_video_deletion(self):
-        self._seed_ready_environment()
+        self._seed_ready_environment(evidence=[5.0, 20.0])
         with self.conn:
             face_cast_pilot.apply_pilot_settings(
                 self.conn, pilot_enabled=True, pilot_max_applies=10, actor="ops@local")
@@ -296,7 +296,7 @@ class FaceCastPilotTest(PgTestCase):
 
     def test_rejection_counters_are_identity_free_and_restated(self):
         self._seed_ready_environment(job_id="job-c1", video_id="telegram:-100:20:1",
-                                     title="Best Of Compilation")
+                                     title="Best Of Compilation", evidence=[5.0, 20.0])
         with self.conn:
             face_cast_pilot.apply_pilot_settings(
                 self.conn, pilot_enabled=True, pilot_max_applies=100, actor="ops@local")
@@ -404,8 +404,10 @@ class FaceCastPilotTest(PgTestCase):
     # ---------------------------------------------------------------- quota
 
     def test_hard_cap_blocks_further_appends_without_touching_the_cast(self):
-        self._seed_ready_environment(job_id="job-q1", video_id="telegram:-100:20:1")
-        self._seed_ready_environment(job_id="job-q2", video_id="telegram:-100:20:2")
+        self._seed_ready_environment(job_id="job-q1", video_id="telegram:-100:20:1",
+                                     evidence=[5.0, 20.0])
+        self._seed_ready_environment(job_id="job-q2", video_id="telegram:-100:20:2",
+                                     evidence=[5.0, 20.0])
         with self.conn:
             face_cast_pilot.apply_pilot_settings(
                 self.conn, pilot_enabled=True, pilot_max_applies=1, actor="ops@local")
@@ -440,8 +442,10 @@ class FaceCastPilotTest(PgTestCase):
         self.assertEqual(self._pilot_count(), 1)
 
     def test_revert_never_refunds_the_quota(self):
-        self._seed_ready_environment(job_id="job-r1", video_id="telegram:-100:20:1")
-        self._seed_ready_environment(job_id="job-r2", video_id="telegram:-100:20:2")
+        self._seed_ready_environment(job_id="job-r1", video_id="telegram:-100:20:1",
+                                     evidence=[5.0, 20.0])
+        self._seed_ready_environment(job_id="job-r2", video_id="telegram:-100:20:2",
+                                     evidence=[5.0, 20.0])
         with self.conn:
             face_cast_pilot.apply_pilot_settings(
                 self.conn, pilot_enabled=True, pilot_max_applies=1, actor="ops@local")
@@ -482,7 +486,8 @@ class FaceCastPilotTest(PgTestCase):
         # the review's gap: the rollback test above only rolls back the bare
         # quota consume; here the WHOLE evaluate_and_apply transaction (audit
         # row + reserved quota + cast write) is undone as one unit.
-        self._seed_ready_environment(job_id="job-f1", video_id="telegram:-100:20:8")
+        self._seed_ready_environment(job_id="job-f1", video_id="telegram:-100:20:8",
+                                     evidence=[5.0, 20.0])
         with self.conn:
             face_cast_pilot.apply_pilot_settings(
                 self.conn, pilot_enabled=True, pilot_max_applies=2, actor="ops@local")
@@ -655,7 +660,8 @@ class FaceCastPilotTest(PgTestCase):
         self.assertEqual(preview["verdict"], "would_apply")
         self.assertEqual(preview["batch_id"], "run-1")
 
-    def test_live_payload_preview_and_writer_agree_on_the_temporal_gap(self):
+    def test_the_writer_grades_the_durable_ledger_and_the_preview_the_payload(
+            self):
         tight = {"model_version": self.MODEL,
                  "observations": [{"timestamp_s": 5.0}, {"timestamp_s": 5.4}]}
         self._seed_ready_environment(job_id="job-t1", video_id="telegram:-100:20:4",
@@ -670,14 +676,28 @@ class FaceCastPilotTest(PgTestCase):
                 self.conn, job_id="job-t1", video_id="telegram:-100:20:4",
                 summary=self._summary(), shadow_payload=dict(tight))
             self.conn.rollback()
+            # rapport-review59-2612 B3: the writer no longer grades itself on the
+            # observations it still holds. This run recorded nothing, so the durable
+            # answer is that no moments exist - a refusal for the same reason the
+            # preview gives (the film cannot show two separated instants), named after
+            # the evidence a reviewer would go looking for.
             self.assertEqual((written["outcome"], written["reason"]),
-                             ("blocked", "insufficient_temporal_gap"))
-            # the writer rolled back, so this film has no ledger at all: the
-            # preview says it cannot tell, which is a different answer from the
-            # measured zero below and neither one is a silent pass
+                             ("blocked", "evidence_moments_absent"))
+            # the preview is a what-if for a run that has not written yet, so it keeps
+            # grading the payload it was handed; the stored-only preview says it cannot tell
             unrecorded = dry_run_cast_qualification(self.conn, job_id="job-t1")
             self.assertEqual((unrecorded["verdict"], unrecorded["reason"]),
                              ("blocked", "evidence_moments_absent"))
+
+            # a run that really did leave a tight ledger is refused on the gap itself
+            self._seed_ready_environment(job_id="job-t4", video_id="telegram:-100:20:11",
+                                         with_decision_row=True, evidence=[5.0, 5.4])
+            durable = evaluate_and_apply_face_cast(
+                self.conn, job_id="job-t4", video_id="telegram:-100:20:11",
+                summary=self._summary(), shadow_payload=dict(tight))
+            self.conn.rollback()
+            self.assertEqual((durable["outcome"], durable["reason"]),
+                             ("blocked", "insufficient_temporal_gap"))
 
         # A run that certified one instant twice records one moment, and the
         # stored-only preview reads the gap failure off the ledger instead of
@@ -710,8 +730,10 @@ class FaceCastPilotTest(PgTestCase):
         self.assertIsNone(ledger_absent["independent_moment_count"])
 
     def test_dry_run_previews_the_cap_without_consuming_it(self):
-        self._seed_ready_environment(job_id="job-k1", video_id="telegram:-100:20:5")
-        self._seed_ready_environment(job_id="job-k2", video_id="telegram:-100:20:6")
+        self._seed_ready_environment(job_id="job-k1", video_id="telegram:-100:20:5",
+                                     evidence=[5.0, 20.0])
+        self._seed_ready_environment(job_id="job-k2", video_id="telegram:-100:20:6",
+                                     evidence=[5.0, 20.0])
         with self.conn:
             face_cast_pilot.apply_pilot_settings(
                 self.conn, pilot_enabled=True, pilot_max_applies=1, actor="ops@local")
@@ -783,7 +805,8 @@ class FaceCastPilotTest(PgTestCase):
         self.assertEqual(off["verdict"], "pilot_off")
         self.assertEqual(off["findings"], ["pilot_off"])
 
-        self._seed_ready_environment(job_id="job-a1", video_id="telegram:-100:20:1")
+        self._seed_ready_environment(job_id="job-a1", video_id="telegram:-100:20:1",
+                                     evidence=[5.0, 20.0])
         with self.conn:
             face_cast_pilot.apply_pilot_settings(
                 self.conn, pilot_enabled=True, pilot_max_applies=2, actor="ops@local")
@@ -799,7 +822,7 @@ class FaceCastPilotTest(PgTestCase):
         self.assertEqual(ok["audit"]["outstanding_revertible"], 1)
 
         self._seed_ready_environment(job_id="job-a2", video_id="telegram:-100:20:2",
-                                     title="Promo Reel")
+                                     title="Promo Reel", evidence=[5.0, 20.0])
         with patch.dict(os.environ, _process_env(self._env("auto", "true")), clear=True):
             blocked = evaluate_and_apply_face_cast(
                 self.conn, job_id="job-a2", video_id="telegram:-100:20:2",

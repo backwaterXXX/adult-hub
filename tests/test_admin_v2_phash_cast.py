@@ -11,6 +11,7 @@ from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
 from common.face_cast_auto import evaluate_and_apply_face_cast, normalize_source_key
+from common.video_face_evidence import store_moments
 from pg_helper import PgTestCase
 from resolver import admin_v2_phash_cast
 
@@ -98,16 +99,25 @@ class AdminV2PhashCastTest(PgTestCase):
             "UPDATE video_face_analysis_jobs SET reason = 'no_frames_extracted' WHERE job_id = 'j50-2'"
         )
         self.conn.execute(
-            "INSERT INTO video_face_decisions (job_id, video_id, level, reason, performer_id, score, score_margin, "
+            "INSERT INTO video_face_decisions (job_id, phash_job_id, video_id, level, reason, performer_id, score, score_margin, "
             "threshold, required_margin, support, frames_in, frames_without_face, frames_multiple_faces, "
             "frames_small_face, frames_invalid, faces_usable, model_version) "
-            "VALUES ('j50-1', 'telegram:-100:50:1', 'auto', 'unambiguous', 'stashdb:clara', 0.91, 0.25, 0.72, 0.08, 3, 25, 0, 0, 0, 0, 3, 'buffalo_l'),"
-            "       ('j50-2', 'telegram:-100:50:2', 'candidate', 'ambiguous_runner_up', 'stashdb:clara', 0.74, 0.02, 0.72, 0.08, 2, 25, 0, 0, 0, 0, 2, 'buffalo_l')"
+            "VALUES ('j50-1', 'j50-1', 'telegram:-100:50:1', 'auto', 'unambiguous', 'stashdb:clara', 0.91, 0.25, 0.72, 0.08, 3, 25, 0, 0, 0, 0, 3, 'buffalo_l'),"
+            "       ('j50-2', 'j50-2', 'telegram:-100:50:2', 'candidate', 'ambiguous_runner_up', 'stashdb:clara', 0.74, 0.02, 0.72, 0.08, 2, 25, 0, 0, 0, 0, 2, 'buffalo_l')"
         )
         self.conn.execute(
             "INSERT INTO performer_catalog (id, source, source_id, name, active) "
             "VALUES ('stashdb:clara', 'stashdb', 'clara', 'Clara Clear', true)"
         )
+        # The cast the panel reports as applied has to be certified by stored moments, not
+        # only by the payload the caller handed over (raport-review59-2612 B3), so the
+        # fixture files the two separated moments each of these runs measured.
+        for job, film in (("j50-1", "telegram:-100:50:1"), ("j50-2", "telegram:-100:50:2")):
+            store_moments(self.conn, job_id=job, video_id=film, model_version=self.MODEL,
+                          moments=[{"moment_ordinal": 1, "timestamp_seconds": 2.0,
+                                    "box_min_side": 96},
+                                   {"moment_ordinal": 2, "timestamp_seconds": 12.0,
+                                    "box_min_side": 96}])
         self.conn.execute(
             "INSERT INTO performer_reference_galleries (performer_id, model_version, status, "
             "centroid, embedding_dimensions, reference_image_count, unique_image_count, "
@@ -224,6 +234,55 @@ class AdminV2PhashCastTest(PgTestCase):
             unknown_ov = self.client.get("/api/v2/phash-cast/overview").json()
         self.assertFalse(unknown_ov["services"]["sync"]["known"])
         self.assertEqual(unknown_ov["services"]["sync"]["state"], "unknown")
+
+    def test_face_only_decisions_reach_the_panel_counters(self):
+        """raport-review59-2612 B7: the panel must show the films the pilot actually ran.
+
+        A face-only analysis has no row in ``video_phash_jobs`` - its id is the queue row's -
+        so every counter that joined only the fingerprint table reported none of them while
+        ``dry_run_recent_qualifications`` over the same rows counted them. The repro sat at
+        ``shadow_auto_suggestions=0`` next to ``dry_run_evaluated=1``.
+        """
+        self.conn.execute(
+            "INSERT INTO videos (id, provider, title, channel_name, duration, performers,"
+            " categories, tags, scene_match_source, scene_match_external_id)"
+            " VALUES ('telegram:-100:50:3', 'telegram', 'Face-only film', 'chan-a', 900,"
+            " '[]'::jsonb, '[]'::jsonb, '[]'::jsonb, 'stashdb', 'sc-53')"
+        )
+        self.conn.execute("INSERT INTO video_fingerprints (video_id, algorithm, fingerprint)"
+                          " VALUES ('telegram:-100:50:3', 'PHASH', %s)", (self.FP,))
+        self.conn.execute(
+            "INSERT INTO video_face_analysis_jobs (job_id, video_id, frames_dir, state,"
+            " source_kind, run_id, trigger_mode) VALUES ('fo-50-3', 'telegram:-100:50:3',"
+            " '/data/cache/phash-ml-frames/fo-3', 'done', 'phash-generation', 'run-53',"
+            " 'scheduled')"
+        )
+        self.conn.execute(
+            "INSERT INTO video_face_decisions (job_id, phash_job_id, analysis_job_id, video_id,"
+            " level, reason, performer_id, score, score_margin, threshold, required_margin,"
+            " support, frames_in, frames_without_face, frames_multiple_faces, frames_small_face,"
+            " frames_invalid, faces_usable, model_version, auto_gate, auto_gate_reason)"
+            " VALUES ('fo-50-3', NULL, 'fo-50-3', 'telegram:-100:50:3', 'auto',"
+            " 'unambiguous', 'stashdb:clara', 0.93, 0.31, 0.72, 0.08, 2, 25, 0, 0, 0, 0, 2,"
+            " 'buffalo_l', 'would_apply', 'unambiguous')"
+        )
+        self.conn.commit()
+
+        every = self.client.get("/api/v2/phash-cast/overview?source=all").json()
+        self.assertEqual(every["pipeline"]["shadow_auto_suggestions"], 1,
+                         "a face-only ``auto`` decision is a suggestion the panel has to count")
+        self.assertEqual(every["films"]["shadow_would_apply"], 1)
+        self.assertEqual(every["shadow"]["would_apply_films"], 1)
+        self.assertEqual(every["shadow"]["would_apply_decisions"], 1)
+        self.assertEqual(every["films"]["selected"], 0,
+                         "and it is still not a fingerprint run nobody asked for")
+
+        by_source = self.client.get("/api/v2/phash-cast/overview?source=phash-generation").json()
+        self.assertEqual(by_source["films"]["shadow_would_apply"], 1,
+                         "the source filter reaches the decision through its analysis row")
+        elsewhere = self.client.get("/api/v2/phash-cast/overview?source=queue").json()
+        self.assertEqual(elsewhere["films"]["shadow_would_apply"], 0,
+                         "the filter still separates the sources it claims to")
 
     def test_thumbnail_jobs_stay_out_of_the_phash_counters_and_the_window_filters_decisions(self):
         """F16: thumbnail jobs are not pHash work, and the window reaches decisions."""

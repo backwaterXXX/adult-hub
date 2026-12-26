@@ -61,11 +61,15 @@ def _decisions(conn, days: int) -> dict:
 
 
 def _extraction_failures(conn, days: int) -> list[dict]:
+    # The decoder profile only exists on a pHash job, so a face-only decision joins to
+    # nothing and is reported as "unknown" - but it is still an extraction failure this
+    # report owes a line, which an inner join used to swallow.
     rows = conn.execute(
-        "SELECT d.reason, j.decoder_profile, coalesce(nullif(v.video_codec, ''), 'unknown'),"
+        "SELECT d.reason, coalesce(nullif(j.decoder_profile, ''), 'unknown'),"
+        "       coalesce(nullif(v.video_codec, ''), 'unknown'),"
         "       " + RESOLUTION_BUCKET + ", split_part(d.video_id, ':', 2), count(*)"
         " FROM video_face_decisions d"
-        " JOIN video_phash_jobs j ON j.id = d.job_id"
+        " LEFT JOIN video_phash_jobs j ON j.id = d.phash_job_id"
         " LEFT JOIN videos v ON v.id = d.video_id"
         " WHERE d.created_at > CURRENT_TIMESTAMP - make_interval(days => %s)"
         "   AND d.reason LIKE 'skipped:%%'"

@@ -140,9 +140,12 @@ def compare_pair(left_id: str, right_id: str, left_duration: float, right_durati
 
 def _extract_telegram_frames(video_id: str, times: list[float], cache_id: str,
                              byte_budget: int, cache_dir: str | None) -> list[bytes]:
+    from common.phash_endpoint import admin_base
     from sync.video_fingerprints import telegram_frame_samples
+    # Loopback is only ever the resolver container's own address; this module runs in
+    # sync, where the frames have to be fetched through the stack address instead.
     return telegram_frame_samples(video_id, times, byte_budget=byte_budget,
-                                  timeout_seconds=900, resolver_url="http://127.0.0.1:8090/admin",
+                                  timeout_seconds=900, resolver_url=admin_base(),
                                   cache_dir=cache_dir, cache_id=cache_id)
 
 

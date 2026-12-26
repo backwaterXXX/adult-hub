@@ -15,8 +15,10 @@ from resolver import admin_v2_proposals
 
 # One row of the evidence ledger, in the order common.video_face_evidence selects it:
 # run, moment, film, position in the film, box, detector score, bytes, digest, model,
-# written at. A rerun is a new run; a second moment is a new ordinal in the same run.
-_LEDGER_ROW = (1, 1, "telegram:1:2:3", 412.5, 96, 0.93, b"\xff\xd8crop", "a" * 64, "m1", None)
+# written at, and the run that wrote it (raport-review59-2612 B1). A rerun is a new run;
+# a second moment is a new ordinal in the same run.
+_LEDGER_ROW = (1, 1, "telegram:1:2:3", 412.5, 96, 0.93, b"\xff\xd8crop", "a" * 64, "m1", None,
+               "run-1")
 
 
 class _Cursor:
@@ -308,7 +310,7 @@ class ProposalPanelTests(unittest.TestCase):
         self.conn.target = ("telegram:1:2:3", "stashdb:a", "p-job-1")
         self.conn.evidence = [
             _LEDGER_ROW,
-            (1, 2, "telegram:1:2:3", 780.0, 88, 0.71, None, "b" * 64, "m1", None),
+            (1, 2, "telegram:1:2:3", 780.0, 88, 0.71, None, "b" * 64, "m1", None, "run-1"),
         ]
         client, _ = _client(self.conn)
 
@@ -324,7 +326,8 @@ class ProposalPanelTests(unittest.TestCase):
 
     def test_a_measured_zero_is_not_reported_as_missing_data(self):
         self.conn.target = ("telegram:1:2:3", "stashdb:a", "p-job-1")
-        self.conn.evidence = [(1, 0, "telegram:1:2:3", None, 0, None, None, None, "m1", None)]
+        self.conn.evidence = [(1, 0, "telegram:1:2:3", None, 0, None, None, None, "m1",
+                              None, "run-1")]
         client, _ = _client(self.conn)
 
         body = client.get("/api/v2/proposals/prop-1/evidence").json()

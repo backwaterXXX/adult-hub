@@ -631,6 +631,7 @@ CREATE TABLE public.video_face_analysis_jobs (
     source_kind text DEFAULT 'queue'::text NOT NULL,
     run_id text,
     trigger_mode text DEFAULT 'queue'::text NOT NULL,
+    available_at timestamp with time zone DEFAULT CURRENT_TIMESTAMP NOT NULL,
     CONSTRAINT video_face_analysis_jobs_state_ck CHECK ((state = ANY (ARRAY['queued'::text, 'processing'::text, 'done'::text, 'failed'::text, 'skipped'::text])))
 );
 
@@ -710,6 +711,9 @@ CREATE TABLE public.video_face_decisions (
     created_at timestamp with time zone DEFAULT CURRENT_TIMESTAMP NOT NULL,
     auto_gate text,
     auto_gate_reason text,
+    phash_job_id text,
+    analysis_job_id text,
+    run_token text,
     CONSTRAINT video_face_decisions_auto_gate_ck CHECK (((auto_gate IS NULL) OR (auto_gate = ANY (ARRAY['would_apply'::text, 'already_in_cast'::text, 'blocked'::text, 'failed'::text])))),
     CONSTRAINT video_face_decisions_auto_gate_reason_ck CHECK (((auto_gate_reason IS NULL) OR (auto_gate_reason ~ '^[a-z0-9_]{1,64}$'::text))),
     CONSTRAINT video_face_decisions_level_ck CHECK ((level = ANY (ARRAY['auto'::text, 'candidate'::text, 'no_result'::text]))),
@@ -718,7 +722,10 @@ CREATE TABLE public.video_face_decisions (
     CONSTRAINT video_face_decisions_margin_ck CHECK (((required_margin >= (0)::double precision) AND (required_margin <= (1)::double precision))),
     CONSTRAINT video_face_decisions_support_ck CHECK ((support >= 0)),
     CONSTRAINT video_face_decisions_frames_ck CHECK (((frames_in >= 0) AND (frames_without_face >= 0) AND (frames_multiple_faces >= 0) AND (frames_small_face >= 0) AND (frames_invalid >= 0) AND (faces_usable >= 0))),
-    CONSTRAINT video_face_decisions_score_ck CHECK (((score IS NULL) OR (score >= ('-1'::integer)::double precision AND score <= (1)::double precision)))
+    CONSTRAINT video_face_decisions_score_ck CHECK (((score IS NULL) OR (score >= ('-1'::integer)::double precision AND score <= (1)::double precision))),
+    CONSTRAINT video_face_decisions_parent_ck CHECK ((num_nonnulls(phash_job_id, analysis_job_id) = 1)),
+    CONSTRAINT video_face_decisions_parent_job_ck CHECK ((coalesce(phash_job_id, analysis_job_id) = job_id)),
+    CONSTRAINT video_face_decisions_run_token_ck CHECK (((run_token IS NULL) OR (run_token ~ '^[0-9a-f]{8}[0-9a-f]{8,32}$'::text)))
 );
 
 CREATE TABLE public.performer_lookalike_audits (
@@ -1198,13 +1205,19 @@ CREATE TABLE public.video_face_evidence (
     created_at timestamp with time zone DEFAULT CURRENT_TIMESTAMP NOT NULL,
     run_number integer DEFAULT 1 NOT NULL,
     moment_ordinal smallint DEFAULT 1 NOT NULL,
+    phash_job_id text,
+    analysis_job_id text,
+    run_token text,
     CONSTRAINT video_face_evidence_box_ck CHECK ((box_min_side >= 0)),
     CONSTRAINT video_face_evidence_image_ck CHECK (((octet_length(image_bytes) >= 1) AND (octet_length(image_bytes) <= 200000))),
     CONSTRAINT video_face_evidence_sha_ck CHECK (((image_sha256 IS NULL) OR (image_sha256 ~ '^[0-9a-f]{64}$'::text))),
     CONSTRAINT video_face_evidence_timestamp_ck CHECK ((timestamp_seconds IS NULL) OR (timestamp_seconds >= (0)::double precision)),
     CONSTRAINT video_face_evidence_run_ck CHECK ((run_number >= 1) AND (run_number <= 100000)),
     CONSTRAINT video_face_evidence_ordinal_ck CHECK (((moment_ordinal >= 0) AND (moment_ordinal <= 32))),
-    CONSTRAINT video_face_evidence_shape_ck CHECK ((((moment_ordinal = 0) AND (timestamp_seconds IS NULL) AND (image_bytes IS NULL) AND (image_sha256 IS NULL)) OR ((moment_ordinal >= 1) AND (timestamp_seconds IS NOT NULL))))
+    CONSTRAINT video_face_evidence_shape_ck CHECK ((((moment_ordinal = 0) AND (timestamp_seconds IS NULL) AND (image_bytes IS NULL) AND (image_sha256 IS NULL)) OR ((moment_ordinal >= 1) AND (timestamp_seconds IS NOT NULL)))),
+    CONSTRAINT video_face_evidence_parent_ck CHECK ((num_nonnulls(phash_job_id, analysis_job_id) = 1)),
+    CONSTRAINT video_face_evidence_parent_job_ck CHECK ((coalesce(phash_job_id, analysis_job_id) = job_id)),
+    CONSTRAINT video_face_evidence_run_token_ck CHECK (((run_token IS NULL) OR (run_token ~ '^[0-9a-f]{8}[0-9a-f]{8,32}$'::text)))
 );
 
 CREATE TABLE public.video_phash_thumbnails (
@@ -1580,7 +1593,7 @@ ALTER TABLE ONLY public.video_phash_thumbnails
 ALTER TABLE ONLY public.video_face_evidence
     ADD CONSTRAINT video_face_evidence_pkey PRIMARY KEY (job_id, run_number, moment_ordinal);
 ALTER TABLE ONLY public.video_face_evidence
-    ADD CONSTRAINT video_face_evidence_job_fkey FOREIGN KEY (job_id) REFERENCES public.video_phash_jobs(id) ON DELETE CASCADE;
+    ADD CONSTRAINT video_face_evidence_phash_job_fkey FOREIGN KEY (phash_job_id) REFERENCES public.video_phash_jobs(id) ON DELETE CASCADE;
 
 ALTER TABLE ONLY public.video_sources
     ADD CONSTRAINT video_sources_pkey PRIMARY KEY (id);
@@ -2038,10 +2051,30 @@ ALTER TABLE ONLY public.video_face_analysis_jobs
 ALTER TABLE ONLY public.video_face_analysis_jobs
     ADD CONSTRAINT video_face_analysis_jobs_video_id_fkey FOREIGN KEY (video_id) REFERENCES public.videos(id) ON DELETE CASCADE;
 
+-- The face ledgers hang off whichever task measured the film: the fingerprint job, or
+-- this queue row for a face-only analysis. They are declared here because the queue's
+-- primary key is added here.
+ALTER TABLE ONLY public.video_face_evidence
+    ADD CONSTRAINT video_face_evidence_analysis_job_fkey FOREIGN KEY (analysis_job_id)
+    REFERENCES public.video_face_analysis_jobs(job_id) ON DELETE CASCADE;
+ALTER TABLE ONLY public.video_face_decisions
+    ADD CONSTRAINT video_face_decisions_analysis_job_fkey FOREIGN KEY (analysis_job_id)
+    REFERENCES public.video_face_analysis_jobs(job_id) ON DELETE CASCADE;
+CREATE INDEX idx_video_face_evidence_analysis_job ON public.video_face_evidence
+    USING btree (analysis_job_id) WHERE (analysis_job_id IS NOT NULL);
+CREATE INDEX idx_video_face_decisions_analysis_job ON public.video_face_decisions
+    USING btree (analysis_job_id) WHERE (analysis_job_id IS NOT NULL);
+-- Neither cascade parent is covered by the primary key, which leads with ``job_id``, so
+-- each parent gets its own partial index: deleting one task must not scan the ledger.
+CREATE INDEX idx_video_face_evidence_phash_job ON public.video_face_evidence
+    USING btree (phash_job_id) WHERE (phash_job_id IS NOT NULL);
+CREATE INDEX idx_video_face_decisions_phash_job ON public.video_face_decisions
+    USING btree (phash_job_id) WHERE (phash_job_id IS NOT NULL);
+
 CREATE INDEX video_face_analysis_jobs_queue ON public.video_face_analysis_jobs USING btree (state, created_at);
 
 ALTER TABLE ONLY public.video_face_decisions
-    ADD CONSTRAINT video_face_decisions_job_fkey FOREIGN KEY (job_id) REFERENCES public.video_phash_jobs(id) ON DELETE CASCADE;
+    ADD CONSTRAINT video_face_decisions_phash_job_fkey FOREIGN KEY (phash_job_id) REFERENCES public.video_phash_jobs(id) ON DELETE CASCADE;
 
 ALTER TABLE ONLY public.proposal_kinds
     ADD CONSTRAINT proposal_kinds_pkey PRIMARY KEY (kind);

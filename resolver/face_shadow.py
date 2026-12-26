@@ -14,8 +14,10 @@ used, plus a ``skipped:<reason>`` row when the analysis never ran, so the table
 carries its own denominator.  Face embeddings, images and URLs are never
 stored; observations live only in the child process and in the JSON that
 crosses the boundary for the duration of one job.  Rows are kept until an
-operator deletes them and cascade away with their pHash job, and they never fail
-the job that produced them.
+operator deletes them and cascade away with the task that measured the film - a
+pHash job or a face-only analysis row - and they never fail the job that produced
+them. Which task a job id belongs to is asked of ``common.face_job_identity``, so a
+ledger row can only ever hang off a job this database holds.
 
 The same claim is mirrored into the shared proposal queue (``video_proposals``,
 migration 0042) so Stage 6 can read one queue instead of four; the panel keeps
@@ -33,6 +35,7 @@ import time
 from typing import Any, Callable
 
 from common import db
+from common.face_run_attribution import new_run_token, normalize_run_token
 from common.image_utils import face_crop_jpeg
 from common.performer_gallery_matching import (
     NO_RESULT,
@@ -45,7 +48,12 @@ from common.performer_gallery_index import decision_inputs
 from common.phash_schedule_face import UNKNOWN_MODE, VALID_AUTO_MODES
 from common.video_cast_proposals import upsert_proposal
 from common.video_face_decisions import FaceDecisionRecord, record_decision
-from common.video_face_evidence import certify_moments, store_moments
+from common.video_face_evidence import (
+    LEDGER_ABSENT,
+    certify_moments,
+    load_moment_ledger,
+    store_moments,
+)
 from common.video_face_observations import (
     FrameInput,
     observe_frames,
@@ -337,7 +345,8 @@ def _supporting_moments(shadow_payload: dict[str, Any], summary: dict[str, Any],
 def store_evidence(db_url: str | None, job_id: str, shadow_payload: dict[str, Any],
                    summary: dict[str, Any], *, galleries: dict[str, tuple[float, ...]] | None = None,
                    logger: logging.Logger | None = None,
-                   settings: MatchSettings | None = None) -> bool:
+                   settings: MatchSettings | None = None,
+                   run_token: str | None = None) -> bool:
     """Keep the moments behind a named decision; a failure never fails the pHash job.
 
     A run that certified no independent moment still writes its ledger, so "this
@@ -370,6 +379,7 @@ def store_evidence(db_url: str | None, job_id: str, shadow_payload: dict[str, An
             result = store_moments(
                 conn, job_id=str(job_id), video_id=video, moments=moments,
                 model_version=str(shadow_payload.get("model_version") or "unknown"),
+                run_token=run_token,
             )
     except Exception as exc:
         conn.rollback()
@@ -462,12 +472,17 @@ def _format_frames_summary(frames: dict[str, Any]) -> str:
 def store_decision(db_url: str | None, job_id: str, shadow_payload: dict[str, Any],
                    summary: dict[str, Any], *, settings: MatchSettings | None = None,
                    logger: logging.Logger | None = None,
-                   mode: str | None = None) -> bool:
+                   mode: str | None = None,
+                   run_token: str | None = None) -> bool:
     """Persist the decision, never failing the pHash job when storage hiccups.
 
     In SHADOW the row keeps the result - level, reason, score, frame counters - and
     drops the candidate id: a film and a person next to each other in a table is
     the cast record this mode promised not to create.
+
+    ``run_token`` marks the row as this run's. The return value says whether the mark
+    went down, and the caller does not have to trust it: ``ledger_state`` asks the
+    database the same question afterwards.
     """
     log = logger or LOGGER
     active = settings or MatchSettings()
@@ -490,6 +505,7 @@ def store_decision(db_url: str | None, job_id: str, shadow_payload: dict[str, An
             decision=summary,
             frames=dict(summary.get("frames") or {}),
             include_performer_id=resolved != SHADOW_MODE,
+            run_token=run_token,
         )
         conn = db.connect(db_url)
         try:
@@ -553,10 +569,77 @@ def _performer_name(conn: Any, performer_id: str) -> str | None:
     return current_name(conn, name) if name else name
 
 
+def _proposal_basis(
+    conn, job_id: str, payload_video_id: str, summary: dict[str, Any], *,
+    wanted: str | None, log: logging.Logger,
+) -> tuple[str, int] | None:
+    """The film and the stored moments a claim may rest on, or ``None`` with a log line.
+
+    Every refusal is written down because the reviewer never sees the ones that were
+    refused: the night scan filed a proposal with no evidence row behind it precisely
+    because nothing between the write and the queue ever asked the question.
+    """
+    decided = conn.execute(
+        "SELECT level, video_id, run_token FROM video_face_decisions WHERE job_id = %s",
+        (str(job_id),)).fetchone()
+    if decided is None:
+        # The claim has no recorded measurement behind it: whatever the log
+        # said, nothing in the database says this film was decided on.
+        log.warning("Face shadow job %s proposal refused (no stored decision)", job_id)
+        return None
+    film = str(decided[1])
+    row_token = None if decided[2] is None else str(decided[2])
+    if wanted is not None and row_token != wanted:
+        log.warning("Face shadow job %s proposal refused (decision is run %s,"
+                    " not this run)", job_id, row_token or "unattributed")
+        return None
+    if film != payload_video_id:
+        # The payload names a film the recorded decision does not. Whichever of
+        # the two is wrong, the reviewer must not be offered a person for a film
+        # the measurement was never about.
+        log.warning("Face shadow job %s proposal refused (payload film %s is not the"
+                    " decided film %s)", job_id, payload_video_id, film)
+        return None
+    ledger = load_moment_ledger(conn, str(job_id), run_token=wanted)
+    stored = int(ledger["independent_moment_count"] or 0)
+    if ledger["status"] == LEDGER_ABSENT or stored < 1:
+        # Nothing durable to look at: the moments were measured and lost, or the
+        # run certified no crop at all. A ledger that says ``zero`` is a measured
+        # nothing, and there is no image to put in front of a reviewer.
+        log.warning("Face shadow job %s proposal refused (stored moments=%d"
+                    " ledger=%s, claimed support=%d)", job_id, stored,
+                    ledger["status"], int(summary.get("support") or 0))
+        return None
+    if ledger["video_id"] and str(ledger["video_id"]) != film:
+        log.warning("Face shadow job %s proposal refused (evidence film %s is not the"
+                    " decided film %s)", job_id, ledger["video_id"], film)
+        return None
+    if stored < int(summary.get("support") or 0):
+        # The reviewer is told before they open it that the ledger is thinner
+        # than the claim: the same frames seen twice certify one moment.
+        log.info("Face shadow job %s proposal on a thin ledger (stored=%d"
+                 " claimed=%d)", job_id, stored, int(summary.get("support") or 0))
+    return film, stored
+
+
 def record_decision_proposal(db_url: str | None, job_id: str, shadow_payload: dict[str, Any],
                              summary: dict[str, Any], *,
+                             run_token: str | None = None,
                              logger: logging.Logger | None = None) -> bool:
-    """Offer the named performer to the review queue, never failing the pHash job."""
+    """Offer the named performer to the review queue, never failing the pHash job.
+
+    A reviewer is shown the moments, so a claim only goes on the queue once the ledger
+    holds at least one of them and the decision that named the person is a row too; what
+    the ledger actually holds travels with the proposal as ``stored_moments``, so a thin
+    ledger is visible to the reviewer instead of being quietly dropped. The night scan of
+    25.12 filed a proposal with no evidence row behind it because the write that would
+    have produced them was refused by a foreign key and nobody looked.
+
+    ``run_token`` says which run's records those have to be. A proposal is a claim about
+    the film the *decision* names, so the film is taken from that row rather than from the
+    payload the detector handed over: with a token, a decision of another run, a ledger of
+    another run, or a payload naming another film each refuse the proposal on its own.
+    """
     log = logger or LOGGER
     performer_id = summary.get("performer_id")
     if summary.get("level") not in PROPOSAL_LEVELS or not performer_id:
@@ -567,16 +650,21 @@ def record_decision_proposal(db_url: str | None, job_id: str, shadow_payload: di
     video_id = str(shadow_payload.get("video_id") or "").strip()
     if not video_id:
         return False
+    wanted = normalize_run_token(run_token)
     try:
         conn = db.connect(db_url)
         try:
+            basis = _proposal_basis(conn, job_id, video_id, summary, wanted=wanted, log=log)
+            if basis is None:
+                return False
+            film, stored = basis
             name = _performer_name(conn, str(performer_id))
             if name is None:
                 log.warning("Face shadow job %s proposal skipped (unknown performer)", job_id)
                 return False
             upsert_proposal(
                 conn,
-                video_id=video_id,
+                video_id=film,
                 performer_name=name,
                 source="phash",
                 performer_id=str(performer_id),
@@ -587,13 +675,16 @@ def record_decision_proposal(db_url: str | None, job_id: str, shadow_payload: di
                     "score": summary.get("score"),
                     "margin": summary.get("margin"),
                     "support": summary.get("support"),
+                    # What the ledger holds, next to what the matcher claimed.
+                    "stored_moments": stored,
+                    "run_token": wanted,
                     "frames": summary.get("frames") or {},
                 },
                 note=f"pHash shadow job {job_id}",
                 actor="phash-shadow",
                 decision_job_id=job_id,
             )
-            _mirror_to_shared_queue(conn, log, video_id=video_id, job_id=job_id,
+            _mirror_to_shared_queue(conn, log, video_id=film, job_id=job_id,
                                     performer_id=str(performer_id), name=name,
                                     summary=summary)
             conn.commit()
@@ -607,6 +698,108 @@ def record_decision_proposal(db_url: str | None, job_id: str, shadow_payload: di
 
 SHADOW_MODE = "shadow"
 SETTINGS_UNAVAILABLE = "settings_unavailable"
+
+# A write that came back False is not always a failure: ``record_decision`` keeps a
+# real decision it was asked to replace, and ``store_evidence`` declines a run that
+# named nobody. So the job does not ask what the writers returned - it reads its own
+# records back. Only a record this mode was obliged to leave, and that is missing,
+# counts, and a database that cannot be read counts too: an unreadable ledger cannot
+# promise the reviewer anything.
+REQUIRED_RECORDS = ("decision", "evidence")
+
+
+def required_records(*, mode: str, summary: dict[str, Any]) -> list[str]:
+    """Which durable records a run of this mode and this decision has to leave behind."""
+    required = ["decision"]
+    if (shadow_artifacts_allowed("evidence", mode=mode)
+            and summary.get("level") in PROPOSAL_LEVELS and summary.get("performer_id")):
+        required.append("evidence")
+    return required
+
+
+def ledger_state(db_url: str | None, job_id: str, *,
+                 run_token: str | None = None,
+                 logger: logging.Logger | None = None) -> dict[str, Any]:
+    """What this job's records actually say, read back after the writes were attempted.
+
+    With a ``run_token`` the answer is about *this* run: a decision row some earlier
+    attempt left behind, however complete it looks, is not evidence that this one wrote
+    anything. Without a token the read is the older "what does the job hold" question,
+    which is the right question for a reviewer opening the film and the wrong one for a
+    run judging itself - the night scan's false ``done`` was exactly a run answering the
+    reviewer's question about itself.
+    """
+    log = logger or LOGGER
+    state: dict[str, Any] = {"decision": False, "decision_level": None,
+                            "decision_video_id": None, "decision_run_token": None,
+                            "evidence": LEDGER_ABSENT, "stored_moments": None,
+                            "evidence_video_id": None, "evidence_run_token": None,
+                            "run_token": normalize_run_token(run_token),
+                            "unreadable": False}
+    job = str(job_id or "").strip()
+    state["job_id"] = job
+    if not db_url or not job:
+        state["unreadable"] = True
+        return state
+    try:
+        conn = db.connect(db_url)
+    except Exception as exc:
+        log.warning("Face shadow job %s ledger not read back (%s)", job, type(exc).__name__)
+        state["unreadable"] = True
+        return state
+    wanted = state["run_token"]
+    try:
+        row = conn.execute(
+            "SELECT level, video_id, run_token FROM video_face_decisions WHERE job_id = %s",
+            (job,)).fetchone()
+        state["decision_video_id"] = None if row is None else str(row[1])
+        state["decision_run_token"] = None if row is None or row[2] is None else str(row[2])
+        state["decision_level"] = None if row is None else str(row[0])
+        # A row written before run attribution existed carries no token. It belongs to no
+        # run, so it cannot be this one's - but a caller that asked no run still reads it.
+        state["decision"] = row is not None and (
+            wanted is None or state["decision_run_token"] == wanted)
+        ledger = load_moment_ledger(conn, job, run_token=wanted)
+        state["evidence"] = ledger["status"]
+        state["stored_moments"] = ledger["independent_moment_count"]
+        state["evidence_video_id"] = ledger["video_id"]
+        state["evidence_run_token"] = ledger["run_token"]
+        conn.rollback()
+    except Exception as exc:
+        log.warning("Face shadow job %s ledger not read back (%s)", job, type(exc).__name__)
+        state["unreadable"] = True
+    finally:
+        conn.close()
+    return state
+
+
+def _record_missing(state: dict[str, Any], name: str) -> bool:
+    """Whether one required record is absent from what the job left behind.
+
+    A ledger that says ``zero`` *was* written - the run measured the frames and
+    certified no independent moment - so it is not an unwritten record. A claim that
+    thin is refused by the proposal gate instead.
+    """
+    if name == "decision":
+        return not state.get("decision")
+    if name == "evidence":
+        return state.get("evidence") in (None, "", LEDGER_ABSENT)
+    return not state.get(name)
+
+
+def unwritten_records(state: dict[str, Any], *, mode: str,
+                     summary: dict[str, Any]) -> list[str]:
+    """Required records this job did not leave, in the order a report wants them.
+
+    An unreadable ledger names every record this mode owed - the run cannot promise what
+    it cannot read - and names none that the mode never writes. Listing ``evidence`` as
+    unwritten in SHADOW would send the worker retrying for a crop the mode forbids, and
+    the report would say something about the run that was not true of it.
+    """
+    owed = required_records(mode=mode, summary=summary)
+    if state.get("unreadable"):
+        return list(owed)
+    return [name for name in owed if _record_missing(state, name)]
 
 
 def resolve_auto_mode(db_url: str | None, logger: logging.Logger | None = None) -> str:
@@ -655,12 +848,15 @@ def shadow_artifacts_allowed(kind: str, *, mode: str) -> bool:
 
 
 def _record_shadow_failure(db_url: str | None, job_id: str, code: str,
-                           logger: logging.Logger) -> None:
+                           logger: logging.Logger, *,
+                           run_token: str | None = None) -> None:
     """Count a failed gate in SHADOW without keeping anything about a person.
 
     A pilot needs "how many runs errored" as much as "how many films would have
     been cast", but the failure is a code on the anonymous decision row - never a
-    traceback, a path or a candidate.
+    traceback, a path or a candidate. With a run token the code can only land on the
+    row this run wrote: an error of this attempt filed under an earlier run's verdict
+    would make that verdict say something it never measured.
     """
     if resolve_auto_mode(db_url, logger) != SHADOW_MODE:
         return
@@ -670,7 +866,7 @@ def _record_shadow_failure(db_url: str | None, job_id: str, code: str,
         conn = db.connect(db_url)
         try:
             with conn:
-                record_auto_gate(conn, job_id, "failed", code)
+                record_auto_gate(conn, job_id, "failed", code, run_token=run_token)
         finally:
             conn.close()
     except Exception as exc:
@@ -743,6 +939,67 @@ def _multiface_shadow_step(db_url: str | None, job_id: str, shadow_payload: dict
     return metrics
 
 
+def _offer_review_proposal(
+    db_url: str | None,
+    job_id: str,
+    shadow_payload: dict[str, Any],
+    summary: dict[str, Any],
+    *,
+    auto_cast: dict[str, Any] | None,
+    mode: str,
+    log: logging.Logger,
+    run_token: str | None = None,
+) -> None:
+    """Queue the reviewer's proposal, unless the auto gate acted or the mode forbids it."""
+    if auto_cast and auto_cast.get("outcome") == "applied":
+        return
+    if not shadow_artifacts_allowed("proposals", mode=mode):
+        log.info("Face shadow job %s keeps the decision only; no proposal is queued in SHADOW",
+                 job_id)
+        return
+    record_decision_proposal(db_url, job_id, shadow_payload, summary,
+                            run_token=run_token, logger=log)
+
+
+def _read_back_ledger(
+    db_url: str | None,
+    job_id: str,
+    mode: str,
+    summary: dict[str, Any],
+    *,
+    log: logging.Logger,
+    run_token: str | None = None,
+) -> dict[str, Any]:
+    """What the ledgers actually hold for *this run*, as the run reports it.
+
+    Read back rather than trusted from the writers' return values: a job that was
+    allowed to keep its decision and its moments and left neither is not a run that
+    succeeded, whatever the log said along the way. The read is asked with the run's own
+    token, so history cannot answer it - the run that wrote nothing but found a full
+    ledger was the night scan's ``done``.
+    """
+    state = ledger_state(db_url, job_id, run_token=run_token, logger=log)
+    unwritten = unwritten_records(state, mode=mode, summary=summary)
+    if unwritten:
+        log.warning("Face shadow job %s left no %s (run %s); the run cannot report success",
+                    job_id, " and ".join(unwritten), state.get("run_token") or "-")
+    return {
+        "decision": bool(state["decision"]),
+        "decision_level": state["decision_level"],
+        "evidence": state["evidence"],
+        "stored_moments": state["stored_moments"],
+        "unreadable": bool(state["unreadable"]),
+        "unwritten": unwritten,
+        # The attribution the answers were given for, so a report can say which run it
+        # is talking about and a reader can tell it from the row's own stamp.
+        "run_token": state["run_token"],
+        "decision_run_token": state["decision_run_token"],
+        "evidence_run_token": state["evidence_run_token"],
+        "decision_video_id": state["decision_video_id"],
+        "evidence_video_id": state["evidence_video_id"],
+    }
+
+
 def evaluate_face_shadow(
     db_url: str | None,
     job_id: str,
@@ -752,6 +1009,7 @@ def evaluate_face_shadow(
     settings: MatchSettings | None = None,
     logger: logging.Logger | None = None,
     cancel: Callable[[], bool] | None = None,
+    defer_consequences: bool = False,
 ) -> dict[str, Any]:
     """Score child face observations against galleries read-only and log the decision.
 
@@ -759,6 +1017,17 @@ def evaluate_face_shadow(
     - decision, crops, proposals, the auto-cast gates - uses that one answer. A job
     that started in SHADOW therefore cannot be widened to a storing mode while it
     runs, and a request that cannot read the mode writes nothing at all.
+
+    The run also mints one ``run_token`` and stamps it on everything it writes, so the
+    ledger it reads back afterwards can only be answered by its own rows. That answer
+    gates the rest: an attributed-and-complete ledger is what lets this run offer a
+    proposal or move a cast, and nothing an earlier attempt left behind can stand in for
+    it.
+
+    ``defer_consequences`` stops after that read-back and leaves the proposal and the
+    auto-cast to ``apply_face_shadow_consequences``, for a caller that has one more thing
+    to do first: the inline pHash run keeps its frames only until the fingerprint is filed,
+    and a job that never filed it has no business asking a reviewer.
     """
     log = logger or LOGGER
     frames_summary = dict(shadow_payload.get("frames") or {})
@@ -770,6 +1039,7 @@ def evaluate_face_shadow(
                     job_id, mode)
         return {"level": "skipped", "reason": SETTINGS_UNAVAILABLE, "mode": mode,
                 "frames": frames_summary}
+    run_token = new_run_token()
     if shadow_payload.get("status") != "ok":
         reason = str(shadow_payload.get("reason") or "unavailable")
         log.info("Face shadow job %s skipped (%s)", job_id, reason)
@@ -784,8 +1054,17 @@ def evaluate_face_shadow(
             "margin": None,
             "support": 0,
             "frames": frames_summary,
-        }, settings=settings, logger=log, mode=mode)
-        return {"level": "skipped", "reason": reason, "frames": frames_summary}
+        }, settings=settings, logger=log, mode=mode, run_token=run_token)
+        # Even a skipped attempt owes a row: a run that could not record *why* it skipped
+        # lost the attempt as well as the answer, and the queue has to be told that.
+        ledger = _read_back_ledger(db_url, job_id, mode,
+                                   {"level": NO_RESULT, "performer_id": None, "support": 0},
+                                   log=log, run_token=run_token)
+        return {"level": "skipped", "reason": reason, "frames": frames_summary,
+                "ledger": ledger, "run_token": run_token, "mode": mode,
+                # A run that stopped before deciding has no consequence to defer: nothing
+                # was scored, so there is no candidate to propose and no cast to move.
+                "consequences_applied": True}
 
     observations = _reconstruct_observations(shadow_payload.get("observations") or [])
     galleries: dict[str, tuple[float, ...]] = {}
@@ -832,26 +1111,16 @@ def evaluate_face_shadow(
         _format_frames_summary(frames_summary),
     )
     store_decision(db_url, job_id, shadow_payload, summary, settings=settings, logger=log,
-                   mode=mode)
+                   mode=mode, run_token=run_token)
     if shadow_artifacts_allowed("evidence", mode=mode):
         store_evidence(db_url, job_id, shadow_payload, summary, galleries=galleries, logger=log,
-                       settings=settings)
+                       settings=settings, run_token=run_token)
     else:
         log.info("Face shadow job %s keeps the decision only; no crop is stored in SHADOW", job_id)
-    auto_cast = apply_auto_cast_if_enabled(db_url, job_id, shadow_payload, summary,
-                                          logger=log, mode=mode)
-    if auto_cast is not None:
-        summary["auto_cast"] = auto_cast
-    if not (auto_cast and auto_cast.get("outcome") == "applied"):
-        if shadow_artifacts_allowed("proposals", mode=mode):
-            record_decision_proposal(db_url, job_id, shadow_payload, summary, logger=log)
-        else:
-            log.info("Face shadow job %s keeps the decision only; no proposal is queued in SHADOW",
-                     job_id)
-    if mode == SHADOW_MODE:
-        # Everything that needed the candidate has run; callers only ever get the
-        # result and the verdict.
-        summary["performer_id"] = None
+    summary["ledger"] = _read_back_ledger(db_url, job_id, mode, summary, log=log,
+                                          run_token=run_token)
+    summary["run_token"] = run_token
+    summary["mode"] = mode
     # Opt-in SHADOW view of every usable face. Counters only: it runs after
     # every legacy write, is wrapped so it cannot fail the job, and feeds
     # neither evidence, nor proposals, nor the auto gates. No-op when the
@@ -859,7 +1128,80 @@ def evaluate_face_shadow(
     _attach_multiface_metrics(summary, db_url, job_id, shadow_payload,
                               settings=settings, cancel=cancel,
                               gallery_loader=gallery_loader, log=log)
+    if defer_consequences:
+        # The inline pHash path scores its frames while they are still on disk and files
+        # the fingerprint afterwards. Asking a reviewer or moving a cast waits for that, so
+        # a job whose fingerprint was never stored leaves nothing behind; the ledger answer
+        # and the token stay in the summary until the consequences are applied.
+        return summary
+    _finish_face_shadow(db_url, job_id, shadow_payload, summary, mode=mode,
+                        run_token=run_token, log=log)
     return summary
+
+
+def _finish_face_shadow(
+    db_url: str | None,
+    job_id: str,
+    shadow_payload: dict[str, Any],
+    summary: dict[str, Any],
+    *,
+    mode: str,
+    run_token: str | None,
+    log: logging.Logger,
+) -> dict[str, Any]:
+    """Ask for a reviewer and move a cast - but only for a run that proved its ledger.
+
+    Unwritten records stop the run short here. The SHADOW candidate scrub happens on the
+    way out, after the gates had the candidate they need.
+    """
+    if summary.get("consequences_applied"):
+        # ``evaluate_face_shadow`` already did this; a caller that replays the summary
+        # (the legacy in-process path hands it to ``_log_face_shadow`` too) must not
+        # propose twice.
+        return summary
+    summary["consequences_applied"] = True
+    unwritten = [str(name) for name in (summary.get("ledger") or {}).get("unwritten") or []]
+    if unwritten:
+        log.warning("Face shadow job %s stops short of the proposal and the auto-cast"
+                    " (unwritten: %s)", job_id, "+".join(unwritten))
+    else:
+        auto_cast = apply_auto_cast_if_enabled(db_url, job_id, shadow_payload, summary,
+                                               logger=log, mode=mode, run_token=run_token)
+        if auto_cast is not None:
+            summary["auto_cast"] = auto_cast
+        _offer_review_proposal(db_url, job_id, shadow_payload, summary,
+                               auto_cast=auto_cast, mode=mode, log=log, run_token=run_token)
+    if mode == SHADOW_MODE:
+        # Everything that needed the candidate has run; callers only ever get the
+        # result and the verdict.
+        summary["performer_id"] = None
+    return summary
+
+
+def apply_face_shadow_consequences(
+    db_url: str | None,
+    job_id: str,
+    shadow_payload: dict[str, Any],
+    summary: dict[str, Any],
+    *,
+    mode: str | None = None,
+    run_token: str | None = None,
+    logger: logging.Logger | None = None,
+) -> dict[str, Any]:
+    """Pay the consequences of a run deferred by ``evaluate_face_shadow``.
+
+    Takes the mode and the token from the summary the run left behind rather than reading
+    the mode again: a run that started in SHADOW cannot widen into a storing mode while it
+    waits for the fingerprint.
+    """
+    log = logger or LOGGER
+    ledger = summary.get("ledger") or {}
+    return _finish_face_shadow(
+        db_url, job_id, shadow_payload or {}, summary,
+        mode=str(mode or summary.get("mode") or ""),
+        run_token=run_token or (str(ledger.get("run_token")) if ledger.get("run_token") else None),
+        log=log,
+    )
 
 
 def apply_auto_cast_if_enabled(
@@ -870,8 +1212,14 @@ def apply_auto_cast_if_enabled(
     *,
     logger: logging.Logger | None = None,
     mode: str | None = None,
+    run_token: str | None = None,
 ) -> dict[str, Any] | None:
-    """Evaluate A50-A51 auto-cast policy in its own transaction when DB is available."""
+    """Evaluate A50-A51 auto-cast policy in its own transaction when DB is available.
+
+    ``run_token`` rides along so the temporal gate is answered from the moments this run
+    stored, and a failure is filed against this run's decision row - not the one an
+    earlier attempt left on the job.
+    """
     log = logger or LOGGER
     video_id = str(shadow_payload.get("video_id") or "").strip()
     if not db_url or not video_id:
@@ -889,10 +1237,11 @@ def apply_auto_cast_if_enabled(
                     summary=summary,
                     shadow_payload=shadow_payload,
                     job_mode=mode,
+                    run_token=run_token,
                 )
         finally:
             conn.close()
     except Exception as exc:
         log.warning("Auto-cast policy skipped for job %s (%s)", job_id, type(exc).__name__)
-        _record_shadow_failure(db_url, job_id, type(exc).__name__, log)
+        _record_shadow_failure(db_url, job_id, type(exc).__name__, log, run_token=run_token)
         return {"action": "failed", "outcome": "failed", "reason": type(exc).__name__, "changed": False}

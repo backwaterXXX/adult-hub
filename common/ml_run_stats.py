@@ -52,6 +52,17 @@ COUNTER_KEYS = (
 # columns alone. Writing the conversion ourselves means one rule for every
 # column, so no statement depends on which names that legacy list holds.
 
+# A decision's parent is whichever task ran it: a scheduled pHash generation writes
+# ``phash_job_id`` and may never file an analysis row, a face-only analysis writes
+# ``analysis_job_id`` with an id that is not in ``video_phash_jobs`` at all. Joining only
+# one of the two tables made the channel card count a subset of the decisions it was
+# asked about, so both are joined and the channel is read off whichever one matched.
+DECISION_PARENT_JOIN = (
+    " LEFT JOIN video_phash_jobs jp ON jp.id = d.phash_job_id"
+    " LEFT JOIN video_face_analysis_jobs ja ON ja.job_id = d.analysis_job_id"
+)
+DECISION_SOURCE_KIND = "coalesce(jp.source_kind, ja.source_kind)"
+
 
 def _iso(epoch_seconds: Any) -> str | None:
     if epoch_seconds is None:
@@ -136,10 +147,15 @@ def _in_window(alias: str, column: str = "created_at") -> str:
             f"AND {alias}.{column} < to_timestamp(%s)")
 
 
-def _channel_filter(channel: str, alias: str) -> tuple[str, list[Any]]:
+def _channel_clause(column: str, channel: str) -> tuple[str, list[Any]]:
+    """A channel filter on an arbitrary source_kind expression."""
     if channel == "all":
         return "", []
-    return f" AND {alias}.source_kind = %s", [channel]
+    return f" AND {column} = %s", [channel]
+
+
+def _channel_filter(channel: str, alias: str) -> tuple[str, list[Any]]:
+    return _channel_clause(f"{alias}.source_kind", channel)
 
 
 @contextmanager
@@ -376,8 +392,13 @@ def _decisions(conn: Any, window: dict[str, Any], channel: str) -> dict[str, Any
     where = _in_window("d")
     params: list[Any] = [start, end]
     if channel != "all":
-        join = "JOIN video_face_analysis_jobs j ON j.job_id = d.job_id"
-        clause, extra = _channel_filter(channel, "j")
+        # Whichever task ran the decision is its parent: a face-only analysis row has an id
+        # that never appears in video_phash_jobs, and a pHash generation often has no
+        # analysis row of its own. Joining one of the two tables alone dropped whichever
+        # group the channel named, so the card reported a fraction of the films it claimed
+        # to have decided on.
+        join = DECISION_PARENT_JOIN
+        clause, extra = _channel_clause(DECISION_SOURCE_KIND, channel)
         where += clause
         params.extend(extra)
 

@@ -5,7 +5,6 @@ from __future__ import annotations
 import base64
 import json
 import os
-import re
 import shutil
 import signal
 import subprocess
@@ -17,14 +16,18 @@ import urllib.error
 import urllib.request
 from types import SimpleNamespace
 
-from common import db, phash_jobs, phash_range_cache, transfer_priority
+from common import db, extraction_causes, phash_jobs, phash_range_cache, transfer_priority
 from common.adaptive_throttle import AdaptiveResourceGovernor
 from common.app_version import __version__
 from common.logging_setup import configure_logging
 from common.worker_capabilities import publish_worker_capabilities
 
 from resolver.admin_v2_phash import _store
-from resolver.face_shadow import evaluate_face_shadow, face_shadow_enabled
+from resolver.face_shadow import (
+    apply_face_shadow_consequences,
+    evaluate_face_shadow,
+    face_shadow_enabled,
+)
 
 LOGGER = configure_logging("resolver.phash_worker")
 DB_URL = (os.getenv("DATABASE_URL") or "").strip() or None
@@ -216,9 +219,90 @@ def _compute_face_frames(job: dict, job_ml_dir: str | None, result: dict,
     try:
         if result.get("ok"):
             result["face_shadow"] = _analyse_face_frames(job, job_ml_dir)
+            # Scored and stored while the frames are still on disk, because this is the
+            # last moment they exist: a run whose ledger refused the write can only be
+            # retried with them. The proposal and the auto-cast wait for the fingerprint,
+            # which ``_log_face_shadow`` pays once the job is filed.
+            _record_inline_face_shadow(job, result)
+            unwritten = _face_shadow_unwritten(result)
+            if unwritten:
+                result["face_shadow_unwritten"] = unwritten
+                if _retry_face_analysis(job, job_ml_dir, unwritten):
+                    # The row owns the directory now, and the queue will answer the
+                    # records this attempt could not write.
+                    result["face_analysis_queued"] = True
     finally:
-        shutil.rmtree(job_ml_dir, ignore_errors=True)
+        if not result.get("face_analysis_queued"):
+            shutil.rmtree(job_ml_dir, ignore_errors=True)
     return result
+
+
+def _record_inline_face_shadow(job: dict, result: dict) -> None:
+    """Run the shadow decision for an inline analysis, without its consequences."""
+    try:
+        result["face_shadow_decision"] = evaluate_face_shadow(
+            DB_URL, job["id"], result.get("face_shadow") or {}, logger=LOGGER,
+            cancel=_stop.is_set, defer_consequences=True,
+        )
+    except Exception as exc:
+        # The fingerprint is already computed and the job may still complete, but nothing
+        # can be claimed about the biometric run - not even that it wrote a row.
+        LOGGER.warning("Face shadow job %s failed inline (%s); keeping pHash",
+                       job["id"], type(exc).__name__)
+        result["face_shadow_decision"] = None
+
+
+def _face_shadow_unwritten(result: dict) -> list[str]:
+    """What the face run owes and cannot show. An unattributed run owes its decision."""
+    if not face_shadow_enabled():
+        return []
+    if result.get("face_analysis_queued"):
+        # This attempt never scored the frames: a queued analysis (or a retry row this
+        # job just handed back) owns those records, and the row that carries them is the
+        # one the worker will grade. Owning nothing means owing nothing here.
+        return []
+    decision = result.get("face_shadow_decision")
+    if not isinstance(decision, dict):
+        return ["decision"]
+    ledger = decision.get("ledger")
+    if not isinstance(ledger, dict):
+        # The run was refused before it could write anything (the mode was unreadable), so
+        # it owes no row - it just proved nothing either.
+        return []
+    return [str(name) for name in ledger.get("unwritten") or []]
+
+
+def _retry_face_analysis(job: dict, frames_dir: str, unwritten: list[str]) -> bool:
+    """Give an inline run that could not write its ledger back to the queue.
+
+    Only when somebody can take the row: the frames of a queue nobody consumes are
+    deleted with the rest, instead of sitting on the disk until the stale purge.
+    """
+    try:
+        from common import db
+        from common.face_analysis_jobs import enqueue
+        from resolver.face_analysis_worker import queue_enabled
+
+        conn = db.connect(DB_URL)
+        try:
+            if not queue_enabled(conn):
+                LOGGER.warning("Face shadow job %s left no %s and the analysis queue is "
+                               "disabled; the frames cannot be retried",
+                               job.get("id"), " and ".join(unwritten))
+                return False
+            enqueue(conn, job_id=str(job["id"]), video_id=str(job["video_id"]),
+                    frames_dir=str(frames_dir), trigger_mode="ledger-retry",
+                    error="ledger_unwritten:" + "+".join(unwritten))
+            conn.commit()
+        finally:
+            conn.close()
+        LOGGER.warning("Face shadow job %s left no %s; frames handed back to the queue",
+                       job.get("id"), " and ".join(unwritten))
+        return True
+    except Exception as exc:
+        LOGGER.warning("Could not retry face analysis for job %s (%s)",
+                       job.get("id"), type(exc).__name__)
+        return False
 
 
 def _enqueue_face_analysis(job: dict, frames_dir: str) -> bool:
@@ -245,8 +329,8 @@ def _enqueue_face_analysis(job: dict, frames_dir: str) -> bool:
 def _analyse_face_frames(job: dict, frames_dir: str) -> dict | None:
     """Detect faces in the frames an extraction kept, in a separate process.
 
-    The parent already stored the fingerprint before calling this, so a timeout,
-    a crash or a missing model costs only the biometric analysis of this job.
+    A timeout, a crash or a missing model costs only the biometric analysis of this job:
+    the fingerprint never passes through this process, so it cannot be damaged by it.
     """
     payload = {"video_id": job.get("video_id", ""), "frames_dir": frames_dir}
     process = subprocess.Popen(
@@ -280,15 +364,7 @@ def _analyse_face_frames(job: dict, frames_dir: str) -> dict | None:
 
 def _safe_error_detail(value: str) -> str:
     """Bound diagnostics and strip URLs, filesystem paths, and control characters."""
-    detail = str(value or "")
-    detail = re.sub(r"\b[a-zA-Z][a-zA-Z0-9+.\-]*://[^\s\"'<>]+", "[URL hidden]", detail)
-    detail = re.sub(r"(?:^|[\s=:])/(?:[\w.\-]+/)+[\w.\-]*", " [path hidden]", detail)
-    detail = re.sub(
-        r"\b(pass(?:word|wd)?|secret|token|api[_-]?key|credentials?|authorization)\b\s*[:=]\s*\S+",
-        r"\1: [hidden]", detail, flags=re.IGNORECASE,
-    )
-    detail = "".join(char if char.isprintable() or char in "\n\t" else " " for char in detail)
-    return detail.strip()[:2000]
+    return extraction_causes.sanitize_detail(value)
 
 
 def _purge_expired_range_caches(now: float | None = None) -> int:
@@ -384,15 +460,37 @@ def _record_process_exception(job: dict, exc: Exception, lease_lost: threading.E
 
 
 def _log_face_shadow(job: dict, result: dict) -> None:
-    if not face_shadow_enabled() or not result.get("face_shadow"):
+    """Pay the face run's consequences now that the fingerprint is filed, and say what it owes.
+
+    An inline run was already scored and stored by ``_compute_face_frames``; only the
+    proposal and the auto-cast waited for this point, so a job whose fingerprint was never
+    stored cannot leave a reviewer's proposal or a cast behind. The legacy in-process path
+    has no frames left and still runs the whole evaluation here.
+    """
+    if not face_shadow_enabled():
+        return
+    if not isinstance(result.get("face_shadow_decision"), dict):
+        if not result.get("face_shadow"):
+            return
+        try:
+            result["face_shadow_decision"] = evaluate_face_shadow(
+                DB_URL, job["id"], result["face_shadow"], logger=LOGGER,
+                cancel=_stop.is_set,
+            )
+        except Exception as exc:
+            LOGGER.warning("Face shadow job %s failed (%s); keeping pHash", job["id"], type(exc).__name__)
+    if not isinstance(result.get("face_shadow_decision"), dict):
+        result["face_shadow_unwritten"] = _face_shadow_unwritten(result)
         return
     try:
-        result["face_shadow_decision"] = evaluate_face_shadow(
-            DB_URL, job["id"], result["face_shadow"], logger=LOGGER,
-            cancel=_stop.is_set,
+        apply_face_shadow_consequences(
+            DB_URL, job["id"], result.get("face_shadow") or {},
+            result["face_shadow_decision"], logger=LOGGER,
         )
     except Exception as exc:
-        LOGGER.warning("Face shadow job %s failed (%s); keeping pHash", job["id"], type(exc).__name__)
+        LOGGER.warning("Face shadow job %s consequences skipped (%s); keeping pHash",
+                       job["id"], type(exc).__name__)
+    result["face_shadow_unwritten"] = _face_shadow_unwritten(result)
 
 
 def _dedup_applicable(job: dict) -> bool:
@@ -515,14 +613,22 @@ def _dedup_owner(job: dict, claim, lease_lost: threading.Event, variant: str) ->
             claim.release_failed("store_not_completed")
         return
     _log_face_shadow(job, result)
+    unwritten = _face_shadow_unwritten(result)
     claim.complete({
         "fingerprint": result.get("fingerprint"),
         "bytes_read": int(result.get("bytes_read") or 0),
         "source": "resolver",
-        "face_analysis_handled": _resolver_face_analysis_handled(result),
+        # A run that left records unwritten is not an answer anybody else's job may reuse:
+        # `_dedup_result_usable` sends those jobs off to compute their own faces.
+        "face_analysis_handled": _resolver_face_analysis_handled(result) and not unwritten,
         "face_analysis_queued": bool(result.get("face_analysis_queued")),
+        "face_shadow_unwritten": unwritten,
         "stored": True,
     })
+    if unwritten:
+        LOGGER.warning("Video %s job %s stored its fingerprint but the face run left no %s",
+                       job.get("job_kind", "phash"), job["id"], " and ".join(unwritten))
+        return
     LOGGER.info("Video %s job %s completed", job.get("job_kind", "phash"), job["id"])
 
 
@@ -562,6 +668,12 @@ def _process(job: dict, leader) -> None:
         if not _store_success(job, result):
             return
         _log_face_shadow(job, result)
+        unwritten = _face_shadow_unwritten(result)
+        if unwritten:
+            LOGGER.warning("Video %s job %s stored its fingerprint but the face run left"
+                           " no %s", job.get("job_kind", "combined"), job["id"],
+                           " and ".join(unwritten))
+            return
         LOGGER.info("Video %s job %s completed", job.get("job_kind", "combined"), job["id"])
     except Exception as exc:
         _record_process_exception(job, exc, lease_lost)

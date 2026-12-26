@@ -9,7 +9,9 @@ import json
 import subprocess
 import logging
 import os
+import shutil
 import tempfile
+import threading
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
@@ -37,16 +39,83 @@ class _FakeDetector:
 
 
 class _FakeConn:
-    def __init__(self, performer_name: str | None = None) -> None:
+    """The reads the shadow path makes, answered from what a test chose to store.
+
+    ``registry`` is which task table holds the job id (``common.face_job_identity`` asks
+    before any ledger row is written), ``decision`` whether that job's decision row is in
+    the database, and ``moments`` how many moments its evidence ledger keeps - never
+    written (``None``), a certified zero (``0``), or N. A proposal is only offered over
+    stored records, so a test that wants one has to say it stored them.
+
+    ``run_token``/``video_id`` are the attribution those stored rows carry. A run judges
+    itself by its own token and its decision row by its own film, so a test that wants the
+    run to succeed has to give both to the rows; leaving ``run_token`` unset makes every
+    stored row a stranger's.
+    """
+
+    def __init__(self, performer_name: str | None = None, *, registry: str | None = "phash",
+                 decision: bool = False, moments: int | None = None,
+                 run_token: str | None = None,
+                 video_id: str = "telegram:-100:1:7",
+                 evidence_video_id: str | None = None,
+                 other_run_moments: int | None = None) -> None:
         self.rolled_back = False
         self.closed = False
         self.committed = False
         self.performer_name = performer_name
+        self.registry = registry
+        self.decision = decision
+        self.moments = moments
+        self.run_token = run_token
+        self.video_id = video_id
+        self.evidence_video_id = evidence_video_id or video_id
+        self.other_run_moments = other_run_moments
+
+    def _answer(self, sql: str, params=None):
+        text = " ".join(str(sql).split())
+        if "FROM (SELECT" in text:  # the membership probe of common.face_job_identity
+            return {"phash": (True, False, None, None),
+                    "analysis": (False, True, None, None),
+                    None: (False, False, None, None)}[self.registry]
+        if "FROM video_face_decisions WHERE job_id = %s" in text:
+            if not self.decision:
+                return None
+            return ("candidate", self.video_id, self.run_token)
+        if "coalesce(max(run_number), 0)" in text:  # the run the writer is about to file
+            return (0,)
+        if "max(run_number)" in text:
+            return (1,) if self.moments is not None else None
+        if "FROM video_face_evidence WHERE job_id = %s AND run_number" in text:
+            return None
+        name = self.performer_name
+        return (name,) if name else None
+
+    def _ledger_rows(self, ordinals, run_number: int, run_token: str | None, video_id: str):
+        return [(run_number, ordinal, video_id, 12.5 + 20 * ordinal, 90, 0.75,
+                 b"crop" if ordinal == 1 else None, None, "model-1", None, run_token)
+                for ordinal in ordinals]
+
+    def _rows(self, sql: str, params=None) -> list[tuple]:
+        text = " ".join(str(sql).split())
+        if "FROM video_face_evidence WHERE job_id" not in text:
+            return []
+        if "AND run_token = %s" in text:
+            # The rows of one named run: only that run's token has them, and what another
+            # attempt left behind stays another attempt's evidence.
+            asked = str((params or (None, None))[1])
+            if self.run_token is not None and asked == self.run_token:
+                return self._ledger_rows(range(1, self.moments + 1) if self.moments else range(0, 1),
+                                         1, self.run_token, self.evidence_video_id)
+            if self.other_run_moments:
+                return self._ledger_rows(range(1, self.other_run_moments + 1), 2,
+                                         "ffffffff00000000", self.evidence_video_id)
+            return []
+        return self._ledger_rows(range(1, self.moments + 1) if self.moments else range(0, 1),
+                                 1, self.run_token, self.evidence_video_id)
 
     def execute(self, _sql, _params=None):
-        name = self.performer_name
-        return SimpleNamespace(fetchone=lambda: (name,) if name else None,
-                               fetchall=lambda: [])
+        row, rows = self._answer(_sql, _params), self._rows(_sql, _params)
+        return SimpleNamespace(fetchone=lambda: row, fetchall=lambda: rows)
 
     # The evidence ledger is written inside one transaction, so a fake that cannot
     # be used as a context manager hides the write instead of recording it.
@@ -483,6 +552,9 @@ class TestShadowIsolation(unittest.TestCase):
         ],
     }
     GALLERIES = {"performer-1": (1.0, 0.0, 0.0, 0.0)}
+    # A token this fake run mints and the fake ledger rows carry, so the read-back can
+    # answer "did *this* run write" instead of "does the job hold something".
+    RUN_TOKEN = "deadbeef" + "0123456789abcdef"
 
     def setUp(self) -> None:
         self._reset_gallery_cache()
@@ -494,10 +566,20 @@ class TestShadowIsolation(unittest.TestCase):
         face_shadow._GALLERY_CACHE["loaded_at"] = 0.0
         face_shadow._GALLERY_CACHE["model_version"] = ""
 
-    def _run(self, mode: str, env: dict[str, str] | None = None) -> tuple[list[str], dict]:
+    def _conn(self, *, stored: bool = True, **overrides) -> _FakeConn:
+        knows = {"decision": True, "moments": 2, "run_token": self.RUN_TOKEN,
+                 "video_id": self.PAYLOAD["video_id"]}
+        if not stored:  # the night scan's shape: the writers answered, the rows did not arrive
+            knows = {"decision": False, "moments": None, "run_token": None}
+        knows.update(overrides)
+        return _FakeConn(**knows)
+
+    def _run(self, mode: str, env: dict[str, str] | None = None, *,
+             stored: bool = True) -> tuple[list[str], dict]:
         calls: list[str] = []
         captured: dict = {}
         with patch.object(face_shadow, "resolve_auto_mode", return_value=mode), \
+             patch.object(face_shadow, "new_run_token", return_value=self.RUN_TOKEN), \
              patch.object(face_shadow, "store_decision",
                           side_effect=lambda *a, **k: calls.append("decision")), \
              patch.object(face_shadow, "store_evidence",
@@ -506,7 +588,7 @@ class TestShadowIsolation(unittest.TestCase):
                           side_effect=lambda *a, **k: calls.append("proposal")), \
              patch.object(face_shadow, "apply_auto_cast_if_enabled",
                           side_effect=lambda *a, **k: captured.setdefault("auto", {"outcome": "shadow_would_apply"})), \
-             patch("resolver.face_shadow.db.connect", return_value=_FakeConn()), \
+             patch("resolver.face_shadow.db.connect", return_value=self._conn(stored=stored)), \
              patch.dict(os.environ, env or {}, clear=False):
             face_shadow.evaluate_face_shadow(
                 "postgresql://unused", "job-shadow", self.PAYLOAD,
@@ -556,6 +638,11 @@ class TestShadowIsolation(unittest.TestCase):
 class TestDecisionProposal(unittest.TestCase):
     """A decision that names somebody is offered to the review queue, never applied."""
 
+    # A proposal is a claim about one run's rows on one film, so the tests name both.
+    RUN_TOKEN = "aaaaaaaa" + "bbbbbbbbbbbbbbbb"
+    OTHER_TOKEN = "cccccccc" + "dddddddddddddddd"
+    FILM = "telegram:-1:2:3"
+
     def _summary(self, **overrides):
         summary = {"level": "auto", "reason": "unambiguous", "performer_id": "stashdb:a",
                    "score": 0.81, "margin": 0.29, "support": 2,
@@ -563,9 +650,16 @@ class TestDecisionProposal(unittest.TestCase):
         summary.update(overrides)
         return summary
 
+    def _stored(self, **knows):
+        """A ledger that holds this run's rows on this film, unless a test says otherwise."""
+        defaults = {"performer_name": "Adam Awbride", "decision": True, "moments": 2,
+                    "run_token": self.RUN_TOKEN, "video_id": self.FILM}
+        defaults.update(knows)
+        return _FakeConn(**defaults)
+
     def test_named_decision_becomes_a_pending_phash_proposal(self):
         captured = {}
-        conn = _FakeConn(performer_name="Adam Awbride")
+        conn = self._stored()
 
         def fake_upsert(_conn, **kwargs):
             captured.update(kwargs)
@@ -574,8 +668,8 @@ class TestDecisionProposal(unittest.TestCase):
         with patch.object(face_shadow.db, "connect", return_value=conn), \
                 patch.object(face_shadow, "upsert_proposal", side_effect=fake_upsert):
             stored = face_shadow.record_decision_proposal(
-                "postgresql://unused", "job-1", {"video_id": "telegram:-1:2:3"},
-                self._summary())
+                "postgresql://unused", "job-1", {"video_id": self.FILM},
+                self._summary(), run_token=self.RUN_TOKEN)
 
         self.assertTrue(stored)
         self.assertTrue(conn.committed)
@@ -583,9 +677,62 @@ class TestDecisionProposal(unittest.TestCase):
         self.assertEqual(captured["source"], "phash")
         self.assertEqual(captured["performer_name"], "Adam Awbride")
         self.assertEqual(captured["performer_id"], "stashdb:a")
-        self.assertEqual(captured["video_id"], "telegram:-1:2:3")
+        self.assertEqual(captured["video_id"], self.FILM)
         self.assertEqual(captured["confidence"], 0.81)
         self.assertEqual(captured["evidence"]["support"], 2)
+        # The evidence row says which run it came from, so a reviewer opening the film
+        # can tell the proposal's own moments from whatever an earlier attempt left.
+        self.assertEqual(captured["evidence"]["run_token"], self.RUN_TOKEN)
+        self.assertEqual(captured["evidence"]["stored_moments"], 2)
+
+    def test_a_proposal_refuses_a_decision_that_is_not_its_run(self):
+        """B1: a row another attempt wrote cannot carry this run's claim."""
+        for row_token, refused in ((self.OTHER_TOKEN, "another run's decision"),
+                                   (None, "an unattributed decision")):
+            with self.subTest(refused=refused):
+                conn = self._stored(run_token=row_token)
+                with patch.object(face_shadow.db, "connect", return_value=conn), \
+                        patch.object(face_shadow, "upsert_proposal") as upsert:
+                    stored = face_shadow.record_decision_proposal(
+                        "postgresql://unused", "job-1b", {"video_id": self.FILM},
+                        self._summary(), run_token=self.RUN_TOKEN)
+
+                self.assertFalse(stored)
+                upsert.assert_not_called()
+
+    def test_a_proposal_is_about_the_film_the_decision_named(self):
+        """B1: the payload is the detector's word; the decision row is the record."""
+        other_film = "telegram:-1:2:999"
+        conn = self._stored(video_id=other_film)
+        with patch.object(face_shadow.db, "connect", return_value=conn), \
+                patch.object(face_shadow, "upsert_proposal") as upsert:
+            stored = face_shadow.record_decision_proposal(
+                "postgresql://unused", "job-1c", {"video_id": self.FILM},
+                self._summary(), run_token=self.RUN_TOKEN)
+        self.assertFalse(stored)
+        upsert.assert_not_called()
+
+        # The moments have to be the decided film's too: a ledger of another film is not
+        # evidence for this one, however many rows it holds.
+        conn = self._stored(video_id=other_film, evidence_video_id=self.FILM)
+        with patch.object(face_shadow.db, "connect", return_value=conn), \
+                patch.object(face_shadow, "upsert_proposal") as upsert:
+            stored = face_shadow.record_decision_proposal(
+                "postgresql://unused", "job-1d", {"video_id": other_film},
+                self._summary(), run_token=self.RUN_TOKEN)
+        self.assertFalse(stored)
+        upsert.assert_not_called()
+
+    def test_a_proposal_carries_the_moments_of_its_own_run(self):
+        """B1/B6: a re-run's ledger cannot stand in for the run that is proposing."""
+        conn = self._stored(moments=0, run_token=self.RUN_TOKEN, other_run_moments=3)
+        with patch.object(face_shadow.db, "connect", return_value=conn), \
+                patch.object(face_shadow, "upsert_proposal") as upsert:
+            stored = face_shadow.record_decision_proposal(
+                "postgresql://unused", "job-1e", {"video_id": self.FILM},
+                self._summary(support=3), run_token=self.RUN_TOKEN)
+        self.assertFalse(stored)
+        upsert.assert_not_called()
 
     def test_decision_without_a_performer_proposes_nothing(self):
         with patch.object(face_shadow, "upsert_proposal") as upsert:
@@ -608,13 +755,95 @@ class TestDecisionProposal(unittest.TestCase):
         self.assertFalse(stored)
         upsert.assert_not_called()
 
-    def test_unknown_performer_is_reported_not_written(self):
-        conn = _FakeConn(performer_name=None)
+    def test_a_claim_without_its_stored_records_is_not_offered(self):
+        """The night scan's shape: the matcher said three moments, the ledger holds nothing."""
+        for knows, refused in (({"decision": True, "moments": None}, "no moments stored"),
+                               ({"decision": True, "moments": 0}, "a measured zero"),
+                               ({"decision": False, "moments": 3}, "no decision row")):
+            with self.subTest(refused=refused):
+                conn = self._stored(**knows)
+                with patch.object(face_shadow.db, "connect", return_value=conn), \
+                        patch.object(face_shadow, "upsert_proposal") as upsert:
+                    stored = face_shadow.record_decision_proposal(
+                        "postgresql://unused", "job-6", {"video_id": self.FILM},
+                        self._summary(level="candidate", support=3),
+                        run_token=self.RUN_TOKEN)
+
+                self.assertFalse(stored)
+                upsert.assert_not_called()
+
+    def test_a_thin_ledger_is_offered_with_the_count_the_reviewer_can_see(self):
+        """One crop is still a crop: OFF-mode manual review must not be lost over it."""
+        conn = self._stored(decision=True, moments=1)
         with patch.object(face_shadow.db, "connect", return_value=conn), \
                 patch.object(face_shadow, "upsert_proposal") as upsert:
             stored = face_shadow.record_decision_proposal(
-                "postgresql://unused", "job-3", {"video_id": "telegram:-1:2:5"},
-                self._summary())
+                "postgresql://unused", "job-6b", {"video_id": self.FILM},
+                self._summary(level="candidate", support=3), run_token=self.RUN_TOKEN)
+
+        self.assertTrue(stored)
+        evidence = upsert.call_args.kwargs["evidence"]
+        self.assertEqual((evidence["support"], evidence["stored_moments"]), (3, 1))
+
+    def test_the_job_asks_the_ledger_what_it_may_call_success(self):
+        """The writers answer "did this statement write"; the ledger answers "is it there"."""
+        summary = self._summary(level="candidate", support=3)
+        complete = self._stored(moments=3, performer_name=None)
+        with patch.object(face_shadow.db, "connect", return_value=complete):
+            state = face_shadow.ledger_state("postgresql://unused", "job-7",
+                                             run_token=self.RUN_TOKEN)
+        self.assertEqual(face_shadow.unwritten_records(state, mode="off", summary=summary), [])
+        self.assertEqual(state["stored_moments"], 3)
+        self.assertEqual(state["decision_run_token"], self.RUN_TOKEN)
+        self.assertEqual(state["evidence_run_token"], self.RUN_TOKEN)
+
+        # A full-looking ledger of an *earlier* run does not make this run a success: the
+        # night scan's done was exactly a run reading history it had not written.
+        stranger = self._stored(moments=3, performer_name=None, run_token=self.OTHER_TOKEN)
+        with patch.object(face_shadow.db, "connect", return_value=stranger):
+            state = face_shadow.ledger_state("postgresql://unused", "job-7",
+                                             run_token=self.RUN_TOKEN)
+        self.assertFalse(state["decision"])
+        self.assertEqual(state["evidence"], face_shadow.LEDGER_ABSENT)
+        self.assertEqual(face_shadow.unwritten_records(state, mode="off", summary=summary),
+                         ["decision", "evidence"])
+        # Asked without a token, the same rows do answer the reviewer's question.
+        with patch.object(face_shadow.db, "connect", return_value=stranger):
+            state = face_shadow.ledger_state("postgresql://unused", "job-7")
+        self.assertTrue(state["decision"])
+        self.assertEqual(state["stored_moments"], 3)
+
+        lost = self._stored(decision=False, moments=None)
+        with patch.object(face_shadow.db, "connect", return_value=lost):
+            state = face_shadow.ledger_state("postgresql://unused", "job-7")
+        self.assertEqual(state["evidence"], face_shadow.LEDGER_ABSENT)
+        self.assertEqual(face_shadow.unwritten_records(state, mode="off", summary=summary),
+                         ["decision", "evidence"])
+        # SHADOW promised to keep no moments, so its job owes only the decision row.
+        self.assertEqual(face_shadow.unwritten_records(state, mode="shadow", summary=summary),
+                         ["decision"])
+
+        with patch.object(face_shadow.db, "connect", side_effect=RuntimeError("database down")):
+            state = face_shadow.ledger_state("postgresql://unused", "job-7")
+        self.assertTrue(state["unreadable"])
+        # The unreadable answer names what this mode owed, not a fixed list: naming
+        # evidence in SHADOW would send the worker retrying for a crop the mode forbids.
+        self.assertEqual(face_shadow.unwritten_records(state, mode="off", summary=summary),
+                         ["decision", "evidence"])
+        self.assertEqual(face_shadow.unwritten_records(state, mode="shadow", summary=summary),
+                         ["decision"])
+        self.assertEqual(face_shadow.unwritten_records(
+            state, mode="off", summary=self._summary(level="no_result", performer_id=None)),
+            ["decision"])
+
+    def test_unknown_performer_is_reported_not_written(self):
+        # The moments are there, so this refusal is about the person, not the ledger.
+        conn = self._stored(performer_name=None, decision=True, moments=2)
+        with patch.object(face_shadow.db, "connect", return_value=conn), \
+                patch.object(face_shadow, "upsert_proposal") as upsert:
+            stored = face_shadow.record_decision_proposal(
+                "postgresql://unused", "job-3", {"video_id": self.FILM},
+                self._summary(), run_token=self.RUN_TOKEN)
 
         self.assertFalse(stored)
         upsert.assert_not_called()
@@ -712,8 +941,8 @@ if __name__ == "__main__":
 class _RecordingConn(_FakeConn):
     """A connection that remembers what was written to it."""
 
-    def __init__(self, performer_name: str | None = None) -> None:
-        super().__init__(performer_name)
+    def __init__(self, performer_name: str | None = None, **knows) -> None:
+        super().__init__(performer_name, **knows)
         self.calls: list[tuple[str, tuple | None]] = []
 
     def execute(self, sql, params=None):
@@ -746,9 +975,9 @@ class TestFaceMatchEvidence(unittest.TestCase):
         crop = base64.b64decode(observation["crop_base64"])
         self.assertTrue(crop.startswith(b"\xff\xd8"))
 
-    _EVIDENCE_COLUMNS = ("job_id", "run_number", "moment_ordinal", "video_id",
-                         "timestamp_seconds", "box_min_side", "detector_score",
-                         "image_bytes", "image_sha256", "model_version")
+    _EVIDENCE_COLUMNS = ("job_id", "phash_job_id", "analysis_job_id", "run_number",
+                         "moment_ordinal", "video_id", "timestamp_seconds", "box_min_side",
+                         "detector_score", "image_bytes", "image_sha256", "model_version")
 
     def _ledger(self, conn):
         """Every inserted moment as a mapping, in the order the writer used."""
@@ -922,14 +1151,305 @@ class TestFaceMatchEvidence(unittest.TestCase):
         self.assertEqual(conn.calls, [])
 
     def test_the_proposal_remembers_the_job_behind_it(self):
-        conn = _RecordingConn(performer_name="Dante Colle")
+        token = "beefcafe0123456789ab"
+        conn = _RecordingConn(performer_name="Dante Colle", decision=True, moments=2,
+                              run_token=token, video_id="telegram:1")
         payload = {"video_id": "telegram:1", "model_version": "m1", "observations": []}
         summary = {"level": "auto", "reason": "unambiguous", "performer_id": "stashdb:x",
                    "score": 0.84, "margin": 0.4, "support": 3, "frames": {}}
 
         with patch.object(face_shadow.db, "connect", return_value=conn):
-            self.assertTrue(face_shadow.record_decision_proposal("unused", "p-job", payload, summary))
+            self.assertTrue(face_shadow.record_decision_proposal(
+                "unused", "p-job", payload, summary, run_token=token))
 
         insert = [call for call in conn.calls if "INSERT INTO video_cast_proposals" in call[0]]
         self.assertEqual(len(insert), 1)
         self.assertEqual(insert[0][1][-1], "p-job")
+        # The film the reviewer is offered belongs to the decision row, and the run that
+        # wrote it travels with the proposal.
+        evidence = [call for call in conn.calls if "INSERT INTO video_cast_proposals" in call[0]][0]
+        self.assertIn("telegram:1", json.dumps(evidence[1], default=str))
+        self.assertIn(token, json.dumps(evidence[1], default=str))
+
+
+class _ClaimRecorder:
+    """Every way a dedup claim can be closed, recorded instead of sent to the database."""
+
+    def __init__(self) -> None:
+        self.completed: list[dict] = []
+        self.released: list[tuple[str, str]] = []
+
+    def complete(self, payload: dict) -> None:
+        self.completed.append(payload)
+
+    def release_failed(self, reason: str) -> None:
+        self.released.append(("failed", reason))
+
+    def release_deferred(self, reason: str) -> None:
+        self.released.append(("deferred", reason))
+
+    def release_cancelled(self, reason: str) -> None:
+        self.released.append(("cancelled", reason))
+
+
+class TestInlineLedgerHandoff(unittest.TestCase):
+    """raport-review59-2612 B4: an inline pHash run reports what it actually left behind.
+
+    The repro filed the claim as an answer (``claim_completed=1``) while its own ledger said
+    ``unwritten=['evidence']``, and the frames that were the only remaining source of those
+    rows were deleted in the same call (``frames_dir_exists=False``) - the retry it never
+    queued had nothing to re-score either. Three seams are pinned here: the verdict a run
+    draws from its ledger, the payload the lease is closed with, and who owns the frame
+    directory once a queue row names it.
+    """
+
+    JOB = {"id": "p-4", "video_id": "telegram:-100:4:1", "job_kind": "phash",
+           "duration_us": 900_000_000}
+    SHADOW = {"PHASH_FACE_SHADOW_ENABLED": "true"}
+    LEDGER_OK = {"decision": True, "evidence": "recorded", "unwritten": []}
+
+    def _result(self, ledger: dict) -> dict:
+        return {"ok": True, "fingerprint": "ab" * 32, "bytes_read": 4096,
+                "face_shadow": {"status": "ok", "observations": []},
+                "face_shadow_decision": {"level": "candidate", "ledger": ledger}}
+
+    def test_a_run_that_owes_records_is_not_offered_as_an_answer(self):
+        """``inline.dedup_owner``: a stored fingerprint and an incomplete face run differ."""
+        claim = _ClaimRecorder()
+        result = self._result({"decision": True, "evidence": "absent", "unwritten": ["evidence"]})
+        paid: list[tuple] = []
+
+        with patch.dict(os.environ, self.SHADOW), \
+             patch.object(phash_worker, "_compute", return_value=result), \
+             patch.object(phash_worker, "_store_success", return_value=True), \
+             patch.object(phash_worker, "apply_face_shadow_consequences",
+                          side_effect=lambda *_a, **_k: paid.append(_a[1:3])):
+            phash_worker._dedup_owner(dict(self.JOB), claim, threading.Event(), "auto")
+
+        self.assertEqual(claim.released, [])
+        self.assertEqual(len(claim.completed), 1, "the fingerprint was stored, so the job is filed")
+        self.assertEqual(paid, [("p-4", result["face_shadow"])],
+                         "the proposal and the cast are paid once the fingerprint is filed")
+        self.assertEqual(claim.completed[0]["face_shadow_unwritten"], ["evidence"],
+                         "the claim names the record this run could not write")
+        self.assertFalse(claim.completed[0]["face_analysis_handled"],
+                         "an incomplete run is not an answer another job may reuse")
+
+    def test_a_run_that_wrote_its_records_is_an_answer(self):
+        claim = _ClaimRecorder()
+        result = self._result(dict(self.LEDGER_OK))
+
+        with patch.dict(os.environ, self.SHADOW), \
+             patch.object(phash_worker, "_compute", return_value=result), \
+             patch.object(phash_worker, "_store_success", return_value=True), \
+             patch.object(phash_worker, "apply_face_shadow_consequences"):
+            phash_worker._dedup_owner(dict(self.JOB), claim, threading.Event(), "auto")
+
+        self.assertEqual(claim.completed[0]["face_shadow_unwritten"], [])
+        self.assertTrue(claim.completed[0]["face_analysis_handled"],
+                        "only a run that can show both rows closes the work for its film")
+
+    def test_the_plain_worker_path_says_the_face_run_came_up_short(self):
+        """The same verdict without a dedup lease: ``_process`` does not log a completion."""
+        result = self._result({"decision": True, "evidence": "absent", "unwritten": ["evidence"]})
+
+        with patch.dict(os.environ, self.SHADOW), \
+             patch.object(phash_worker, "_dedup_applicable", return_value=False), \
+             patch.object(phash_worker, "_maintain_lease"), \
+             patch.object(phash_worker, "_compute", return_value=result), \
+             patch.object(phash_worker, "_store_success", return_value=True), \
+             patch.object(phash_worker, "apply_face_shadow_consequences"), \
+             self.assertLogs("resolver.phash_worker", level="INFO") as logs:
+            phash_worker._process(dict(self.JOB), leader=None)
+
+        output = "\n".join(logs.output)
+        self.assertIn("left no evidence", output)
+        self.assertNotIn("completed", output,
+                         "a job whose face run wrote nothing is not logged as finished")
+
+    def test_the_frames_of_a_row_that_owns_a_retry_stay_on_disk(self):
+        """``inline.frames_cleanup``: the queue can only re-score frames it still finds."""
+        frames_dir = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, frames_dir, ignore_errors=True)
+        enqueued: list[dict] = []
+
+        def _short_attempt(_job, run_result):
+            run_result["face_shadow_decision"] = {
+                "ledger": {"decision": True, "evidence": "absent", "unwritten": ["evidence"]}}
+
+        with patch.dict(os.environ, self.SHADOW), \
+             patch.object(phash_worker, "_analyse_face_frames",
+                          return_value={"status": "ok", "observations": []}), \
+             patch.object(phash_worker, "_record_inline_face_shadow", _short_attempt), \
+             patch.object(phash_worker.db, "connect", return_value=_FakeConn()), \
+             patch("resolver.face_analysis_worker.queue_enabled", return_value=True), \
+             patch("common.face_analysis_jobs.enqueue",
+                   side_effect=lambda _conn, **kwargs: enqueued.append(kwargs)):
+            result = phash_worker._compute_face_frames(
+                dict(self.JOB), frames_dir, {"ok": True}, keep_frames=True)
+
+        self.assertEqual(result["face_shadow_unwritten"], ["evidence"])
+        self.assertTrue(result["face_analysis_queued"])
+        self.assertEqual(len(enqueued), 1)
+        self.assertEqual(
+            (enqueued[0]["job_id"], enqueued[0]["video_id"], enqueued[0]["frames_dir"]),
+            ("p-4", "telegram:-100:4:1", frames_dir))
+        self.assertEqual(enqueued[0]["trigger_mode"], "ledger-retry",
+                         "the row says why it exists, so a reader can tell a retry from a scan")
+        self.assertEqual(enqueued[0]["error"], "ledger_unwritten:evidence")
+        self.assertTrue(Path(frames_dir).is_dir(),
+                        "the attempt that handed the frames to a row did not delete them")
+
+    def test_the_frames_of_a_retry_nobody_can_take_are_deleted_with_the_run(self):
+        """A disabled queue must not strand a directory on the disk until the stale purge."""
+        frames_dir = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, frames_dir, ignore_errors=True)
+        enqueued: list[dict] = []
+
+        def _short_attempt(_job, run_result):
+            run_result["face_shadow_decision"] = {"ledger": {"unwritten": ["decision"]}}
+
+        with patch.dict(os.environ, self.SHADOW), \
+             patch.object(phash_worker, "_analyse_face_frames",
+                          return_value={"status": "ok", "observations": []}), \
+             patch.object(phash_worker, "_record_inline_face_shadow", _short_attempt), \
+             patch.object(phash_worker.db, "connect", return_value=_FakeConn()), \
+             patch("resolver.face_analysis_worker.queue_enabled", return_value=False), \
+             patch("common.face_analysis_jobs.enqueue",
+                   side_effect=lambda _conn, **kwargs: enqueued.append(kwargs)), \
+             self.assertLogs("resolver.phash_worker", level="WARNING") as logs:
+            result = phash_worker._compute_face_frames(
+                dict(self.JOB), frames_dir, {"ok": True}, keep_frames=True)
+
+        self.assertEqual(result["face_shadow_unwritten"], ["decision"])
+        self.assertEqual(enqueued, [], "no row was filed for a worker that will not run")
+        self.assertNotIn("face_analysis_queued", result)
+        self.assertFalse(Path(frames_dir).exists(),
+                         "no row names these frames, so keeping them would be a leak")
+        self.assertIn("cannot be retried", "\n".join(logs.output),
+                      "the log says the records were lost, not that they were fixed")
+
+    def test_a_queue_that_cannot_be_reached_costs_the_frames_not_the_fingerprint(self):
+        frames_dir = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, frames_dir, ignore_errors=True)
+
+        def _short_attempt(_job, run_result):
+            run_result["face_shadow_decision"] = {"ledger": {"unwritten": ["evidence"]}}
+
+        with patch.dict(os.environ, self.SHADOW), \
+             patch.object(phash_worker, "_analyse_face_frames",
+                          return_value={"status": "ok", "observations": []}), \
+             patch.object(phash_worker, "_record_inline_face_shadow", _short_attempt), \
+             patch.object(phash_worker.db, "connect", side_effect=RuntimeError("database down")):
+            result = phash_worker._compute_face_frames(
+                dict(self.JOB), frames_dir, {"ok": True}, keep_frames=True)
+
+        self.assertTrue(result["ok"], "a dead queue never fails the pHash job")
+        self.assertFalse(Path(frames_dir).exists())
+        self.assertEqual(result["face_shadow_unwritten"], ["evidence"],
+                         "and the job still says it owes the row")
+
+    def test_a_run_that_wrote_everything_consumes_the_frames_and_owes_nothing(self):
+        frames_dir = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, frames_dir, ignore_errors=True)
+
+        def _honest_run(_job, run_result):
+            run_result["face_shadow_decision"] = {"ledger": dict(self.LEDGER_OK)}
+
+        with patch.dict(os.environ, self.SHADOW), \
+             patch.object(phash_worker, "_analyse_face_frames",
+                          return_value={"status": "ok", "observations": []}), \
+             patch.object(phash_worker, "_record_inline_face_shadow", _honest_run), \
+             patch.object(phash_worker.db, "connect") as connect:
+            result = phash_worker._compute_face_frames(
+                dict(self.JOB), frames_dir, {"ok": True}, keep_frames=True)
+            self.assertFalse(connect.called, "a complete run files no retry row")
+            self.assertEqual(phash_worker._face_shadow_unwritten(result), [])
+
+        self.assertNotIn("face_shadow_unwritten", result,
+                         "a run that wrote both rows advertises no shortfall")
+        self.assertNotIn("face_analysis_queued", result)
+        self.assertFalse(Path(frames_dir).exists(),
+                         "the frames were scored and filed, so nothing of them is kept")
+
+    def test_the_inline_run_is_scored_without_its_consequences(self):
+        seen: dict = {}
+
+        def _evaluate(_url, job_id, payload, **kwargs):
+            seen.update(job_id=job_id, payload=payload, **kwargs)
+            return {"level": "candidate", "ledger": dict(self.LEDGER_OK)}
+
+        result = {"face_shadow": {"status": "ok", "observations": []}}
+        with patch.object(phash_worker, "evaluate_face_shadow", _evaluate), \
+             patch.object(phash_worker, "apply_face_shadow_consequences",
+                          side_effect=AssertionError("the inline run proposes nothing")):
+            phash_worker._record_inline_face_shadow(dict(self.JOB), result)
+
+        self.assertTrue(seen["defer_consequences"],
+                        "the proposal and the cast wait for the fingerprint row")
+        self.assertEqual(seen["job_id"], "p-4")
+        self.assertEqual(result["face_shadow_decision"]["ledger"]["unwritten"], [])
+
+    def test_an_inline_run_that_crashed_owes_its_decision(self):
+        """Nothing can be claimed about a run that ended in an exception - not even a row."""
+        result = {"face_shadow": {"status": "ok", "observations": []}}
+
+        with patch.dict(os.environ, self.SHADOW), \
+             patch.object(phash_worker, "evaluate_face_shadow",
+                          side_effect=RuntimeError("detector died")), \
+             self.assertLogs("resolver.phash_worker", level="WARNING") as logs:
+            phash_worker._record_inline_face_shadow(dict(self.JOB), result)
+            self.assertEqual(phash_worker._face_shadow_unwritten(result), ["decision"])
+
+        self.assertIn("failed inline", "\n".join(logs.output))
+        self.assertIsNone(result["face_shadow_decision"])
+
+    def test_the_verdict_distinguishes_a_lost_row_from_a_run_that_wrote_nothing(self):
+        """An unwritable mode refused before the rows; it owes nothing and proved nothing."""
+        with patch.dict(os.environ, self.SHADOW):
+            self.assertEqual(phash_worker._face_shadow_unwritten({}), ["decision"])
+            self.assertEqual(
+                phash_worker._face_shadow_unwritten({"face_shadow_decision": {"ledger": None}}),
+                [])
+            self.assertEqual(
+                phash_worker._face_shadow_unwritten({"face_shadow_decision":
+                                                     {"ledger": {"unwritten":
+                                                                  ["decision", "evidence"]}}}),
+                ["decision", "evidence"])
+        with patch.dict(os.environ, {"PHASH_FACE_SHADOW_ENABLED": "false"}):
+            self.assertEqual(phash_worker._face_shadow_unwritten({}), [],
+                             "a run that was never asked to write owes no row")
+
+    def test_the_consequences_are_paid_once_and_only_after_the_fingerprint(self):
+        seen: dict = {}
+        paid: list[tuple] = []
+
+        def _evaluate(_url, job_id, payload, **kwargs):
+            seen["kwargs"] = kwargs
+            return {"level": "auto", "ledger": dict(self.LEDGER_OK)}
+
+        result = {"face_shadow": {"status": "ok", "observations": []}}
+        with patch.dict(os.environ, self.SHADOW), \
+             patch.object(phash_worker, "evaluate_face_shadow", _evaluate), \
+             patch.object(phash_worker, "apply_face_shadow_consequences",
+                          side_effect=lambda *_a, **_k: paid.append(_a[1])):
+            phash_worker._log_face_shadow(dict(self.JOB), result)
+
+        self.assertNotIn("defer_consequences", seen["kwargs"],
+                         "the legacy in-process path runs the whole evaluation")
+        self.assertEqual(paid, ["p-4"])
+        self.assertEqual(result["face_shadow_unwritten"], [])
+
+    def test_a_consequence_that_throws_costs_the_cast_not_the_fingerprint(self):
+        result = {"face_shadow": {"status": "ok", "observations": []},
+                  "face_shadow_decision": {"level": "auto", "ledger": dict(self.LEDGER_OK)}}
+
+        with patch.dict(os.environ, self.SHADOW), \
+             patch.object(phash_worker, "apply_face_shadow_consequences",
+                          side_effect=RuntimeError("database down")), \
+             self.assertLogs("resolver.phash_worker", level="WARNING") as logs:
+            phash_worker._log_face_shadow(dict(self.JOB), result)
+
+        self.assertIn("consequences skipped", "\n".join(logs.output))
+        self.assertEqual(result["face_shadow_unwritten"], [],
+                         "a refused consequence is not an unwritten record")

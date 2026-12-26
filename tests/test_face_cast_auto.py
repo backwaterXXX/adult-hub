@@ -16,6 +16,7 @@ from common.face_cast_auto import (
     revert_face_cast_decision,
 )
 from common.performer_lookalikes import audit_freshness
+from common.video_face_evidence import store_moments
 from pg_helper import PgTestCase
 from resolver.face_shadow import evaluate_face_shadow
 
@@ -129,7 +130,22 @@ class FaceCastAutoTest(PgTestCase):
                     normalize_source_key("video", video_id), video_id,
                 ),
             )
+        self._certify_moments(job_id, video_id)
         self.conn.commit()
+
+    def _certify_moments(self, job_id: str, video_id: str) -> None:
+        """File the durable moments a qualifying run would have left behind.
+
+        raport-review59-2612 B3: the temporal gate is answered from the evidence ledger, so
+        a fixture that wants to test the *other* gates has to hold up the moments the cast
+        is certified by - observations in a payload are what a run believes, not what it
+        proved.
+        """
+        store_moments(self.conn, job_id=job_id, video_id=video_id, model_version=self.MODEL,
+                      moments=[{"moment_ordinal": 1, "timestamp_seconds": 5.0,
+                                "box_min_side": 96, "image_bytes": b"crop-one"},
+                               {"moment_ordinal": 2, "timestamp_seconds": 20.0,
+                                "box_min_side": 96, "image_bytes": b"crop-two"}])
 
     def _cast_after(self, video_id: str) -> list[str]:
         row = self.conn.execute("SELECT performers FROM videos WHERE id = %s", (video_id,)).fetchone()
@@ -320,14 +336,41 @@ class FaceCastAutoTest(PgTestCase):
             )
         self.assertEqual(r6["reason"], "manual_override_present")
 
-        # 7. Insufficient temporal gap (< 1.0s)
+        # 7. Insufficient temporal gap (< 1.0s) - measured on the durable moments
         self._seed_ready_environment(video_id="telegram:-100:20:16", job_id="j16")
+        store_moments(self.conn, job_id="j16", video_id="telegram:-100:20:16",
+                      model_version=self.MODEL,
+                      moments=[{"moment_ordinal": 1, "timestamp_seconds": 5.0,
+                                "box_min_side": 96, "image_bytes": b"crop-a"},
+                               {"moment_ordinal": 2, "timestamp_seconds": 5.4,
+                                "box_min_side": 96, "image_bytes": b"crop-b"}])
+        self.conn.commit()
         with patch.dict(os.environ, _process_env(self._env("auto", "true")), clear=True):
             r7 = evaluate_and_apply_face_cast(
                 self.conn, job_id="j16", video_id="telegram:-100:20:16",
-                summary=self._summary(), shadow_payload=self._payload(gap=0.4),
+                summary=self._summary(), shadow_payload=self._payload(gap=15.0),
             )
-        self.assertEqual(r7["reason"], "insufficient_temporal_gap")
+        self.assertEqual(r7["reason"], "insufficient_temporal_gap",
+                         "a payload that believes in a wide gap cannot outvote the ledger")
+
+        # 7b. raport-review59-2612 B3: a live payload is not proof, so nothing is cast
+        self._seed_ready_environment(video_id="telegram:-100:20:18", job_id="j18")
+        with self.conn:
+            self.conn.execute("DELETE FROM video_face_evidence WHERE job_id = 'j18'")
+        self.conn.commit()
+        with patch.dict(os.environ, _process_env(self._env("auto", "true")), clear=True):
+            r7b = evaluate_and_apply_face_cast(
+                self.conn, job_id="j18", video_id="telegram:-100:20:18",
+                summary=self._summary(), shadow_payload=self._payload(),
+            )
+            self.conn.commit()
+        self.assertEqual(r7b["reason"], "evidence_moments_absent")
+        self.assertFalse(r7b["changed"])
+        self.assertEqual(self._cast_after("telegram:-100:20:18"), [])
+        self.assertIsNone(
+            self.conn.execute("SELECT 1 FROM face_cast_decisions_audit WHERE job_id = 'j18'"
+                              " AND outcome = 'applied'").fetchone(),
+            "a refusal must not leave an applied audit entry behind")
 
         # 8. Lookalike exclusion blocks auto-apply
         self._seed_ready_environment(video_id="telegram:-100:20:17", job_id="j17")
@@ -632,6 +675,7 @@ class FaceCastAutoTest(PgTestCase):
             "VALUES ('j31', %s, 'stash-v2', 'ffmpeg-v3', 900000000, 'phash-generation', 'done', %s, 'phash', 'queue', 'batch-conc')",
             (vid, self.FP),
         )
+        self._certify_moments("j31", vid)
         self.conn.commit()
 
         results: list[dict] = []

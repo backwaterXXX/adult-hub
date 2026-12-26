@@ -98,6 +98,8 @@ def build_parser() -> argparse.ArgumentParser:
                         help="Which films go first")
     parser.add_argument("--days", type=int, default=30,
                         help="Window used to measure what a job costs")
+    parser.add_argument("--include-duplicate-losers", action="store_true",
+                        help="Plan films a duplicate decision hides behind a keeper too")
     parser.add_argument("--include-with-cast", action="store_true",
                         help="Also plan films that already have a cast")
     parser.add_argument("--apply", action="store_true", help="Queue the planned films")
@@ -133,7 +135,8 @@ def main(argv: list[str] | None = None) -> int:
     try:
         report = plan(conn, limit=limit, order=args.order,
                       include_with_cast=args.include_with_cast, days=args.days,
-                      prefer_useful_cover=args.prefer_useful_cover, cover_hints=hints)
+                      prefer_useful_cover=args.prefer_useful_cover, cover_hints=hints,
+                      skip_confirmed_duplicates=not args.include_duplicate_losers)
         conn.rollback()
     finally:
         conn.close()
@@ -142,6 +145,8 @@ def main(argv: list[str] | None = None) -> int:
               "order": report["order"], "films": report["films"],
               "history": report["history"], "estimate": report["estimate"],
               "hint": report["hint"],
+              "duplicate_losers_known": report["duplicate_losers_known"],
+              "duplicate_losers_in_window": report["duplicate_losers_in_window"],
               "ranking_sha256": hints_from or None,
               "plan_sha256": plan_digest(report["candidates"]),
               "candidates": [_short(film) for film in report["candidates"]]}

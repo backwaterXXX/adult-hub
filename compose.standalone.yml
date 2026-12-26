@@ -35,7 +35,7 @@ services:
       start_period: 10s
 
   migration:
-    image: ${SYNC_IMAGE:-ghcr.io/backwaterxxx/adult-hub-sync:${APP_VERSION:-0.8.20}}
+    image: ${SYNC_IMAGE:-ghcr.io/backwaterxxx/adult-hub-sync:${APP_VERSION:-0.8.21}}
     build:
       context: .
       dockerfile: sync/Dockerfile
@@ -59,7 +59,7 @@ services:
       - ${STANDALONE_CONFIG_PATH:-./standalone/config.yaml}:/config/config.yaml:ro
 
   resolver:
-    image: ${RESOLVER_IMAGE:-ghcr.io/backwaterxxx/adult-hub-resolver:${APP_VERSION:-0.8.20}}
+    image: ${RESOLVER_IMAGE:-ghcr.io/backwaterxxx/adult-hub-resolver:${APP_VERSION:-0.8.21}}
     build:
       context: .
       dockerfile: resolver/Dockerfile
@@ -151,6 +151,7 @@ services:
       - TELEGRAM_FINGERPRINT_MAX_BYTES_PER_SECOND=${TELEGRAM_FINGERPRINT_MAX_BYTES_PER_SECOND:-2097152}
       - TELEGRAM_FINGERPRINT_USAGE_PATH=${TELEGRAM_FINGERPRINT_USAGE_PATH:-/data/cache/telegram-fingerprint-daily-usage.json}
       - PHASH_SERVER_BYTE_BUDGET=${PHASH_SERVER_BYTE_BUDGET:-${TELEGRAM_PHASH_BYTE_BUDGET:-268435456}}
+      - PHASH_RESOLVER_URL=${PHASH_RESOLVER_URL:-}
       - PHASH_SERVER_TIMEOUT_SECONDS=${PHASH_SERVER_TIMEOUT_SECONDS:-1200}
       - PHASH_SERVER_BYTES_PER_SECOND=${PHASH_SERVER_BYTES_PER_SECOND:-2097152}
       - PHASH_SERVER_IDLE_BYTES_PER_SECOND=${PHASH_SERVER_IDLE_BYTES_PER_SECOND:-10000000}
@@ -198,7 +199,7 @@ services:
 
 
   sync:
-    image: ${SYNC_IMAGE:-ghcr.io/backwaterxxx/adult-hub-sync:${APP_VERSION:-0.8.20}}
+    image: ${SYNC_IMAGE:-ghcr.io/backwaterxxx/adult-hub-sync:${APP_VERSION:-0.8.21}}
     build:
       context: .
       dockerfile: sync/Dockerfile
@@ -241,6 +242,7 @@ services:
       - INTERNAL_API_TOKEN=${INTERNAL_API_TOKEN:-${ADMIN_WRITE_TOKEN:-${ADMIN_DUPLICATE_TOKEN:-}}}
       - RESOLVER_PUBLIC_URL=${RESOLVER_PUBLIC_URL:-${STANDALONE_STREAM_RESOLVER_URL:-http://resolver:8090}}
       - RESOLVER_API_URL=${RESOLVER_API_URL:-http://resolver:8090}
+      - PHASH_RESOLVER_URL=${PHASH_RESOLVER_URL:-}
       - MEDIA_DIR=/media/adult
       - DATABASE_URL=${DATABASE_URL:-${STANDALONE_DATABASE_URL:-postgresql://${POSTGRES_USER}:${POSTGRES_PASSWORD}@database:5432/${POSTGRES_DB}}}
       - BACKUP_RESTORE_DATABASE_URL=${BACKUP_RESTORE_DATABASE_URL:-}
@@ -314,7 +316,7 @@ services:
 
 
   telegram-auth:
-    image: ${RESOLVER_IMAGE:-ghcr.io/backwaterxxx/adult-hub-resolver:${APP_VERSION:-0.8.20}}
+    image: ${RESOLVER_IMAGE:-ghcr.io/backwaterxxx/adult-hub-resolver:${APP_VERSION:-0.8.21}}
     build:
       context: .
       dockerfile: resolver/Dockerfile

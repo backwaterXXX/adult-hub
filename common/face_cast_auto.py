@@ -18,6 +18,7 @@ from common.performer_identity_conflicts import (
     identity_link_evidence_enabled,
 )
 from common.performer_lookalikes import audit_freshness
+from common import face_only_analysis as face_only
 from common.phash_schedule_face import load_face_cast_settings
 
 AUTO_CAST_ACTOR = "automation:face_cast_v1"
@@ -29,6 +30,22 @@ MIN_SUPPORT_FRAMES = 2
 MIN_TEMPORAL_GAP_SECONDS = 1.0
 MAX_DRY_RUN_HOURS = 8760  # one year; matches the admin cohort-window resolver
 _DRY_RUN_SOURCES = frozenset({"phash-generation", "queue"})
+
+# The cohort read resolves a decision's fingerprint task the way
+# ``_phash_job_for_decision`` does: the job the row names, or - for a face-only
+# decision, which never owns a fingerprint job - the film's own finished one. Without
+# it a ``source=`` filter silently dropped every face-only decision from the report.
+PHASH_JOB_OF_DECISION = """
+    LEFT JOIN video_face_analysis_jobs a ON a.job_id = d.analysis_job_id
+    LEFT JOIN LATERAL (
+        SELECT j.source_kind FROM video_phash_jobs j
+        WHERE j.id = d.job_id
+           OR (a.source_kind = %s AND j.video_id = d.video_id
+               AND j.job_kind = ANY(%s) AND j.state = 'done')
+        ORDER BY (j.id = d.job_id) DESC, j.finished_at DESC NULLS LAST, j.created_at DESC
+        LIMIT 1
+    ) j ON TRUE
+"""
 MIN_GALLERY_REFERENCES = 3
 
 # Independent-metadata evidence v2 (raport-face-auto-gate-2412 §8.3): the live
@@ -311,28 +328,56 @@ def _check_opt_in_eligibility(
     return None
 
 
+def _ledger_temporal_verdict(
+    shadow_payload: dict[str, Any],
+) -> tuple[str | None, list[float]]:
+    """Refusal from the durable ledger, and the stamps it can actually show.
+
+    ``evidence_ledger`` is only present when a caller read the stored moments, so an
+    absent ledger is a refusal rather than a fallthrough: the gate cannot claim two
+    separated moments out of nothing. An empty stamp list sends the caller to the
+    payload's own observations, which is the pre-ledger shape of a replay.
+    """
+    ledger = shadow_payload.get("evidence_ledger")
+    if not isinstance(ledger, dict):
+        return None, []
+    if ledger.get("status") == "absent":
+        return "evidence_moments_absent", []
+    certified = ledger.get("independent_moment_count")
+    if certified is not None and int(certified) < MIN_SUPPORT_FRAMES:
+        return "insufficient_temporal_gap", []
+    timestamps = [float(moment["timestamp_seconds"])
+                  for moment in (ledger.get("moments") or [])
+                  if isinstance(moment, dict)
+                  and isinstance(moment.get("timestamp_seconds"), (int, float))]
+    return None, timestamps
+
+
 def _check_temporal_support(summary: dict[str, Any], shadow_payload: dict[str, Any]) -> str | None:
+    """Whether this film really held two moments far enough apart.
+
+    The durable ledger answers that question when the caller supplies one, and the
+    payload's own observations only when it does not. The order matters: an in-memory
+    payload is what the run *believes* it measured, and a run whose writes were refused
+    or whose rows belong to an earlier attempt believes something the database cannot
+    show. Callers that gate a write therefore read the ledger first
+    (``evaluate_and_apply_face_cast``), and a ledger that says ``absent`` is a refusal,
+    not a pass - the gate cannot claim two separated moments from nothing.
+    """
     if int(summary.get("support") or 0) < MIN_SUPPORT_FRAMES:
         return "insufficient_support"
-    ledger = shadow_payload.get("evidence_ledger")
-    if isinstance(ledger, dict):
-        # A replay reads the durable moments. Absent means nothing was ever recorded,
-        # which is not a pass: the gate cannot say the film held two separated
-        # moments, so it says it does not know.
-        if ledger.get("status") == "absent":
-            return "evidence_moments_absent"
-        certified = ledger.get("independent_moment_count")
-        if certified is not None and int(certified) < MIN_SUPPORT_FRAMES:
-            return "insufficient_temporal_gap"
-    timestamps: list[float] = []
-    for obs in shadow_payload.get("observations") or []:
-        if not isinstance(obs, dict):
-            continue
-        for key in ("timestamp_s", "timestamp_seconds", "timestamp", "time_s", "ts"):
-            val = obs.get(key)
-            if isinstance(val, (int, float)) and val >= 0:
-                timestamps.append(float(val))
-                break
+    refusal, timestamps = _ledger_temporal_verdict(shadow_payload)
+    if refusal:
+        return refusal
+    if not timestamps:
+        for obs in shadow_payload.get("observations") or []:
+            if not isinstance(obs, dict):
+                continue
+            for key in ("timestamp_s", "timestamp_seconds", "timestamp", "time_s", "ts"):
+                val = obs.get(key)
+                if isinstance(val, (int, float)) and val >= 0:
+                    timestamps.append(float(val))
+                    break
     if len(timestamps) >= 2 and (max(timestamps) - min(timestamps)) < MIN_TEMPORAL_GAP_SECONDS:
         return "insufficient_temporal_gap"
     return None
@@ -366,13 +411,33 @@ def _check_gallery_and_audit(
     return None
 
 
+def _phash_job_for_decision(conn: Any, job_id: str, video_id: str) -> Any:
+    """The fingerprint task a face decision was measured on.
+
+    A queued analysis is filed under the pHash job's own id, so that row is the answer.
+    A face-only row is not a fingerprint task and never mints one (migration 0059 keeps
+    its ledger on the analysis queue instead), so the film's own finished fingerprint job
+    is the answer - the same row the gate would have read had the look been part of the
+    phash run. Any other unknown id stays unknown: no job, no gate.
+    """
+    columns = "video_id, state, fingerprint, source_kind, run_id"
+    job = conn.execute(
+        f"SELECT {columns} FROM video_phash_jobs WHERE id = %s", (str(job_id),),
+    ).fetchone()
+    if job is not None or face_only.face_only_film(conn, job_id) != str(video_id):
+        return job
+    return conn.execute(
+        f"SELECT {columns} FROM video_phash_jobs WHERE video_id = %s"
+        " AND job_kind = ANY(%s) AND state = 'done'"
+        " ORDER BY finished_at DESC NULLS LAST, created_at DESC LIMIT 1",
+        (str(video_id), list(face_only.LIVE_PHASH_KINDS)),
+    ).fetchone()
+
+
 def _check_job_and_phash(
     conn: Any, job_id: str, video_id: str,
 ) -> tuple[str | None, str | None, str | None, str | None]:
-    job = conn.execute(
-        "SELECT video_id, state, fingerprint, source_kind, run_id FROM video_phash_jobs WHERE id = %s",
-        (str(job_id),),
-    ).fetchone()
+    job = _phash_job_for_decision(conn, job_id, video_id)
     if job is None or str(job[0]) != str(video_id) or str(job[1]) != "done":
         return None, "queue", None, "phash_job_not_done"
     fp_row = conn.execute(
@@ -1522,19 +1587,20 @@ def dry_run_recent_qualifications(
         params.append(str(source))
     rows = conn.execute(
         f"SELECT d.job_id, d.video_id, d.model_version, d.level, d.performer_id, d.support "
-        f"FROM video_face_decisions d LEFT JOIN video_phash_jobs j ON j.id = d.job_id "
+        f"FROM video_face_decisions d {PHASH_JOB_OF_DECISION} "
         f"{where} ORDER BY d.created_at DESC LIMIT %s",
-        (*params, clamped),
+        (face_only.FACE_ONLY_SOURCE, list(face_only.LIVE_PHASH_KINDS),
+         *params, clamped),
     ).fetchall()
 
     skipped_shadow_rows = conn.execute(
-        "SELECT count(*) FROM video_face_decisions d "
-        "LEFT JOIN video_phash_jobs j ON j.id = d.job_id "
+        f"SELECT count(*) FROM video_face_decisions d {PHASH_JOB_OF_DECISION} "
         "WHERE d.level = 'auto' AND d.performer_id IS NULL"
         + (" AND d.created_at >= CURRENT_TIMESTAMP - make_interval(hours => %s)"
            if window is not None else "")
-        + (" AND j.source_kind = %s" if source and source != "all" else "")
-    , tuple(params)).fetchone()
+        + (" AND j.source_kind = %s" if source and source != "all" else ""),
+        (face_only.FACE_ONLY_SOURCE, list(face_only.LIVE_PHASH_KINDS),
+         *params)).fetchone()
 
     by_verdict: dict[str, int] = {}
     by_reason: dict[str, int] = {}
@@ -1732,6 +1798,31 @@ def independent_evidence_impact(
     }
 
 
+def _gated_shadow_payload(conn: Any, *, job_id: str, mode: str,
+                          shadow_payload: dict[str, Any],
+                          run_token: str | None = None) -> dict[str, Any]:
+    """The payload the gates see, with the durable ledger under a write mode.
+
+    Only ``auto`` is widened, because only ``auto`` can write: the temporal gate has to
+    be answered from the moments this run actually left in ``video_face_evidence``, and
+    not from the observations the run still holds in memory. A run whose evidence write
+    was refused, or whose moments belong to an earlier attempt of the same job, reads
+    back ``absent`` here and is blocked - which is the answer, since a reviewer of that
+    film would otherwise be shown a cast nobody can prove.
+
+    SHADOW is left alone on purpose. It counts what a write *would* have needed and keeps
+    no crops at all, so demanding a durable ledger from it would turn every pilot verdict
+    into ``evidence_moments_absent`` and measure nothing. A caller that already supplied a
+    ledger (the stored-only replay) keeps its own read.
+    """
+    if mode != "auto" or isinstance(shadow_payload.get("evidence_ledger"), dict):
+        return shadow_payload
+    from common.video_face_evidence import load_moment_ledger
+
+    return {**shadow_payload,
+            "evidence_ledger": load_moment_ledger(conn, job_id, run_token=run_token)}
+
+
 def evaluate_and_apply_face_cast(
     conn: Any,
     *,
@@ -1740,13 +1831,16 @@ def evaluate_and_apply_face_cast(
     summary: dict[str, Any],
     shadow_payload: dict[str, Any],
     job_mode: str | None = None,
+    run_token: str | None = None,
 ) -> dict[str, Any]:
     """Run default-deny opt-in and multi-gate verification for one face-shadow decision.
 
     ``job_mode`` is the mode the job started in. It caps what this call may do, so a
     panel switch in the middle of a job cannot turn a measurement into a write.
-    The gates themselves live in :func:`evaluate_cast_qualification`, the single
-    chain shared with the dry-run preview.
+    ``run_token`` attributes the evidence this gate is judged on to one attempt: without
+    it a write could be certified by moments an earlier run recorded and this one only
+    read back. The gates themselves live in :func:`evaluate_cast_qualification`, the
+    single chain shared with the dry-run preview.
     """
     settings = load_face_cast_settings(conn)
     performer_id = str(summary.get("performer_id") or "").strip()
@@ -1794,7 +1888,10 @@ def evaluate_and_apply_face_cast(
 
     q = evaluate_cast_qualification(
         conn, video_row=video_row, job_id=job_id, summary=summary,
-        shadow_payload=shadow_payload, inputs=inputs,
+        shadow_payload=_gated_shadow_payload(conn, job_id=job_id, mode=mode,
+                                             shadow_payload=shadow_payload,
+                                             run_token=run_token),
+        inputs=inputs,
     )
     if mode == "auto":
         existing = _already_recorded_auto_apply(conn, job_id, q["performer_id"])

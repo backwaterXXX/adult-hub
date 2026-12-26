@@ -32,6 +32,7 @@ from common.face_analysis_jobs import (
     recover_processing,
     stale_dirs,
 )
+from common.face_only_analysis import retry_or_exhaust
 from common.phash_schedule_face import (
     drop_frames_dir,
     publish_face_worker_status,
@@ -115,9 +116,17 @@ def _drop_frames(frames_dir: str) -> bool:
 
 
 def process_one(conn, job: dict[str, Any]) -> dict[str, Any]:
-    """Score one claimed row and close it, whatever happens."""
+    """Score one claimed row and close it, whatever happens.
+
+    Closing honestly includes the ledger: a row whose decision or moments could not be
+    stored is not ``done``, because the next reviewer of that film would be shown a
+    number with nothing behind it. The attempt is retried with the queue's own ladder and
+    keeps its frames while a retry is still possible - deleting them is what turned the
+    night scan's eight refused writes into eight unrecoverable analyses.
+    """
     job_id = job["job_id"]
     frames_dir = job["frames_dir"]
+    keep_frames = False
     try:
         if (job.get("source_kind") == "phash-generation"
                 and not schedule_face_analysis_enabled(conn)):
@@ -142,6 +151,18 @@ def process_one(conn, job: dict[str, Any]) -> dict[str, Any]:
             return {"job_id": job_id, "state": "failed", "reason": type(exc).__name__}
         level = str(decision.get("level") or "no_result")
         reason = str(decision.get("reason") or "")
+        # Asked before the row is closed either way: an unreadable ledger is a lost
+        # attempt as much as a lost decision is, and a run that wrote nothing - even one
+        # that only managed to fail - must not spend the frames it was retried for.
+        unwritten = [str(name) for name in ((decision.get("ledger") or {}).get("unwritten") or [])]
+        if unwritten:
+            detail = "ledger_unwritten:" + "+".join(unwritten)
+            retry = retry_or_exhaust(conn, job, error=detail)
+            keep_frames = retry["state"] == "queued"
+            LOGGER.warning("Face analysis job %s wrote no %s (%s; attempt %s)", job_id,
+                           " and ".join(unwritten), retry["state"], retry.get("attempts"))
+            return {"job_id": job_id, "state": retry["state"], "reason": "ledger_unwritten",
+                    "unwritten": unwritten, "attempts": retry.get("attempts")}
         if level == "skipped":
             # The run stopped before a decision - the mode could not be read, so it
             # was not allowed to keep anything about the film. The row says why, and
@@ -151,9 +172,11 @@ def process_one(conn, job: dict[str, Any]) -> dict[str, Any]:
             return {"job_id": job_id, "state": "skipped", "reason": reason}
         finish(conn, job_id, state="done", level=level, reason=reason)
         LOGGER.info("Face analysis job %s done (%s/%s)", job_id, level, reason)
-        return {"job_id": job_id, "state": "done", "level": level, "reason": reason}
+        return {"job_id": job_id, "state": "done", "level": level, "reason": reason,
+                "ledger": decision.get("ledger")}
     finally:
-        _drop_frames(frames_dir)
+        if not keep_frames:
+            _drop_frames(frames_dir)
 
 
 def _recover_lost_jobs(conn) -> dict[str, int]:

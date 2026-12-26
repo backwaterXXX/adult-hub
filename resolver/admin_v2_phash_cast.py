@@ -77,6 +77,23 @@ def _job_filters(source: str, hours: int | None, alias: str = "j") -> tuple[str,
     return where, params
 
 
+# A decision belongs to whichever task ran it: a pHash job, or a face-only analysis row
+# whose id never appears in video_phash_jobs. Joining only the pHash table hid every
+# face-only decision from the panel while the dry-run of the same rows counted them, so
+# the pilot's screen was missing precisely the films the pilot had analysed. The lateral
+# join hands both parents the same shape, and the existing channel/window filters keep
+# working against it.
+DECISION_PARENT_JOIN = """
+        JOIN LATERAL (
+            SELECT jp.source_kind, jp.created_at
+              FROM video_phash_jobs jp WHERE jp.id = d.phash_job_id
+            UNION ALL
+            SELECT ja.source_kind, ja.created_at
+              FROM video_face_analysis_jobs ja WHERE ja.job_id = d.analysis_job_id
+        ) j ON TRUE
+        """
+
+
 def _query_phash_and_queue_stats(conn: Any, source: str, hours: int | None) -> dict[str, Any]:
     j_where, j_params = _job_filters(source, hours, alias="j")
     prow = conn.execute(
@@ -125,8 +142,7 @@ def _query_phash_and_queue_stats(conn: Any, source: str, hours: int | None) -> d
                count(*) FILTER (WHERE d.level = 'auto'),
                count(*) FILTER (WHERE d.level = 'candidate'),
                count(*) FILTER (WHERE d.level = 'no_result')
-        FROM video_face_decisions d
-        JOIN video_phash_jobs j ON j.id = d.job_id
+        FROM video_face_decisions d{DECISION_PARENT_JOIN}
         {d_where}
         """,
         tuple(d_params),
@@ -200,8 +216,7 @@ def _query_auto_cast_stats(conn: Any, source: str, hours: int | None) -> dict[st
                count(*) FILTER (WHERE d.auto_gate = 'would_apply'),
                count(DISTINCT d.video_id) FILTER (WHERE d.auto_gate = 'blocked'),
                count(DISTINCT d.video_id) FILTER (WHERE d.auto_gate = 'already_in_cast')
-        FROM video_face_decisions d
-        JOIN video_phash_jobs j ON j.id = d.job_id
+        FROM video_face_decisions d{DECISION_PARENT_JOIN}
         {s_where}
         """,
         tuple(s_params),
@@ -209,8 +224,7 @@ def _query_auto_cast_stats(conn: Any, source: str, hours: int | None) -> dict[st
     shadow_reason_rows = conn.execute(
         f"""
         SELECT d.auto_gate_reason, count(DISTINCT d.video_id), count(*)
-        FROM video_face_decisions d
-        JOIN video_phash_jobs j ON j.id = d.job_id
+        FROM video_face_decisions d{DECISION_PARENT_JOIN}
         {s_where}
         {"AND" if s_where else "WHERE"} d.auto_gate IS NOT NULL
         GROUP BY d.auto_gate_reason

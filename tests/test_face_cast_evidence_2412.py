@@ -16,6 +16,7 @@ import uuid
 from unittest.mock import patch
 
 from common.cast_merge import SCENE_CAST_EVIDENCE_KEY
+from common.video_face_evidence import store_moments
 from common.face_cast_auto import (
     INDEPENDENT_METADATA_EVIDENCE_FLAG,
     dry_run_cast_qualification,
@@ -51,7 +52,8 @@ class FaceCastEvidence2412Test(PgTestCase):
               video_id: str = _VIDEO, job_id: str = "job-1",
               performer_id: str = _ALICE, performer_name: str = "Alice Able",
               existing_cast: list[str] | None = None,
-              channel_name: str = "channel-alpha") -> None:
+              channel_name: str = "channel-alpha",
+              evidence: list[float] | None = [5.0, 20.0]) -> None:
         resolution = {} if resolution is None else resolution
         self.conn.execute(
             "INSERT INTO videos (id, provider, title, channel_name, duration, performers, "
@@ -113,6 +115,18 @@ class FaceCastEvidence2412Test(PgTestCase):
             (normalize_source_key("channel", channel_name), channel_name,
              normalize_source_key("video", video_id), video_id),
         )
+        if evidence:
+            # rapport-review59-2612 B3: an auto write is graded on the moments the run
+            # left in the database, so a gate test that is not about that rule has to
+            # leave a readable ledger behind - the way a real run does.
+            with self.conn:
+                store_moments(self.conn, job_id=job_id, video_id=video_id,
+                              moments=[{"timestamp_seconds": stamp, "box_min_side": 96,
+                                        "detector_score": 0.8,
+                                        "image_bytes": ("crop-%s" % stamp).encode()
+                                        if index == len(evidence) else None}
+                                       for index, stamp in enumerate(evidence, start=1)],
+                              model_version=_MODEL)
         self.conn.commit()
 
     def _scene_resolution(self, names: list[str], scene_id: str = "sc-1",
@@ -372,12 +386,13 @@ class FaceCastEvidence2412Test(PgTestCase):
                    scene_ext=None, resolution={})  # abstain on both gates
         for vid, job in ((_VIDEO, "job-1"), ("telegram:-100:20:2", "job-2")):
             self.conn.execute(
-                "INSERT INTO video_face_decisions (job_id, video_id, model_version, "
+                "INSERT INTO video_face_decisions (job_id, phash_job_id, video_id, "
+                "model_version, "
                 "threshold, required_margin, level, reason, performer_id, score, "
                 "score_margin, support, frames_in, frames_without_face, "
                 "frames_multiple_faces, frames_small_face, frames_invalid, faces_usable) "
-                "VALUES (%s, %s, %s, 0.6, 0.2, 'auto', 'ok', %s, 0.7, 0.3, 3, 10, 2, 1, 1, 0, 8)",
-                (job, vid, _MODEL, _ALICE))
+                "VALUES (%s, %s, %s, %s, 0.6, 0.2, 'auto', 'ok', %s, 0.7, 0.3, 3, 10, 2, 1, 1, 0, 8)",
+                (job, job, vid, _MODEL, _ALICE))
         self.conn.commit()
 
         before = self._table_counts()
@@ -422,11 +437,11 @@ class FaceCastEvidence2412Test(PgTestCase):
                    resolution={"performers": ["Alice Able"], "external_id": "sc-OLD",
                                "method": "stashdb:catalog", "source": "catalog_scene"})
         self.conn.execute(
-            "INSERT INTO video_face_decisions (job_id, video_id, model_version, threshold, "
+            "INSERT INTO video_face_decisions (job_id, phash_job_id, video_id, model_version, threshold, "
             "required_margin, level, reason, performer_id, score, score_margin, support, "
             "frames_in, frames_without_face, frames_multiple_faces, frames_small_face, "
             "frames_invalid, faces_usable) "
-            "VALUES ('job-1', %s, %s, 0.6, 0.2, 'auto', 'ok', %s, 0.7, 0.3, 3, 10, 2, 1, 1, 0, 8)",
+            "VALUES ('job-1', 'job-1', %s, %s, 0.6, 0.2, 'auto', 'ok', %s, 0.7, 0.3, 3, 10, 2, 1, 1, 0, 8)",
             (_VIDEO, _MODEL, _ALICE))
         self.conn.commit()
         report = independent_evidence_impact(self.conn)
@@ -515,11 +530,11 @@ class FaceCastEvidence2412Test(PgTestCase):
             "INSERT INTO performer_catalog (id, source, source_id, name, active) "
             "VALUES ('stashdb:alice-twin', 'stashdb', 'alice-twin', 'Alice Able', true)")
         self.conn.execute(
-            "INSERT INTO video_face_decisions (job_id, video_id, model_version, threshold, "
+            "INSERT INTO video_face_decisions (job_id, phash_job_id, video_id, model_version, threshold, "
             "required_margin, level, reason, performer_id, score, score_margin, support, "
             "frames_in, frames_without_face, frames_multiple_faces, frames_small_face, "
             "frames_invalid, faces_usable) "
-            "VALUES ('job-1', %s, %s, 0.6, 0.2, 'auto', 'ok', %s, 0.7, 0.3, 3, 10, 2, 1, 1, 0, 8)",
+            "VALUES ('job-1', 'job-1', %s, %s, 0.6, 0.2, 'auto', 'ok', %s, 0.7, 0.3, 3, 10, 2, 1, 1, 0, 8)",
             (_VIDEO, _MODEL, _ALICE))
         self.conn.commit()
         preview = self._preview(self._env_on)

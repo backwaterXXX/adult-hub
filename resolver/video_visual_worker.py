@@ -11,6 +11,7 @@ import urllib.error
 import urllib.request
 
 from common import db, phash_range_cache, transfer_priority
+from common.phash_endpoint import EndpointError
 from common.transfer_priority import PlaybackDeferred
 from common.video_visual_jobs import (claim_next, defer_for_playback, finish_comparison,
                                      finish_failure, finish_signature, heartbeat, recover_expired)
@@ -134,6 +135,12 @@ def _process_claimed_job(job) -> bool:
         deferred = True
         if defer_for_playback(DB_URL, job):
             LOG.info("Visual job %s deferred for active playback", job["id"])
+    except EndpointError as exc:
+        # A misconfigured address is not the film's fault and never heals on a retry: the
+        # extraction route refuses it with the reason token and no second attempt, so the
+        # visual queue has to say the same thing (raport-recheck-2612 R3).
+        LOG.warning("Visual job %s refused: %s", job["id"], exc.reason)
+        finish_failure(DB_URL, job, exc.reason, retryable=False)
     except Exception as exc:
         LOG.exception("Visual job %s failed", job["id"])
         finish_failure(DB_URL, job, type(exc).__name__[:80], retryable=True)

@@ -286,6 +286,49 @@ class FaceAnalysisQueueTest(PgTestCase):
         ).fetchone()
         self.assertEqual(row[0], "processing", "a worker that is still running keeps its job")
 
+    def test_a_retry_survives_the_death_of_the_worker_that_queued_it(self):
+        """raport-review59-2612 B5 (``retry.crash_during_sleep``): the retry outlives its worker.
+
+        The re-queue used to ride on the caller's transaction, so a worker killed after it
+        had decided to retry - and that gap used to be a two minute sleep - rolled its own
+        retry back and left the row ``processing``, where no claim could see it and only the
+        hourly recovery pass could. Here the worker's connection is closed without committing
+        anything further, and the row is still queued with its own backoff.
+        """
+        from common import db
+        from common.face_only_analysis import retry_or_exhaust
+
+        self._job()
+        enqueue(self.conn, job_id="p-1", video_id=VIDEO, frames_dir="/tmp/frames-crash")
+        self.conn.commit()
+        self.assertIsNotNone(claim_next(self.conn))
+        self.conn.commit()
+
+        worker = db.connect(self.db_url)
+        try:
+            retry = retry_or_exhaust(worker, {"job_id": "p-1", "attempts": 1},
+                                     error="ledger_unwritten:evidence")
+            self.assertEqual(retry["state"], "queued")
+        finally:
+            worker.rollback()  # the process dies with whatever else it had open
+            worker.close()
+
+        row = self.conn.execute(
+            "SELECT state, error, available_at > clock_timestamp()"
+            " FROM video_face_analysis_jobs WHERE job_id = %s", ("p-1",)).fetchone()
+        self.assertEqual(
+            row[:2], ("queued", "ledger_unwritten:evidence"),
+            "the re-queue was committed by the decision itself, not by a caller that may"
+            " not live to make one")
+        self.assertTrue(row[2], "and the row still carries the delay it was given")
+        self.assertIsNone(claim_next(self.conn), "the wait is the row, so it is not claimable yet")
+        self.conn.execute("UPDATE video_face_analysis_jobs SET available_at = available_at"
+                          " - INTERVAL '40 seconds' WHERE job_id = 'p-1'")
+        self.conn.commit()
+        again = claim_next(self.conn)
+        self.assertIsNotNone(again, "and it comes back on its own once the delay has passed")
+        self.assertEqual(again["job_id"], "p-1")
+
     def test_stats_count_every_state(self):
         self._job()
         enqueue(self.conn, job_id="p-1", video_id=VIDEO, frames_dir="/tmp/frames")

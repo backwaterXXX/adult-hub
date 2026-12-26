@@ -18,6 +18,7 @@ import unittest
 from unittest.mock import patch
 
 from common.face_cast_auto import evaluate_and_apply_face_cast, normalize_source_key
+from common.video_face_evidence import store_moments
 from pg_helper import PgTestCase
 from resolver import face_shadow
 
@@ -157,6 +158,19 @@ class ShadowIsolationTest(PgTestCase):
         face_shadow.store_decision(
             self.db_url, job_id, self._payload(), self._summary(),
         )
+
+    def _record_moments(self, job_id: str = "j30",
+                        stamps: list[float] | None = None) -> None:
+        """The durable ledger an auto write is graded on (raport-review59-2612 B3)."""
+        stamps = [5.0, 25.0] if stamps is None else stamps
+        with self.conn:
+            store_moments(self.conn, job_id=job_id, video_id=VIDEO,
+                          moments=[{"timestamp_seconds": stamp, "box_min_side": 96,
+                                    "detector_score": 0.8,
+                                    "image_bytes": ("crop-%s" % stamp).encode()
+                                    if index == len(stamps) else None}
+                                   for index, stamp in enumerate(stamps, start=1)],
+                          model_version=MODEL)
 
     def _audit_rows(self) -> list[tuple]:
         return self.conn.execute(
@@ -314,6 +328,7 @@ class ShadowIsolationTest(PgTestCase):
         self.assertEqual(shadow["outcome"], "shadow_would_apply")
 
         self._settings("auto")
+        self._record_moments()
         with patch.dict(os.environ, self._env(apply_enabled="true"), clear=True):
             auto = evaluate_and_apply_face_cast(
                 self.conn, job_id="j30", video_id=VIDEO,
@@ -340,6 +355,7 @@ class ShadowIsolationTest(PgTestCase):
                 " '[\"Alice Able\"]'::jsonb, 'cast_first', 'auto-cast')",
                 (VIDEO,),
             )
+        self._record_moments()
         with patch.dict(os.environ, self._env(apply_enabled="true"), clear=True):
             auto = evaluate_and_apply_face_cast(
                 self.conn, job_id="j30", video_id=VIDEO,

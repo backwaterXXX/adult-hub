@@ -122,12 +122,12 @@ class CastSafeSupplement2512Test(PgTestCase):
             (job_id, video_id, decoder, FP, run_id),
         )
         self.conn.execute(
-            "INSERT INTO video_face_decisions (job_id, video_id, model_version, threshold, "
+            "INSERT INTO video_face_decisions (job_id, phash_job_id, video_id, model_version, threshold, "
             "required_margin, level, reason, performer_id, score, support, frames_in, "
             "frames_without_face, frames_multiple_faces, frames_small_face, frames_invalid, "
-            "faces_usable) VALUES (%s, %s, %s, 0.6, 0.2, 'auto', 'unambiguous', %s, 0.91, 2, "
+            "faces_usable) VALUES (%s, %s, %s, %s, 0.6, 0.2, 'auto', 'unambiguous', %s, 0.91, 2, "
             "30, 2, 1, 0, 0, 27) ON CONFLICT (job_id) DO NOTHING",
-            (job_id, video_id, MODEL, ALICE),
+            (job_id, job_id, video_id, MODEL, ALICE),
         )
 
     def _opt_in(self, video_id: str, *, allow_empty: bool = True) -> None:
@@ -349,10 +349,10 @@ class CastSafeSupplement2512Test(PgTestCase):
             "'done', %s, 'phash', 'phash-generation', 'run-1')", (video_id, FP),
         )
         self.conn.execute(
-            "INSERT INTO video_face_decisions (job_id, video_id, model_version, threshold, "
+            "INSERT INTO video_face_decisions (job_id, phash_job_id, video_id, model_version, threshold, "
             "required_margin, level, reason, performer_id, score, support, frames_in, "
             "frames_without_face, frames_multiple_faces, frames_small_face, frames_invalid, "
-            "faces_usable) VALUES ('job-351b', %s, %s, 0.6, 0.2, 'auto', 'unambiguous', %s, "
+            "faces_usable) VALUES ('job-351b', 'job-351b', %s, %s, 0.6, 0.2, 'auto', 'unambiguous', %s, "
             "0.91, 2, 30, 2, 1, 0, 0, 27)", (video_id, MODEL, ALICE),
         )
         self.conn.commit()

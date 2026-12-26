@@ -172,7 +172,7 @@ class CohortQueryTest(unittest.TestCase):
         conn = ScriptedConn(rules=[("FROM videos", COHORT_COLUMNS, [("synthetic:film:1",)])])
         face_only.cohort(conn, limit=10_000)
         self.assertEqual(conn.writes(), [])
-        _sql, params = conn.statements[0]
+        _sql, params = conn.find("FROM videos v")
         self.assertEqual(params[-1], face_only.MAX_COHORT_SCAN)
 
     def test_the_complete_scope_and_the_id_filter_are_both_positional(self):
@@ -249,8 +249,10 @@ class PlanTest(unittest.TestCase):
         self.assertEqual(plan["source_bytes_upper_bound"], 55_000_000)
         self.assertEqual(plan["cost"], {"films": 1, "bytes": 55})
         self.assertEqual(conn.writes(), [])
-        # One scan, whatever the caller asked for: no per-table round trip.
-        self.assertEqual(len(conn.statements), 1)
+        # The cohort scan plus one verdict read for the whole duplicate table: bounded by
+        # the number of passes, never by the number of films.
+        self.assertEqual(len(conn.statements), 2)
+        self.assertEqual(len(conn.find("FROM video_duplicate_decisions")[1]), 2)
 
     def test_a_failed_database_row_is_not_read_as_a_decision(self):
         facts = {**COMPLETE_TELEGRAM, "face_only_state": "skipped", "has_decision": False}
@@ -327,25 +329,36 @@ class LifecycleTest(unittest.TestCase):
         self.assertIn("GREATEST(attempts - 1, 0)", sql)
 
     def test_the_retry_ladder_waits_like_the_phash_route(self):
+        """The delay is written into the row, never slept through.
+
+        raport-review59-2612 B5: this ladder used to call ``sleep`` while the caller still
+        held the claimed row, so the retry cost a row lock for two minutes and a crash
+        during the sleep rolled the re-queue back and left the row ``processing``. The
+        assertions are on the statement now: the row is queued again, and ``available_at``
+        says when it may be taken.
+        """
         from common.phash_jobs import MAX_ATTEMPTS
 
-        waited: list[float] = []
-        for attempts, expected in ((1, 30.0), (2, 120.0)):
+        for attempts, expected in ((1, 30.0), (2, 120.0), (MAX_ATTEMPTS - 1, 120.0)):
             conn = ScriptedConn()
             result = face_only.retry_or_exhaust(conn, {"job_id": "fo-1", "attempts": attempts},
-                                                error="timeout", sleep=waited.append)
+                                                error="timeout")
             self.assertEqual((result["state"], result["delay_seconds"]),
                              ("queued", expected))
-            self.assertTrue(any("state = 'queued'" in sql for sql, _p in conn.statements))
-        self.assertEqual(waited, [30.0, 120.0])
+            sql, params = conn.find("available_at")
+            self.assertIn("state = 'queued'", sql)
+            self.assertEqual(params, ("timeout", expected, "fo-1"))
+            self.assertEqual(conn.commits, 1,
+                             "the retry is a committed fact before the caller can die")
 
         conn = ScriptedConn(rules=[("state = 'processing'", [], [("fo-1",)])])
         result = face_only.retry_or_exhaust(conn, {"job_id": "fo-1", "attempts": MAX_ATTEMPTS},
-                                           error="timeout", sleep=lambda _s: None)
+                                            error="timeout")
         self.assertEqual((result["state"], result["reason"]),
                          ("failed", "attempts_exhausted"))
         _sql, params = conn.statements[0]
         self.assertEqual(params[0], "failed")  # the ceiling closes the row for good
+        self.assertEqual(conn.commits, 1, "and the closure is not left to the caller either")
         self.assertEqual(params[2], "attempts_exhausted")
 
     def test_cancellation_reports_the_spend_and_refunds_nothing(self):
