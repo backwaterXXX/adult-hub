@@ -21,6 +21,11 @@ class ConfigError(ValueError):
     """Raised when configuration file is missing, invalid, or violates schema."""
 
 
+# The face-analysis pace profile may never propose a batch above this, whatever the
+# operator writes. ``common.face_pace`` enforces the same ceiling at decision time.
+FACE_PACE_CEILING = 100
+
+
 @dataclass
 class TelegramChannelConfig:
     id: str
@@ -101,6 +106,16 @@ class SyncConfig:
     background_resume_stable_seconds: float = 15.0
     background_max_defer_seconds: float = 900.0
     background_sample_seconds: float = 5.0
+    # Face-analysis supply profile. Off by default: the standing batch is the policy,
+    # and raising it is an operator decision, never something the code decides alone.
+    face_pace_enabled: bool = False
+    face_pace_base_batch: int = 20
+    face_pace_max_batch: int = 100
+    face_pace_step: int = 20
+    face_pace_raise_after_seconds: float = 900.0
+    face_pace_budget_headroom: float = 0.10
+    face_pace_queue_backlog_limit: int = 300
+    face_pace_state_path: str = "/data/cache/face-pace-state.json"
     # How long the runner waits for a sync child to reach its next channel
     # boundary after a shutdown signal, before it ends the child. Docker gives
     # the container this long plus the stop_grace_period margin in compose.
@@ -206,6 +221,14 @@ ALLOWED_SYNC_KEYS = {
     "background_resume_stable_seconds",
     "background_max_defer_seconds",
     "background_sample_seconds",
+    "face_pace_enabled",
+    "face_pace_base_batch",
+    "face_pace_max_batch",
+    "face_pace_step",
+    "face_pace_raise_after_seconds",
+    "face_pace_budget_headroom",
+    "face_pace_queue_backlog_limit",
+    "face_pace_state_path",
     "shutdown_grace_seconds",
 }
 
@@ -276,7 +299,36 @@ def _validate_ratio(value: Any, name: str) -> float:
     return ratio
 
 
+def _validate_sync_path(value: Any, name: str) -> str:
+    if not isinstance(value, str) or not value.strip():
+        raise ConfigError(f"Field '{name}' in sync must be a non-empty path")
+    return value.strip()
+
+
+# The pace profile's keys are validated by a table rather than by branches, so adding a
+# setting here cannot push the shared sync parser past its complexity budget.
+_FACE_PACE_VALIDATORS = {
+    "face_pace_enabled": lambda v, k: _validate_bool(v, k, "sync"),
+    "face_pace_base_batch": lambda v, k: _validate_positive_int(v, k, "sync", minimum=1),
+    "face_pace_max_batch": lambda v, k: _validate_positive_int(v, k, "sync", minimum=1),
+    "face_pace_step": lambda v, k: _validate_positive_int(v, k, "sync", minimum=1),
+    "face_pace_queue_backlog_limit": lambda v, k: _validate_positive_int(v, k, "sync", minimum=1),
+    "face_pace_raise_after_seconds": lambda v, k: _parse_fetch_delay(k, v),
+    "face_pace_budget_headroom": lambda v, k: _validate_ratio(v, k),
+    "face_pace_state_path": _validate_sync_path,
+}
+
+
 def _apply_sync_setting(sync_cfg: SyncConfig, k: str, v: Any) -> None:
+    """Validate one ``sync`` key, routing the pace profile through its own table."""
+    pace_validator = _FACE_PACE_VALIDATORS.get(k)
+    if pace_validator is not None:
+        setattr(sync_cfg, k, pace_validator(v, k))
+        return
+    _apply_legacy_sync_setting(sync_cfg, k, v)
+
+
+def _apply_legacy_sync_setting(sync_cfg: SyncConfig, k: str, v: Any) -> None:
     if k == "run_on_startup":
         setattr(sync_cfg, k, _validate_bool(v, k, "sync"))
     elif k in (
@@ -330,7 +382,19 @@ def _parse_sync_section(sync_raw: Any) -> SyncConfig:
         raise ConfigError("sync.background_memory_low must be lower than sync.background_memory_high")
     if sync_cfg.background_sample_seconds <= 0:
         raise ConfigError("sync.background_sample_seconds must be greater than zero")
+    _validate_face_pace_window(sync_cfg)
     return sync_cfg
+
+
+def _validate_face_pace_window(sync_cfg: SyncConfig) -> None:
+    """Keep the ramp inside the ceiling and above its own starting point."""
+    if sync_cfg.face_pace_max_batch > FACE_PACE_CEILING:
+        raise ConfigError(
+            f"sync.face_pace_max_batch must not exceed {FACE_PACE_CEILING}; the pace"
+            " profile is a supply choice, not a way around the queue"
+        )
+    if sync_cfg.face_pace_base_batch > sync_cfg.face_pace_max_batch:
+        raise ConfigError("sync.face_pace_base_batch must be <= sync.face_pace_max_batch")
 
 
 def _parse_provider_name(idx: int, raw_src: dict) -> str:

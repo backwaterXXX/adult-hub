@@ -56,6 +56,7 @@ COPY tools/plan_phash_backfill.py ./tools/plan_phash_backfill.py
 COPY tools/cover_priority_exec.py ./tools/cover_priority_exec.py
 COPY tools/cover_useful_hint.py ./tools/cover_useful_hint.py
 COPY tools/report_face_moment_gain.py ./tools/report_face_moment_gain.py
+COPY tools/verify_shadow_trial.py ./tools/verify_shadow_trial.py
 
 # Run as non-root: /data and /cache are volume-mounted read-write in
 # compose, so they are writable for appuser (the database lives in Postgres).

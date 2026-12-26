@@ -83,6 +83,24 @@ Configure these settings in `.env` or Compose only when tuning specific performa
 | `TELEGRAM_FINGERPRINT_MAX_BYTES_PER_SECOND`| `2097152` | Maximum download bandwidth for fingerprinting jobs (2 MB/s). |
 | `TELEGRAM_FINGERPRINT_USAGE_PATH` | `/data/cache/telegram-fingerprint-daily-usage.json` | Path to persistent daily bandwidth counter. |
 
+#### Supply and throughput of the pHash queue
+
+Two different numbers describe one backfill, and only one of them is a batch size. **Supply** is
+how many films a dispatch hands to the worker: the `phash-generation` schedule runs at
+`0 6-20 * * *`, so a batch of 20 can offer at most `15 x 20 = 300` films a day, and a paced batch
+of 100 at most `1500`. **Throughput** is how fast one film is actually read: measured at 67.04 s
+per film, a single worker drains about 1288 films in 24 h of continuous work. **What a day may pay
+for** is a third number: the standing `TELEGRAM_FINGERPRINT_DAILY_BYTE_BUDGET` of 30 GB at the
+measured 75.59 MB per film is ~396 films, before any other Telegram traffic on the same ledger.
+
+Widening the supply with `sync.face_pace_*` therefore buys real time only up to the ledger: past
+~396 finished films a day the profile walks its own offer back down (`transfer_budget`,
+`budget_capped`) instead of queueing work the day cannot pay for. Reaching a thousand finished
+films a day needs an operator to raise the daily byte budget, which this profile never does.
+
+The same keys are documented in `CONFIGURATION.md`; the ceiling of 100 is enforced by the config
+loader and again by `common/face_pace.py` at decision time.
+
 #### Telling a viewer apart from indexer traffic
 
 The lease file `/data/cache/active-telegram-playbacks.json` holds opaque handles, not people: a

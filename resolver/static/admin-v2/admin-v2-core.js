@@ -373,6 +373,9 @@
     // Covers load on their own read.
     if (next.route === 'maintenance' && state.maintenanceTab === 'ml'
       && (routeChanged || maintenanceTabChanged)) void window.AdminV2.loadCoverStats?.();
+    // Catalog coverage is a lifetime read with its own period-bounded rate.
+    if (next.route === 'maintenance' && state.maintenanceTab === 'ml'
+      && (routeChanged || maintenanceTabChanged)) void window.AdminV2.loadMlCoverage?.();
     if (next.route === 'library') {
       void loadChannelFilterOptions();
       syncFiltersFromUrl();

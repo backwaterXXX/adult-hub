@@ -34,6 +34,37 @@ _NAMES = {
     "backup-restore-test": "Weekly backup restore test",
 }
 
+
+def standing_phash_batch() -> int:
+    """The configured batch, as it was before any pace profile existed."""
+    try:
+        return max(1, int(os.environ.get("TELEGRAM_PHASH_BATCH_SIZE", "20")))
+    except (TypeError, ValueError):
+        return 20
+
+
+def _paced_phash_limit(conn=None) -> int:
+    """How many films this run offers: the standing batch, or more while the host is idle.
+
+    Resolved when the job is written rather than when this module is imported, so an
+    operator changing the batch no longer has to restart the service for the schedule to
+    notice. A profile that cannot be consulted falls back to the standing batch.
+    """
+    try:
+        from common import face_pace
+        return face_pace.batch_for(conn, base_batch=standing_phash_batch())
+    except Exception as exc:
+        logger.warning("pHash pace profile unavailable (%s); using the standing batch",
+                       type(exc).__name__)
+        return standing_phash_batch()
+
+
+def _resolve_payload(conn, extra_payload: dict) -> dict:
+    """Expand the entries that can only be answered at dispatch time."""
+    return {key: value(conn) if callable(value) else value
+            for key, value in extra_payload.items()}
+
+
 _JOB_SYSTEM_SCHEDULES = {
     "database-backup": (
         "backup_create",
@@ -51,7 +82,7 @@ _JOB_SYSTEM_SCHEDULES = {
     ),
     "phash-generation": (
         "phash_generation",
-        {"limit": int(os.environ.get("TELEGRAM_PHASH_BATCH_SIZE", "20"))},
+        {"limit": _paced_phash_limit},
         "SELECT p.enabled,p.cron_expression,p.legacy_interval_minutes,p.legacy_daily_at,"
         "p.needs_conversion,p.revision,p.next_run_at,p.last_result,p.last_finished_at,p.last_job_id "
         "FROM system_schedules p WHERE p.id=%s FOR UPDATE SKIP LOCKED",
@@ -472,10 +503,7 @@ def _request_phash_generation_run(conn, instant) -> dict:
         return {"outcome": "conflict"}
     slot_due = bool(enabled and next_run_at is not None and admin_schedules._utc(next_run_at) <= instant)
     job_id = uuid.uuid4().hex
-    try:
-        limit = int(os.environ.get("TELEGRAM_PHASH_BATCH_SIZE", "20"))
-    except (TypeError, ValueError):
-        limit = 20
+    limit = _paced_phash_limit(conn)
     payload = {
         "_system_schedule_id": "phash-generation",
         "_system_schedule_revision": int(revision),
@@ -652,7 +680,7 @@ def _dispatch_system_schedule(conn, schedule_id: str, action: str, extra_payload
             return False
     job_id = uuid.uuid4().hex
     payload = {
-        **extra_payload,
+        **_resolve_payload(conn, extra_payload),
         "_system_schedule_id": schedule_id,
         "_system_schedule_revision": int(revision),
         "_manual": is_manual,

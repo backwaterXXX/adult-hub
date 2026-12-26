@@ -69,6 +69,32 @@ Configure these settings in `.env` or Compose only when tuning specific performa
 
 #### Adaptive background resource policy
 
+#### Face analysis pace profile (off by default)
+
+The `sync:` section also accepts `face_pace_enabled` (`false`), `face_pace_base_batch` (`20`),
+`face_pace_max_batch` (`100`), `face_pace_step` (`20`), `face_pace_raise_after_seconds` (`900`),
+`face_pace_budget_headroom` (`0.10`), `face_pace_queue_backlog_limit` (`300`) and
+`face_pace_state_path` (`/data/cache/face-pace-state.json`). `FACE_PACE_ENABLED`,
+`FACE_PACE_BASE_BATCH`, `FACE_PACE_MAX_BATCH`, `FACE_PACE_STEP`, `FACE_PACE_RAISE_AFTER_SECONDS`
+and `FACE_PACE_STATE_PATH` override them for one host; the panel and its API are unchanged.
+
+While the profile is off, nothing about the batch changes: the `phash-generation` schedule and
+`tools/face_only_analysis.py` ask for exactly the number they always asked for, and no governor,
+queue or ledger is consulted. Switching it on only widens the **supply** of films handed to the
+worker: from the base batch the profile climbs one step per `face_pace_raise_after_seconds`
+towards `face_pace_max_batch` while the machine is idle, never above the ceiling of `100`, and
+returns to the base batch the moment the governor reports load, a viewer holds a lease, the queue
+already holds more than `face_pace_queue_backlog_limit` waiting films, or the daily transfer
+ledger cannot pay for one more step. Recovery is stepwise because the governor's own
+`background_resume_stable_seconds` must elapse before a level drops. Unreadable telemetry, an
+unavailable queue depth, an unmeasurable per-film cost and a corrupt state file all fall back to
+the base batch rather than to optimism. Set `face_pace_enabled: false` (or unset the section) to
+revert; deleting `face_pace_state_path` starts the ramp from the base again.
+
+The profile reads the transfer ledger, the playback gate and the retry/cooldown rules; it widens
+none of them. The standing `TELEGRAM_FINGERPRINT_DAILY_BYTE_BUDGET` of 30 GB stays the hard
+ceiling on what a day may finish.
+
 The `sync:` YAML section accepts `background_resource_optimization_enabled` (default `true`), `background_cpu_high`/`background_cpu_low` (`0.85`/`0.60`), `background_memory_high`/`background_memory_low` (`0.85`/`0.65`), `background_high_dwell_seconds` (`5`), `background_resume_stable_seconds` (`15`), `background_max_defer_seconds` (`900`) and `background_sample_seconds` (`5`). Low thresholds must be lower than high thresholds; the sample interval must be positive.
 
 Level 1 halves new background concurrency and batch sizes and defers face analysis first. Level 2 quarters them and also defers pHash, artwork and metadata backfills. Level 3 permits only one background unit. High load must persist through the dwell window; recovery uses the lower thresholds and lowers one level per stable window. A started unit is never cancelled. After `background_max_defer_seconds`, one queued unit is allowed so a long session cannot starve the queue permanently.
