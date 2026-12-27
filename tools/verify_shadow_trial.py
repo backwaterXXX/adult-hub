@@ -25,15 +25,21 @@ categories apart and names one stop per way a trial can mislead a reader:
   run's own token (the rule the auto-cast gate applies) and ``claimed`` from the
   decision's ``support``, which is the only measure a mode that stores no artifacts has;
 * ``writes`` - proposals, proposal events, automation rows, cast and opt-in rows: a
-  SHADOW trial must leave none of them;
+  SHADOW trial must leave none of them. With no run named the window is still read; what
+  is unavailable is the attribution, and it is reported as such rather than as a zero;
 * ``gates`` - application version, schema head, the 0059/0060 rows and columns, the
-  playback lease, the shared transfer budget, the effective auto-cast settings;
+  playback lease, the shared transfer budget, the effective auto-cast settings, and which
+  release the version was compared against (a flag, the ``--phase pre`` capture, the
+  checkout's own ``VERSION``);
+* ``settings_events`` - what the settings audit of this window says about the flags: moving
+  ``auto_mode`` is the trial's own switch, anything wider is a stop, and a history longer
+  than the read is a stop too rather than a silence;
 * ``stops`` - why the next wave must not start; each code is explained in ``STOP_CODES``.
 
-Exit codes: 0 no stop, 1 at least one stop, 2 the report could not be produced (or its
-payload looked like a unit record and was refused). ``findings`` never blocks a wave:
-``moments_unproven`` says the yield measured is zero, which is a result to report, and
-``drift_unchecked`` says the report simply had no before-capture to compare against.
+Exit codes: 0 no stop, 1 at least one stop, 2 the report could not be produced (its payload
+looked like a unit record, or the before-capture held no counters to compare against).
+``findings`` never blocks a wave: ``moments_unproven`` says the yield measured is zero, which
+is a result to report, and ``drift_unchecked`` says the report simply had no before-capture.
 
 Guarantees, the ones the moment-gain report makes and for the same reason:
 * every statement runs in a ``BEGIN READ ONLY`` transaction whose ``transaction_read_only``
@@ -66,17 +72,42 @@ from common import face_moment_gain as gain  # noqa: E402
 from common import face_only_analysis as face_only  # noqa: E402
 from common import phash_schedule_face as schedule_face  # noqa: E402
 from common import video_face_evidence as face_evidence  # noqa: E402
+from common.face_cast_auto import AUTO_CAST_ACTOR as AUTO_ACTOR  # noqa: E402 - not a literal
 from common.face_run_attribution import RUN_TOKEN_PATTERN  # noqa: E402 - the shape of a run token
 from tools.report_face_moment_gain import ReadOnlyConn, read_ids  # noqa: E402
 
-#: Schema the v0.8.21 candidate ships (``common.deploy_upgrade.LATEST_SCHEMA``).
-EXPECTED_SCHEMA = 60
+def checkout_version() -> str:
+    """The release this checkout is, read from the ``VERSION`` file shipped with the tree.
+
+    A literal here went stale on every release, so ``--phase pre`` on a fresh candidate
+    stopped on ``version_mismatch`` for the only reason that nobody remembered to edit
+    the gate: a constant an operator has to chase is a constant that certifies nothing.
+    """
+    try:
+        return (REPO_ROOT / "VERSION").read_text(encoding="utf-8").strip()
+    except OSError:
+        return ""
+
+
+def checkout_schema() -> int:
+    """The schema head this checkout deploys to (``common.deploy_upgrade.LATEST_SCHEMA``)."""
+    try:
+        from common.deploy_upgrade import LATEST_SCHEMA
+        return int(LATEST_SCHEMA)
+    except (ImportError, TypeError, ValueError):
+        return 0
+
+
+#: Schema the candidate ships, taken from the tree so a migration bump moves the gate too.
+EXPECTED_SCHEMA = checkout_schema()
 #: The release this trial is scoped to: a mismatch means the images are not what was reviewed.
-EXPECTED_VERSION = "0.8.21"
+EXPECTED_VERSION = checkout_version()
 #: Without these rows the fix this trial exists to measure is not applied.
 REQUIRED_MIGRATIONS = (59, 60)
 MAX_RUNS = 32
 MAX_LOG_BYTES = 64 * 1024 * 1024
+#: Rows of one window read at most; more than this is reported, never assumed away.
+SETTINGS_EVENTS_READ_LIMIT = 512
 #: Levels a named decision could have come from; ``video_face_decisions_level_ck``.
 NAMED_LEVELS = ("auto", "candidate")
 #: The modes that may keep an artifact, straight from ``resolver.face_shadow``.
@@ -96,7 +127,10 @@ STOP_CODES: dict[str, str] = {
     "budget_unavailable": "the shared transfer ledger could not be read",
     "budget_low": "the remaining daily transfer allowance is under the wave floor",
     "auto_settings_unreadable": "the effective auto-cast settings could not be read",
-    "auto_apply_enabled": "auto apply is on; a SHADOW trial must not run beside it",
+    "auto_apply_enabled": "auto apply is on although the trial promised a mode that writes"
+                          " nothing",
+    "auto_apply_disabled": "auto apply is off although the trial promised a wave that casts,"
+                           " so an empty result proves nothing",
     "auto_mode_mismatch": "the effective auto-cast mode is not the mode this trial promised",
     "logs_unreadable": "no worker log capture was readable, so stored-write errors are unknown",
     "log_fk_violations": "the worker logged a ledger write rejected by a foreign key",
@@ -115,8 +149,18 @@ STOP_CODES: dict[str, str] = {
     "proposal_written": "a cast proposal came from the trial or its window",
     "proposal_decided": "a proposal was acted on inside the window",
     "automation_rows_written": "automation recorded a change inside the window",
-    "cast_rows_changed": "video_performers differs from the before-capture",
-    "optin_rows_changed": "the cast opt-in tables differ from the before-capture",
+    "cast_rows_changed": "video_performers moved by more than this window's applied audit",
+    "cast_audit_unattributed": "the window holds cast audit this wave cannot name, so its"
+                               " movement is not this wave's own",
+    "auto_wave_applied_nothing": "a wave that promised to cast applied nothing, so an empty"
+                                 " result cannot certify the procedure",
+    "optin_rows_changed": "face_cast_eligible_performers differs from the before-capture",
+    "settings_events_unreadable": "the settings history of the window could not be read,"
+                                  " so a widening inside the trial is unknown",
+    "settings_events_truncated": "the settings audit of the window is longer than this report"
+                                 " reads, so an older change stays hidden",
+    "settings_widened_in_window": "a settings change inside the window moved more than the"
+                                  " cast mode, or its payload could not be read",
 }
 #: Reported, never blocking: a yield of zero is a result, not a malfunction.
 FINDING_CODES = ("moments_unproven", "drift_unchecked")
@@ -214,6 +258,11 @@ PROPOSALS_SQL = (
     "SELECT status, count(*) AS rows, bool_or(decision_job_id = ANY(%s)) AS from_trial"
     " FROM video_cast_proposals WHERE decision_job_id = ANY(%s) OR created_at >= %s"
     " GROUP BY status")
+#: The same window without a trial to attribute to: an empty job list narrows nothing, it
+#: removes the question, and the report has to say that instead of answering zero.
+PROPOSALS_WINDOW_SQL = (
+    "SELECT status, count(*) AS rows FROM video_cast_proposals"
+    " WHERE created_at >= %s GROUP BY status")
 PROPOSAL_EVENTS_SQL = (
     "SELECT action, to_status, count(*) AS rows FROM video_cast_proposal_events"
     " WHERE created_at >= %s GROUP BY action, to_status")
@@ -221,6 +270,21 @@ AUTOMATION_SQL = (
     "SELECT count(*) AS rows, count(*) FILTER (WHERE changed) AS changed,"
     " count(*) FILTER (WHERE cast_first OR cast_widened) AS cast"
     " FROM automation_decisions WHERE at >= %s")
+#: One row more than the read limit, so a full window is visible as a full window.
+SETTINGS_EVENTS_SQL = (
+    "SELECT event_id, before_settings, after_settings FROM face_cast_setting_events"
+    " WHERE created_at >= %s ORDER BY event_id DESC LIMIT %s")
+#: The wave's own audit, kept apart from anybody else's: an application this wave cannot
+#: name may never stand as the explanation for a cast row this wave moved.
+CAST_AUDIT_SQL = (
+    "SELECT count(*) FILTER (WHERE outcome = 'applied'"
+    " AND run_id = ANY(%s) AND decided_by = %s) AS applied,"
+    " count(*) FILTER (WHERE reverted_at IS NOT NULL"
+    " AND run_id = ANY(%s) AND decided_by = %s) AS reverted,"
+    " count(*) FILTER (WHERE outcome = 'applied'"
+    " AND (run_id IS NULL OR run_id <> ALL(%s) OR decided_by IS DISTINCT FROM %s))"
+    " AS foreign_applied"
+    " FROM face_cast_decisions_audit WHERE created_at >= %s")
 SCHEMA_HEAD_SQL = "SELECT version, name FROM schema_migrations"
 SCHEMA_COLUMNS_SQL = (
     "SELECT column_name FROM information_schema.columns WHERE table_name = ANY(%s)"
@@ -284,18 +348,33 @@ def read_ledger_ownership(conn, job_ids: list[str]) -> dict[str, int]:
 
 
 def read_writes(conn, job_ids: list[str], since: datetime) -> dict[str, Any]:
+    """Everything the write-shaped tables say about the window, trial-attribution included.
+
+    An empty ``job_ids`` is a wave that named no run, not a window without writes, so the
+    window reads still run. Only the per-trial attribution is unavailable then, and it is
+    reported as ``None`` under ``job_scoped: false`` rather than as a zero that a reader
+    would take for a measurement.
+    """
     out: dict[str, Any] = {"proposals_total": 0, "proposals_from_trial": 0,
                            "proposal_statuses": {}, "proposal_events": {},
-                           "automation_rows": 0, "automation_changed": 0, "automation_cast": 0}
-    if not job_ids:
-        return out
-    for row in _rows(conn.execute(PROPOSALS_SQL, (job_ids, job_ids, since))):
-        counted = int(row.get("rows") or 0)
-        out["proposals_total"] += counted
-        if row.get("from_trial"):
-            out["proposals_from_trial"] += counted
-        _count(out["proposal_statuses"], row.get("status"))
-    for row in _rows(conn.execute(PROPOSAL_EVENTS_SQL, (since,))):
+                           "automation_rows": 0, "automation_changed": 0, "automation_cast": 0,
+                           "job_scoped": bool(job_ids)}
+    # common/db rewrites the created_at comparisons into to_timestamp(%s), which takes
+    # epoch seconds; a datetime parameter fails 42883 as soon as the trial has rows.
+    # automation_decisions.at is not in that epoch API, so it keeps the aware datetime.
+    boundary = since.timestamp()
+    if job_ids:
+        for row in _rows(conn.execute(PROPOSALS_SQL, (job_ids, job_ids, boundary))):
+            counted = int(row.get("rows") or 0)
+            out["proposals_total"] += counted
+            out["proposals_from_trial"] += counted if row.get("from_trial") else 0
+            _count(out["proposal_statuses"], row.get("status"))
+    else:
+        out["proposals_from_trial"] = None
+        for row in _rows(conn.execute(PROPOSALS_WINDOW_SQL, (boundary,))):
+            out["proposals_total"] += int(row.get("rows") or 0)
+            _count(out["proposal_statuses"], row.get("status"))
+    for row in _rows(conn.execute(PROPOSAL_EVENTS_SQL, (boundary,))):
         out["proposal_events"][f"{row.get('action')}->{row.get('to_status')}"[:60]] = \
             int(row.get("rows") or 0)
     automation = _rows(conn.execute(AUTOMATION_SQL, (since,)))
@@ -304,6 +383,96 @@ def read_writes(conn, job_ids: list[str], since: datetime) -> dict[str, Any]:
         out["automation_rows"] = int(row.get("rows") or 0)
         out["automation_changed"] = int(row.get("changed") or 0)
         out["automation_cast"] = int(row.get("cast") or 0)
+    return out
+
+
+#: What ``common.face_cast_control.apply_settings`` records in both snapshots.
+SETTINGS_KEYS = ("auto_mode", "auto_apply_enabled", "schedule_analysis_enabled")
+#: The keys a wave is allowed to move inside its own window. A SHADOW trial switches the
+#: mode only; a wave that promised to cast is the writer switch too, and nothing else.
+MODE_SWITCH_KEYS = ("auto_mode",)
+WAVE_SWITCH_KEYS: dict[str, tuple[str, ...]] = {
+    "auto": ("auto_mode", "auto_apply_enabled"),
+}
+
+
+def _snapshot(value: Any) -> dict[str, Any] | None:
+    if isinstance(value, dict):
+        return value
+    if isinstance(value, str) and value.strip():
+        try:
+            parsed = json.loads(value)
+        except ValueError:
+            return None
+        return parsed if isinstance(parsed, dict) else None
+    return None
+
+
+def read_settings_events(conn, since: datetime, *,
+                         switch_keys: tuple[str, ...] = MODE_SWITCH_KEYS) -> dict[str, Any]:
+    """What the settings history says about the window this trial owns.
+
+    ``face_cast_setting_events`` is the append-only audit of operator switches, so its row
+    count rises with the trial's own sanctioned off->shadow->off pair: counting it cannot
+    tell a wave that touched nothing from a wave whose flags were widened underneath it.
+    The payloads can, because a mode switch moves only the keys of the promise:
+    ``auto_mode`` for a SHADOW trial, and that plus ``auto_apply_enabled`` for a wave that
+    said it would cast.
+
+    The read is bounded, so the bound is part of the answer: ``truncated`` says the window
+    held more rows than were read, which is never the same as "the rows that were read were
+    all there were". Silence about an older switch is only proof when nothing was left
+    behind at the edge of the window.
+    """
+    out = {"readable": True, "in_window": 0, "mode_only": 0, "noop": 0,
+           "widened": 0, "unproven": 0, "truncated": False,
+           "limit": SETTINGS_EVENTS_READ_LIMIT}
+    allowed = set(switch_keys)
+    try:
+        rows = _rows(conn.execute(SETTINGS_EVENTS_SQL,
+                                  (since.timestamp(), SETTINGS_EVENTS_READ_LIMIT + 1)))
+    except Exception:
+        return {**out, "readable": False}
+    out["truncated"] = len(rows) > SETTINGS_EVENTS_READ_LIMIT
+    for row in rows[:SETTINGS_EVENTS_READ_LIMIT]:
+        out["in_window"] += 1
+        before, after = _snapshot(row.get("before_settings")), _snapshot(row.get("after_settings"))
+        if before is None or after is None:
+            out["unproven"] += 1
+            continue
+        moved = {key for key in set(before) & set(after) if before.get(key) != after.get(key)}
+        if not moved:
+            out["noop"] += 1
+        elif moved - allowed or (set(before) | set(after)) - set(SETTINGS_KEYS):
+            out["widened"] += 1
+        else:
+            out["mode_only"] += 1
+    return out
+
+
+def read_cast_audit(conn, since: datetime, run_ids: list[str] | None = None) -> dict[str, Any]:
+    """What this window's own cast audit says *this wave* applied.
+
+    A wave that is allowed to cast has to move ``video_performers`` - the drift check cannot
+    then demand zero change, or the pilot could never be certified once it graduates from
+    SHADOW. The writes it may point at are the rows its own audit recorded as applied under
+    the runs it names, so the two are compared instead of one of them being forbidden. An
+    application from another wave, or a row no run owns, is counted apart: it may explain
+    movement in the tables, but it cannot stand as this wave's accounting.
+    """
+    runs = [str(value) for value in (run_ids or []) if str(value or "").strip()]
+    out = {"readable": True, "applied": 0, "reverted": 0, "foreign_applied": 0,
+           "runs_named": len(runs)}
+    try:
+        rows = _rows(conn.execute(CAST_AUDIT_SQL,
+                                  (runs, AUTO_ACTOR, runs, AUTO_ACTOR, runs, AUTO_ACTOR,
+                                   since.timestamp())))
+    except Exception:
+        return {**out, "readable": False}
+    if rows:
+        out["applied"] = int(rows[0].get("applied") or 0)
+        out["reverted"] = int(rows[0].get("reverted") or 0)
+        out["foreign_applied"] = int(rows[0].get("foreign_applied") or 0)
     return out
 
 
@@ -341,7 +510,8 @@ def read_logs(paths: list[str]) -> dict[str, Any]:
     return out
 
 
-def read_gates(*, expect_version: str, expect_schema: int, logs: dict[str, Any]) -> dict[str, Any]:
+def read_gates(*, expect_version: str, expect_schema: int, logs: dict[str, Any],
+               expect_version_source: str = "checkout-file") -> dict[str, Any]:
     """What the environment says about itself right now."""
     from common import app_version
     from common.telegram_playback_activity import DEFAULT_PATH, has_active_playback
@@ -356,7 +526,8 @@ def read_gates(*, expect_version: str, expect_schema: int, logs: dict[str, Any])
     except Exception:
         budget = {"available": False}
     return {"app_version": str(app_version.get_app_version() or "").strip(),
-            "expect_version": expect_version, "expect_schema": int(expect_schema),
+            "expect_version": expect_version,
+            "expect_version_source": expect_version_source, "expect_schema": int(expect_schema),
             "viewer": viewer, "viewer_proven": viewer_proven,
             "budget_available": bool(budget.get("available")),
             "budget_remaining_gib": _gib(budget.get("remaining_bytes")),
@@ -518,9 +689,12 @@ def stops_for(  # noqa: C901 - one stop per way a finished trial can mislead its
     cats, attribution = report["categories"], report["attribution"]
     films, moments = report["films"], report["moments"]
 
-    if not gates.get("app_version"):
+    expected = str(gates.get("expect_version") or "")
+    if not gates.get("app_version") or not expected:
+        # A version this side or that side could not be read is not a match, and a release
+        # the checkout cannot name is not a release the wave can be judged on.
         stops.append("version_unproven")
-    elif gates["app_version"] != gates["expect_version"]:
+    elif gates["app_version"] != expected:
         stops.append("version_mismatch")
     if schema.get("error"):
         stops.append("schema_unproven")
@@ -545,8 +719,14 @@ def stops_for(  # noqa: C901 - one stop per way a finished trial can mislead its
     if not settings.get("readable"):
         stops.append("auto_settings_unreadable")
     else:
-        if settings.get("auto_apply_enabled"):
+        # The promise decides the writer switch: a wave that named a no-write mode must not
+        # run beside an enabled writer, and a wave that promised to cast cannot be certified
+        # while the writer is off - its empty result would read as "nothing qualified".
+        enabled = bool(settings.get("auto_apply_enabled"))
+        if enabled and expect_mode != "auto":
             stops.append("auto_apply_enabled")
+        elif expect_mode == "auto" and not enabled:
+            stops.append("auto_apply_disabled")
         if settings.get("auto_mode") != expect_mode:
             stops.append("auto_mode_mismatch")
     if phase == "pre" and int(logs.get("readable") or 0) == 0:
@@ -589,19 +769,55 @@ def stops_for(  # noqa: C901 - one stop per way a finished trial can mislead its
         if not reached:
             findings.append("moments_unproven")
 
-    if writes.get("proposals_total") or writes.get("proposals_from_trial"):
+    if int(writes.get("proposals_total") or 0) or int(writes.get("proposals_from_trial") or 0):
         stops.append("proposal_written")
     if any(not key.endswith("->pending") and "->" in key
            for key in writes.get("proposal_events", {})):
         stops.append("proposal_decided")
     if writes.get("automation_changed") or writes.get("automation_cast"):
         stops.append("automation_rows_written")
+    events = report.get("settings_events") or {}
+    if not events.get("readable"):
+        stops.append("settings_events_unreadable")
+    else:
+        # The read is bounded, and a slice of the window is not the window: an older widening
+        # stays hidden behind it, so the bound is reported even when the slice looks clean.
+        if events.get("truncated"):
+            stops.append("settings_events_truncated")
+        if int(events.get("widened") or 0) or int(events.get("unproven") or 0):
+            stops.append("settings_widened_in_window")
+    audit = report.get("cast_audit") or {}
+    if phase == "post" and expect_mode == "auto" \
+            and bool(settings.get("auto_apply_enabled")) and audit.get("readable") \
+            and int(audit.get("applied") or 0) == 0:
+        # "clean" has to mean the procedure ran on a wave that actually wrote, or an empty
+        # opt-in cohort graduates on the strength of having done nothing. An audit that could
+        # not be read is the drift check's problem, and a writer nobody enabled is already
+        # stopped as ``auto_apply_disabled`` - this code would only repeat it.
+        stops.append("auto_wave_applied_nothing")
     if baseline is not None:
         counters = report["counters"]
-        if int(counters.get("cast_rows", -1)) != int(baseline.get("cast_rows", -2)):
+        # One invariant per promise: a SHADOW trial applies nothing, so neither the tables nor
+        # its own audit may show a write, and a wave that may cast may only move as far as the
+        # rows its own audit recorded as applied under the runs it names. An unreadable audit
+        # covers nothing, and somebody else's application explains a different wave.
+        delta = int(counters.get("cast_rows", 0)) - int(baseline.get("cast_rows", 0))
+        applied = int(audit.get("applied") or 0)
+        if not audit.get("readable"):
             stops.append("cast_rows_changed")
-        if any(int(counters.get(name, -1)) != int(baseline.get(name, -2))
-               for name in ("optin_performers", "optin_events")):
+        elif expect_mode == "auto":
+            if delta != applied:
+                stops.append("cast_rows_changed")
+        elif delta or applied:
+            stops.append("cast_rows_changed")
+        if int(audit.get("foreign_applied") or 0) and int(audit.get("runs_named") or 0):
+            # Rows the named runs do not own. An unscoped read claims no attribution at all, and
+            # says so with ``runs_named: 0``; a report that did name its wave cannot borrow.
+            stops.append("cast_audit_unattributed")
+        # Only the eligibility rows are compared by count. The settings audit is not:
+        # the trial's own mode switches append to it, so a diff there fires on every
+        # wave; what belongs to the wave is the payload check above.
+        if int(counters.get("optin_performers", -1)) != int(baseline.get("optin_performers", -2)):
             stops.append("optin_rows_changed")
     elif phase == "post":
         # Nothing to compare, so silence about the cast tables is an absence of measurement
@@ -617,27 +833,87 @@ def stops_for(  # noqa: C901 - one stop per way a finished trial can mislead its
 # ------------------------------------------------------------------ build
 
 
+#: The counters a before-capture has to carry for a drift check to mean anything.
+COUNTER_NAMES = ("cast_rows", "optin_performers", "optin_events")
+
+
+def load_baseline(path: Path) -> tuple[dict[str, Any] | None, str]:
+    """The before-capture, in whichever of its two shapes the operator kept it.
+
+    ``--phase pre`` prints the whole report, so its ``counters`` block is the baseline; a
+    capture written as a flat counters dict is accepted too. Anything else is refused:
+    handed a report and reading ``report["cast_rows"]`` at the top level, the drift check
+    compared a missing key with a live count and printed ``cast_rows_changed`` for a trial
+    that changed nothing - which is a stop nobody can clear by fixing the deployment.
+    """
+    try:
+        loaded = json.loads(path.read_text())
+    except (OSError, ValueError):
+        return None, "counters_before_unreadable"
+    if not isinstance(loaded, dict):
+        return None, "counters_before_unreadable"
+    counters = loaded.get("counters") if isinstance(loaded.get("counters"), dict) else loaded
+    if not any(name in counters for name in COUNTER_NAMES):
+        return None, "counters_before_unusable"
+    gates = loaded.get("gates") if isinstance(loaded.get("gates"), dict) else {}
+    return {"counters": counters, "gates": gates}, ""
+
+
+#: A release marker: dotted digits with an optional suffix, and nothing else.
+_VERSION_SHAPE = re.compile(r"^[0-9]+(?:\.[0-9]+)*(?:[-_+][0-9A-Za-z.-]+)?$")
+
+
+def is_expect_version(value: Any) -> bool:
+    """Whether an operator handed the gate a version, rather than a string near one."""
+    text = str(value or "").strip()
+    return bool(text) and len(text) <= 64 and bool(_VERSION_SHAPE.match(text))
+
+
+def resolve_expect_version(flag: str | None,
+                           baseline_gates: dict[str, Any]) -> tuple[str, str]:
+    """Which release this trial is scoped to, and where that answer came from.
+
+    The checkout's ``VERSION`` file answers it for a ``--phase pre`` without anybody
+    having to remember an edit, which is what a release marker is for. It cannot answer
+    that for a post: run inside the image, the tool reads the very ``VERSION`` file it
+    then compares against, so a match would prove nothing. The ``--phase pre`` capture
+    recorded the version the wave started on, so the post is judged against that - which
+    also catches a redeploy between the two phases, and needs no one to remember a flag
+    on every release.
+    """
+    if flag:
+        return str(flag), "flag"
+    recorded = str(baseline_gates.get("app_version") or "").strip()
+    if recorded:
+        return recorded, "pre-capture"
+    return EXPECTED_VERSION, ("checkout-file" if EXPECTED_VERSION else "checkout-unreadable")
+
+
 def build(args) -> dict[str, Any]:
     run_ids = list(dict.fromkeys(str(v).strip() for v in args.run_id if str(v).strip()))
     if not run_ids and args.phase == "post":
         return {"ok": False, "mode": "refused", "reason": "no_run_id",
                 "hint": "--phase post reconciles runs, so name them with --run-id"}
     cohort = read_ids(Path(args.ids_file), limit=face_only.MAX_COHORT_SCAN) if args.ids_file else []
+    if args.expect_version and not is_expect_version(args.expect_version):
+        # A flag that is not a version would only ever produce a mismatch the operator
+        # reads as "wrong image deployed", so the gate refuses the input instead.
+        return {"ok": False, "mode": "refused", "reason": "expect_version_invalid",
+                "hint": "--expect-version takes a release marker such as 0.8.23"}
     logs = read_logs(list(args.logs))
-    gates = read_gates(expect_version=args.expect_version, expect_schema=args.expect_schema,
-                       logs=logs)
     baseline = None
+    baseline_gates: dict[str, Any] = {}
     if args.counters_before:
-        try:
-            loaded = json.loads(Path(args.counters_before).read_text())
-        except (OSError, ValueError):
-            loaded = None
-        if not isinstance(loaded, dict):
+        loaded, reason = load_baseline(Path(args.counters_before))
+        if loaded is None:
             # Without the before-capture the drift codes cannot fire, so a report must not
             # print a verdict that reads like "cast untouched".
-            return {"ok": False, "mode": "refused", "reason": "counters_before_unreadable",
+            return {"ok": False, "mode": "refused", "reason": reason,
                     "hint": "capture --phase pre first; its counters block is the baseline"}
-        baseline = loaded
+        baseline, baseline_gates = loaded["counters"], loaded["gates"]
+    expect_version, expect_source = resolve_expect_version(args.expect_version, baseline_gates)
+    gates = read_gates(expect_version=expect_version, expect_schema=args.expect_schema,
+                       logs=logs, expect_version_source=expect_source)
 
     try:
         conn = ReadOnlyConn(gain.read_only_session(db, _db_url(args.db_url),
@@ -653,6 +929,10 @@ def build(args) -> dict[str, Any]:
         ownership = read_ledger_ownership(conn, job_ids)
         schema = read_schema(conn)
         writes = read_writes(conn, job_ids, args.since_moment)
+        settings_events = read_settings_events(
+            conn, args.since_moment,
+            switch_keys=WAVE_SWITCH_KEYS.get(args.expect_mode, MODE_SWITCH_KEYS))
+        cast_audit = read_cast_audit(conn, args.since_moment, run_ids)
         counters = read_counters(conn)
         settings = read_settings(conn)
     except Exception as exc:
@@ -673,6 +953,7 @@ def build(args) -> dict[str, Any]:
                                             in ("done", "failed", "skipped")])},
               "gates": gates, "schema": schema, "settings": settings, "logs": logs,
               "counters": counters, "writes": writes, "ledger_ownership": ownership,
+              "settings_events": settings_events, "cast_audit": cast_audit,
               "cohort": cohort_coverage(cohort, jobs, decisions)}
     report.update(classify(jobs, decisions, ledgers, since=args.since_moment))
     stops, findings = stops_for(phase=args.phase, report=report, baseline=baseline,
@@ -685,8 +966,8 @@ def build(args) -> dict[str, Any]:
 
 _PRINT_KEYS = ("ok", "mode", "phase", "since", "expect_mode", "verdict", "stops", "findings",
                "scope", "gates", "schema", "settings", "logs", "counters", "writes", "cohort",
-               "categories", "films", "by_reason", "attribution", "moments",
-               "ledger_ownership")
+               "categories", "films", "by_reason", "attribution", "moments", "settings_events",
+               "cast_audit", "ledger_ownership")
 
 
 def printable(report: dict[str, Any]) -> dict[str, Any]:
@@ -731,8 +1012,12 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--ids-file", help="Cohort file with one film id per line (read only)")
     parser.add_argument("--logs", action="append", default=[],
                         help="Worker log capture to count failure markers in (repeatable)")
-    parser.add_argument("--counters-before", help="Before-capture JSON of the cast counters")
-    parser.add_argument("--expect-version", default=EXPECTED_VERSION)
+    parser.add_argument("--counters-before",
+                        help="Before-capture JSON: the --phase pre report, or its counters block")
+    parser.add_argument("--expect-version", default=None,
+                        help=f"The release this trial is scoped to (default: the --phase pre"
+                             f" capture, else this checkout's VERSION"
+                             f" {EXPECTED_VERSION or 'unreadable'})")
     parser.add_argument("--expect-schema", type=int, default=EXPECTED_SCHEMA)
     parser.add_argument("--expect-mode", default="shadow", choices=("shadow", "off", "auto"),
                         help="The auto-cast mode this trial promised; shadow keeps no artifact")

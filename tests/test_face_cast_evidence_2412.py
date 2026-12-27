@@ -16,6 +16,7 @@ import uuid
 from unittest.mock import patch
 
 from common.cast_merge import SCENE_CAST_EVIDENCE_KEY
+from common.face_run_attribution import new_run_token
 from common.video_face_evidence import store_moments
 from common.face_cast_auto import (
     INDEPENDENT_METADATA_EVIDENCE_FLAG,
@@ -32,6 +33,19 @@ _MODEL = "buffalo_l"
 _FP = "0123456789abcdef"
 _ALICE = "stashdb:alice"
 _VIDEO = "telegram:-100:20:1"
+
+
+#: The run one fixture filed a job's moments and decision row under.
+#:
+#: The gate reads a ledger only under the token it is handed, so a fixture that wants a
+#: qualifying wave has to leave an attributed run behind the way a real run does - the
+#: pre-0060 rows a reviewer's history view still reads certify nothing to the gate. One
+#: token per job, so the write and the read name the same attempt.
+_LEDGER_TOKENS: dict[str, str] = {}
+
+
+def _run_token_for(job_id: object) -> str:
+    return _LEDGER_TOKENS.setdefault(str(job_id), new_run_token())
 
 
 class FaceCastEvidence2412Test(PgTestCase):
@@ -120,7 +134,7 @@ class FaceCastEvidence2412Test(PgTestCase):
             # left in the database, so a gate test that is not about that rule has to
             # leave a readable ledger behind - the way a real run does.
             with self.conn:
-                store_moments(self.conn, job_id=job_id, video_id=video_id,
+                store_moments(self.conn, job_id=job_id, run_token=_run_token_for(job_id), video_id=video_id,
                               moments=[{"timestamp_seconds": stamp, "box_min_side": 96,
                                         "detector_score": 0.8,
                                         "image_bytes": ("crop-%s" % stamp).encode()
@@ -148,13 +162,13 @@ class FaceCastEvidence2412Test(PgTestCase):
     def _apply(self, env: dict, *, job_id: str = "job-1", video_id: str = _VIDEO) -> dict:
         with patch.dict(os.environ, _process_env(env), clear=True):
             return evaluate_and_apply_face_cast(
-                self.conn, job_id=job_id, video_id=video_id,
+                self.conn, job_id=job_id, run_token=_run_token_for(job_id), video_id=video_id,
                 summary=self._summary(), shadow_payload=self._payload())
 
     def _preview(self, env: dict, *, job_id: str = "job-1", video_id: str = _VIDEO) -> dict:
         with patch.dict(os.environ, _process_env(env), clear=True):
             return dry_run_cast_qualification(
-                self.conn, job_id=job_id, video_id=video_id,
+                self.conn, job_id=job_id, run_token=_run_token_for(job_id), video_id=video_id,
                 summary=self._summary(), shadow_payload=self._payload())
 
     # ---------------------------------------------------------------- positive

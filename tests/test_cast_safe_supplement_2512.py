@@ -38,6 +38,7 @@ from common.face_cast_auto import (
     normalize_source_key,
     revert_face_cast_decision,
 )
+from common.face_run_attribution import new_run_token
 from common.video_face_evidence import store_moments
 from pg_helper import PgTestCase
 from test_face_cast_auto import _process_env
@@ -49,6 +50,19 @@ ALICE = "stashdb:alice"
 ALICE_NAME = "Alice Able"
 CAROL = "stashdb:carol"
 CAROL_NAME = "Carol Cross"
+
+
+#: The run one fixture filed a job's moments and decision row under.
+#:
+#: The gate reads a ledger only under the token it is handed, so a fixture that wants a
+#: qualifying wave has to leave an attributed run behind the way a real run does - the
+#: pre-0060 rows a reviewer's history view still reads certify nothing to the gate. One
+#: token per job, so the write and the read name the same attempt.
+_LEDGER_TOKENS: dict[str, str] = {}
+
+
+def _run_token_for(job_id: object) -> str:
+    return _LEDGER_TOKENS.setdefault(str(job_id), new_run_token())
 
 
 class CastSafeSupplement2512Test(PgTestCase):
@@ -125,9 +139,9 @@ class CastSafeSupplement2512Test(PgTestCase):
             "INSERT INTO video_face_decisions (job_id, phash_job_id, video_id, model_version, threshold, "
             "required_margin, level, reason, performer_id, score, support, frames_in, "
             "frames_without_face, frames_multiple_faces, frames_small_face, frames_invalid, "
-            "faces_usable) VALUES (%s, %s, %s, %s, 0.6, 0.2, 'auto', 'unambiguous', %s, 0.91, 2, "
-            "30, 2, 1, 0, 0, 27) ON CONFLICT (job_id) DO NOTHING",
-            (job_id, job_id, video_id, MODEL, ALICE),
+            "faces_usable, run_token) VALUES (%s, %s, %s, %s, 0.6, 0.2, 'auto', 'unambiguous', %s, 0.91, 2, "
+            "30, 2, 1, 0, 0, 27, %s) ON CONFLICT (job_id) DO NOTHING",
+            (job_id, job_id, video_id, MODEL, ALICE, _run_token_for(job_id)),
         )
 
     def _opt_in(self, video_id: str, *, allow_empty: bool = True) -> None:
@@ -146,7 +160,7 @@ class CastSafeSupplement2512Test(PgTestCase):
         """Two separated instants, the way the durable ledger records them."""
         with self.conn:
             store_moments(
-                self.conn, job_id=job_id, video_id=video_id,
+                self.conn, job_id=job_id, run_token=_run_token_for(job_id), video_id=video_id,
                 moments=[{"timestamp_seconds": stamp, "box_min_side": 96,
                           "detector_score": 0.8,
                           "image_bytes": ("crop-%s" % stamp).encode()}
@@ -191,12 +205,12 @@ class CastSafeSupplement2512Test(PgTestCase):
 
     def _preview(self, video_id: str, job_id: str) -> dict:
         with patch.dict(os.environ, self.env, clear=True):
-            return dry_run_cast_qualification(self.conn, job_id=job_id, video_id=video_id)
+            return dry_run_cast_qualification(self.conn, job_id=job_id, run_token=_run_token_for(job_id), video_id=video_id)
 
     def _apply(self, video_id: str, job_id: str, *, performer: str = ALICE) -> dict:
         with patch.dict(os.environ, self.env, clear=True):
             out = evaluate_and_apply_face_cast(
-                self.conn, job_id=job_id, video_id=video_id,
+                self.conn, job_id=job_id, run_token=_run_token_for(job_id), video_id=video_id,
                 summary={"level": "auto", "performer_id": performer, "score": 0.91,
                          "margin": 0.25, "support": 2},
                 shadow_payload={"model_version": MODEL,
@@ -352,8 +366,9 @@ class CastSafeSupplement2512Test(PgTestCase):
             "INSERT INTO video_face_decisions (job_id, phash_job_id, video_id, model_version, threshold, "
             "required_margin, level, reason, performer_id, score, support, frames_in, "
             "frames_without_face, frames_multiple_faces, frames_small_face, frames_invalid, "
-            "faces_usable) VALUES ('job-351b', 'job-351b', %s, %s, 0.6, 0.2, 'auto', 'unambiguous', %s, "
-            "0.91, 2, 30, 2, 1, 0, 0, 27)", (video_id, MODEL, ALICE),
+            "faces_usable, run_token) VALUES ('job-351b', 'job-351b', %s, %s, 0.6, 0.2, 'auto', "
+            "'unambiguous', %s, "
+            "0.91, 2, 30, 2, 1, 0, 0, 27, %s)", (video_id, MODEL, ALICE, _run_token_for("job-351b")),
         )
         self.conn.commit()
         self._moments("job-351b", video_id, [7.0, 22.0])
@@ -368,7 +383,10 @@ class CastSafeSupplement2512Test(PgTestCase):
                     with patch.dict(os.environ, self.env, clear=True):
                         with conn:
                             outcomes.append(evaluate_and_apply_face_cast(
-                                conn, job_id=job_id, video_id=video_id,
+                                conn,
+                                job_id=job_id,
+                                run_token=_run_token_for(job_id),
+                                video_id=video_id,
                                 summary={"level": "auto", "performer_id": ALICE,
                                          "score": 0.91, "margin": 0.25, "support": 2},
                                 shadow_payload={"model_version": MODEL,
@@ -422,7 +440,10 @@ class CastSafeSupplement2512Test(PgTestCase):
         self._ready(video_id, "job-361")
         with patch.dict(os.environ, self.env, clear=True):
             out = evaluate_and_apply_face_cast(
-                self.conn, job_id="job-361", video_id=video_id,
+                self.conn,
+                job_id="job-361",
+                run_token=_run_token_for("job-361"),
+                video_id=video_id,
                 summary={"level": "auto", "performer_id": ALICE, "score": 0.91,
                          "margin": 0.25, "support": 2},
                 shadow_payload={"model_version": MODEL,

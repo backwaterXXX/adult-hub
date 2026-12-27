@@ -35,7 +35,7 @@ services:
       start_period: 10s
 
   migration:
-    image: ${SYNC_IMAGE:-ghcr.io/backwaterxxx/adult-hub-sync:${APP_VERSION:-0.8.22}}
+    image: ${SYNC_IMAGE:-ghcr.io/backwaterxxx/adult-hub-sync:${APP_VERSION:-0.8.23}}
     build:
       context: .
       dockerfile: sync/Dockerfile
@@ -59,7 +59,7 @@ services:
       - ${STANDALONE_CONFIG_PATH:-./standalone/config.yaml}:/config/config.yaml:ro
 
   resolver:
-    image: ${RESOLVER_IMAGE:-ghcr.io/backwaterxxx/adult-hub-resolver:${APP_VERSION:-0.8.22}}
+    image: ${RESOLVER_IMAGE:-ghcr.io/backwaterxxx/adult-hub-resolver:${APP_VERSION:-0.8.23}}
     build:
       context: .
       dockerfile: resolver/Dockerfile
@@ -165,6 +165,9 @@ services:
       - PHASH_ML_FRAMES_DIR=${PHASH_ML_FRAMES_DIR:-/data/cache/phash-ml-frames}
       - FACE_CAST_AUTO_MODE=${FACE_CAST_AUTO_MODE:-off}
       - FACE_CAST_AUTO_APPLY_ENABLED=${FACE_CAST_AUTO_APPLY_ENABLED:-false}
+      # Command-line supervisors authorised for --supervised-off (default empty:
+      # nobody). An emergency --off needs no entry here.
+      - FACE_CAST_SUPERVISOR_ACTORS=${FACE_CAST_SUPERVISOR_ACTORS:-}
       # Evidence-v2 independent-metadata confirmation gate (default OFF).
       - FACE_CAST_INDEPENDENT_METADATA_EVIDENCE=${FACE_CAST_INDEPENDENT_METADATA_EVIDENCE:-false}
       # Alias-conflict attribution for auto cast (both default OFF). Off keeps
@@ -199,7 +202,7 @@ services:
 
 
   sync:
-    image: ${SYNC_IMAGE:-ghcr.io/backwaterxxx/adult-hub-sync:${APP_VERSION:-0.8.22}}
+    image: ${SYNC_IMAGE:-ghcr.io/backwaterxxx/adult-hub-sync:${APP_VERSION:-0.8.23}}
     build:
       context: .
       dockerfile: sync/Dockerfile
@@ -316,7 +319,7 @@ services:
 
 
   telegram-auth:
-    image: ${RESOLVER_IMAGE:-ghcr.io/backwaterxxx/adult-hub-resolver:${APP_VERSION:-0.8.22}}
+    image: ${RESOLVER_IMAGE:-ghcr.io/backwaterxxx/adult-hub-resolver:${APP_VERSION:-0.8.23}}
     build:
       context: .
       dockerfile: resolver/Dockerfile

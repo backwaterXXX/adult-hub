@@ -31,6 +31,17 @@ MIN_TEMPORAL_GAP_SECONDS = 1.0
 MAX_DRY_RUN_HOURS = 8760  # one year; matches the admin cohort-window resolver
 _DRY_RUN_SOURCES = frozenset({"phash-generation", "queue"})
 
+# Gate refusals for an unattributed or misbound evidence read (raport-revrc2-r4-2712 B1):
+# the reason a run is unattributed is not the reason a film held no moments, and an
+# operator reading the audit needs the two apart. Both stop the write.
+#
+# The codes deliberately avoid the word "token": ``tools``/admin overviews are scanned for
+# any token-shaped string so no attribution value or secret can reach a panel payload
+# (``test_admin_v2_phash_cast.test_overview_separates_sources_windows_and_never_leaks_biometrics``),
+# and a refusal must therefore name the condition rather than the field it is missing.
+REASON_RUN_TOKEN_MISSING = "evidence_run_unattributed"
+REASON_EVIDENCE_FILM_MISMATCH = "evidence_film_mismatch"
+
 # The cohort read resolves a decision's fingerprint task the way
 # ``_phash_job_for_decision`` does: the job the row names, or - for a face-only
 # decision, which never owns a fingerprint job - the film's own finished one. Without
@@ -337,10 +348,23 @@ def _ledger_temporal_verdict(
     absent ledger is a refusal rather than a fallthrough: the gate cannot claim two
     separated moments out of nothing. An empty stamp list sends the caller to the
     payload's own observations, which is the pre-ledger shape of a replay.
+
+    A ledger that came back *refused* is answered with the refusal, before the counts:
+    a caller that named no run, or whose moments were measured on another film, is told
+    which of the two it is, because ``absent`` alone would read as "this film held
+    nothing" and hide the caller's own gap.
     """
+    from common.video_face_evidence import (
+        LEDGER_REFUSAL_FILM_MISMATCH, LEDGER_REFUSAL_TOKEN_REQUIRED)
+
     ledger = shadow_payload.get("evidence_ledger")
     if not isinstance(ledger, dict):
         return None, []
+    refusal = ledger.get("refusal")
+    if refusal == LEDGER_REFUSAL_TOKEN_REQUIRED:
+        return REASON_RUN_TOKEN_MISSING, []
+    if refusal == LEDGER_REFUSAL_FILM_MISMATCH:
+        return REASON_EVIDENCE_FILM_MISMATCH, []
     if ledger.get("status") == "absent":
         return "evidence_moments_absent", []
     certified = ledger.get("independent_moment_count")
@@ -1369,12 +1393,64 @@ def evaluate_cast_qualification(
 
 # Columns a stored decision carries; enough to re-run the gate chain read-only.
 _DECISION_SELECT = (
-    "SELECT job_id, video_id, model_version, level, performer_id, support "
+    "SELECT job_id, video_id, model_version, level, performer_id, support, run_token "
     "FROM video_face_decisions WHERE {where} ORDER BY created_at DESC LIMIT 1"
 )
 
 
-def evidence_replay(conn: Any, job_id: str, model_version: Any) -> dict[str, Any]:
+def _refused_ledger(ledger: dict[str, Any], reason: str) -> dict[str, Any]:
+    """A ledger the caller may not count: nothing certified, no moments, and why.
+
+    The identity fields (job, film, run) stay on the answer so a reviewer can see what
+    was refused, while every count the gate would have used goes back to unknown - the
+    same shape ``load_moment_ledger`` gives its own refusals.
+    """
+    from common.video_face_evidence import LEDGER_ABSENT
+
+    return {**ledger, "refusal": reason, "status": LEDGER_ABSENT,
+            "independent_moment_count": None, "moments": [], "crops_retained": 0,
+            "crops_missing": 0}
+
+
+def _decision_run_token(run_token: Any) -> str | None:
+    """The token a decision path may read under: a real one, or nothing at all.
+
+    ``normalize_run_token`` refuses a value that is not a token, which is right for a
+    writer - a row must not be stamped with garbage - and wrong for a read. A caller that
+    hands the gate a malformed label has named no run, and naming no run is a refusal the
+    gate reports, not an exception on the way to one.
+    """
+    from common.face_run_attribution import normalize_run_token
+
+    try:
+        return normalize_run_token(run_token)
+    except ValueError:
+        return None
+
+
+def bind_ledger_film(ledger: dict[str, Any], *, video_id: str | None) -> dict[str, Any]:
+    """Keep a run's ledger only while it is a ledger about the film being decided.
+
+    A token names one attempt, and an attempt belongs to one task and one film, so
+    ``run_token`` alone cannot answer "these moments are about *this* film". Moments this
+    run wrote for a different film are found by the exact-token read - they are really
+    its rows - and they certify nothing about the film a cast is being added to. A
+    refusal already on the ledger is kept; this only ever adds one.
+    """
+    from common.video_face_evidence import LEDGER_REFUSAL_FILM_MISMATCH
+
+    if not isinstance(ledger, dict) or ledger.get("refusal"):
+        return ledger
+    film = str(ledger.get("video_id") or "").strip()
+    wanted = str(video_id or "").strip()
+    if film and wanted and film != wanted:
+        return _refused_ledger(ledger, LEDGER_REFUSAL_FILM_MISMATCH)
+    return ledger
+
+
+def evidence_replay(conn: Any, job_id: str, model_version: Any,
+                    run_token: str | None = None, *,
+                    video_id: str | None = None) -> dict[str, Any]:
     """The gate input rebuilt from what the run left behind.
 
     The frame directory is gone by the time a stored decision is replayed, so the
@@ -1383,10 +1459,21 @@ def evidence_replay(conn: Any, job_id: str, model_version: Any) -> dict[str, Any
     pass - is what makes a replay mean something. ``observations`` carries the
     certified stamps so the production gap rule still runs on real numbers, and
     ``evidence_ledger`` carries the absent/zero distinction.
-    """
-    from common.video_face_evidence import load_moment_ledger
 
-    ledger = load_moment_ledger(conn, job_id)
+    The read is the strict one: it happens under the run token the caller names, for the
+    film the caller names, and under no other authority. A replay that names no run -
+    missing, empty or blank - is refused rather than answered from the newest ledger on
+    the job, and so is a replay pointed at rows a different attempt wrote. The pre-0060
+    rows that name no run are refused here as well: they are the history a reviewer of
+    this film gets to see through the display read (``TOKEN_POLICY_LEGACY``), not proof
+    that the decision being replayed ever measured anything.
+    """
+    from common.video_face_evidence import TOKEN_POLICY_REQUIRED, load_moment_ledger
+
+    ledger = bind_ledger_film(
+        load_moment_ledger(conn, job_id, run_token=_decision_run_token(run_token),
+                           run_token_policy=TOKEN_POLICY_REQUIRED),
+        video_id=video_id)
     return {"model_version": str(model_version or ""),
             "observations": [{"timestamp_seconds": item["timestamp_seconds"]}
                              for item in ledger["moments"]
@@ -1396,6 +1483,7 @@ def evidence_replay(conn: Any, job_id: str, model_version: Any) -> dict[str, Any
 
 def _decision_payloads(
     conn: Any, *, job_id: str | None, video_id: str | None,
+    run_token: str | None = None,
 ) -> tuple[dict[str, Any], dict[str, Any], str | None] | None:
     row = None
     if job_id:
@@ -1407,12 +1495,20 @@ def _decision_payloads(
     summary = {"level": str(row[3] or "no_result"), "performer_id": str(row[4] or ""),
                "support": int(row[5] or 0)}
     stored_job = str(row[0]) if row[0] is not None else None
-    return summary, evidence_replay(conn, stored_job or "", row[2]), stored_job
+    # The decision row carries the run it was made on, which is the token a replay of
+    # that decision has to read under. A caller that names its own run is asking about
+    # its own attempt, so its token wins and a foreign decision row simply has no
+    # ledger under it; neither case ever reaches "whatever is newest on this job".
+    token = _decision_run_token(run_token if run_token is not None else row[6])
+    film = str(video_id or row[1] or "").strip()
+    return summary, evidence_replay(conn, stored_job or "", row[2], run_token=token,
+                                    video_id=film or None), stored_job
 
 
 def _dry_run_resolve_targets(
     conn: Any, job_id: str, video_id: str,
     summary: dict[str, Any] | None, shadow_payload: dict[str, Any] | None,
+    run_token: str | None = None,
 ) -> tuple[str, str, dict[str, Any] | None, dict[str, Any] | None, dict[str, Any] | None]:
     """Resolve (target_job, target_video, summary, shadow_payload, early_answer).
 
@@ -1422,7 +1518,8 @@ def _dry_run_resolve_targets(
     target_video, target_job = str(video_id or "").strip(), str(job_id or "").strip()
     if summary is None or shadow_payload is None:
         payloads = _decision_payloads(conn, job_id=target_job or None,
-                                      video_id=target_video or None)
+                                      video_id=target_video or None,
+                                      run_token=run_token)
         if payloads is None:
             return target_job, target_video, None, None, {
                 "status": "not_found", "verdict": "blocked", "reason": "decision_not_recorded",
@@ -1457,6 +1554,7 @@ def dry_run_cast_qualification(
     video_id: str | None = None,
     summary: dict[str, Any] | None = None,
     shadow_payload: dict[str, Any] | None = None,
+    run_token: str | None = None,
 ) -> dict[str, Any]:
     """What the auto path would record for one film, with nothing written.
 
@@ -1467,11 +1565,18 @@ def dry_run_cast_qualification(
     counters and no quota - so a revocation racing this call can make the
     answer stale until the next one. Answers use the stored decision row - and
     the job it was recorded for - when no live summary is handed in.
+
+    ``run_token`` names the run a preview stands in for. It decides which attempt's
+    ledger a stored-only replay reads, exactly as the writer would: no token, the newest
+    rows on the job, and the pre-0060 rows that name no run certify nothing. A preview
+    handed a live summary still grades that payload, because asking "what would this
+    measurement do" is the reason a caller supplies one - and a preview cannot write.
     """
     if not job_id and not video_id:
         raise ValueError("dry_run_cast_qualification needs job_id or video_id")
     target_job, target_video, summary, shadow_payload, early = _dry_run_resolve_targets(
-        conn, str(job_id or ""), str(video_id or ""), summary, shadow_payload)
+        conn, str(job_id or ""), str(video_id or ""), summary, shadow_payload,
+        run_token=run_token)
     if early is not None:
         return early
 
@@ -1510,7 +1615,11 @@ def dry_run_cast_qualification(
     q = evaluate_cast_qualification(
         conn, video_row=video_row,
         job_id=target_job,
-        summary=summary, shadow_payload=shadow_payload,
+        summary=summary,
+        # A preview of a live payload stays a preview: it grades what the caller handed
+        # in, which is the point of asking before a run files anything. Only the stored
+        # replay above is token-bound, and nothing here can write.
+        shadow_payload=shadow_payload,
         lock=False,
     )
     verdict = q["verdict"]
@@ -1586,7 +1695,8 @@ def dry_run_recent_qualifications(
         where += " AND j.source_kind = %s"
         params.append(str(source))
     rows = conn.execute(
-        f"SELECT d.job_id, d.video_id, d.model_version, d.level, d.performer_id, d.support "
+        f"SELECT d.job_id, d.video_id, d.model_version, d.level, d.performer_id, d.support, "
+        f"d.run_token "
         f"FROM video_face_decisions d {PHASH_JOB_OF_DECISION} "
         f"{where} ORDER BY d.created_at DESC LIMIT %s",
         (face_only.FACE_ONLY_SOURCE, list(face_only.LIVE_PHASH_KINDS),
@@ -1605,12 +1715,17 @@ def dry_run_recent_qualifications(
     by_verdict: dict[str, int] = {}
     by_reason: dict[str, int] = {}
     items: list[dict[str, Any]] = []
-    for job_id, row_video_id, model_version, level, performer_id, support in rows:
+    for job_id, row_video_id, model_version, level, performer_id, support, token in rows:
         summary = {"level": str(level or "no_result"), "performer_id": str(performer_id or ""),
                    "support": int(support or 0)}
         result = dry_run_cast_qualification(
             conn, job_id=str(job_id), video_id=str(row_video_id),
-            summary=summary, shadow_payload=evidence_replay(conn, str(job_id), model_version),
+            summary=summary,
+            # Each stored decision is replayed on the run it names and the film it names,
+            # so a cohort never borrows the moments of a newer attempt - or of a run it
+            # cannot name - to look qualified.
+            shadow_payload=evidence_replay(conn, str(job_id), model_version,
+                                           run_token=token, video_id=str(row_video_id)),
         )
         verdict = str(result["verdict"])
         reason = str(result.get("reason") or "would_apply")
@@ -1800,7 +1915,8 @@ def independent_evidence_impact(
 
 def _gated_shadow_payload(conn: Any, *, job_id: str, mode: str,
                           shadow_payload: dict[str, Any],
-                          run_token: str | None = None) -> dict[str, Any]:
+                          run_token: str | None = None,
+                          video_id: str | None = None) -> dict[str, Any]:
     """The payload the gates see, with the durable ledger under a write mode.
 
     Only ``auto`` is widened, because only ``auto`` can write: the temporal gate has to
@@ -1812,15 +1928,27 @@ def _gated_shadow_payload(conn: Any, *, job_id: str, mode: str,
 
     SHADOW is left alone on purpose. It counts what a write *would* have needed and keeps
     no crops at all, so demanding a durable ledger from it would turn every pilot verdict
-    into ``evidence_moments_absent`` and measure nothing. A caller that already supplied a
-    ledger (the stored-only replay) keeps its own read.
+    into ``evidence_moments_absent`` and measure nothing, and the stored-only replay of a
+    past decision keeps its own read there. Under ``auto`` no caller-supplied ledger
+    survives: the dict a caller hands is a claim, not a read, so it is replaced with what
+    the row-holding table actually says (raport-finalrev B1) - otherwise a payload could
+    carry a legacy or foreign ledger straight past the token and film binding below.
+
+    A write mode is read under the token it names and nothing else (raport-revrc2-r4-2712
+    B1): handed no token, an empty or a blank one, the ledger read is refused outright -
+    not the newest attempt, and not the pre-0060 rows that name no run. Those rows are a
+    reviewer's history of the film, which the display read still serves, and they are not
+    proof of what this write measured. ``video_id`` binds the rows to the film being
+    decided, so a token whose moments belong to another film certifies nothing here.
     """
-    if mode != "auto" or isinstance(shadow_payload.get("evidence_ledger"), dict):
+    if mode != "auto":
         return shadow_payload
-    from common.video_face_evidence import load_moment_ledger
+    from common.video_face_evidence import TOKEN_POLICY_REQUIRED, load_moment_ledger
 
     return {**shadow_payload,
-            "evidence_ledger": load_moment_ledger(conn, job_id, run_token=run_token)}
+            "evidence_ledger": bind_ledger_film(load_moment_ledger(
+                conn, job_id, run_token=_decision_run_token(run_token),
+                run_token_policy=TOKEN_POLICY_REQUIRED), video_id=video_id)}
 
 
 def evaluate_and_apply_face_cast(
@@ -1837,10 +1965,11 @@ def evaluate_and_apply_face_cast(
 
     ``job_mode`` is the mode the job started in. It caps what this call may do, so a
     panel switch in the middle of a job cannot turn a measurement into a write.
-    ``run_token`` attributes the evidence this gate is judged on to one attempt: without
-    it a write could be certified by moments an earlier run recorded and this one only
-    read back. The gates themselves live in :func:`evaluate_cast_qualification`, the
-    single chain shared with the dry-run preview.
+    ``run_token`` attributes the evidence this gate is judged on to one attempt and is
+    required for the attempt to be judged at all: a write with no token, a blank one, or
+    one whose moments belong to another film or another run, is refused. The gates
+    themselves live in :func:`evaluate_cast_qualification`, the single chain shared with
+    the dry-run preview.
     """
     settings = load_face_cast_settings(conn)
     performer_id = str(summary.get("performer_id") or "").strip()
@@ -1890,7 +2019,8 @@ def evaluate_and_apply_face_cast(
         conn, video_row=video_row, job_id=job_id, summary=summary,
         shadow_payload=_gated_shadow_payload(conn, job_id=job_id, mode=mode,
                                              shadow_payload=shadow_payload,
-                                             run_token=run_token),
+                                             run_token=run_token,
+                                             video_id=str(video_id)),
         inputs=inputs,
     )
     if mode == "auto":
@@ -2178,4 +2308,49 @@ def revert_face_cast_batch(
         "reverted": sum(1 for i in items if i["status"] in {"reverted", "would_revert"}),
         "conflicts": sum(1 for i in items if i["status"] == "conflict"),
         "items": items,
+    }
+
+
+def describe_cast_batch(conn: Any, batch_id: str) -> dict[str, Any]:
+    """Read-only accounting for the one batch ``batch_id`` names.
+
+    A caller that runs unattended has to distinguish "this batch has nothing to
+    undo" from "this identifier names no batch at all", because neither may be
+    answered by widening the selection. ``known`` is false only when no audit row
+    carries the identifier; ``revertible`` counts the applied rows a revert would
+    still take back, ``reverted`` the ones a previous run already took back.
+    """
+    rows = conn.execute(
+        "SELECT outcome, decided_by, "
+        "COUNT(*) FILTER (WHERE reverted_at IS NULL) AS pending, "
+        "COUNT(*) FILTER (WHERE reverted_at IS NOT NULL) AS reverted "
+        "FROM face_cast_decisions_audit WHERE batch_id = %s "
+        "GROUP BY outcome, decided_by",
+        (str(batch_id),),
+    ).fetchall()
+    outcomes: dict[str, int] = {}
+    writers: set[str] = set()
+    pending = reverted = 0
+    for row in rows:
+        outcome, decided_by = str(row[0]), str(row[1] or "")
+        open_count, undone_count = int(row[2]), int(row[3])
+        outcomes[outcome] = outcomes.get(outcome, 0) + open_count + undone_count
+        writers.add(decided_by)
+        if outcome == "applied":
+            pending += open_count
+            reverted += undone_count
+        elif outcome == "reverted":
+            # The undo path flips ``outcome`` as it stamps ``reverted_at``, so a batch that
+            # was already taken back only appears under "reverted". Counting it here is what
+            # lets ``--revert-batch`` say "already reverted" instead of the false "this batch
+            # applied no cast rows" in an unattended close-out report.
+            reverted += open_count + undone_count
+    return {
+        "batch_id": str(batch_id),
+        "known": bool(rows),
+        "rows": sum(outcomes.values()),
+        "revertible": pending,
+        "reverted": reverted,
+        "outcomes": outcomes,
+        "decided_by": sorted(writers),
     }

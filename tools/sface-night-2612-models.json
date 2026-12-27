@@ -1,0 +1,32 @@
+[
+  {
+    "name": "sface",
+    "backbone": "MobileFaceNet 2021dec",
+    "kind": "sface_recognizer",
+    "role": "embedding",
+    "license": "Apache-2.0",
+    "weights": "models/face_recognition_sface_2021dec.onnx",
+    "sha256": "0ba9fbfa01b5270c96627c4ef784da859931e02f04419c829e83484087c34e79",
+    "size": [
+      112,
+      112
+    ],
+    "path_env": "FACE_RECOGNIZER_MODEL",
+    "digest_env": "FACE_RECOGNIZER_SHA256"
+  },
+  {
+    "name": "yunet",
+    "backbone": "YuNet 2026may",
+    "kind": "face_detector",
+    "role": "detection",
+    "license": "Apache-2.0",
+    "weights": "models/face_detection_yunet_2026may.onnx",
+    "sha256": "ebafce4e3c118d6554634be5c27ab333b4c047a9a8c3faf1d7cf93101c22f0f0",
+    "size": [
+      320,
+      320
+    ],
+    "path_env": "FACE_DETECTOR_MODEL",
+    "digest_env": "FACE_DETECTOR_SHA256"
+  }
+]

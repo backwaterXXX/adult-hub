@@ -16,6 +16,7 @@ from common.face_cast_auto import (
     revert_face_cast_decision,
 )
 from common.performer_lookalikes import audit_freshness
+from common.face_run_attribution import new_run_token
 from common.video_face_evidence import store_moments
 from pg_helper import PgTestCase
 from resolver.face_shadow import evaluate_face_shadow
@@ -39,6 +40,19 @@ def _process_env(values: dict[str, str]) -> dict[str, str]:
     missing ``DATABASE_URL`` for the rest of the run.
     """
     return {**{name: os.environ[name] for name in _KEPT_ENV if name in os.environ}, **values}
+
+
+#: The run one fixture filed a job's moments and decision row under.
+#:
+#: The gate reads a ledger only under the token it is handed, so a fixture that wants a
+#: qualifying wave has to leave an attributed run behind the way a real run does - the
+#: pre-0060 rows a reviewer's history view still reads certify nothing to the gate. One
+#: token per job, so the write and the read name the same attempt.
+_LEDGER_TOKENS: dict[str, str] = {}
+
+
+def _run_token_for(job_id: object) -> str:
+    return _LEDGER_TOKENS.setdefault(str(job_id), new_run_token())
 
 
 class FaceCastAutoTest(PgTestCase):
@@ -141,7 +155,7 @@ class FaceCastAutoTest(PgTestCase):
         is certified by - observations in a payload are what a run believes, not what it
         proved.
         """
-        store_moments(self.conn, job_id=job_id, video_id=video_id, model_version=self.MODEL,
+        store_moments(self.conn, job_id=job_id, run_token=_run_token_for(job_id), video_id=video_id, model_version=self.MODEL,
                       moments=[{"moment_ordinal": 1, "timestamp_seconds": 5.0,
                                 "box_min_side": 96, "image_bytes": b"crop-one"},
                                {"moment_ordinal": 2, "timestamp_seconds": 20.0,
@@ -196,7 +210,12 @@ class FaceCastAutoTest(PgTestCase):
         vid = "telegram:-100:20:1"
         with patch.dict(os.environ, _process_env({}), clear=True):
             res_off = evaluate_and_apply_face_cast(
-                self.conn, job_id="job-1", video_id=vid, summary=self._summary(), shadow_payload=self._payload(),
+                self.conn,
+                job_id="job-1",
+                run_token=_run_token_for("job-1"),
+                video_id=vid,
+                summary=self._summary(),
+                shadow_payload=self._payload(),
             )
         self.assertEqual(res_off["mode"], "off")
         self.assertFalse(res_off["changed"])
@@ -204,7 +223,12 @@ class FaceCastAutoTest(PgTestCase):
         # Auto requested while kill-switch false -> blocked
         with patch.dict(os.environ, _process_env(self._env("auto", "false")), clear=True):
             res_ks = evaluate_and_apply_face_cast(
-                self.conn, job_id="job-1", video_id=vid, summary=self._summary(), shadow_payload=self._payload(),
+                self.conn,
+                job_id="job-1",
+                run_token=_run_token_for("job-1"),
+                video_id=vid,
+                summary=self._summary(),
+                shadow_payload=self._payload(),
             )
             self.conn.commit()
         self.assertEqual((res_ks["outcome"], res_ks["reason"]), ("blocked", "kill_switch_off"))
@@ -213,7 +237,12 @@ class FaceCastAutoTest(PgTestCase):
         # Shadow mode simulates without modifying cast
         with patch.dict(os.environ, _process_env(self._env("shadow", "false")), clear=True):
             res_shadow = evaluate_and_apply_face_cast(
-                self.conn, job_id="job-1", video_id=vid, summary=self._summary(), shadow_payload=self._payload(),
+                self.conn,
+                job_id="job-1",
+                run_token=_run_token_for("job-1"),
+                video_id=vid,
+                summary=self._summary(),
+                shadow_payload=self._payload(),
             )
             self.conn.commit()
         self.assertEqual(res_shadow["outcome"], "shadow_would_apply")
@@ -224,7 +253,12 @@ class FaceCastAutoTest(PgTestCase):
         # Auto mode with kill-switch enabled writes cast additively & syncs trigger
         with patch.dict(os.environ, _process_env(self._env("auto", "true")), clear=True):
             res_auto = evaluate_and_apply_face_cast(
-                self.conn, job_id="job-1", video_id=vid, summary=self._summary(), shadow_payload=self._payload(),
+                self.conn,
+                job_id="job-1",
+                run_token=_run_token_for("job-1"),
+                video_id=vid,
+                summary=self._summary(),
+                shadow_payload=self._payload(),
             )
             self.conn.commit()
         self.assertEqual((res_auto["outcome"], res_auto["cast_action"]), ("applied", "cast_first"))
@@ -242,7 +276,12 @@ class FaceCastAutoTest(PgTestCase):
         # Idempotent re-run does nothing
         with patch.dict(os.environ, _process_env(self._env("auto", "true")), clear=True):
             res_again = evaluate_and_apply_face_cast(
-                self.conn, job_id="job-1", video_id=vid, summary=self._summary(), shadow_payload=self._payload(),
+                self.conn,
+                job_id="job-1",
+                run_token=_run_token_for("job-1"),
+                video_id=vid,
+                summary=self._summary(),
+                shadow_payload=self._payload(),
             )
         self.assertFalse(res_again["changed"])
         self.assertEqual(res_again["outcome"], "already_applied")
@@ -252,7 +291,10 @@ class FaceCastAutoTest(PgTestCase):
         self._seed_ready_environment(video_id="telegram:-100:20:10", job_id="j10", opt_in_performer=False)
         with patch.dict(os.environ, _process_env(self._env("auto", "true")), clear=True):
             r1 = evaluate_and_apply_face_cast(
-                self.conn, job_id="j10", video_id="telegram:-100:20:10",
+                self.conn,
+                job_id="j10",
+                run_token=_run_token_for("j10"),
+                video_id="telegram:-100:20:10",
                 summary=self._summary(), shadow_payload=self._payload(),
             )
         self.assertEqual(r1["reason"], "performer_not_opted_in")
@@ -263,7 +305,10 @@ class FaceCastAutoTest(PgTestCase):
         )
         with patch.dict(os.environ, _process_env(self._env("auto", "true")), clear=True):
             r2 = evaluate_and_apply_face_cast(
-                self.conn, job_id="j11", video_id="telegram:-100:20:11",
+                self.conn,
+                job_id="j11",
+                run_token=_run_token_for("j11"),
+                video_id="telegram:-100:20:11",
                 summary=self._summary(), shadow_payload=self._payload(),
             )
         self.assertEqual(r2["reason"], "material_not_opted_in")
@@ -276,7 +321,10 @@ class FaceCastAutoTest(PgTestCase):
         self.conn.commit()
         with patch.dict(os.environ, _process_env(self._env("auto", "true")), clear=True):
             r2_chan = evaluate_and_apply_face_cast(
-                self.conn, job_id="j11", video_id="telegram:-100:20:11",
+                self.conn,
+                job_id="j11",
+                run_token=_run_token_for("j11"),
+                video_id="telegram:-100:20:11",
                 summary=self._summary(), shadow_payload=self._payload(),
             )
         self.assertEqual(r2_chan["reason"], "source_not_opted_in")
@@ -287,7 +335,10 @@ class FaceCastAutoTest(PgTestCase):
         )
         with patch.dict(os.environ, _process_env(self._env("auto", "true")), clear=True):
             r3 = evaluate_and_apply_face_cast(
-                self.conn, job_id="j12", video_id="telegram:-100:20:12",
+                self.conn,
+                job_id="j12",
+                run_token=_run_token_for("j12"),
+                video_id="telegram:-100:20:12",
                 summary=self._summary(), shadow_payload=self._payload(),
             )
         self.assertEqual(r3["reason"], "promo_or_compilation_excluded")
@@ -298,7 +349,10 @@ class FaceCastAutoTest(PgTestCase):
         )
         with patch.dict(os.environ, _process_env(self._env("auto", "true")), clear=True):
             r4 = evaluate_and_apply_face_cast(
-                self.conn, job_id="j13", video_id="telegram:-100:20:13",
+                self.conn,
+                job_id="j13",
+                run_token=_run_token_for("j13"),
+                video_id="telegram:-100:20:13",
                 summary=self._summary(), shadow_payload=self._payload(),
             )
         self.assertEqual(r4["reason"], "no_independent_confirmation")
@@ -317,7 +371,10 @@ class FaceCastAutoTest(PgTestCase):
         self.conn.commit()
         with patch.dict(os.environ, _process_env(self._env("auto", "true")), clear=True):
             r5 = evaluate_and_apply_face_cast(
-                self.conn, job_id="j14", video_id="telegram:-100:20:14",
+                self.conn,
+                job_id="j14",
+                run_token=_run_token_for("j14"),
+                video_id="telegram:-100:20:14",
                 summary=self._summary(), shadow_payload=self._payload(),
             )
         self.assertEqual(r5["reason"], "rejected_or_skipped_claim")
@@ -331,14 +388,17 @@ class FaceCastAutoTest(PgTestCase):
         self.conn.commit()
         with patch.dict(os.environ, _process_env(self._env("auto", "true")), clear=True):
             r6 = evaluate_and_apply_face_cast(
-                self.conn, job_id="j15", video_id="telegram:-100:20:15",
+                self.conn,
+                job_id="j15",
+                run_token=_run_token_for("j15"),
+                video_id="telegram:-100:20:15",
                 summary=self._summary(), shadow_payload=self._payload(),
             )
         self.assertEqual(r6["reason"], "manual_override_present")
 
         # 7. Insufficient temporal gap (< 1.0s) - measured on the durable moments
         self._seed_ready_environment(video_id="telegram:-100:20:16", job_id="j16")
-        store_moments(self.conn, job_id="j16", video_id="telegram:-100:20:16",
+        store_moments(self.conn, job_id="j16", run_token=_run_token_for("j16"), video_id="telegram:-100:20:16",
                       model_version=self.MODEL,
                       moments=[{"moment_ordinal": 1, "timestamp_seconds": 5.0,
                                 "box_min_side": 96, "image_bytes": b"crop-a"},
@@ -347,7 +407,10 @@ class FaceCastAutoTest(PgTestCase):
         self.conn.commit()
         with patch.dict(os.environ, _process_env(self._env("auto", "true")), clear=True):
             r7 = evaluate_and_apply_face_cast(
-                self.conn, job_id="j16", video_id="telegram:-100:20:16",
+                self.conn,
+                job_id="j16",
+                run_token=_run_token_for("j16"),
+                video_id="telegram:-100:20:16",
                 summary=self._summary(), shadow_payload=self._payload(gap=15.0),
             )
         self.assertEqual(r7["reason"], "insufficient_temporal_gap",
@@ -360,7 +423,10 @@ class FaceCastAutoTest(PgTestCase):
         self.conn.commit()
         with patch.dict(os.environ, _process_env(self._env("auto", "true")), clear=True):
             r7b = evaluate_and_apply_face_cast(
-                self.conn, job_id="j18", video_id="telegram:-100:20:18",
+                self.conn,
+                job_id="j18",
+                run_token=_run_token_for("j18"),
+                video_id="telegram:-100:20:18",
                 summary=self._summary(), shadow_payload=self._payload(),
             )
             self.conn.commit()
@@ -381,7 +447,10 @@ class FaceCastAutoTest(PgTestCase):
         self.conn.commit()
         with patch.dict(os.environ, _process_env(self._env("auto", "true")), clear=True):
             r8 = evaluate_and_apply_face_cast(
-                self.conn, job_id="j17", video_id="telegram:-100:20:17",
+                self.conn,
+                job_id="j17",
+                run_token=_run_token_for("j17"),
+                video_id="telegram:-100:20:17",
                 summary=self._summary(), shadow_payload=self._payload(),
             )
         self.assertEqual(r8["reason"], "lookalike_excluded")
@@ -429,7 +498,11 @@ class FaceCastAutoTest(PgTestCase):
         self.conn.commit()
         with patch.dict(os.environ, _process_env(self._env("auto", "true")), clear=True):
             pending = evaluate_and_apply_face_cast(
-                self.conn, job_id="job-1", video_id=vid, summary=self._summary(),
+                self.conn,
+                job_id="job-1",
+                run_token=_run_token_for("job-1"),
+                video_id=vid,
+                summary=self._summary(),
                 shadow_payload=self._payload())
         self.assertEqual(pending["outcome"], "blocked")
         self.assertEqual(pending.get("reason"), "no_independent_confirmation")
@@ -438,7 +511,11 @@ class FaceCastAutoTest(PgTestCase):
         self.conn.commit()
         with patch.dict(os.environ, _process_env(self._env("auto", "true")), clear=True):
             accepted = evaluate_and_apply_face_cast(
-                self.conn, job_id="job-1", video_id=vid, summary=self._summary(),
+                self.conn,
+                job_id="job-1",
+                run_token=_run_token_for("job-1"),
+                video_id=vid,
+                summary=self._summary(),
                 shadow_payload=self._payload())
         self.assertEqual(accepted["outcome"], "applied")
         self.assertEqual(accepted.get("confirming_source"), "metadata_review:stashdb")
@@ -450,7 +527,11 @@ class FaceCastAutoTest(PgTestCase):
         self.conn.commit()
         with patch.dict(os.environ, _process_env(self._env("auto", "true")), clear=True):
             prefixed = evaluate_and_apply_face_cast(
-                self.conn, job_id="job-1", video_id=vid, summary=self._summary(),
+                self.conn,
+                job_id="job-1",
+                run_token=_run_token_for("job-1"),
+                video_id=vid,
+                summary=self._summary(),
                 shadow_payload=self._payload())
         self.assertEqual(prefixed["outcome"], "applied")
         self.assertEqual(prefixed.get("confirming_source"), "metadata_review:stashdb")
@@ -463,7 +544,11 @@ class FaceCastAutoTest(PgTestCase):
         self.conn.commit()
         with patch.dict(os.environ, _process_env(self._env("auto", "true")), clear=True):
             proposal = evaluate_and_apply_face_cast(
-                self.conn, job_id="job-1", video_id=vid, summary=self._summary(),
+                self.conn,
+                job_id="job-1",
+                run_token=_run_token_for("job-1"),
+                video_id=vid,
+                summary=self._summary(),
                 shadow_payload=self._payload())
         self.assertEqual(proposal["outcome"], "blocked")
         self.assertEqual(self._cast_after(vid), [])
@@ -473,7 +558,11 @@ class FaceCastAutoTest(PgTestCase):
         self.conn.commit()
         with patch.dict(os.environ, _process_env(self._env("auto", "true")), clear=True):
             approved = evaluate_and_apply_face_cast(
-                self.conn, job_id="job-1", video_id=vid, summary=self._summary(),
+                self.conn,
+                job_id="job-1",
+                run_token=_run_token_for("job-1"),
+                video_id=vid,
+                summary=self._summary(),
                 shadow_payload=self._payload())
         self.assertEqual(approved["outcome"], "applied")
         self.assertEqual(approved.get("confirming_source"), "cast_proposal:stashdb")
@@ -489,7 +578,11 @@ class FaceCastAutoTest(PgTestCase):
         self.conn.commit()
         with patch.dict(os.environ, _process_env(self._env("auto", "true")), clear=True):
             conflict = evaluate_and_apply_face_cast(
-                self.conn, job_id="job-1", video_id=vid, summary=self._summary(),
+                self.conn,
+                job_id="job-1",
+                run_token=_run_token_for("job-1"),
+                video_id=vid,
+                summary=self._summary(),
                 shadow_payload=self._payload())
         self.assertEqual(conflict["outcome"], "blocked")
         self.assertEqual(conflict.get("reason"), "conflicting_metadata_sources")
@@ -502,7 +595,11 @@ class FaceCastAutoTest(PgTestCase):
         self.conn.commit()
         with patch.dict(os.environ, _process_env(self._env("auto", "true")), clear=True):
             names = evaluate_and_apply_face_cast(
-                self.conn, job_id="job-1", video_id=vid, summary=self._summary(),
+                self.conn,
+                job_id="job-1",
+                run_token=_run_token_for("job-1"),
+                video_id=vid,
+                summary=self._summary(),
                 shadow_payload=self._payload())
         self.assertEqual(names["outcome"], "blocked")
         self.assertEqual(names.get("reason"), "conflicting_metadata_sources")
@@ -515,7 +612,11 @@ class FaceCastAutoTest(PgTestCase):
         self.conn.commit()
         with patch.dict(os.environ, _process_env(self._env("auto", "true")), clear=True):
             reviews = evaluate_and_apply_face_cast(
-                self.conn, job_id="job-1", video_id=vid, summary=self._summary(),
+                self.conn,
+                job_id="job-1",
+                run_token=_run_token_for("job-1"),
+                video_id=vid,
+                summary=self._summary(),
                 shadow_payload=self._payload())
         self.assertEqual(reviews["outcome"], "blocked")
         self.assertEqual(reviews.get("reason"), "conflicting_metadata_sources")
@@ -528,7 +629,11 @@ class FaceCastAutoTest(PgTestCase):
         self.conn.commit()
         with patch.dict(os.environ, _process_env(self._env("auto", "true")), clear=True):
             rejected = evaluate_and_apply_face_cast(
-                self.conn, job_id="job-1", video_id=vid, summary=self._summary(),
+                self.conn,
+                job_id="job-1",
+                run_token=_run_token_for("job-1"),
+                video_id=vid,
+                summary=self._summary(),
                 shadow_payload=self._payload())
         self.assertEqual(rejected["outcome"], "blocked")
         self.assertEqual(rejected.get("reason"), "rejected_or_skipped_claim")
@@ -540,7 +645,11 @@ class FaceCastAutoTest(PgTestCase):
         self.conn.commit()
         with patch.dict(os.environ, _process_env(self._env("auto", "true")), clear=True):
             shared = evaluate_and_apply_face_cast(
-                self.conn, job_id="job-1", video_id=vid, summary=self._summary(),
+                self.conn,
+                job_id="job-1",
+                run_token=_run_token_for("job-1"),
+                video_id=vid,
+                summary=self._summary(),
                 shadow_payload=self._payload())
         self.assertEqual(shared["outcome"], "blocked")
         self.assertEqual(shared.get("reason"), "rejected_or_skipped_claim")
@@ -551,7 +660,11 @@ class FaceCastAutoTest(PgTestCase):
         vid = "telegram:-100:20:1"
         with patch.dict(os.environ, _process_env(self._env("auto", "true")), clear=True):
             applied = evaluate_and_apply_face_cast(
-                self.conn, job_id="job-1", video_id=vid, summary=self._summary(),
+                self.conn,
+                job_id="job-1",
+                run_token=_run_token_for("job-1"),
+                video_id=vid,
+                summary=self._summary(),
                 shadow_payload=self._payload())
         self.assertEqual(applied["outcome"], "applied")
 
@@ -563,7 +676,11 @@ class FaceCastAutoTest(PgTestCase):
 
         with patch.dict(os.environ, _process_env(self._env("auto", "true")), clear=True):
             replay = evaluate_and_apply_face_cast(
-                self.conn, job_id="job-1", video_id=vid, summary=self._summary(),
+                self.conn,
+                job_id="job-1",
+                run_token=_run_token_for("job-1"),
+                video_id=vid,
+                summary=self._summary(),
                 shadow_payload=self._payload())
         self.assertEqual(replay["outcome"], "already_reverted")
         self.assertEqual(self._cast_after(vid), [], "a replay must not restore a reverted cast")
@@ -591,7 +708,11 @@ class FaceCastAutoTest(PgTestCase):
 
         with patch.dict(os.environ, _process_env(self._env("auto", "true")), clear=True):
             after_conflict = evaluate_and_apply_face_cast(
-                self.conn, job_id="job-1", video_id=vid, summary=self._summary(),
+                self.conn,
+                job_id="job-1",
+                run_token=_run_token_for("job-1"),
+                video_id=vid,
+                summary=self._summary(),
                 shadow_payload=self._payload())
         self.assertEqual(after_conflict["outcome"], "already_applied")
         row = self.conn.execute(
@@ -606,7 +727,11 @@ class FaceCastAutoTest(PgTestCase):
         self.conn.commit()
         with patch.dict(os.environ, _process_env(self._env("auto", "true")), clear=True):
             fresh = evaluate_and_apply_face_cast(
-                self.conn, job_id="job-1", video_id=vid, summary=self._summary(),
+                self.conn,
+                job_id="job-1",
+                run_token=_run_token_for("job-1"),
+                video_id=vid,
+                summary=self._summary(),
                 shadow_payload=self._payload())
         self.assertEqual(fresh["outcome"], "applied")
         self.conn.execute(
@@ -630,7 +755,12 @@ class FaceCastAutoTest(PgTestCase):
         )
         with patch.dict(os.environ, _process_env(self._env("auto", "true")), clear=True):
             applied = evaluate_and_apply_face_cast(
-                self.conn, job_id="j20", video_id=vid, summary=self._summary(), shadow_payload=self._payload(),
+                self.conn,
+                job_id="j20",
+                run_token=_run_token_for("j20"),
+                video_id=vid,
+                summary=self._summary(),
+                shadow_payload=self._payload(),
             )
             self.conn.commit()
         self.assertEqual(applied["cast_action"], "cast_widened")
@@ -653,7 +783,10 @@ class FaceCastAutoTest(PgTestCase):
         self._seed_ready_environment(video_id="telegram:-100:20:21", job_id="j21", run_id="batch-78")
         with patch.dict(os.environ, _process_env(self._env("auto", "true")), clear=True):
             app2 = evaluate_and_apply_face_cast(
-                self.conn, job_id="j21", video_id="telegram:-100:20:21",
+                self.conn,
+                job_id="j21",
+                run_token=_run_token_for("j21"),
+                video_id="telegram:-100:20:21",
                 summary=self._summary(), shadow_payload=self._payload(),
             )
             self.conn.commit()
@@ -687,7 +820,7 @@ class FaceCastAutoTest(PgTestCase):
                 try:
                     with c:
                         out = evaluate_and_apply_face_cast(
-                            c, job_id=jid, video_id=vid,
+                            c, job_id=jid, run_token=_run_token_for(jid), video_id=vid,
                             summary=self._summary(), shadow_payload=self._payload(),
                         )
                     results.append(out)
@@ -790,7 +923,12 @@ class FaceCastAutoTest(PgTestCase):
         # Channel opt-in without material opt-in is refused
         with patch.dict(os.environ, _process_env(self._env("auto", "true")), clear=True):
             res_mat = evaluate_and_apply_face_cast(
-                self.conn, job_id="j40", video_id=vid, summary=self._summary(), shadow_payload=self._payload(),
+                self.conn,
+                job_id="j40",
+                run_token=_run_token_for("j40"),
+                video_id=vid,
+                summary=self._summary(),
+                shadow_payload=self._payload(),
             )
         self.assertEqual(res_mat["reason"], "material_not_opted_in")
 
@@ -807,7 +945,12 @@ class FaceCastAutoTest(PgTestCase):
         self.conn.commit()
         with patch.dict(os.environ, _process_env(self._env("auto", "true")), clear=True):
             r_self = evaluate_and_apply_face_cast(
-                self.conn, job_id="j41", video_id=vid_self, summary=self._summary(), shadow_payload=self._payload(),
+                self.conn,
+                job_id="j41",
+                run_token=_run_token_for("j41"),
+                video_id=vid_self,
+                summary=self._summary(),
+                shadow_payload=self._payload(),
             )
         self.assertEqual(r_self["reason"], "no_independent_confirmation")
 
@@ -837,7 +980,12 @@ class FaceCastAutoTest(PgTestCase):
         self.assertEqual(fresh["reason"], "ready_gallery_lost_or_degraded")
         with patch.dict(os.environ, _process_env(self._env("auto", "true")), clear=True):
             r_stale = evaluate_and_apply_face_cast(
-                self.conn, job_id="j42", video_id=vid_stale, summary=self._summary(), shadow_payload=self._payload(),
+                self.conn,
+                job_id="j42",
+                run_token=_run_token_for("j42"),
+                video_id=vid_stale,
+                summary=self._summary(),
+                shadow_payload=self._payload(),
             )
         self.assertEqual(r_stale["reason"], "stale_lookalike_audit")
 
@@ -853,6 +1001,11 @@ class FaceCastAutoTest(PgTestCase):
         self.conn.commit()
         with patch.dict(os.environ, _process_env(self._env("auto", "true")), clear=True):
             r_rev = evaluate_and_apply_face_cast(
-                self.conn, job_id="j43", video_id=vid_rev, summary=self._summary(), shadow_payload=self._payload(),
+                self.conn,
+                job_id="j43",
+                run_token=_run_token_for("j43"),
+                video_id=vid_rev,
+                summary=self._summary(),
+                shadow_payload=self._payload(),
             )
         self.assertEqual(r_rev["reason"], "material_not_opted_in")

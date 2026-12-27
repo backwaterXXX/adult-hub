@@ -88,6 +88,9 @@ services:
       - PHASH_ML_FRAMES_DIR=${PHASH_ML_FRAMES_DIR:-/data/cache/phash-ml-frames}
       - FACE_CAST_AUTO_MODE=${FACE_CAST_AUTO_MODE:-off}
       - FACE_CAST_AUTO_APPLY_ENABLED=${FACE_CAST_AUTO_APPLY_ENABLED:-false}
+      # Command-line supervisors the owner authorised for --supervised-off (default
+      # empty: nobody). An emergency --off needs no entry here.
+      - FACE_CAST_SUPERVISOR_ACTORS=${FACE_CAST_SUPERVISOR_ACTORS:-}
       # Evidence-v2 independent-metadata confirmation gate (default OFF). When
       # off the v0.8.17 legacy confirmation path runs unchanged.
       - FACE_CAST_INDEPENDENT_METADATA_EVIDENCE=${FACE_CAST_INDEPENDENT_METADATA_EVIDENCE:-false}

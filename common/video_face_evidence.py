@@ -431,8 +431,70 @@ def load_evidence(conn, job_id: str, *, run_number: int | None = None
     return None
 
 
+#: How a read without a ``run_token`` may attribute the rows it finds.
+#:
+#: ``legacy``  - take the newest attempt and say so (``attribution``
+#:               ``"unattributed-latest"``); the pre-0060 display read, where a
+#:               caller showing "the ledger of this job" is asking a different
+#:               question than a run asking whether *it* left evidence.
+#: ``owned``   - the newest attempt is accepted only while its rows name no run
+#:               at all; rows that already belong to a named run are refused as
+#:               that run's evidence, which is the borrowed proof a replay must
+#:               never accept.
+#: ``required`` - the caller is a decision path: an AUTO write or a replay of a stored
+#:               decision. It has to name the run it is judging, and a read that names
+#:               no run answers nothing at all - not the newest attempt, and not the
+#:               pre-0060 rows that name no run either, because a count taken from
+#:               either is a ledger this caller cannot show it wrote.
+TOKEN_POLICY_LEGACY = "legacy"
+TOKEN_POLICY_OWNED = "owned"
+TOKEN_POLICY_REQUIRED = "required"
+TOKEN_POLICIES = (TOKEN_POLICY_LEGACY, TOKEN_POLICY_OWNED, TOKEN_POLICY_REQUIRED)
+
+#: Why a ledger read came back with nothing in it. ``absent`` alone cannot tell a job
+#: that was never measured from a read the caller was not entitled to make, and the
+#: night report of 26.12 confused exactly those two.
+LEDGER_REFUSAL_TOKEN_REQUIRED = "run_token_required"
+LEDGER_REFUSAL_OTHER_RUN = "ledger_of_another_run"
+LEDGER_REFUSAL_FILM_MISMATCH = "ledger_film_mismatch"
+
+
+def _empty_ledger(job: str) -> dict[str, Any]:
+    """The answer of a read that found no moments to count."""
+    return {"job_id": job, "video_id": None, "run_number": None, "status": LEDGER_ABSENT,
+            "independent_moment_count": None, "crops_retained": 0, "crops_missing": 0,
+            "moments": [], "model_version": None, "created_at": None, "run_token": None,
+            "attribution": "none", "refusal": None}
+
+
+def _run_number_rows(conn, job: str, token: str, *, policy: str) -> tuple[list[Any], str | None]:
+    """The rows one run wrote on one job, and the reason there are none.
+
+    ``absent`` on its own reads as "this film was never measured", which is how a ledger
+    belonging to another attempt got mistaken for this one's; a read that asked for a run
+    and found the job holding someone else's moments says so instead. The display read
+    (``legacy``) is left the plain answer, because the question it asks has no run in it.
+    """
+    rows = conn.execute(_LEDGER_RUN_SELECT, (job, token, job, token)).fetchall()
+    if rows or policy == TOKEN_POLICY_LEGACY:
+        return rows, None
+    held = conn.execute("SELECT 1 FROM video_face_evidence WHERE job_id = %s LIMIT 1",
+                        (job,)).fetchone()
+    return rows, (LEDGER_REFUSAL_OTHER_RUN if held is not None else None)
+
+
+def _latest_run_number(conn, job: str, run_number: int | None) -> int | None:
+    """Which attempt a read without a token is looking at: the one asked for, or the newest."""
+    if run_number is not None:
+        return int(run_number)
+    row = conn.execute("SELECT max(run_number) FROM video_face_evidence WHERE job_id = %s",
+                       (job,)).fetchone()
+    return None if row is None or row[0] is None else int(row[0])
+
+
 def load_moment_ledger(conn, job_id: str, *, run_number: int | None = None,
-                       run_token: str | None = None) -> dict[str, Any]:
+                       run_token: str | None = None,
+                       run_token_policy: str = TOKEN_POLICY_LEGACY) -> dict[str, Any]:
     """Every moment one job recorded, with the unknown/zero split preserved.
 
     ``status`` is ``absent`` when nothing was ever written - then
@@ -442,36 +504,51 @@ def load_moment_ledger(conn, job_id: str, *, run_number: int | None = None,
     not kept - one picture per run is the rule - so a reviewer can tell a thin sample
     from a moment that was never measured.
 
-    ``run_token`` restricts the read to the rows that run wrote: no token, no ledger,
-    even when the job has a full history underneath it. That is the question a run has
-    to ask about itself ("did *I* leave evidence"), and it is the one ``run_number``
-    cannot answer, because a run number belongs to whichever attempt numbered itself
-    last.
+    ``run_token`` restricts the read to the rows that run wrote, and
+    ``run_token_policy`` decides what a read *without* one is worth: a run asking
+    about itself gets ``absent`` rather than a borrowed ledger, while the plain
+    "what is stored for this job" view stays available. The answer always carries
+    ``attribution``, so no caller has to guess whether the moments it is counting
+    were written by the run it is judging.
+
+    A refusal is the whole answer under ``required``: no rows are read, so the
+    ``absent``/``zero`` split of the history a job really left behind stays untouched for
+    the display reads that ask for it.
     """
     job = str(job_id or "").strip()
     token = normalize_run_token(run_token)
-    empty = {"job_id": job, "video_id": None, "run_number": None, "status": LEDGER_ABSENT,
-             "independent_moment_count": None, "crops_retained": 0, "crops_missing": 0,
-             "moments": [], "model_version": None, "created_at": None, "run_token": None}
+    policy = str(run_token_policy or TOKEN_POLICY_LEGACY)
+    if policy not in TOKEN_POLICIES:
+        raise ValueError(f"Unknown run token policy: {policy}")
+    empty = _empty_ledger(job)
     if not job:
         return empty
+    if token is None and policy == TOKEN_POLICY_REQUIRED:
+        # Nothing is read, so nothing is borrowed: neither the newest attempt nor the
+        # pre-0060 rows that name no run can certify a caller that cannot say which run
+        # it is judging. The refusal is the answer, not a step towards a fallback.
+        return {**empty, "refusal": LEDGER_REFUSAL_TOKEN_REQUIRED}
+    attribution = "run-token" if token is not None else (
+        "run-number" if run_number is not None else "unattributed-latest")
     if token is not None:
-        rows = conn.execute(_LEDGER_RUN_SELECT, (job, token, job, token)).fetchall()
+        rows, refusal = _run_number_rows(conn, job, token, policy=policy)
+        if refusal:
+            return {**empty, "refusal": refusal}
         if not rows:
             return empty
         wanted = int(rows[0][0])
     else:
-        wanted = None if run_number is None else int(run_number)
+        wanted = _latest_run_number(conn, job, run_number)
         if wanted is None:
-            row = conn.execute(
-                "SELECT max(run_number) FROM video_face_evidence WHERE job_id = %s", (job,),
-            ).fetchone()
-            if row is None or row[0] is None:
-                return empty
-            wanted = int(row[0])
+            return empty
         rows = conn.execute(_LEDGER_SELECT, (job, wanted)).fetchall()
         if not rows:
             return empty
+    owner = None if rows[0][10] is None else str(rows[0][10])
+    if token is None and policy == TOKEN_POLICY_OWNED and owner is not None:
+        # The rows name a run this caller cannot account for, so they are that
+        # run's evidence and not an answer about the caller's attempt.
+        return {**empty, "refusal": LEDGER_REFUSAL_OTHER_RUN}
     moments = [{"moment_ordinal": int(row[1]),
                 "timestamp_seconds": None if row[3] is None else float(row[3]),
                 "box_min_side": None if row[4] is None else int(row[4]),
@@ -492,12 +569,15 @@ def load_moment_ledger(conn, job_id: str, *, run_number: int | None = None,
         "moments": moments,
         "model_version": rows[0][8],
         "created_at": rows[0][9],
-        "run_token": None if rows[0][10] is None else str(rows[0][10]),
+        "run_token": owner,
+        "attribution": attribution,
+        "refusal": None,
     }
 
 
 def recorded_moment_timestamps(conn, job_id: str, *, run_number: int | None = None,
-                               run_token: str | None = None) -> list[float]:
+                               run_token: str | None = None,
+                               run_token_policy: str = TOKEN_POLICY_LEGACY) -> list[float]:
     """The stamps of the certified moments, empty when nothing was recorded.
 
     Shaped like the ``observations`` list the auto-cast gate already walks, so a
@@ -509,7 +589,8 @@ def recorded_moment_timestamps(conn, job_id: str, *, run_number: int | None = No
     """
     return [float(item["timestamp_seconds"])
             for item in load_moment_ledger(conn, job_id, run_number=run_number,
-                                           run_token=run_token)["moments"]
+                                           run_token=run_token,
+                                           run_token_policy=run_token_policy)["moments"]
             if item["timestamp_seconds"] is not None]
 
 

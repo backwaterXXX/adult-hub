@@ -63,7 +63,8 @@ class StubConn:
     """
 
     def __init__(self, *, jobs=(), decisions=(), evidence=(), ownership=(), proposals=(),
-                 events=(), automation=(0, 0, 0), migrations=(), columns=(), counters=(0, 0, 0)):
+                 events=(), automation=(0, 0, 0), migrations=(), columns=(), counters=(0, 0, 0),
+                 setting_events=(), applied_audit=(0, 0)):
         self.rules = [
             ("FROM video_face_analysis_jobs", JOB_COLUMNS, list(jobs)),
             ("FROM video_face_decisions WHERE job_id", DECISION_COLUMNS, list(decisions)),
@@ -78,7 +79,12 @@ class StubConn:
              [(name,) for name in columns]),
             ("FROM video_performers", ("count",), [(counters[0],)]),
             ("FROM face_cast_eligible_performers", ("count",), [(counters[1],)]),
+            # The window read has to be offered before the count read: both name the same
+            # table, and the first marker that matches answers.
+            ("FROM face_cast_setting_events WHERE", ("before_settings", "after_settings"),
+             list(setting_events)),
             ("FROM face_cast_setting_events", ("count",), [(counters[2],)]),
+            ("FROM face_cast_decisions_audit", ("applied", "reverted"), [tuple(applied_audit)]),
             ("FROM video_face_evidence WHERE job_id", LEDGER_COLUMNS, list(evidence)),
         ]
         self.statements: list[str] = []
@@ -144,6 +150,7 @@ _CAPTURED = object()
 def replay(jobs=(), decisions=(), evidence=(), *, phase="post", proposals=(), events=(),
            automation=(0, 0, 0), counters=(0, 0, 0), expect_mode="off", migrations=(59, 60),
            columns=("analysis_job_id", "phash_job_id", "run_token"), logs=None,
+           setting_events=(), applied_audit=(0, 0),
            baseline=_CAPTURED, gates=None):
     """Run the report's own reads and gates over one scripted trial.
 
@@ -155,7 +162,8 @@ def replay(jobs=(), decisions=(), evidence=(), *, phase="post", proposals=(), ev
     inner = StubConn(jobs=jobs, decisions=decisions, evidence=evidence,
                      ownership=ownership_of(evidence, claims), proposals=proposals,
                      events=events, automation=automation, migrations=migrations,
-                     columns=columns, counters=counters)
+                     columns=columns, counters=counters, setting_events=setting_events,
+                     applied_audit=applied_audit)
     conn = trial.ReadOnlyConn(inner)
     report = {
         "phase": phase,
@@ -170,6 +178,8 @@ def replay(jobs=(), decisions=(), evidence=(), *, phase="post", proposals=(), ev
                          "log_unstored_writes": 0, "log_extraction_failures": 0},
         "counters": trial.read_counters(conn),
         "writes": trial.read_writes(conn, [str(row[0]) for row in jobs], SINCE),
+        "settings_events": trial.read_settings_events(conn, SINCE),
+        "cast_audit": trial.read_cast_audit(conn, SINCE),
         "ledger_ownership": trial.read_ledger_ownership(conn, [str(row[0]) for row in jobs]),
         "scope": {"runs_named": 1, "runs_seen": len({row[9] for row in jobs}),
                   "rows_closed": len([row for row in jobs if row[2] in

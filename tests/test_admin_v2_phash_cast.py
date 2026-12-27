@@ -11,6 +11,7 @@ from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
 from common.face_cast_auto import evaluate_and_apply_face_cast, normalize_source_key
+from common.face_run_attribution import new_run_token
 from common.video_face_evidence import store_moments
 from pg_helper import PgTestCase
 from resolver import admin_v2_phash_cast
@@ -54,6 +55,19 @@ def _build_client(db_url: str, *, denied: bool = False) -> TestClient:
     app = FastAPI()
     app.include_router(admin_v2_phash_cast.build_router(fake_admin))
     return TestClient(app)
+
+
+#: The run one fixture filed a job's moments and decision row under.
+#:
+#: The gate reads a ledger only under the token it is handed, so a fixture that wants a
+#: qualifying wave has to leave an attributed run behind the way a real run does - the
+#: pre-0060 rows a reviewer's history view still reads certify nothing to the gate. One
+#: token per job, so the write and the read name the same attempt.
+_LEDGER_TOKENS: dict[str, str] = {}
+
+
+def _run_token_for(job_id: object) -> str:
+    return _LEDGER_TOKENS.setdefault(str(job_id), new_run_token())
 
 
 class AdminV2PhashCastTest(PgTestCase):
@@ -113,7 +127,7 @@ class AdminV2PhashCastTest(PgTestCase):
         # only by the payload the caller handed over (raport-review59-2612 B3), so the
         # fixture files the two separated moments each of these runs measured.
         for job, film in (("j50-1", "telegram:-100:50:1"), ("j50-2", "telegram:-100:50:2")):
-            store_moments(self.conn, job_id=job, video_id=film, model_version=self.MODEL,
+            store_moments(self.conn, job_id=job, run_token=_run_token_for(job), video_id=film, model_version=self.MODEL,
                           moments=[{"moment_ordinal": 1, "timestamp_seconds": 2.0,
                                     "box_min_side": 96},
                                    {"moment_ordinal": 2, "timestamp_seconds": 12.0,
@@ -157,7 +171,7 @@ class AdminV2PhashCastTest(PgTestCase):
         }
         with patch.dict(os.environ, _process_env(env), clear=True):
             r_shadow = evaluate_and_apply_face_cast(
-                self.conn, job_id="j50-2", video_id="telegram:-100:50:2",
+                self.conn, job_id="j50-2", run_token=_run_token_for("j50-2"), video_id="telegram:-100:50:2",
                 summary={"level": "auto", "performer_id": "stashdb:clara", "support": 3},
                 shadow_payload={"model_version": self.MODEL, "observations": [{"timestamp": 2.0}, {"timestamp": 12.0}]},
             )
@@ -182,7 +196,7 @@ class AdminV2PhashCastTest(PgTestCase):
         env_auto = {**env, "FACE_CAST_AUTO_MODE": "auto", "FACE_CAST_AUTO_APPLY_ENABLED": "true"}
         with patch.dict(os.environ, _process_env(env_auto), clear=True):
             r_auto = evaluate_and_apply_face_cast(
-                self.conn, job_id="j50-1", video_id="telegram:-100:50:1",
+                self.conn, job_id="j50-1", run_token=_run_token_for("j50-1"), video_id="telegram:-100:50:1",
                 summary={"level": "auto", "performer_id": "stashdb:clara", "support": 3},
                 shadow_payload={"model_version": self.MODEL, "observations": [{"timestamp": 2.0}, {"timestamp": 12.0}]},
             )

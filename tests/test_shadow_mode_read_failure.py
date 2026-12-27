@@ -32,6 +32,7 @@ from common.face_cast_auto import evaluate_and_apply_face_cast, normalize_source
 from common.phash_schedule_face import load_face_cast_settings
 from pg_helper import PgTestCase
 from resolver import face_shadow
+from common.face_run_attribution import new_run_token
 
 VIDEO = "telegram:-100:31:1"
 MODEL = "buffalo_l"
@@ -51,6 +52,19 @@ CROP = base64.b64encode(bytes.fromhex(
 # A second, different picture: two observations that carry the *same* crop are the
 # same frame seen twice, and the ledger certifies one moment from them.
 CROP_ALT = base64.b64encode(base64.b64decode(CROP) + b"\x01").decode("ascii")
+
+
+#: The run one fixture filed a job's moments and decision row under.
+#:
+#: The gate reads a ledger only under the token it is handed, so a fixture that wants a
+#: qualifying wave has to leave an attributed run behind the way a real run does - the
+#: pre-0060 rows a reviewer's history view still reads certify nothing to the gate. One
+#: token per job, so the write and the read name the same attempt.
+_LEDGER_TOKENS: dict[str, str] = {}
+
+
+def _run_token_for(job_id: object) -> str:
+    return _LEDGER_TOKENS.setdefault(str(job_id), new_run_token())
 
 
 class ShadowModeReadFailureTest(PgTestCase):
@@ -317,7 +331,7 @@ class ShadowModeReadFailureTest(PgTestCase):
              patch("common.phash_schedule_face._read_db_settings",
                    return_value=(None, "unavailable")):
             outcome = evaluate_and_apply_face_cast(
-                self.conn, job_id="j31", video_id=VIDEO,
+                self.conn, job_id="j31", run_token=_run_token_for("j31"), video_id=VIDEO,
                 summary=summary, shadow_payload=self._payload(),
             )
         self.conn.commit()

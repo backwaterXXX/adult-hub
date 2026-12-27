@@ -39,6 +39,7 @@ from common.performer_identity_conflicts import (
 from common.performer_identity_links import collect_link_assertions, record_assertions
 from pg_helper import PgTestCase
 from test_face_cast_auto import _process_env
+from common.face_run_attribution import new_run_token
 
 _MODEL = "buffalo_l"
 _FP = "0123456789abcdef"
@@ -49,6 +50,19 @@ ALICE_TWIN = "fansdb:900"
 CARLA = "stashdb:carla"
 CARLA_GLUED = "fansdb:700"
 LOULOU = "fansdb:777"
+
+
+#: The run one fixture filed a job's moments and decision row under.
+#:
+#: The gate reads a ledger only under the token it is handed, so a fixture that wants a
+#: qualifying wave has to leave an attributed run behind the way a real run does - the
+#: pre-0060 rows a reviewer's history view still reads certify nothing to the gate. One
+#: token per job, so the write and the read name the same attempt.
+_LEDGER_TOKENS: dict[str, str] = {}
+
+
+def _run_token_for(job_id: object) -> str:
+    return _LEDGER_TOKENS.setdefault(str(job_id), new_run_token())
 
 
 class AliasConflict2512Test(PgTestCase):
@@ -173,7 +187,7 @@ class AliasConflict2512Test(PgTestCase):
         from common.video_face_evidence import store_moments
         with self.conn:
             store_moments(
-                self.conn, job_id="job-1", video_id=_VIDEO,
+                self.conn, job_id="job-1", run_token=_run_token_for("job-1"), video_id=_VIDEO,
                 moments=[{"timestamp_seconds": 5.0, "box_min_side": 96,
                           "detector_score": 0.8},
                          {"timestamp_seconds": 20.0, "box_min_side": 96,
@@ -242,14 +256,14 @@ class AliasConflict2512Test(PgTestCase):
                  performer_id: str = ALICE) -> dict:
         with patch.dict(os.environ,
                         _process_env(self._gate_env(flag=flag, scope=scope)), clear=True):
-            return dry_run_cast_qualification(self.conn, job_id="job-1", video_id=_VIDEO)
+            return dry_run_cast_qualification(self.conn, job_id="job-1", run_token=_run_token_for("job-1"), video_id=_VIDEO)
 
     def _apply(self, *, flag: bool = False, scope: bool = False,
                performer_id: str = ALICE) -> dict:
         with patch.dict(os.environ,
                         _process_env(self._gate_env(flag=flag, scope=scope)), clear=True):
             return evaluate_and_apply_face_cast(
-                self.conn, job_id="job-1", video_id=_VIDEO,
+                self.conn, job_id="job-1", run_token=_run_token_for("job-1"), video_id=_VIDEO,
                 summary={"level": "auto", "performer_id": performer_id, "score": 0.91,
                          "margin": 0.25, "support": 3},
                 shadow_payload={"model_version": _MODEL,
@@ -514,9 +528,16 @@ class AliasConflict2512Test(PgTestCase):
                 with patch.dict(os.environ,
                                 _process_env(self._gate_env(flag=flag)), clear=True):
                     preview = dry_run_cast_qualification(
-                        self.conn, job_id="job-1", video_id=_VIDEO)
+                        self.conn,
+                        job_id="job-1",
+                        run_token=_run_token_for("job-1"),
+                        video_id=_VIDEO
+                    )
                     applied = evaluate_and_apply_face_cast(
-                        self.conn, job_id="job-1", video_id=_VIDEO,
+                        self.conn,
+                        job_id="job-1",
+                        run_token=_run_token_for("job-1"),
+                        video_id=_VIDEO,
                         summary={"level": "auto", "performer_id": ALICE, "score": 0.91,
                                  "margin": 0.25, "support": 3},
                         shadow_payload={"model_version": _MODEL,

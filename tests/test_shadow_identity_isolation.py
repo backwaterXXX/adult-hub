@@ -18,6 +18,7 @@ import unittest
 from unittest.mock import patch
 
 from common.face_cast_auto import evaluate_and_apply_face_cast, normalize_source_key
+from common.face_run_attribution import new_run_token
 from common.video_face_evidence import store_moments
 from pg_helper import PgTestCase
 from resolver import face_shadow
@@ -25,6 +26,19 @@ from resolver import face_shadow
 VIDEO = "telegram:-100:30:1"
 MODEL = "buffalo_l"
 FP = "0123456789abcdef"
+
+
+#: The run one fixture filed a job's moments and decision row under.
+#:
+#: The gate reads a ledger only under the token it is handed, so a fixture that wants a
+#: qualifying wave has to leave an attributed run behind the way a real run does - the
+#: pre-0060 rows a reviewer's history view still reads certify nothing to the gate. One
+#: token per job, so the write and the read name the same attempt.
+_LEDGER_TOKENS: dict[str, str] = {}
+
+
+def _run_token_for(job_id: object) -> str:
+    return _LEDGER_TOKENS.setdefault(str(job_id), new_run_token())
 
 
 class ShadowIsolationTest(PgTestCase):
@@ -164,7 +178,7 @@ class ShadowIsolationTest(PgTestCase):
         """The durable ledger an auto write is graded on (raport-review59-2612 B3)."""
         stamps = [5.0, 25.0] if stamps is None else stamps
         with self.conn:
-            store_moments(self.conn, job_id=job_id, video_id=VIDEO,
+            store_moments(self.conn, job_id=job_id, run_token=_run_token_for(job_id), video_id=VIDEO,
                           moments=[{"timestamp_seconds": stamp, "box_min_side": 96,
                                     "detector_score": 0.8,
                                     "image_bytes": ("crop-%s" % stamp).encode()
@@ -200,7 +214,7 @@ class ShadowIsolationTest(PgTestCase):
             # read: the mode is resolved once, from the panel row and the kill switches.
             self._store_decision()
             outcome = evaluate_and_apply_face_cast(
-                self.conn, job_id="j30", video_id=VIDEO,
+                self.conn, job_id="j30", run_token=_run_token_for("j30"), video_id=VIDEO,
                 summary=self._summary(), shadow_payload=self._payload(),
             )
         self.conn.commit()
@@ -225,7 +239,7 @@ class ShadowIsolationTest(PgTestCase):
             # read: the mode is resolved once, from the panel row and the kill switches.
             self._store_decision()
             outcome = evaluate_and_apply_face_cast(
-                self.conn, job_id="j30", video_id=VIDEO,
+                self.conn, job_id="j30", run_token=_run_token_for("j30"), video_id=VIDEO,
                 summary=self._summary(), shadow_payload=self._payload(),
             )
         self.conn.commit()
@@ -244,7 +258,7 @@ class ShadowIsolationTest(PgTestCase):
             # read: the mode is resolved once, from the panel row and the kill switches.
             self._store_decision()
             outcome = evaluate_and_apply_face_cast(
-                self.conn, job_id="j30", video_id=VIDEO,
+                self.conn, job_id="j30", run_token=_run_token_for("j30"), video_id=VIDEO,
                 summary=self._summary(), shadow_payload=self._payload(),
             )
         self.conn.commit()
@@ -302,7 +316,7 @@ class ShadowIsolationTest(PgTestCase):
                     self.db_url, "j30", self._payload(), self._summary(),
                 )
                 evaluate_and_apply_face_cast(
-                    self.conn, job_id="j30", video_id=VIDEO,
+                    self.conn, job_id="j30", run_token=_run_token_for("j30"), video_id=VIDEO,
                     summary=self._summary(), shadow_payload=self._payload(),
                 )
                 # Each attempt commits like a finished job, so the next one is a
@@ -322,7 +336,7 @@ class ShadowIsolationTest(PgTestCase):
         self._settings("shadow")
         with patch.dict(os.environ, self._env(), clear=True):
             shadow = evaluate_and_apply_face_cast(
-                self.conn, job_id="j30", video_id=VIDEO,
+                self.conn, job_id="j30", run_token=_run_token_for("j30"), video_id=VIDEO,
                 summary=self._summary(), shadow_payload=self._payload(),
             )
         self.assertEqual(shadow["outcome"], "shadow_would_apply")
@@ -331,7 +345,7 @@ class ShadowIsolationTest(PgTestCase):
         self._record_moments()
         with patch.dict(os.environ, self._env(apply_enabled="true"), clear=True):
             auto = evaluate_and_apply_face_cast(
-                self.conn, job_id="j30", video_id=VIDEO,
+                self.conn, job_id="j30", run_token=_run_token_for("j30"), video_id=VIDEO,
                 summary=self._summary(), shadow_payload=self._payload(),
             )
         self.conn.commit()
@@ -358,7 +372,7 @@ class ShadowIsolationTest(PgTestCase):
         self._record_moments()
         with patch.dict(os.environ, self._env(apply_enabled="true"), clear=True):
             auto = evaluate_and_apply_face_cast(
-                self.conn, job_id="j30", video_id=VIDEO,
+                self.conn, job_id="j30", run_token=_run_token_for("j30"), video_id=VIDEO,
                 summary=self._summary(), shadow_payload=self._payload(),
             )
         self.conn.commit()
@@ -438,7 +452,10 @@ class ShadowIsolationTest(PgTestCase):
                        side_effect=RuntimeError("gallery read failed")):
                 with self.assertRaises(RuntimeError):
                     evaluate_and_apply_face_cast(
-                        self.conn, job_id="j30", video_id=VIDEO,
+                        self.conn,
+                        job_id="j30",
+                        run_token=_run_token_for("j30"),
+                        video_id=VIDEO,
                         summary=self._summary(), shadow_payload=self._payload(),
                     )
             self.conn.commit()

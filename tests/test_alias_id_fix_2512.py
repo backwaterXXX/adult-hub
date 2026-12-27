@@ -36,6 +36,7 @@ from common.performer_identity_conflicts import (
 from common.performer_identity_links import record_assertions
 from pg_helper import PgTestCase
 from test_face_cast_auto import _process_env
+from common.face_run_attribution import new_run_token
 
 COLLIDING = "fansdb:alice"  # same provider-local id, different provider
 
@@ -51,6 +52,19 @@ def _resolution(**overrides) -> dict:
     for key in dropped:
         base.pop(key, None)
     return base
+
+
+#: The run one fixture filed a job's moments and decision row under.
+#:
+#: The gate reads a ledger only under the token it is handed, so a fixture that wants a
+#: qualifying wave has to leave an attributed run behind the way a real run does - the
+#: pre-0060 rows a reviewer's history view still reads certify nothing to the gate. One
+#: token per job, so the write and the read name the same attempt.
+_LEDGER_TOKENS: dict[str, str] = {}
+
+
+def _run_token_for(job_id: object) -> str:
+    return _LEDGER_TOKENS.setdefault(str(job_id), new_run_token())
 
 
 class SceneCreditWriterTests(unittest.TestCase):
@@ -228,10 +242,13 @@ class CreditReaderTests(PgTestCase):
                 self.fixture._fixture(twin=False, glued=False, loulou=True)
                 with patch.dict(os.environ, _process_env({**self.fixture.env, **env}),
                                 clear=True):
-                    preview = dry_run_cast_qualification(self.conn, job_id="job-1",
+                    preview = dry_run_cast_qualification(self.conn, job_id="job-1", run_token=_run_token_for("job-1"),
                                                          video_id=seed._VIDEO)
                     applied = evaluate_and_apply_face_cast(
-                        self.conn, job_id="job-1", video_id=seed._VIDEO,
+                        self.conn,
+                        job_id="job-1",
+                        run_token=_run_token_for("job-1"),
+                        video_id=seed._VIDEO,
                         summary={"level": "auto", "performer_id": seed.ALICE, "score": 0.91,
                                  "margin": 0.25, "support": 3},
                         shadow_payload={"model_version": seed._MODEL,
