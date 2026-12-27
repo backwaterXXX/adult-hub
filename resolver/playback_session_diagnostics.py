@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from datetime import datetime, timezone
 import logging
+import re
 from typing import Any, Optional
 
 logger = logging.getLogger(__name__)
@@ -19,6 +20,134 @@ VALID_ROOT_CAUSES = frozenset({
 
 _UPSTREAM_FAILURE_STATUSES = frozenset({429, 502, 504})
 _SERVER_OVERLOAD_STATUSES = frozenset({425, 503})
+
+# Compact, additive, event-time server-load record written into the existing
+# resolver_usage_events.detail column at the moment the event happens (no schema
+# change).  Only non-personal scalars plus a UTC timestamp are stored so the
+# historical root cause can be anchored on the state that was available during
+# the session rather than the state of the server when an admin opens the panel.
+_EVENT_LOAD_MARKER = " srv1:"
+# Seconds and a zone are required: a minute- or second-truncated value is what the
+# column cap leaves behind, and half a date must never be published as an instant.
+_RECORDING_TS_RE = re.compile(
+    r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:?\d{2})$"
+)
+
+
+def _clean_scalar(value: Any, *, as_int: bool = False) -> Optional[float]:
+    """Coerce a telemetry scalar, treating blank/null sentinels as unknown."""
+    if value is None:
+        return None
+    text = str(value).strip()
+    if text == "" or text.lower() in {"null", "none", "nan"}:
+        return None
+    try:
+        return int(round(float(text))) if as_int else float(text)
+    except (TypeError, ValueError):
+        return None
+
+
+def _compact_load(snapshot: Optional[dict[str, Any]]) -> Optional[dict[str, Any]]:
+    """Reduce a governor snapshot to privacy-safe load scalars, or None when unreliable."""
+    snap = snapshot or {}
+    level = _clean_scalar(snap.get("level"), as_int=True)
+    cpu = _clean_scalar(snap.get("cpu_utilization"))
+    mem = _clean_scalar(snap.get("memory_utilization"))
+    if level is None and cpu is None and mem is None:
+        return None
+    return {
+        "level": level if level is not None else 0,
+        "cpu_utilization": cpu,
+        "memory_utilization": mem,
+    }
+
+
+def _format_iso_utc(when: Any) -> str:
+    if isinstance(when, datetime):
+        if when.tzinfo is None:
+            return when.isoformat() + "Z"
+        return when.astimezone(timezone.utc).isoformat().replace("+00:00", "Z")
+    return str(when)
+
+
+def build_event_load_token(snapshot: Optional[dict[str, Any]], *, when: Any = None) -> str:
+    """Serialize the *available* server load at event time; '' when nothing reliable."""
+    load = _compact_load(snapshot)
+    if load is None:
+        return ""
+    stamp = _format_iso_utc(when if when is not None else datetime.now(timezone.utc))
+    cpu = load["cpu_utilization"]
+    mem = load["memory_utilization"]
+    def num(v):
+        return "null" if v is None else f"{round(float(v), 3)}"
+    return f"{_EVENT_LOAD_MARKER}lvl={load['level']},cpu={num(cpu)},mem={num(mem)},t={stamp}"
+
+
+def _apply_load_field(out: dict[str, Any], key: str, raw: str) -> None:
+    if key == "lvl":
+        level = _clean_scalar(raw, as_int=True)
+        if level is not None:
+            out["level"] = level
+    elif key == "cpu":
+        out["cpu_utilization"] = _clean_scalar(raw)
+    elif key == "mem":
+        out["memory_utilization"] = _clean_scalar(raw)
+    elif key == "t":
+        # Rows written before the detail-budget fix carry a timestamp that the
+        # column cap sliced off mid-value; keep the load scalars but refuse to
+        # publish half a date as if it were a time.
+        if _RECORDING_TS_RE.match(raw):
+            out["recorded_at"] = raw
+
+
+def parse_event_load(detail: Any) -> Optional[dict[str, Any]]:
+    """Recover an event-time load record from a usage-event detail, if present."""
+    if not detail:
+        return None
+    text = str(detail)
+    idx = text.rfind(_EVENT_LOAD_MARKER)
+    if idx < 0:
+        return None
+    out: dict[str, Any] = {}
+    for part in text[idx + len(_EVENT_LOAD_MARKER):].split(","):
+        if "=" not in part:
+            continue
+        key, raw = part.split("=", 1)
+        _apply_load_field(out, key.strip(), raw.strip())
+    return out or None
+
+
+def event_time_server_load(
+    server_events: list[dict[str, Any]],
+    server_snapshot: Optional[dict[str, Any]] = None,
+) -> Optional[dict[str, Any]]:
+    """Worst-case server load evidenced *during the session*, never at read time.
+
+    An explicit ``server_snapshot`` is treated as an already event-scoped record
+    (used by direct callers/tests).  Otherwise the load is rebuilt only from
+    tokens persisted on the correlated events; absent those, load stays unknown.
+    """
+    if server_snapshot:
+        return _compact_load(server_snapshot)
+    records = [
+        parsed for parsed in (parse_event_load(ev.get("detail")) for ev in server_events) if parsed
+    ]
+    if not records:
+        return None
+    best = dict(records[0])
+    for parsed in records[1:]:
+        best["level"] = max(best.get("level") or 0, parsed.get("level") or 0)
+        for key in ("cpu_utilization", "memory_utilization"):
+            a, b = best.get(key), parsed.get(key)
+            if b is not None:
+                best[key] = b if a is None else max(a, b)
+    # The maxima above can come from different instants, so the record only keeps a
+    # timestamp when every contributing event names the same one; otherwise the panel
+    # would show a time that did not produce the load it displays.
+    stamps = [rec.get("recorded_at") for rec in records]
+    if len(records) > 1 and (any(s is None for s in stamps) or len(set(stamps)) > 1):
+        best.pop("recorded_at", None)
+    return best
 
 
 def infer_client_platform(explicit: Optional[str], user_agent: Optional[str]) -> str:
@@ -63,10 +192,16 @@ def classify_session_root_cause(
     start_times = [int(ev["start_ms"]) for ev in server_events if ev.get("start_ms") is not None]
     max_start_ms = max(start_times) if start_times else None
 
-    snap = server_snapshot or {}
-    gov_level = int(snap.get("level") or 0)
-    cpu_util = snap.get("cpu_utilization")
-    mem_util = snap.get("memory_utilization")
+    # Server saturation must be evidenced *during the session*: an overload status
+    # captured on the correlated events, or a load token persisted at event time.
+    # The live governor snapshot is deliberately NOT consulted here, otherwise a
+    # historical cause would silently track whatever the server is doing when the
+    # admin panel reads it.  When no reliable event-time load exists this stays
+    # unknown and only hard statuses (425/503) can assert server_overload.
+    load = event_time_server_load(server_events, server_snapshot) or {}
+    gov_level = int(load.get("level") or 0)
+    cpu_util = load.get("cpu_utilization")
+    mem_util = load.get("memory_utilization")
     server_saturated = (
         gov_level >= 2
         or (cpu_util is not None and float(cpu_util) >= 0.85)
@@ -182,7 +317,10 @@ def read_playback_sessions(
     """Read correlated client+server playback session history from PostgreSQL."""
     bounded_limit = max(1, min(int(limit), 100))
     bounded_offset = max(0, int(offset))
-    snap = server_snapshot if server_snapshot is not None else _current_server_snapshot()
+    # Live snapshot is kept only for the panel's *current* buffer advice header.
+    # It is intentionally never fed into per-session root-cause classification,
+    # which must rely on state recorded during the session itself.
+    live_snap = server_snapshot if server_snapshot is not None else _current_server_snapshot()
 
     quality_rows = conn.execute(
         "SELECT q.ts, EXTRACT(EPOCH FROM q.ts), q.session_id, q.device_id, q.user_agent, "
@@ -253,9 +391,12 @@ def read_playback_sessions(
             ended_epoch=float(row[1] or 0.0),
             duration_ms=session_dict["playback_duration_ms"],
         )
-        cause, reason = classify_session_root_cause(session_dict, matched_server, snap)
+        cause, reason = classify_session_root_cause(session_dict, matched_server)
         stalls_h = compute_stalls_per_hour(session_dict["rebuffer_count"], session_dict["playback_duration_ms"])
         server_start_ms = [ev["start_ms"] for ev in matched_server if ev.get("start_ms") is not None]
+        # Expose the event-time server state used for attribution, with its own
+        # timestamp; None means no reliable load was recorded for this session.
+        event_load = event_time_server_load(matched_server, None)
         session_dict.update({
             "root_cause": cause,
             "root_cause_reason": reason,
@@ -264,6 +405,7 @@ def read_playback_sessions(
             "server_bytes_sent": sum(ev["bytes_sent"] for ev in matched_server),
             "server_ttfb_max_ms": max(server_start_ms) if server_start_ms else None,
             "server_statuses": sorted({ev["status"] for ev in matched_server if ev["status"] >= 400}),
+            "server_load_at_event": event_load,
         })
         cause_counts[cause] = cause_counts.get(cause, 0) + 1
         enriched.append(session_dict)
@@ -297,6 +439,6 @@ def read_playback_sessions(
             "post_cancel_bytes": total_post_cancel,
             "cause_counts": cause_counts,
         },
-        "server_buffer_advice": snap.get("stream_advice"),
+        "server_buffer_advice": live_snap.get("stream_advice"),
         "sessions": filtered[bounded_offset:bounded_offset + bounded_limit],
     }

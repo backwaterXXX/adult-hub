@@ -27,6 +27,8 @@ import unittest
 from types import SimpleNamespace
 from unittest import mock
 
+from resolver import playback_session_diagnostics as diag
+from resolver import usage_stats
 from resolver.telegram_stream import ParallelTelegramStreamManager
 
 from tests.test_seek824_superseded_transfer import (
@@ -198,6 +200,98 @@ class SupersessionOwnershipTest(unittest.IsolatedAsyncioTestCase):
         )
         await gen.aclose()
         await other.aclose()
+
+
+class EventTimeRecordTests(unittest.TestCase):
+    """B4/B5: the persisted event-time load must not overstate what it knows."""
+
+    def _token(self, level, when):
+        return diag.build_event_load_token(
+            {"level": level, "cpu_utilization": 0.1 * level, "memory_utilization": 0.2 * level},
+            when=when,
+        )
+
+    def test_b4_partial_instants_are_kept_out_but_scalars_survive(self):
+        for raw in ("2026-12-27T20:30", "2026-12-27T20:30:00", "2026-12-27", "20261227T203000Z"):
+            parsed = diag.parse_event_load(f"hd{self._token(2, raw)}")
+            self.assertEqual(2, parsed["level"], raw)
+            self.assertNotIn("recorded_at", parsed, raw)
+
+    def test_b4_complete_instants_round_trip(self):
+        for raw in ("2026-12-27T20:30:00Z", "2026-12-27T20:30:00.250Z",
+                    "2026-12-27T21:30:00+01:00", "2026-12-27T20:30:00-0530"):
+            parsed = diag.parse_event_load(f"hd{self._token(2, raw)}")
+            self.assertEqual(raw, parsed.get("recorded_at"), raw)
+
+    def test_b5_worst_case_aggregate_does_not_borrow_another_events_time(self):
+        events = [
+            {"detail": "a" + self._token(1, "2026-12-27T20:30:00Z")},
+            {"detail": "b" + self._token(3, "2026-12-27T20:31:00Z")},
+        ]
+        agg = diag.event_time_server_load(events)
+        self.assertEqual(3, agg["level"])
+        self.assertNotIn("recorded_at", agg, "the aggregate names a time it cannot evidence")
+
+    def test_b5_single_or_unambiguous_time_still_publishes_its_timestamp(self):
+        one = diag.event_time_server_load([{"detail": "a" + self._token(3, "2026-12-27T20:31:00Z")}])
+        self.assertEqual("2026-12-27T20:31:00Z", one["recorded_at"])
+        same = diag.event_time_server_load([
+            {"detail": "a" + self._token(1, "2026-12-27T20:31:00Z")},
+            {"detail": "b" + self._token(3, "2026-12-27T20:31:00Z")},
+        ])
+        self.assertEqual(3, same["level"])
+        self.assertEqual("2026-12-27T20:31:00Z", same["recorded_at"])
+
+    def test_b5_records_without_a_time_stay_time_less(self):
+        events = [
+            {"detail": "a" + self._token(2, "2026-12-27T20:30")},
+            {"detail": "b" + self._token(3, "2026-12-27T20:31")},
+        ]
+        agg = diag.event_time_server_load(events)
+        self.assertEqual(3, agg["level"])
+        self.assertNotIn("recorded_at", agg)
+
+
+class StreamedLoadTimingTests(unittest.TestCase):
+    """The load record for a streamed response describes the response start."""
+
+    class _Gov:
+        def __init__(self):
+            self.level = 0
+
+        def snapshot(self):
+            return {"level": self.level, "cpu_utilization": 0.1, "memory_utilization": 0.2}
+
+    def test_load_is_sampled_at_the_start_of_the_body_not_after_it(self):
+        gov = self._Gov()
+
+        async def body():
+            yield b"abc"
+            gov.level = 3                       # the server gets busy mid-response
+            yield b"def"
+
+        request = SimpleNamespace(headers={}, client=SimpleNamespace(host="192.168.1.50"))
+        response = SimpleNamespace(status_code=206, body_iterator=body())
+        with mock.patch.object(usage_stats, "record_usage_event") as record, \
+                mock.patch("common.adaptive_throttle.get_default_governor", return_value=gov):
+            usage_stats.record_stream_usage(request, response, kind=usage_stats.KIND_PLAYBACK,
+                                            video_id="telegram:1:2")
+
+            async def consume():
+                return sum([len(chunk) async for chunk in response.body_iterator])
+
+            self.assertEqual(6, asyncio.run(consume()))
+        detail = record.call_args.kwargs["detail"]
+        parsed = diag.parse_event_load(detail)
+        self.assertIsNotNone(parsed, f"no load token in {detail!r}")
+        self.assertEqual(0, parsed["level"], "the token describes the end of the response")
+
+    def test_only_one_load_token_is_attached_to_an_event(self):
+        gov = self._Gov()
+        with mock.patch("common.adaptive_throttle.get_default_governor", return_value=gov):
+            once = usage_stats._event_load_detail(usage_stats.KIND_PLAYBACK, 206, "alt_1")
+            twice = usage_stats._event_load_detail(usage_stats.KIND_PLAYBACK, 206, once)
+        self.assertEqual(1, twice.count(diag._EVENT_LOAD_MARKER))
 
 
 class HysteresisShipsDisabledTests(unittest.TestCase):

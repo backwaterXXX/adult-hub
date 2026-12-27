@@ -301,10 +301,17 @@ class StreamUsageTests(unittest.TestCase):
             drained = asyncio.run(consume())
 
         self.assertEqual(drained, b"abcde")
-        record.assert_called_once_with(KIND_PLAYBACK, "telegram:1:2", 206,
-                                      client_ip="192.168.1.50", user_agent=None,
-                                      bytes_sent=5, detail="alt_1", device_id=None,
-                                      start_ms=None)
+        # A streamed response is annotated with its event-time load record before the
+        # body runs, so the caller's detail is asserted as a prefix rather than verbatim.
+        record.assert_called_once()
+        args, kwargs = record.call_args
+        self.assertEqual((KIND_PLAYBACK, "telegram:1:2", 206), args)
+        self.assertEqual("192.168.1.50", kwargs["client_ip"])
+        self.assertIsNone(kwargs["user_agent"])
+        self.assertEqual(5, kwargs["bytes_sent"])
+        self.assertTrue(kwargs["detail"].startswith("alt_1"), kwargs["detail"])
+        self.assertIsNone(kwargs["device_id"])
+        self.assertIsNone(kwargs["start_ms"])
 
     def test_streaming_start_time_is_measured_at_the_first_chunk(self):
         async def body():
