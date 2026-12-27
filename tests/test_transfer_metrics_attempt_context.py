@@ -356,15 +356,17 @@ class AttemptContextRegressionTest(unittest.IsolatedAsyncioTestCase):
             m.add_provider_payload(100, "playback")
             return b"z" * 100
 
-        with patch.object(
-            telegram_module, "_download_block", fake_block
-        ), patch("resolver.providers.telegram_retry.BACKOFF_BASE_SECONDS", 0):
+        with patch.object(telegram_module, "_download_block", fake_block):
             fetch = telegram_module._make_metered_fetch(MagicMock(), MagicMock())
             # The stream manager runs the fetch in its own task (context copy).
+            with self.assertRaises(ConnectionResetError):
+                await asyncio.create_task(fetch(0, 100))
             result = await asyncio.create_task(fetch(0, 100))
 
         totals = self._totals()
         self.assertEqual(result, b"z" * 100)
+        # One upstream request per fetch call: the resume budget lives in the
+        # stream manager, so a block is never retried twice over.
         self.assertEqual(attempts["n"], 2)
         self.assertEqual(totals["provider_payload_bytes"], 140)
         self.assertEqual(totals["provider_dropped_bytes"], 40)

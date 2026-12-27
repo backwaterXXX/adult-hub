@@ -41,14 +41,38 @@ def _get_download_timeout_seconds() -> float:
 
 def _get_timeout_retries() -> int:
     """Extra attempts after a block-fetch timeout (0 disables the retry)."""
-    raw = (os.getenv("TELEGRAM_DOWNLOAD_TIMEOUT_RETRIES") or "").strip()
+    return _non_negative_env("TELEGRAM_DOWNLOAD_TIMEOUT_RETRIES", 1)
+
+
+def _get_resume_config() -> dict:
+    """Wall-clock and attempt knobs for resuming a block after a provider failure."""
+    from common.config import (
+        DEFAULT_TELEGRAM_DOWNLOAD_BLOCK_RESUME_BUDGET,
+        DEFAULT_TELEGRAM_DOWNLOAD_ERROR_RETRIES,
+        DEFAULT_TELEGRAM_STREAM_BLOCK_WAIT_DEADLINE,
+    )
+    return {
+        "error_retries": _non_negative_env(
+            "TELEGRAM_DOWNLOAD_ERROR_RETRIES", DEFAULT_TELEGRAM_DOWNLOAD_ERROR_RETRIES),
+        "block_resume_budget_seconds": _float_env(
+            "TELEGRAM_DOWNLOAD_BLOCK_RESUME_BUDGET_SECONDS",
+            float(DEFAULT_TELEGRAM_DOWNLOAD_BLOCK_RESUME_BUDGET)),
+        "demand_wait_deadline_seconds": _float_env(
+            "TELEGRAM_STREAM_BLOCK_WAIT_DEADLINE_SECONDS",
+            float(DEFAULT_TELEGRAM_STREAM_BLOCK_WAIT_DEADLINE)),
+    }
+
+
+def _non_negative_env(name: str, default: int) -> int:
+    """Integer knob where 0 is a meaningful value (0 retries = off)."""
+    raw = (os.getenv(name) or "").strip()
     if not raw:
-        return 1
+        return default
     try:
         val = int(raw)
-        return val if val >= 0 else 1
+        return val if val >= 0 else default
     except ValueError:
-        return 1
+        return default
 
 
 def _is_parallel_stream_enabled() -> bool:
@@ -87,6 +111,7 @@ def _get_stream_manager_config() -> dict:
         "account_workers": account_workers,
         "download_timeout_seconds": _get_download_timeout_seconds(),
         "timeout_retries": _get_timeout_retries(),
+        **_get_resume_config(),
     }
 
 

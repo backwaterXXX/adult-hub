@@ -111,7 +111,7 @@ from resolver.providers.telegram_message_cache import (
     _get_cached_message,
     _message_cache_size_bytes,  # noqa: F401 - compatibility export
 )
-from resolver.providers.telegram_retry import is_retryable, retry_call, retry_stream
+from resolver.providers.telegram_retry import is_retryable, retry_stream
 from resolver.providers.telegram_history import (
     channel_title as _channel_title_impl,
     fetch_history as _fetch_history_impl,
@@ -551,11 +551,11 @@ async def _stream_sequential_metered(client, download_target, *, offset: int, le
 
 
 def _make_metered_fetch(client, download_target):
-    """SEEK72 D2: build a fetch function with per-inner-retry dropped accounting.
+    """SEEK72 D2: build a fetch function with per-attempt dropped accounting.
 
-    Extracted from ``_download_range_once`` for complexity. Each ``retry_call``
-    attempt gets its own provider-attempt holder so payload from failed inner
-    attempts is recorded as provider_dropped, not lost.
+    Extracted from ``_download_range_once`` for complexity. Each call gets its own
+    provider-attempt holder so payload from a failed attempt is recorded as
+    provider_dropped, not lost.
     """
     from common.transfer_priority import current_transfer_role
     from resolver.transfer_metrics import (
@@ -565,29 +565,20 @@ def _make_metered_fetch(client, download_target):
     )
 
     async def _fetch(blk_offset: int, blk_length: int) -> bytes:
-        async def _attempt() -> bytes:
-            token = begin_provider_attempt()
-            try:
-                result = await _download_block(
-                    client, download_target, blk_offset, blk_length
+        token = begin_provider_attempt()
+        try:
+            result = await _download_block(
+                client, download_target, blk_offset, blk_length
+            )
+        except BaseException:
+            dropped = end_provider_attempt(token)
+            if dropped > 0:
+                get_transfer_metrics().add_provider_dropped(
+                    dropped, current_transfer_role()
                 )
-            except BaseException:
-                dropped = end_provider_attempt(token)
-                if dropped > 0:
-                    get_transfer_metrics().add_provider_dropped(
-                        dropped, current_transfer_role()
-                    )
-                raise
-            end_provider_attempt(token)  # success: payload not dropped
-            return result
-
-        # A block is fully downloaded before delivery, so retrying it is safe.
-        # File-reference errors need a fresh message and cannot be fixed here.
-        return await retry_call(
-            _attempt,
-            retryable=lambda exc: is_retryable(exc) and type(exc).__name__ not in {
-                "FileReferenceExpiredError", "FileReferenceInvalidError"},
-        )
+            raise
+        end_provider_attempt(token)  # success: payload not dropped
+        return result
 
     return _fetch
 

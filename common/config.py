@@ -82,6 +82,14 @@ DEFAULT_TELEGRAM_FLOOD_SLEEP_THRESHOLD = 60
 
 # Telegram download timeouts (seconds)
 DEFAULT_TELEGRAM_DOWNLOAD_BLOCK_TIMEOUT = 45   # was: 300 — fail stalled downloads faster
+# Wall-clock budget for re-fetching one block after a provider failure. Bounded by
+# time, not attempt count, so a short blip can be survived without a long stall.
+DEFAULT_TELEGRAM_DOWNLOAD_BLOCK_RESUME_BUDGET = 60
+# Extra attempts after a block fetch raised (connection reset, server error).
+DEFAULT_TELEGRAM_DOWNLOAD_ERROR_RETRIES = 2
+# Hard ceiling on how long one reader may wait for a single block, so a queued or
+# stuck fetch cannot hold a playback stream with no progress forever.
+DEFAULT_TELEGRAM_STREAM_BLOCK_WAIT_DEADLINE = 120
 
 # Telegram metadata/history timeouts (seconds)
 DEFAULT_TELEGRAM_METADATA_TIMEOUT_SECONDS = 5    # was: 10 — faster failure on size probe

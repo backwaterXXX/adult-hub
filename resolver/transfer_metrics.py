@@ -8,7 +8,27 @@ Units are bytes (payload actually observed), never ordered block size.
 Categories must not be summed when they overlap:
   provider_dropped ⊆ provider_payload (dropped subset of received)
   cache_hit_bytes ⊆ client_bytes (a hit serve is also a client serve)
+  read_ahead_served_bytes ⊆ client_bytes (disjoint from cache_hit_bytes)
   resident gauge is instantaneous and not part of any period sum
+
+What the two cache fields mean, because a ratio of either to client_bytes is
+NOT "cache warmth" (0.8.24 stall report drew that conclusion from 0.8% and was
+wrong both ways):
+  cache_hit_bytes         bytes delivered from blocks that were already resident
+                          when this stream opened — a repeat read of the same
+                          ranges; these cost the provider nothing.
+  read_ahead_served_bytes bytes fetched *during* this stream's lifetime (its own
+                          read-ahead, or another reader's in-flight fetch it
+                          joined) that were resident by the time the reader
+                          reached them; latency hidden, no provider bytes this
+                          stream saved. A single forward pass over a
+                          never-watched file is mostly this and none of the
+                          above, so its hit ratio says nothing about warmth:
+                          it trends to 0% when the reader outruns its own
+                          prefetch (provider-bound) and to ~100% when the
+                          prefetch is instant, in both cases with zero saved.
+  Bytes two concurrent readers share (one provider trip, two serves) appear as
+  provider_payload_bytes < client_bytes, not in either cache field.
 
 Periodic log semantics
 ----------------------
@@ -16,9 +36,14 @@ Cumulative counters are **since process start** (never reset in production).
 Each periodic line carries:
   seq            — monotonic log sequence for this process (starts at 1)
   uptime_s       — seconds since process metrics init
-  window_s       — seconds since the previous periodic line (0 on first)
+  window_s       — seconds since the previous periodic line; on the first line
+                   it is the whole span from process start, so it equals
+                   uptime_s (rounds to 0 only if the first tick lands within
+                   0.5 ms of init, i.e. inside a unit test)
   cumulative     — totals since process start
-  delta          — change since previous periodic line (zeros on first)
+  delta          — change since previous periodic line; on the first line delta
+                   equals cumulative (SEEK75 R3: no pre-first-tick loss), so
+                   summing delta per run_id yields that run's total
   resident       — instantaneous cache gauge (not a period sum)
 
 Restart zeros counters and seq. Multiple resolver processes each emit their
@@ -105,6 +130,15 @@ def end_provider_attempt(token: contextvars.Token) -> int:
     return att.bytes if att is not None else 0
 
 
+def current_provider_attempt() -> Optional[_AttemptPayload]:
+    """The live attempt accumulator, so a caller can read it after it detaches.
+
+    Needed when a fetch attempt is abandoned instead of awaited: the task keeps
+    adding to this object, so its payload can only be booked once it finishes.
+    """
+    return _ATTEMPT.get()
+
+
 class RoleTransferCounters:
     """One role's fixed counter set. Not thread-safe alone; use TransferMetrics."""
 
@@ -113,6 +147,7 @@ class RoleTransferCounters:
         "provider_dropped_bytes",
         "client_bytes",
         "cache_hit_bytes",
+        "read_ahead_served_bytes",
         "blocks_completed",
         "block_completed_bytes",
         "evicted_unused_bytes",
@@ -123,6 +158,7 @@ class RoleTransferCounters:
         self.provider_dropped_bytes = 0
         self.client_bytes = 0
         self.cache_hit_bytes = 0
+        self.read_ahead_served_bytes = 0
         self.blocks_completed = 0
         self.block_completed_bytes = 0
         self.evicted_unused_bytes = 0
@@ -133,6 +169,7 @@ class RoleTransferCounters:
             "provider_dropped_bytes": self.provider_dropped_bytes,
             "client_bytes": self.client_bytes,
             "cache_hit_bytes": self.cache_hit_bytes,
+            "read_ahead_served_bytes": self.read_ahead_served_bytes,
             "blocks_completed": self.blocks_completed,
             "block_completed_bytes": self.block_completed_bytes,
             "evicted_unused_bytes": self.evicted_unused_bytes,
@@ -229,6 +266,12 @@ class TransferMetrics:
             return
         with self._lock:
             self._roles[self._bucket(role)].cache_hit_bytes += n
+
+    def add_read_ahead_served_bytes(self, n: int, role: str = "playback") -> None:
+        if n <= 0:
+            return
+        with self._lock:
+            self._roles[self._bucket(role)].read_ahead_served_bytes += n
 
     def add_block_completed(self, size: int, role: str = "playback") -> None:
         if size <= 0:

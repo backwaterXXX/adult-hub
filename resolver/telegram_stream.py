@@ -24,7 +24,12 @@ from typing import (
 
 from common.transfer_priority import transfer_role
 from resolver.buffer_hysteresis import ReserveHysteresis
-from resolver.transfer_metrics import begin_provider_attempt, end_provider_attempt, get_transfer_metrics
+from resolver.transfer_metrics import (
+    begin_provider_attempt,
+    current_provider_attempt,
+    end_provider_attempt,
+    get_transfer_metrics,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -41,12 +46,17 @@ class StreamBufferPlan:
 
 
 class _CacheEntry:
-    __slots__ = ("data", "size", "expires_at", "pinned_count", "served", "role")
+    __slots__ = ("data", "size", "expires_at", "stored_at", "pinned_count", "served", "role")
 
-    def __init__(self, data: bytes, expires_at: float, role: str = "playback"):
+    def __init__(self, data: bytes, expires_at: float, role: str = "playback",
+                 stored_at: Optional[float] = None):
         self.data: bytes = data
         self.size: int = len(data)
         self.expires_at: float = expires_at
+        # When these bytes last came off the provider, on the same monotonic clock
+        # ``stream`` opened on. Separates a repeat read (resident before the reader
+        # arrived) from this stream's own read-ahead arriving just ahead of it.
+        self.stored_at: float = time.monotonic() if stored_at is None else stored_at
         self.pinned_count: int = 0
         # True once any consumer received a slice — eviction before this is unused.
         self.served: bool = False
@@ -137,6 +147,7 @@ class _Job:
         "preempted",
         "cancel_reason",
         "pin_owned",
+        "abandoned",
     )
 
     def __init__(
@@ -183,6 +194,9 @@ class _Job:
         self.reserved_bytes: int = 0
         self.started: bool = False
         self.account_id: Optional[str] = account_id
+        # No reader wants this block anymore (seek or disconnect). A retry must
+        # never start for an abandoned job; a fresh consumer clears the flag.
+        self.abandoned: bool = False
 
     @staticmethod
     def _consume_future_exception(fut: asyncio.Future) -> None:
@@ -215,10 +229,20 @@ def _validate_fetched_block(job: _Job, data: object) -> bytes:
     return data
 
 
+def _retry_policy():
+    """Provider failure classification and backoff, shared with the MTProto layer.
+
+    Imported lazily: ``resolver.providers.__init__`` pulls in telethon, and this
+    manager must stay importable without a provider installed.
+    """
+    import resolver.providers.telegram_retry as telegram_retry
+
+    return telegram_retry
+
+
 class ParallelTelegramStreamManager:
     """Bounded parallel streaming manager with LRU cache, prefetch, and fairness."""
-
-    def __init__(
+    def __init__(  # noqa: C901 - parallel manager wiring
         self,
         *,
         workers: int = 3,
@@ -230,6 +254,9 @@ class ParallelTelegramStreamManager:
         account_workers: Optional[int] = None,
         download_timeout_seconds: float = 300.0,
         timeout_retries: int = 1,
+        error_retries: int = 2,
+        block_resume_budget_seconds: float = 60.0,
+        demand_wait_deadline_seconds: float = 120.0,
         resource_governor: Optional[Any] = None,
     ):
         if workers <= 0:
@@ -252,6 +279,14 @@ class ParallelTelegramStreamManager:
             raise ValueError(f"download_timeout_seconds must be > 0, got {download_timeout_seconds}")
         if timeout_retries < 0:
             raise ValueError(f"timeout_retries must be >= 0, got {timeout_retries}")
+        if error_retries < 0:
+            raise ValueError(f"error_retries must be >= 0, got {error_retries}")
+        if block_resume_budget_seconds <= 0:
+            raise ValueError(
+                f"block_resume_budget_seconds must be > 0, got {block_resume_budget_seconds}")
+        if demand_wait_deadline_seconds <= 0:
+            raise ValueError(
+                f"demand_wait_deadline_seconds must be > 0, got {demand_wait_deadline_seconds}")
 
         self.workers: int = min(workers, global_workers)
         self.global_workers: int = global_workers
@@ -265,7 +300,14 @@ class ParallelTelegramStreamManager:
         self.cache_ttl_seconds: float = float(cache_ttl_seconds)
         self.download_timeout_seconds: float = float(download_timeout_seconds)
         self.timeout_retries: int = int(timeout_retries)
+        self.error_retries: int = int(error_retries)
+        # A budget, not a count: attempts stop when the wall clock runs out.
+        self.block_resume_budget_seconds: float = float(block_resume_budget_seconds)
+        self.demand_wait_deadline_seconds: float = float(demand_wait_deadline_seconds)
         self.resource_governor = resource_governor
+        # Fetch tasks abandoned because the provider stopped honouring
+        # cancellation; bounded so a dead connection cannot pile up forever.
+        self._orphan_fetches: "set[asyncio.Task]" = set()
 
         self._cache: OrderedDict[Tuple[str, int], _CacheEntry] = OrderedDict()
         self._current_cache_bytes: int = 0
@@ -463,55 +505,62 @@ class ParallelTelegramStreamManager:
                 if not self._closed:
                     self._maybe_start_workers()
 
-    async def _execute_job(self, job: _Job) -> None:
+    async def _execute_job(self, job: _Job) -> None:  # noqa: C901 - fetch/resume state machine
         data: Optional[bytes] = None
         exc: Optional[BaseException] = None
         start_time = time.monotonic()
-        timeout_seconds = self.download_timeout_seconds
-        attempts = 1 + self.timeout_retries
+        # Resume is bounded by wall clock, not only by an attempt count: a provider
+        # blip can be survived, but the retry loop itself can never become the
+        # no-progress path it is meant to fix.
+        deadline = start_time + max(self.block_resume_budget_seconds,
+                                    self.download_timeout_seconds)
+        timeout_allowance = 1 + self.timeout_retries
+        error_allowance = 1 + self.error_retries
+        seen_timeout = 0
+        seen_error = 0
         preempted = False
         metrics = get_transfer_metrics()
         role = job.metrics_role
         try:
-            for attempt in range(1, attempts + 1):
-                # Bind the attempt to this job's role for provider payload accounting.
-                # begin/end wrap create_task so the fetch task shares the Attempt
-                # holder by reference (context copy keeps the same object).
-                attempt_token = begin_provider_attempt()
-                with transfer_role(role):
-                    fetch_task = asyncio.create_task(job.fetch_fn(job.offset, job.length))
-                job.fetch_task = fetch_task
-                try:
-                    data = await asyncio.wait_for(fetch_task, timeout=timeout_seconds)
-                    data = _validate_fetched_block(job, data)
-                    end_provider_attempt(attempt_token)
-                    exc = None
-                    break
-                except asyncio.TimeoutError:
-                    exc = asyncio.TimeoutError(f"Block fetch timed out after {timeout_seconds}s")
-                    dropped = end_provider_attempt(attempt_token)
+            while True:
+                data, exc, dropped = await self._run_fetch_attempt(job, deadline)
+                if dropped > 0:
+                    # Bytes the provider sent for an attempt that delivered
+                    # nothing: pulled, counted, never handed to a reader.
                     metrics.add_provider_dropped(dropped, role)
-                    async with self._lock:
-                        self._bump_instability_locked(job.cache_key, 1.0)
-                    if attempt < attempts:
-                        logger.warning(
-                            "Block fetch for %s block %s timed out after %ss "
-                            "(attempt %d/%d); retrying",
-                            job.key, job.block_index, timeout_seconds, attempt, attempts,
-                        )
-                except asyncio.CancelledError:
-                    dropped = end_provider_attempt(attempt_token)
-                    metrics.add_provider_dropped(dropped, role)
-                    if job.preempted:
-                        preempted = True
-                    else:
-                        if dropped > 0:
-                            self._account_cancelled_bytes(job, dropped)
-                        exc = asyncio.CancelledError()
+                if exc is None:
                     break
-                except BaseException as e:
-                    exc = e
-                    metrics.add_provider_dropped(end_provider_attempt(attempt_token), role)
+                if job.preempted:
+                    preempted = True
+                    break
+                if isinstance(exc, asyncio.CancelledError):
+                    self._account_cancelled_bytes(job, dropped)
+                    break
+                if isinstance(exc, asyncio.TimeoutError):
+                    seen_timeout += 1
+                else:
+                    seen_error += 1
+                async with self._lock:
+                    self._bump_instability_locked(job.cache_key, 1.0)
+                delay = self._resume_delay(
+                    exc, seen_timeout, seen_error, deadline,
+                    timeout_allowance, error_allowance)
+                if delay is None or not await self._block_still_wanted(job):
+                    break
+                logger.warning(
+                    "Block fetch for %s block %s failed (%s: %s); resuming from "
+                    "offset %d in %.1fs (timeouts %d/%d, errors %d/%d)",
+                    job.key, job.block_index, type(exc).__name__, exc, job.offset, delay,
+                    seen_timeout, timeout_allowance, seen_error, error_allowance,
+                )
+                await asyncio.sleep(delay)
+                # The backoff sleep is exactly where a seek or a client disconnect
+                # lands, and it can arrive with no fetch in flight to cancel. The
+                # abandon flag, not the cancellation, is what ends the block here.
+                if job.abandoned:
+                    break
+                if job.preempted:
+                    preempted = True
                     break
         finally:
             job.fetch_task = None
@@ -527,6 +576,127 @@ class ParallelTelegramStreamManager:
                 self._mem_cond.notify_all()
                 self._maybe_start_workers()
             self._update_resident_gauge()
+
+    async def _run_fetch_attempt(
+        self, job: _Job, deadline: float
+    ) -> tuple[Optional[bytes], Optional[BaseException], int]:
+        """One provider attempt for the whole block: (data, exc, dropped_bytes).
+
+        A block is only ever fetched at its own offset with its exact length, and
+        nothing is cached before ``_validate_fetched_block`` accepts it, so a
+        resumed attempt can neither duplicate nor skip bytes nor store a tail.
+        """
+        # Bind the attempt to this job's role for provider payload accounting.
+        # begin/end wrap create_task so the fetch task shares the Attempt holder
+        # by reference (context copy keeps the same object).
+        attempt_token = begin_provider_attempt()
+        with transfer_role(job.metrics_role):
+            fetch_task = asyncio.create_task(job.fetch_fn(job.offset, job.length))
+        job.fetch_task = fetch_task
+        wait_seconds = max(0.001, min(self.download_timeout_seconds,
+                                      deadline - time.monotonic()))
+        try:
+            done, _ = await asyncio.wait({fetch_task}, timeout=wait_seconds)
+        except asyncio.CancelledError:
+            self._detach_fetch(job, fetch_task, attempt_token)
+            raise
+        if not done:
+            # The provider stopped answering *and* stopped honouring cancellation.
+            # Waiting longer would pin this worker slot, and with it every reader
+            # queued behind it, so the attempt is abandoned instead: its bytes are
+            # booked when it dies and can never reach the cache.
+            self._detach_fetch(job, fetch_task, attempt_token)
+            return None, asyncio.TimeoutError(
+                f"Block fetch timed out after {self.download_timeout_seconds}s"), 0
+        job.fetch_task = None
+        try:
+            raw = fetch_task.result()
+            data = _validate_fetched_block(job, raw)
+        except BaseException as exc:
+            dropped = end_provider_attempt(attempt_token)
+            return None, exc, dropped
+        end_provider_attempt(attempt_token)
+        return data, None, 0
+
+    def _detach_fetch(
+        self, job: _Job, fetch_task: "asyncio.Task", attempt_token: Any
+    ) -> None:
+        """Give up waiting on a fetch task without pretending it finished."""
+        payload = current_provider_attempt()
+        end_provider_attempt(attempt_token)
+        job.fetch_task = None
+        fetch_task.cancel()
+        self._orphan_fetches.add(fetch_task)
+
+        def _reap(task, holder=payload, role=job.metrics_role):
+            self._orphan_fetches.discard(task)
+            if holder is not None and holder.bytes > 0:
+                get_transfer_metrics().add_provider_dropped(holder.bytes, role)
+
+        fetch_task.add_done_callback(_reap)
+        count = len(self._orphan_fetches)
+        # Every orphan holds a task (and a full block buffer) the event loop
+        # cannot reclaim yet. Reaching the pool size means workers are being lost
+        # to a provider that ignores teardown, which is worth a warning.
+        if count >= self.global_workers:
+            logger.warning(
+                "%d Telegram block fetches are still dying after cancellation; "
+                "the provider is not honouring stream teardown", count)
+        else:
+            logger.debug("%d Telegram block fetches pending teardown", count)
+
+    async def _block_still_wanted(self, job: _Job) -> bool:
+        """Whether a retry may start: live manager, live readers, no supersession.
+
+        Checked under the manager lock so a seek or a client disconnect that lands
+        while an attempt is timing out stops the next attempt instead of racing it.
+        """
+        async with self._lock:
+            if self._closed or job.abandoned or not job.consumers:
+                job.abandoned = True
+                return False
+            return True
+
+    def _resume_delay(
+        self,
+        exc: BaseException,
+        seen_timeout: int,
+        seen_error: int,
+        deadline: float,
+        timeout_allowance: int,
+        error_allowance: int,
+    ) -> Optional[float]:
+        """Seconds to wait before the next attempt, or None to give up."""
+        policy = _retry_policy()
+        if isinstance(exc, asyncio.TimeoutError):
+            if seen_timeout >= timeout_allowance:
+                return None
+        elif seen_error >= error_allowance or not policy.is_retryable_block(exc):
+            return None
+        now = time.monotonic()
+        flood = policy.flood_wait_seconds(exc)
+        if flood is not None and flood > 0:
+            # Telegram's full wait is honoured, never shortened or jittered, and
+            # never started when it cannot still fit: a flood the reader would
+            # have to sit through is reported instead of turning into an
+            # open-ended stall.
+            if flood > policy.MAX_FLOOD_WAIT_SECONDS:
+                logger.warning(
+                    "Telegram asks for a %.0fs flood wait; ending the block fetch", flood)
+                return None
+            if now + flood >= deadline:
+                logger.warning(
+                    "Telegram asks for a %.0fs flood wait that does not fit the "
+                    "%.0fs resume budget; ending the block fetch",
+                    flood, self.block_resume_budget_seconds)
+                return None
+            return flood
+        # One ramp across mixed failures: a timeout followed by a reset must not
+        # restart the backoff at the base delay.
+        delay = policy.retry_delay(exc, max(1, seen_timeout + seen_error))
+        if now + delay >= deadline:
+            return None
+        return delay
 
     def _account_cancelled_bytes(self, job: _Job, dropped: int) -> None:
         """Split abandoned bytes by cause: only a superseded seek counts as transfer avoided.
@@ -567,9 +737,19 @@ class ParallelTelegramStreamManager:
         if len(job.consumers) == 0:
             # No consumer survived the preemption window: remove the job
             # entirely rather than parking a zombie in the queue.
-            self._jobs.pop((job.key, job.block_index), None)
+            self._forget_job_locked(job)
             if not job.future.done():
                 job.future.cancel()
+
+    def _forget_job_locked(self, job: _Job) -> None:
+        """Drop this job from the queue, and only this job.
+
+        An abandoned attempt can outlive its queue slot: by the time its worker
+        finishes, a fresh job for the same block may already own the key. Popping
+        blindly would strand the newcomer with no worker and no waiter.
+        """
+        if self._jobs.get((job.key, job.block_index)) is job:
+            self._jobs.pop((job.key, job.block_index), None)
 
     def _release_job_locked(self, job: _Job) -> None:
         if job.key in self._running_jobs_by_key:
@@ -586,7 +766,7 @@ class ParallelTelegramStreamManager:
             self._reserved_inflight_bytes = max(0, self._reserved_inflight_bytes - job.reserved_bytes)
             job.reserved_bytes = 0
 
-        self._jobs.pop((job.key, job.block_index), None)
+        self._forget_job_locked(job)
 
     def _bump_instability_locked(self, key: str, delta: float) -> None:
         cur = self._key_instability.get(key, 0.0)
@@ -908,6 +1088,9 @@ class ParallelTelegramStreamManager:
             # and refresh TTL without double-counting RAM budget.
             existing.pinned_count += len(job.demand_consumers)
             existing.expires_at = max(existing.expires_at, expires_at)
+            # The provider paid for this block again, so it is no longer a reuse
+            # candidate for readers that only now start asking for it.
+            existing.stored_at = now
             job.pin_owned = set(job.demand_consumers)
             self._cache.move_to_end(cache_key)
         else:
@@ -916,6 +1099,7 @@ class ParallelTelegramStreamManager:
                 data=data,
                 expires_at=expires_at,
                 role=job.metrics_role,
+                stored_at=now,
             )
             # Pinned for all awaiting demand readers so other workers cannot evict
             entry.pinned_count = len(job.demand_consumers)
@@ -1077,6 +1261,9 @@ class ParallelTelegramStreamManager:
         registered_jobs: Dict[Tuple[str, int], _Job] = {}
         current_pinned: Optional[_CacheEntry] = None
         idle = _IdleTracker(get_transfer_metrics(), background)
+        # Reference point for reuse accounting: what was already resident when this
+        # reader started is reuse, what it caused to be fetched is not.
+        opened_at = time.monotonic()
 
         await self._register_active_stream(
             key, effective_job_key, plan, consumer_token, registered_jobs,
@@ -1125,7 +1312,9 @@ class ParallelTelegramStreamManager:
 
                 try:
                     if chunk:
-                        self._record_served_chunk(entry, chunk, from_cache, background)
+                        self._record_served_chunk(
+                            entry, chunk, from_cache, background, opened_at,
+                        )
                         idle.note_yield()
                         yield chunk
                 finally:
@@ -1159,7 +1348,8 @@ class ParallelTelegramStreamManager:
 
     @staticmethod
     def _record_served_chunk(
-        entry: _CacheEntry, chunk: bytes, from_cache: bool, background: bool
+        entry: _CacheEntry, chunk: bytes, from_cache: bool, background: bool,
+        opened_at: float,
     ) -> None:
         """Record client/cache-hit bytes for a served chunk.
 
@@ -1167,13 +1357,25 @@ class ParallelTelegramStreamManager:
         lint limit. Cache-hit bytes count only actually-served bytes (not the
         full block size) so the documented invariant
         ``cache_hit_bytes ⊆ client_bytes`` holds even for partial-range reads.
+
+        ``from_cache`` alone cannot separate the two ways a resident block is
+        reached: bytes the provider delivered for *this* stream's own read-ahead
+        cost a full fetch and must not be reported as reuse, while bytes already
+        resident when the stream opened cost nothing. ``stored_at`` vs
+        ``opened_at`` makes that call; a reader that joined another reader's
+        in-flight fetch is in neither bucket (``provider_payload < client`` shows
+        that saving).
         """
         entry.served = True
         role = "background" if background else "playback"
         metrics = get_transfer_metrics()
         metrics.add_client_bytes(len(chunk), role)
-        if from_cache:
+        if not from_cache:
+            return
+        if entry.stored_at < opened_at:
             metrics.add_cache_hit_bytes(len(chunk), role)
+        else:
+            metrics.add_read_ahead_served_bytes(len(chunk), role)
 
     async def _unpin(self, entry: _CacheEntry) -> None:
         async with self._lock:
@@ -1184,7 +1386,7 @@ class ParallelTelegramStreamManager:
                 entry.pinned_count -= 1
             self._mem_cond.notify_all()
 
-    async def _acquire_block(
+    async def _acquire_block(  # noqa: C901 - demand/wait branches
         self,
         key: str,
         job_key: str,
@@ -1216,6 +1418,7 @@ class ParallelTelegramStreamManager:
         # Retry if a prefetch entry was evicted before we pinned it:
         # re-acquiring attaches demand (or creates a fresh demand job
         # pinned at completion), so the second pass is guaranteed.
+        acquire_started = time.monotonic()
         while entry is None:
             _acquire_attempts += 1
             if _acquire_attempts > 50:
@@ -1256,7 +1459,28 @@ class ParallelTelegramStreamManager:
             if entry is None:
                 if job is None:
                     raise RuntimeError(f"Failed to acquire block {cur_blk} for key {key}")
-                await asyncio.shield(job.future)
+                # Bounded: a job that is queued behind stalled workers, or whose
+                # provider await never returns, must end the response instead of
+                # holding this reader with no progress and no deadline.
+                remaining = self.demand_wait_deadline_seconds - (time.monotonic() - acquire_started)
+                if remaining <= 0:
+                    raise asyncio.TimeoutError(
+                        f"No progress on block {cur_blk} for {key!r} within "
+                        f"{self.demand_wait_deadline_seconds}s"
+                    )
+                try:
+                    await asyncio.wait_for(asyncio.shield(job.future), timeout=remaining)
+                except asyncio.TimeoutError:
+                    if job.future.done() and (
+                        job.future.cancelled() or job.future.exception() is not None
+                    ):
+                        # The job reported its own failure (a block fetch timeout
+                        # looks the same from here). That is an outcome, not a
+                        # reason to start waiting again.
+                        raise
+                    # Only the wait expired: the job is still queued. The shield
+                    # keeps it alive for other readers, and the deadline bounds us.
+                    continue
 
                 async with self._lock:
                     entry = self._cache.get(cache_key)
@@ -1308,6 +1532,9 @@ class ParallelTelegramStreamManager:
         if job is not None:
             job.consumers.add(consumer_token)
             job.demand_consumers.add(consumer_token)
+            # A demand pin revives a block whose earlier reader walked away; the
+            # abandonment flag only stops a resume while nobody wants the block.
+            job.abandoned = False
             registered_jobs[job_map_key] = job
             if not background:
                 # A viewer needs this exact block now, even if background work
@@ -1423,7 +1650,7 @@ class ParallelTelegramStreamManager:
 
         if len(j.consumers) == 0:
             if not j.started:
-                self._jobs.pop((j.key, j.block_index), None)
+                self._forget_job_locked(j)
                 if not j.future.done():
                     j.future.cancel()
             elif not j.future.done() and j.fetch_task and not j.fetch_task.done():
@@ -1431,6 +1658,10 @@ class ParallelTelegramStreamManager:
                 # window never interrupts a concurrent viewer or background task.
                 j.cancel_reason = reason or "teardown"
                 j.fetch_task.cancel()
+            # The cancel above can land on an attempt that already timed out, in which
+            # case it changes nothing. ``abandoned`` is what actually stops a resume,
+            # so a seek or client disconnect never pulls a block nobody will read.
+            j.abandoned = True
 
     @staticmethod
     async def _wait_for_workers(tasks_to_wait: list[asyncio.Task]) -> None:
@@ -1441,11 +1672,19 @@ class ParallelTelegramStreamManager:
                 asyncio.gather(*tasks_to_wait, return_exceptions=True),
                 timeout=5.0,
             )
+            return
         except asyncio.TimeoutError:
             for t in tasks_to_wait:
                 if not t.done():
                     t.cancel()
-            await asyncio.gather(*tasks_to_wait, return_exceptions=True)
+        # A provider await that ignores cancellation cannot be awaited to
+        # completion. Shutdown reports it and moves on instead of hanging the
+        # process (and every stream still referencing the manager) forever.
+        _, pending = await asyncio.wait(tasks_to_wait, timeout=2.0)
+        if pending:
+            logger.warning(
+                "%d stream worker(s) still running after cancellation; abandoning them "
+                "to keep shutdown bounded", len(pending))
 
     async def close(self) -> None:
         """Close manager, cancelling in-flight work and clearing cache."""

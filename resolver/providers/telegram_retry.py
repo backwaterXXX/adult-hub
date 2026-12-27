@@ -43,16 +43,37 @@ def is_retryable(exc: BaseException) -> bool:
         return True
     if type(exc).__name__ in _RETRYABLE_TYPE_NAMES:
         return True
-    if "floodwait" in type(exc).__name__.casefold() or _flood_seconds(exc) is not None:
+    if "floodwait" in type(exc).__name__.casefold() or flood_wait_seconds(exc) is not None:
         return True
     return False
 
 
-def _flood_seconds(exc: BaseException) -> Optional[float]:
+def flood_wait_seconds(exc: BaseException) -> Optional[float]:
     seconds = getattr(exc, "seconds", None)
     if isinstance(seconds, bool) or not isinstance(seconds, (int, float)):
         return None
     return float(seconds)
+
+
+# A stale file reference is only fixed by resolving the message again, which the
+# layer owning the message cache can do; asking Telegram for the same bytes
+# cannot make the reference valid.
+_BLOCK_UNSAFE_TYPE_NAMES = frozenset({
+    "FileReferenceExpiredError",
+    "FileReferenceInvalidError",
+})
+
+
+def is_retryable_block(exc: BaseException) -> bool:
+    """Whether re-fetching one whole block can still succeed.
+
+    Stricter than ``is_retryable``: failures that need fresher upstream state are
+    surfaced to the caller that can refresh it, so the stream manager does not
+    spend its block resume budget on an error it cannot repair.
+    """
+    if type(exc).__name__ in _BLOCK_UNSAFE_TYPE_NAMES:
+        return False
+    return is_retryable(exc)
 
 
 def retry_delay(
@@ -61,7 +82,7 @@ def retry_delay(
     *,
     random_fn: Optional[Callable[[float, float], float]] = None,
 ) -> float:
-    flood = _flood_seconds(exc)
+    flood = flood_wait_seconds(exc)
     if flood is not None:
         # Telegram's full wait is never shortened or jittered.
         return flood
@@ -73,7 +94,7 @@ def retry_delay(
 
 
 def _gives_up(exc: BaseException, delay: float) -> bool:
-    flood = _flood_seconds(exc)
+    flood = flood_wait_seconds(exc)
     return flood is not None and flood > MAX_FLOOD_WAIT_SECONDS
 
 
