@@ -201,8 +201,8 @@ UPDATE_READY_TIMEOUT_SECONDS="${UPDATE_READY_TIMEOUT_SECONDS:-180}"
 MAX_OLD_SCHEMA=54
 # Must stay the head of common/migrations/runner.py MIGRATIONS: a database that is
 # UP TO DATE at a higher version than this would otherwise read as "newer" and be
-# refused at startup. The merged chain ships 57, 58, 59 and 60 in order, so the head is 60.
-LATEST_SCHEMA=60
+# refused at startup. The merged chain ships 57 through 61 in order, so the head is 61.
+LATEST_SCHEMA=61
 MIN_FREE_DISK_MB="${UPDATE_MIN_FREE_DISK_MB:-1024}"
 
 compose_standalone() {

@@ -900,6 +900,31 @@ CREATE TABLE public.resolver_playback_quality_events (
     CONSTRAINT resolver_playback_quality_events_pkey PRIMARY KEY (device_id, session_id)
 );
 
+CREATE TABLE public.resolver_playback_progress_events (
+    ts timestamp with time zone DEFAULT now() NOT NULL,
+    session_id text NOT NULL,
+    device_id text DEFAULT ''::text NOT NULL,
+    report_seq integer NOT NULL,
+    client_platform text,
+    started boolean DEFAULT true NOT NULL,
+    first_frame_ms integer,
+    playback_duration_ms bigint,
+    watched_duration_ms bigint,
+    hidden_duration_ms bigint,
+    rebuffer_count integer,
+    rebuffer_duration_ms bigint,
+    stall_open_ms bigint,
+    stall_cause text,
+    stall_seek_ms bigint,
+    stall_hidden_ms bigint,
+    seek_resume_count integer,
+    seek_instant_count integer,
+    dropped_frames integer,
+    error_category text,
+    CONSTRAINT resolver_playback_progress_events_pkey PRIMARY KEY (device_id, session_id, report_seq),
+    CONSTRAINT resolver_playback_progress_events_report_seq_ck CHECK (report_seq > 0)
+);
+
 CREATE TABLE public.telegram_accounts (
     account_id text NOT NULL,
     label text DEFAULT ''::text NOT NULL,
@@ -2020,6 +2045,8 @@ CREATE INDEX resolver_usage_events_kind_ts_idx ON public.resolver_usage_events U
 CREATE INDEX resolver_usage_events_session_idx ON public.resolver_usage_events USING btree (playback_session_id) WHERE (playback_session_id IS NOT NULL);
 CREATE INDEX resolver_playback_quality_events_ts_idx ON public.resolver_playback_quality_events USING btree (ts);
 CREATE INDEX resolver_playback_quality_events_video_ts_idx ON public.resolver_playback_quality_events USING btree (video_id, ts DESC);
+CREATE INDEX resolver_playback_progress_events_ts_idx ON public.resolver_playback_progress_events USING btree (ts);
+CREATE INDEX resolver_playback_progress_events_session_seq_idx ON public.resolver_playback_progress_events USING btree (device_id, session_id, report_seq DESC);
 CREATE UNIQUE INDEX uq_video_cast_proposals_evidence ON public.video_cast_proposals USING btree (video_id, source, COALESCE(performer_id, ''::text), lower(performer_name));
 
 CREATE INDEX idx_video_cast_proposals_source ON public.video_cast_proposals USING btree (source, status, created_at DESC);

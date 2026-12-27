@@ -41,8 +41,8 @@ from typing import Callable, Iterable, Sequence
 # The last migration this release carries. `tests/test_deploy_upgrade_085.py`
 # asserts it equals the real chain, and that scripts/update.sh keeps the same
 # number, so this copy cannot drift silently. The shipped chain now reads 56, 57,
-# 58, 59 and 60: run attribution landed beside the ledger parent columns.
-LATEST_SCHEMA = 60
+# 58, 59, 60 and 61: 0061 adds the in-playback telemetry samples, a new table only.
+LATEST_SCHEMA = 61
 
 EXIT_OK = 0
 EXIT_REFUSED = 2

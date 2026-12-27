@@ -117,6 +117,9 @@ from common.migrations.m0059_face_ledger_job_identity import (
 from common.migrations.m0060_face_run_attribution import (
     migration as face_run_attribution,
 )
+from common.migrations.m0061_playback_progress_events import (
+    migration as playback_progress_events,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -192,6 +195,9 @@ MIGRATIONS: tuple[Migration, ...] = (
     # lets a re-run tell its own rows from the history it reads back, and defers a
     # retry in the queue instead of inside the row lock that held it.
     face_run_attribution,
+    # Live web telemetry: cumulative in-playback samples in their own table, so the
+    # released one-row-per-session quality report keeps its exact meaning.
+    playback_progress_events,
 )
 
 
@@ -310,6 +316,7 @@ APPLICATION_TABLES: tuple[str, ...] = (
     "resolver_usage_events",
     "resolver_usage_daily",
     "resolver_playback_quality_events",
+    "resolver_playback_progress_events",
     "backup_verification_history",
     "backup_restore_test_history",
     *USER_STATE_TABLES,

@@ -20,6 +20,7 @@ Provides:
 from __future__ import annotations
 
 import asyncio
+from collections import OrderedDict
 from dataclasses import dataclass
 import datetime
 import hashlib
@@ -28,6 +29,7 @@ import json
 import logging
 import os
 import re
+import threading
 import time
 from typing import Any
 
@@ -61,6 +63,7 @@ from resolver.usage_stats import (
     KIND_PLAYBACK,
     KIND_PREWARM,
     client_from_request,
+    record_playback_progress_event,
     record_playback_quality_event,
     record_stream_usage,
     record_usage_event,
@@ -505,6 +508,10 @@ async def get_version_discovery() -> JSONResponse:
             # before it sends metrics_version=2 or the v1 pHash routes.
             "video_phash": _client_phash_enabled(),
             "playback_quality_metrics_version": PLAYBACK_QUALITY_METRICS_VERSION,
+            # A player may only send in-playback samples once this is advertised: an
+            # older resolver has no table for them, and its one-row-per-session insert
+            # would keep the first sample and drop the final report that follows it.
+            "playback_quality_progress": PLAYBACK_QUALITY_PROGRESS_VERSION,
             "adaptive_buffering": True,
             "session_diagnostics": True,
         },
@@ -1879,6 +1886,205 @@ def _validate_playback_quality_payload(payload: dict[str, Any]) -> tuple[str, di
     return session_id, metrics
 
 
+# ---------------------------------------------------------------------------
+# In-playback telemetry samples (report_kind="progress")
+# ---------------------------------------------------------------------------
+
+#: Advertised through ``capabilities.playback_quality_progress``.  A player must
+#: treat a missing key as "this resolver cannot store samples" and stay silent: an
+#: un-migrated resolver would keep the first sample in
+#: ``resolver_playback_quality_events`` (its PK is one row per session) and then
+#: drop the real final report on ``ON CONFLICT DO NOTHING``.
+PLAYBACK_QUALITY_PROGRESS_VERSION = 1
+
+# Every quantity is a total since the session started, so a retransmitted or late
+# sample cannot inflate an aggregate: the reader takes the newest sequence number
+# instead of summing.  Absent means "not observed yet" and is stored as NULL; a
+# sample must never report 0 buffered seconds for a session that is buffering.
+_PROGRESS_INT_LIMITS = {
+    "first_frame_ms": 3_600_000,
+    "playback_duration_ms": 86_400_000,
+    "watched_duration_ms": 86_400_000,
+    "hidden_duration_ms": 86_400_000,
+    "rebuffer_count": 100_000,
+    "rebuffer_duration_ms": 43_200_000,
+    "stall_open_ms": 43_200_000,
+    "stall_seek_ms": 43_200_000,
+    "stall_hidden_ms": 43_200_000,
+    "seek_resume_count": 100_000,
+    "seek_instant_count": 100_000,
+    "dropped_frames": 100_000_000,
+}
+# Kept in step with common.migrations.m0061_playback_progress_events.STALL_CAUSES
+# by tests/test_live_2712_progress.py rather than by an import, so the API layer
+# stays free of migration internals.
+_PROGRESS_STALL_CAUSES = frozenset({"seek", "hidden", "delivery"})
+_PROGRESS_MAX_SEQ = 100_000
+_PROGRESS_MIN_INTERVAL_SECONDS = 10.0
+#: Eight hours of the fastest honest cadence (one sample every 15 s) is 1 920 rows, so
+#: the ceiling sits just above that: high enough to never truncate a real session,
+#: low enough that a client in a loop cannot write without end.
+_PROGRESS_SESSION_BUDGET = 2_000
+_PROGRESS_TRACKED_SESSIONS = 4096
+_progress_last_write: "OrderedDict[tuple[str, str], tuple[float, int]]" = OrderedDict()
+_progress_lock = threading.Lock()
+
+
+def _progress_measured_values(payload: dict[str, Any]) -> dict[str, Any]:
+    """The quantities a sample actually measured: absent stays absent, never a zero."""
+    values: dict[str, Any] = {}
+    for name, maximum in _PROGRESS_INT_LIMITS.items():
+        value = payload.get(name)
+        if value is None:
+            continue
+        if type(value) is not int or value < 0 or value > maximum:
+            raise BoundedValidationError(f"{name} must be an integer between 0 and {maximum}")
+        values[name] = value
+    return values
+
+
+def _validate_playback_progress_payload(payload: dict[str, Any]) -> tuple[str, int, dict[str, Any]]:
+    """Validate an in-playback sample into ``(session_id, report_seq, values)``."""
+    version = payload.get("metrics_version", 1)
+    if type(version) is not int or version != PLAYBACK_QUALITY_METRICS_VERSION:
+        raise BoundedValidationError(
+            f"report_kind 'progress' requires metrics_version {PLAYBACK_QUALITY_METRICS_VERSION}"
+        )
+
+    session_id = _require_typed_str(payload.get("session_id"), "session_id").strip()
+    if not re.fullmatch(r"[A-Fa-f0-9-]{16,64}", session_id):
+        raise BoundedValidationError("session_id must be a UUID-like identifier")
+
+    report_seq = payload.get("report_seq")
+    if type(report_seq) is not int or report_seq < 1 or report_seq > _PROGRESS_MAX_SEQ:
+        raise BoundedValidationError(
+            f"report_seq must be an integer between 1 and {_PROGRESS_MAX_SEQ}"
+        )
+
+    started = payload.get("started", False)
+    if type(started) is not bool:
+        raise BoundedValidationError("started must be a boolean")
+    values: dict[str, Any] = {"started": started}
+    values.update(_progress_measured_values(payload))
+
+    # An open stall is only worth reading if it says what it is: the whole point of
+    # the 27.12 follow-up is that a seek pause and a buffering pause are different
+    # events, so a half-reported stall is rejected instead of guessed at.
+    cause = _validated_optional_enum(payload.get("stall_cause"), "stall_cause", _PROGRESS_STALL_CAUSES)
+    if (cause is not None) != ("stall_open_ms" in values):
+        raise BoundedValidationError("stall_cause and stall_open_ms must be reported together")
+    if cause is not None:
+        values["stall_cause"] = cause
+
+    platform = _validated_optional_enum(
+        payload.get("client_platform"), "client_platform", _PLAYBACK_QUALITY_PLATFORMS
+    )
+    if platform is not None:
+        values["client_platform"] = platform
+    error_category = _validated_optional_enum(
+        payload.get("error_category"), "error_category", _PLAYBACK_QUALITY_ERROR_CATEGORIES
+    )
+    if error_category is not None:
+        values["error_category"] = error_category
+
+    return session_id, report_seq, values
+
+
+def _progress_write_allowed(device_id: str, session_id: str, *, now: float | None = None) -> bool:
+    """Server-side twin of the player's pacing; False means "answer 429".
+
+    The client already spaces its samples, so this exists only to stop a buggy or
+    hostile player from turning a telemetry write into an amplifier.  Bookkeeping is
+    an LRU with a fixed ceiling, so the guard costs the same on one session as on
+    ten thousand, and it never consults the database.
+    """
+    stamp = time.monotonic() if now is None else now
+    key = (device_id or "", session_id)
+    with _progress_lock:
+        entry = _progress_last_write.get(key)
+        if entry is None:
+            while len(_progress_last_write) >= _PROGRESS_TRACKED_SESSIONS:
+                _progress_last_write.popitem(last=False)
+            _progress_last_write[key] = (stamp, 1)
+        else:
+            last, seen = entry
+            if stamp - last < _PROGRESS_MIN_INTERVAL_SECONDS or seen >= _PROGRESS_SESSION_BUDGET:
+                return False
+            _progress_last_write[key] = (stamp, seen + 1)
+        _progress_last_write.move_to_end(key)
+    return True
+
+
+def _reset_playback_progress_throttle() -> None:
+    """Drop throttle state (test hook)."""
+    with _progress_lock:
+        _progress_last_write.clear()
+
+
+async def _post_playback_progress(
+    request: Request, token: str, payload: dict[str, Any]
+) -> JSONResponse:
+    """Store one sample taken during playback, beside the released final report."""
+    try:
+        session_id, report_seq, values = _validate_playback_progress_payload(payload)
+    except BoundedValidationError as exc:
+        return _auth_validation_error_response(exc)
+
+    def _save() -> str:
+        conn = _db_connection(request)
+        try:
+            session = _verify_client_session(conn, token)
+            request.state.usage_device_name = session.get("device_name") or None
+            device_id = session.get("device_id")
+            if not device_id or device_id == "default-device":
+                session_db_id = session.get("session_id")
+                device_id = (
+                    f"session:{hashlib.sha256(session_db_id.encode()).hexdigest()}"
+                    if session_db_id else ""
+                )
+            # This mirrors the final report's derivation instead of refactoring it:
+            # the two tables are joined on device_id, so the key has to be identical
+            # character for character.  client_ip and user_agent are not resolved at
+            # all — a progress row stores neither, which is what keeps the released
+            # table the only place that holds them.
+            if not _progress_write_allowed(device_id, session_id):
+                return "throttled"
+            stored = record_playback_progress_event(
+                conn,
+                session_id=session_id,
+                device_id=device_id,
+                report_seq=report_seq,
+                **values,
+            )
+            conn.commit()
+            return "stored" if stored else "duplicate"
+        finally:
+            conn.close()
+
+    try:
+        outcome = await _run_in_thread(_save)
+    except AuthenticationFailed as exc:
+        return _auth_validation_error_response(exc)
+    except Exception:
+        logger.exception("Error storing playback progress sample")
+        return _api_response(
+            {"error": "Failed to store playback progress sample"}, status_code=500
+        )
+
+    if outcome == "throttled":
+        return _api_response(
+            {
+                "ok": False,
+                "error": "Playback progress reports are rate limited",
+                "retry_after_seconds": int(_PROGRESS_MIN_INTERVAL_SECONDS) + 1,
+            },
+            status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+        )
+    # A retransmitted sample is a success: the server already holds that exact row,
+    # which is the deduplication working rather than something having gone wrong.
+    return _api_response({"ok": True, "stored": outcome == "stored"})
+
+
 @router.post("/api/v1/usage/playback-quality")
 async def post_playback_quality(request: Request) -> JSONResponse:
     """Store one authenticated player's quality summary for an ended session."""
@@ -1891,6 +2097,12 @@ async def post_playback_quality(request: Request) -> JSONResponse:
     if body_error is not None:
         return body_error
     assert payload is not None
+
+    if payload.get("report_kind") == "progress":
+        # A sample taken mid-playback.  Only a player that saw the capability key
+        # sends this, and the released path below is untouched, so every client that
+        # exists today behaves exactly as it did before.
+        return await _post_playback_progress(request, token, payload)
 
     try:
         session_id, metrics = _validate_playback_quality_payload(payload)

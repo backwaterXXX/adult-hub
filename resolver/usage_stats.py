@@ -70,6 +70,173 @@ def record_playback_quality_event(conn, *, session_id, device_id, client_ip, use
         )
 
 
+# ---------------------------------------------------------------------------
+# In-playback progress samples (live telemetry)
+# ---------------------------------------------------------------------------
+
+# A sample series is ~100 rows per session where the released report is one, so it
+# is kept for less time than the summary it accompanies. An incident is diagnosed
+# within hours; the 14-day budget belongs to the per-session row, not to the series.
+PLAYBACK_PROGRESS_RETENTION_DAYS = 7
+
+_PROGRESS_COLUMNS = (
+    "session_id", "device_id", "report_seq", "client_platform", "started",
+    "first_frame_ms", "playback_duration_ms", "watched_duration_ms",
+    "hidden_duration_ms", "rebuffer_count", "rebuffer_duration_ms",
+    "stall_open_ms", "stall_cause", "stall_seek_ms", "stall_hidden_ms",
+    "seek_resume_count", "seek_instant_count", "dropped_frames", "error_category",
+)
+
+_progress_events_since_prune = 0
+
+
+def record_playback_progress_event(conn, *, session_id, device_id, report_seq, **values) -> bool:
+    """Store one cumulative in-playback sample.
+
+    Returns ``True`` when the row was written and ``False`` when a sample with the
+    same ``(device_id, session_id, report_seq)`` is already stored. That primary key
+    is the whole dedup rule: a client that retransmits a report (a retry, a browser
+    replaying a queued ``keepalive`` request) asks the same sequence number a second
+    time and writes nothing, so a retry can never add minutes or a session to an
+    aggregate. Reordering needs no rule at all, because every sample repeats the
+    totals since the session started and a reader takes the highest sequence number
+    rather than summing the series.
+
+    A quantity the player could not observe stays ``NULL`` (``values`` simply omits
+    it); it is never written as a zero. This table has no ``client_ip``,
+    ``user_agent`` or ``video_id`` column at all, so a progress row cannot carry one.
+    """
+    global _progress_events_since_prune
+    params = [session_id, device_id or "", int(report_seq)]
+    params += [values.get(name) for name in _PROGRESS_COLUMNS[3:]]
+    stored = conn.execute(
+        "INSERT INTO resolver_playback_progress_events ("
+        + ", ".join(_PROGRESS_COLUMNS)
+        + ") VALUES ("
+        + ", ".join(["%s"] * len(_PROGRESS_COLUMNS))
+        + ") ON CONFLICT (device_id, session_id, report_seq) DO NOTHING RETURNING report_seq",
+        tuple(params),
+    ).fetchone()
+    _progress_events_since_prune += 1
+    if _progress_events_since_prune >= _PRUNE_EVERY_EVENTS:
+        _progress_events_since_prune = 0
+        conn.execute(
+            "DELETE FROM resolver_playback_progress_events "
+            "WHERE ts < NOW() - (%s || ' days')::interval",
+            (str(PLAYBACK_PROGRESS_RETENTION_DAYS),),
+        )
+    return stored is not None
+
+
+def read_playback_progress_summary(conn, *, minutes: int = 60) -> dict:
+    """Deduplicated view of what players are doing right now, per playback session.
+
+    One row per ``(device_id, session_id)`` is what every number here counts, and the
+    query is written so that this is structural rather than a convention:
+
+    * ``newest`` is ``DISTINCT ON (device_id, session_id) ORDER BY report_seq DESC`` -
+      a session contributes exactly one sample no matter how many landed, and it is
+      the newest one whatever order they arrived in;
+    * ``merged`` joins that sample to the released per-session report on the same key,
+      so a finished session is counted once with the final numbers, and a session that
+      never got to send its final report is counted once from its last sample;
+    * cumulative counters are combined with ``GREATEST``, never summed, because the
+      same 400 buffered seconds are present in every sample of the series.
+
+    So ``sessions`` does not grow when a client retransmits, when samples arrive out
+    of order, or when a session is present in both tables, and ``wall_duration_ms``
+    is the watched wall clock of each session counted once.
+    """
+    window = str(max(1, min(int(minutes), 24 * 60)))
+    row = conn.execute(
+        "WITH newest AS ("
+        "  SELECT DISTINCT ON (device_id, session_id) device_id, session_id, ts,"
+        "         report_seq, playback_duration_ms, watched_duration_ms,"
+        "         hidden_duration_ms, rebuffer_count, rebuffer_duration_ms,"
+        "         stall_open_ms, stall_seek_ms, stall_hidden_ms, seek_resume_count,"
+        "         seek_instant_count, dropped_frames"
+        "  FROM resolver_playback_progress_events"
+        "  WHERE ts >= NOW() - (%s || ' minutes')::interval"
+        "  ORDER BY device_id, session_id, report_seq DESC"
+        "), completed AS ("
+        "  SELECT device_id, session_id, playback_duration_ms, rebuffer_count,"
+        "         rebuffer_duration_ms, seek_resume_count, seek_instant_count,"
+        "         dropped_frames"
+        "  FROM resolver_playback_quality_events"
+        "  WHERE ts >= NOW() - (%s || ' minutes')::interval"
+        "), merged AS ("
+        "  SELECT n.device_id, n.session_id, (c.session_id IS NOT NULL) AS completed,"
+        "         COALESCE(c.playback_duration_ms, n.playback_duration_ms) AS wall_ms,"
+        "         n.watched_duration_ms AS watched_ms, n.hidden_duration_ms AS hidden_ms,"
+        "         n.stall_open_ms, n.stall_seek_ms AS seek_ms,"
+        "         n.stall_hidden_ms AS hidden_stall_ms,"
+        "         GREATEST(c.rebuffer_count, n.rebuffer_count) AS rebuffer_count,"
+        "         GREATEST(c.rebuffer_duration_ms, n.rebuffer_duration_ms) AS rebuffer_ms,"
+        "         GREATEST(c.seek_resume_count, n.seek_resume_count) AS seek_resume_count,"
+        "         GREATEST(c.dropped_frames, n.dropped_frames) AS dropped_frames"
+        "  FROM newest n LEFT JOIN completed c USING (device_id, session_id)"
+        "  UNION ALL"
+        "  SELECT c.device_id, c.session_id, TRUE, c.playback_duration_ms,"
+        "         NULL, NULL, NULL, NULL, NULL, c.rebuffer_count, c.rebuffer_duration_ms,"
+        "         c.seek_resume_count, c.dropped_frames"
+        "  FROM completed c WHERE NOT EXISTS ("
+        "    SELECT 1 FROM newest n WHERE n.device_id = c.device_id"
+        "      AND n.session_id = c.session_id)"
+        ") SELECT COUNT(*), COUNT(*) FILTER (WHERE completed),"
+        "       COUNT(*) FILTER (WHERE stall_open_ms IS NOT NULL),"
+        "       COALESCE(SUM(wall_ms), 0), COALESCE(SUM(watched_ms), 0),"
+        "       COALESCE(SUM(hidden_ms), 0), COALESCE(SUM(rebuffer_count), 0),"
+        "       COALESCE(SUM(rebuffer_ms), 0), COALESCE(SUM(seek_ms), 0),"
+        "       COALESCE(SUM(hidden_stall_ms), 0),"
+        # Delivery is the buffering a viewer could actually see: hidden-tab waiting is
+        # the one part of rebuffer_duration_ms that is not a fault of the delivery, and
+        # the client reports it as a subset of that same column.  Seek waiting lives on
+        # its own axis and is never subtracted here, so a slow seek cannot hide a buffer
+        # (and does not count as one).  Clamped per session, before the sum.
+        "       COALESCE(SUM(GREATEST(0, COALESCE(rebuffer_ms, 0)"
+        "                             - COALESCE(hidden_stall_ms, 0))), 0),"
+        "       COALESCE(SUM(seek_resume_count), 0), COALESCE(SUM(dropped_frames), 0),"
+        "       MAX(stall_open_ms),"
+        "       (SELECT COUNT(*) FROM resolver_playback_progress_events"
+        "        WHERE ts >= NOW() - (%s || ' minutes')::interval),"
+        "       (SELECT EXTRACT(EPOCH FROM NOW() - MAX(ts)) FROM newest)"
+        " FROM merged",
+        (window, window, window),
+    ).fetchone()
+    (sessions, completed, stalling, wall_ms, watched_ms, hidden_ms, rebuffer_count,
+     rebuffer_ms, seek_ms, hidden_stall_ms, delivery_ms, seek_resume_count,
+     dropped_frames, max_stall_open_ms, samples, newest_age) = row
+    stalling = int(stalling or 0)
+    return {
+        "window_minutes": int(window),
+        # Distinct sessions, counted once each - see the docstring.
+        "sessions": int(sessions or 0),
+        "completed_sessions": int(completed or 0),
+        # Reported while playing: no final summary exists for these yet.
+        "open_sessions": int(sessions or 0) - int(completed or 0),
+        "stalling_sessions": stalling,
+        # Raw series length, kept beside `sessions` so a reader can see that the
+        # aggregate collapsed it instead of summing it.
+        "samples": int(samples or 0),
+        "newest_sample_age_seconds": round(float(newest_age), 1) if newest_age is not None else None,
+        "wall_duration_ms": int(wall_ms or 0),
+        "watched_duration_ms": int(watched_ms or 0),
+        "hidden_duration_ms": int(hidden_ms or 0),
+        "rebuffer_count": int(rebuffer_count or 0),
+        "rebuffer_duration_ms": int(rebuffer_ms or 0),
+        # Stall attribution, on three axes that are never added together: seek resumes,
+        # buffering the viewer watched, and the hidden-tab part of that buffering.
+        "stall_seek_ms": int(seek_ms or 0),
+        "stall_hidden_ms": int(hidden_stall_ms or 0),
+        # Per-session remainder, so one session's hidden waiting cannot cancel another
+        # session's visible buffer stall.
+        "stall_delivery_ms": int(delivery_ms or 0),
+        "seek_resume_count": int(seek_resume_count or 0),
+        "dropped_frames": int(dropped_frames or 0),
+        "max_stall_open_ms": int(max_stall_open_ms) if max_stall_open_ms is not None else None,
+    }
+
+
 def _event_load_detail(kind, status, detail):
     """Annotate a *successful* playback/prewarm event with the server load available
     at event time.  Kept additive and non-personal, on an existing column, so no

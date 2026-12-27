@@ -39,9 +39,10 @@ from tests.pg_helper import PgTestCase
 
 
 # The chain this release applies, in order. 14 was pruned by the squash; 0057
-# (identity links), 0058 (moment ledger), 0059 (the ledger's real parent) and 0060
-# (the run a ledger row belongs to) all ship, so the chain is dense from 15 to head.
-FULL_CHAIN = list(range(1, 14)) + list(range(15, 61))
+# (identity links), 0058 (moment ledger), 0059 (the ledger's real parent), 0060
+# (the run a ledger row belongs to) and 0061 (in-playback telemetry) all ship, so
+# the chain is dense from 15 to head.
+FULL_CHAIN = list(range(1, 14)) + list(range(15, 62))
 HEAD = FULL_CHAIN[-1]
 # A chain assertion written as a literal head goes stale on the next migration and
 # then fails for the wrong reason, so every expected run is spelled from the head.
@@ -294,7 +295,8 @@ class TestMigrationsEngine(PgTestCase):
                       (57, "0057_performer_identity_links"),
                       (58, "0058_face_evidence_moments"),
                       (59, "0059_face_ledger_job_identity"),
-                      (60, "0060_face_run_attribution")])
+                      (60, "0060_face_run_attribution"),
+                      (61, "0061_playback_progress_events")])
 
         existing_tables = db.table_names(self.conn)
         for table in APPLICATION_TABLES:
@@ -1093,7 +1095,8 @@ class TestMigrationsEngine(PgTestCase):
         """
         versions = [migration.version for migration in MIGRATIONS]
         self.assertEqual(versions, FULL_CHAIN)
-        self.assertEqual(versions[-6:], chain_from(55))
+        self.assertEqual(versions[-len(chain_from(55)):], chain_from(55),
+                         "the tail of the chain is 0055 through the head, whatever the head is")
         self.assertNotIn(14, versions, "the squash took number 14 away for good")
         self.assertEqual(set(range(15, HEAD + 1)) - set(versions), set(RESERVED_MIGRATION_VERSIONS),
                          "the only unapplied number in the range is a declared reservation")
@@ -1504,10 +1507,15 @@ class TestMigrationsEngine(PgTestCase):
 
         reverted = revert_migrations(self.conn, to_version=59)
 
-        self.assertEqual([record.version for record in reverted], [60])
+        # 0061 is the head above 0060, so a rollback to 59 steps over both: newest
+        # first, and the progress table is dropped by its own declared down path.
+        self.assertEqual([record.version for record in reverted], [61, 60])
         self.assertEqual(get_migration_status(self.conn).current_version, 59)
         self.assertEqual([m.version for m in get_applied_migrations(self.conn)],
                          [v for v in FULL_CHAIN if v < 60])
+        self.assertNotIn("resolver_playback_progress_events",
+                         set(db.table_names(self.conn)),
+                         "0061 is a table of its own, and its rollback removes it")
         for table in self._LEDGER_TABLES:
             columns = set(db.table_columns(self.conn, table))
             self.assertNotIn("run_token", columns,
@@ -1521,7 +1529,7 @@ class TestMigrationsEngine(PgTestCase):
 
         up = apply_migrations(self.conn)
 
-        self.assertEqual([m.version for m in up], [60])
+        self.assertEqual([m.version for m in up], [60, 61])
         self.assertEqual(schema_snapshot(self.conn), head,
                          "the chain must return to the identical head schema")
 
