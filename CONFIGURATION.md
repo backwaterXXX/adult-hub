@@ -57,6 +57,7 @@ Configure these settings in `.env` or Compose only when tuning specific performa
 | `TELEGRAM_READ_AHEAD_BYTES` | `67108864` | Read-ahead buffer size for progressive streaming (64 MB). |
 | `TELEGRAM_STREAM_CACHE_BYTES` | `268435456`| In-memory ring buffer size for active streams (256 MB). |
 | `TELEGRAM_STREAM_CACHE_TTL_SECONDS`| `300` | Cache lifetime for idle playback stream chunks (5 minutes). |
+| `PLAYBACK_BUFFER_HYSTERESIS_ENABLED` | `false` | Hold the adaptive read-ahead reserve instead of following each instantaneous sample: deeper right away, shallower only after a confirmed dwell. Ships off (0.8.24) because its gain is measured in simulation only; the retire dwell reuses the governor's `background_resume_stable_seconds` (`15` by default). |
 | `TELEGRAM_DOWNLOAD_BLOCK_TIMEOUT_SECONDS` | `45` | Per-block stall timeout; failed blocks retry immediately. |
 | `TELEGRAM_SESSION_PATH` | `/data/telegram.session` | MTProto session database path (falls back to legacy `/cache/telegram.session` if present). |
 | `TELEGRAM_SIGNATURE_CHANNEL` | `""` | Telegram handle used in video captions to detect cast lists. |
