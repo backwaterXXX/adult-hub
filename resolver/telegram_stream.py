@@ -23,6 +23,7 @@ from typing import (
 )
 
 from common.transfer_priority import transfer_role
+from resolver.buffer_hysteresis import ReserveHysteresis
 from resolver.transfer_metrics import begin_provider_attempt, end_provider_attempt, get_transfer_metrics
 
 logger = logging.getLogger(__name__)
@@ -36,6 +37,7 @@ class StreamBufferPlan:
     read_ahead_blocks: int
     stream_workers: int
     reason: str
+    desired_reason: str = ""
 
 
 class _CacheEntry:
@@ -88,6 +90,31 @@ class _IdleTracker:
             self._enabled = False
 
 
+class _SupersededWindowStopped(Exception):
+    """Internal signal: a retired reader reached a block it must not fetch.
+
+    Raised under the manager lock inside ``_acquire_block``, so "stop or fetch" is
+    decided in the same critical section that attaches demand to a job: an entry
+    that expired or was evicted between the block-boundary check and the acquire
+    can no longer turn into a provider request for an abandoned window.
+    """
+
+
+class _Consumer:
+    """Handle for one live reader of a stream window.
+
+    ``_Job.consumers`` is keyed by identity, so the class deliberately defines no
+    ``__eq__``/``__hash__``. ``superseded`` records that the playback session moved
+    to a different window; the generator notices it at its next block boundary
+    instead of re-opening the window it was just evicted from.
+    """
+
+    __slots__ = ("superseded",)
+
+    def __init__(self) -> None:
+        self.superseded: bool = False
+
+
 class _Job:
     __slots__ = (
         "key",
@@ -108,6 +135,8 @@ class _Job:
         "background",
         "metrics_role",
         "preempted",
+        "cancel_reason",
+        "pin_owned",
     )
 
     def __init__(
@@ -137,6 +166,8 @@ class _Job:
         self.priority: int = (2 if self.background else 0) if priority == 0 else (
             3 if self.background else 1)
         self.preempted: bool = False
+        # Why the fetch was cancelled: only "seek" counts as post-seek transfer saved.
+        self.cancel_reason: Optional[str] = None
         self.created_at: float = time.monotonic()
         # Readiness signal only: never holds block bytes, so completed jobs
         # retained in registered_jobs cannot keep evicted blocks alive.
@@ -144,6 +175,10 @@ class _Job:
         self.future.add_done_callback(self._consume_future_exception)
         self.consumers: Set[object] = set()
         self.demand_consumers: Set[object] = set()
+        # Readers whose completion pin (_store_fetched_block_locked) has not been
+        # claimed by the reader nor returned by _release_consumer_locked yet.  A pin
+        # is owned by exactly one reader, so releasing one can never drop another's.
+        self.pin_owned: Set[object] = set()
         self.fetch_task: Optional[asyncio.Task] = None
         self.reserved_bytes: int = 0
         self.started: bool = False
@@ -250,11 +285,21 @@ class ParallelTelegramStreamManager:
         self._key_instability: OrderedDict[str, float] = OrderedDict()
         self._key_worker_limits: Dict[str, int] = {}
         self._active_streams_by_key: Dict[str, int] = defaultdict(int)
+        # Every live reader of a playback session, keyed by its consumer token.  A
+        # session can hold several overlapping Range requests at once (Media3 opens
+        # parallel connections under one X-Playback-Session-Id), so a seek has to
+        # retire each window the session left behind, not only the most recent one.
         self._session_streams: Dict[
-            Tuple[str, str], Tuple[object, Dict[Tuple[str, int], _Job], int, int]
+            Tuple[str, str], Dict[object, Tuple[Dict[Tuple[str, int], _Job], int, int]]
         ] = {}
         self._cancelled_post_seek_jobs: int = 0
         self._cancelled_post_seek_bytes: int = 0
+        self._abandoned_cancel_bytes: int = 0
+        # Per-file bitrate of the position being watched and which files have a live
+        # viewer, so the advice answers for that item instead of an arbitrary default.
+        self._key_bitrate_bps: OrderedDict[str, int] = OrderedDict()
+        self._viewing_streams: OrderedDict[str, int] = OrderedDict()
+        self._reserve = ReserveHysteresis.from_governor(resource_governor)
 
     def _evict_unpinned_locked(self, needed_bytes: int) -> None:
         """Evict unpinned entries until we can accommodate needed_bytes."""
@@ -461,8 +506,7 @@ class ParallelTelegramStreamManager:
                         preempted = True
                     else:
                         if dropped > 0:
-                            async with self._lock:
-                                self._cancelled_post_seek_bytes += dropped
+                            self._account_cancelled_bytes(job, dropped)
                         exc = asyncio.CancelledError()
                     break
                 except BaseException as e:
@@ -483,6 +527,17 @@ class ParallelTelegramStreamManager:
                 self._mem_cond.notify_all()
                 self._maybe_start_workers()
             self._update_resident_gauge()
+
+    def _account_cancelled_bytes(self, job: _Job, dropped: int) -> None:
+        """Split abandoned bytes by cause: only a superseded seek counts as transfer avoided.
+
+        Called from the fetch task, so no await sits between the two counter updates and
+        the event loop cannot interleave another writer here.
+        """
+        if job.cancel_reason == "seek":
+            self._cancelled_post_seek_bytes += dropped
+        else:
+            self._abandoned_cancel_bytes += dropped
 
     def _update_resident_gauge(self) -> None:
         get_transfer_metrics().set_cache_resident_bytes(self._current_cache_bytes)
@@ -645,11 +700,96 @@ class ParallelTelegramStreamManager:
             reason=reason,
         )
 
+    def _reserve_ceiling_blocks(self) -> int:
+        """Blocks still unwritten by the in-flight reservation; the viewer always keeps one.
+
+        Resident bytes are deliberately not subtracted: the ring is LRU and unpinned
+        blocks are expected to make room, so counting them here would starve the
+        reserve whenever the cache happens to be full.
+        """
+        default_blocks = max(1, self.read_ahead_bytes // self.block_size)
+        free = self.max_cache_bytes - self._reserved_inflight_bytes
+        return max(1, min(default_blocks, free // self.block_size))
+
+    def committed_stream_buffer_plan(
+        self,
+        *,
+        key: str = "",
+        bitrate_bps: Optional[int] = None,
+        background: bool = False,
+        gov_snapshot: Optional[dict] = None,
+    ) -> StreamBufferPlan:
+        """Desired plan with hysteresis applied; background sizing is left untouched."""
+        plan = self.compute_stream_buffer_plan(
+            key=key, bitrate_bps=bitrate_bps, background=background, gov_snapshot=gov_snapshot,
+        )
+        if background or not self._reserve.enabled or plan.read_ahead_blocks <= 0:
+            return plan
+        held = self._reserve.commit(
+            key,
+            buffer_seconds=plan.buffer_seconds,
+            read_ahead_blocks=plan.read_ahead_blocks,
+            stream_workers=plan.stream_workers,
+            reason=plan.reason,
+            ceiling_blocks=self._reserve_ceiling_blocks(),
+        )
+        return StreamBufferPlan(
+            buffer_seconds=held.buffer_seconds,
+            read_ahead_blocks=held.read_ahead_blocks,
+            stream_workers=held.stream_workers,
+            reason=held.reason,
+            desired_reason=plan.reason,
+        )
+
+    def _viewer_stream_buffer_plan(
+        self,
+        key: str,
+        bitrate_bps: Optional[int],
+        background: bool,
+        gov_snapshot: Optional[dict],
+    ) -> StreamBufferPlan:
+        """Committed plan for one position, recording the item under watch.
+
+        A helper rather than inline branches: ``stream`` already sits on the C901
+        ceiling, so every new decision here belongs outside its body.
+        """
+        if not background:
+            self.note_playback_item(key, bitrate_bps)
+        return self.committed_stream_buffer_plan(
+            key=key, bitrate_bps=bitrate_bps, background=background, gov_snapshot=gov_snapshot,
+        )
+
+    def note_playback_item(self, key: str, bitrate_bps: Optional[int]) -> None:
+        """Remember the item under watch so the advice answers for its bitrate."""
+        if not key:
+            return
+        if bitrate_bps:
+            self._key_bitrate_bps[key] = int(bitrate_bps)
+            self._key_bitrate_bps.move_to_end(key)
+            while len(self._key_bitrate_bps) > 128:
+                self._key_bitrate_bps.popitem(last=False)
+
+    def _advice_target(self) -> Tuple[str, Optional[int], bool]:
+        """(key, bitrate, watching) for the item the viewer is currently on."""
+        for key in reversed(self._viewing_streams):
+            if self._viewing_streams.get(key):
+                return key, self._key_bitrate_bps.get(key), True
+        key = next(reversed(self._key_bitrate_bps), "")
+        return key, (self._key_bitrate_bps.get(key) if key else None), False
+
     def get_adaptive_advice(self, *, bitrate_bps: Optional[int] = None) -> Dict[str, Any]:
         """Return client buffering recommendations aligned with server telemetry."""
-        plan = self.compute_stream_buffer_plan(bitrate_bps=bitrate_bps)
-        snap = self._governor_snapshot_safe() or {}
-        if plan.reason == "memory_pressure":
+        key, item_bitrate, watching = self._advice_target()
+        gov_snap = self._governor_snapshot_safe()
+        desired = self.compute_stream_buffer_plan(
+            key=key, bitrate_bps=bitrate_bps or item_bitrate, gov_snapshot=gov_snap,
+        )
+        plan = self.committed_stream_buffer_plan(
+            key=key, bitrate_bps=bitrate_bps or item_bitrate, gov_snapshot=gov_snap,
+        )
+        desired_reason = plan.desired_reason or plan.reason
+        snap = gov_snap or {}
+        if desired_reason == "memory_pressure":
             profile = "low_memory"
             min_ms, max_ms, rebuf_ms = 5_000, 15_000, 2_500
         elif plan.buffer_seconds >= 30.0:
@@ -676,6 +816,13 @@ class ParallelTelegramStreamManager:
             ),
             "cancelled_post_seek_jobs": self._cancelled_post_seek_jobs,
             "cancelled_post_seek_bytes": self._cancelled_post_seek_bytes,
+            # Additive since 0.8.23: what the instantaneous signals asked for, whether the
+            # committed reserve is still waiting on dwell, and non-seek cancel bytes.
+            "desired_buffer_seconds": desired.buffer_seconds,
+            "reserve_held": plan.reason.endswith("+held"),
+            "reserve_transitions": self._reserve.transitions,
+            "reserve_for_active_item": watching,
+            "abandoned_cancel_bytes": self._abandoned_cancel_bytes,
         }
 
     def _cancel_superseded_session_locked(
@@ -685,25 +832,68 @@ class ParallelTelegramStreamManager:
         keep_start_blk: int,
         keep_end_blk: int,
     ) -> int:
-        prev = self._session_streams.get((key, playback_session_id))
-        if not prev:
+        live = self._session_streams.get((key, playback_session_id))
+        if not live:
             return 0
-        old_token, old_jobs, old_start, old_end = prev
-        # If the new request is inside or right at the edge of the existing window, keep prefetches warm.
-        if keep_start_blk >= old_start and keep_start_blk <= old_end + 1:
-            return 0
+        cancelled = 0
+        for token, (old_jobs, old_start, old_end) in list(live.items()):
+            # If the new request is inside or right at the edge of this window, keep
+            # its prefetches warm.
+            if not (keep_start_blk >= old_start and keep_start_blk <= old_end + 1):
+                cancelled += self._retire_session_window_locked(
+                    token, old_jobs, keep_start_blk, keep_end_blk,
+                )
+        if cancelled:
+            self._cancelled_post_seek_jobs += cancelled
+        return cancelled
+
+    def _retire_session_window_locked(
+        self,
+        token: "_Consumer",
+        old_jobs: Dict[Tuple[str, int], _Job],
+        keep_start_blk: int,
+        keep_end_blk: int,
+    ) -> int:
+        # The session no longer wants this window: tell that reader so it stops
+        # pulling blocks for it. Cancelling in-flight jobs alone is not enough — a
+        # reader parked at a yield has nothing in flight to cancel and re-registers
+        # the whole window on its next block.
+        token.superseded = True
         cancelled = 0
         for job_map_key, job in list(old_jobs.items()):
             if keep_start_blk <= job.block_index <= keep_end_blk:
                 continue
             had_consumers = bool(job.consumers)
-            self._release_consumer_locked(job, old_token)
+            self._release_consumer_locked(job, token, reason="seek")
             old_jobs.pop(job_map_key, None)
             if had_consumers and len(job.consumers) == 0:
                 cancelled += 1
-        if cancelled:
-            self._cancelled_post_seek_jobs += cancelled
         return cancelled
+
+    async def _superseded_reader_stopped(
+        self,
+        consumer: "_Consumer",
+        key: str,
+        cur_blk: int,
+        background: bool,
+        playback_session_id: Optional[str],
+    ) -> bool:
+        """True when a superseded reader must stop fetching its abandoned window.
+
+        Blocks already resident in the cache cost the provider nothing, so the
+        reader keeps delivering them; it stops at the first block that would need
+        a fetch. The block being served is never interrupted and other sessions'
+        or accounts' jobs are untouched.
+        """
+        if not consumer.superseded or background or not playback_session_id:
+            return False
+        async with self._lock:
+            return not self._block_is_resident_locked(key, cur_blk, time.monotonic())
+
+    def _block_is_resident_locked(self, key: str, cur_blk: int, now: float) -> bool:
+        """True when serving this block costs the provider nothing."""
+        entry = self._cache.get((key, cur_blk))
+        return entry is not None and entry.expires_at > now
 
     def _store_fetched_block_locked(self, job: _Job, data: bytes, start_time: float) -> None:
         self._record_block_rate_locked(job.cache_key, len(data), time.monotonic() - start_time)
@@ -718,6 +908,7 @@ class ParallelTelegramStreamManager:
             # and refresh TTL without double-counting RAM budget.
             existing.pinned_count += len(job.demand_consumers)
             existing.expires_at = max(existing.expires_at, expires_at)
+            job.pin_owned = set(job.demand_consumers)
             self._cache.move_to_end(cache_key)
         else:
             actual_size = len(data)
@@ -728,6 +919,7 @@ class ParallelTelegramStreamManager:
             )
             # Pinned for all awaiting demand readers so other workers cannot evict
             entry.pinned_count = len(job.demand_consumers)
+            job.pin_owned = set(job.demand_consumers)
             self._cache[cache_key] = entry
             self._current_cache_bytes += actual_size
             get_transfer_metrics().add_block_completed(actual_size, entry.role)
@@ -768,13 +960,31 @@ class ParallelTelegramStreamManager:
         async with self._lock:
             self._active_streams_by_key[effective_job_key] += 1
             self._key_worker_limits[effective_job_key] = plan.stream_workers
+            if not background:
+                self._note_viewing_locked(key)
             if playback_session_id and not background:
                 self._cancel_superseded_session_locked(
                     key, playback_session_id, start_block, window_end
                 )
-                self._session_streams[(key, playback_session_id)] = (
-                    consumer_token, registered_jobs, start_block, window_end
-                )
+                # The new window is recorded after the supersession pass, so a reader
+                # never retires itself; the token keeps it addressable while other
+                # readers of the same session continue.
+                self._session_streams.setdefault((key, playback_session_id), {})[
+                    consumer_token
+                ] = (registered_jobs, start_block, window_end)
+
+    def _note_viewing_locked(self, key: str) -> None:
+        self._viewing_streams[key] = self._viewing_streams.get(key, 0) + 1
+        self._viewing_streams.move_to_end(key)
+        while len(self._viewing_streams) > 128:
+            self._viewing_streams.popitem(last=False)
+
+    def _forget_viewing_locked(self, key: str) -> None:
+        remaining = self._viewing_streams.get(key, 1) - 1
+        if remaining <= 0:
+            self._viewing_streams.pop(key, None)
+        else:
+            self._viewing_streams[key] = remaining
 
     async def _unregister_active_stream(
         self,
@@ -785,10 +995,16 @@ class ParallelTelegramStreamManager:
         playback_session_id: Optional[str],
     ) -> None:
         async with self._lock:
+            if not background:
+                self._forget_viewing_locked(key)
             if playback_session_id and not background:
-                cur = self._session_streams.get((key, playback_session_id))
-                if cur and cur[0] is consumer_token:
-                    self._session_streams.pop((key, playback_session_id), None)
+                live = self._session_streams.get((key, playback_session_id))
+                if live is not None:
+                    # Only this reader's record goes: a sibling Range request of the
+                    # same session stays supersession-addressable.
+                    live.pop(consumer_token, None)
+                    if not live:
+                        self._session_streams.pop((key, playback_session_id), None)
             remaining = self._active_streams_by_key.get(effective_job_key, 1) - 1
             if remaining <= 0:
                 self._active_streams_by_key.pop(effective_job_key, None)
@@ -803,7 +1019,7 @@ class ParallelTelegramStreamManager:
         bitrate_bps: Optional[int],
         background: bool,
     ) -> int:
-        plan = self.compute_stream_buffer_plan(
+        plan = self.committed_stream_buffer_plan(
             key=key, bitrate_bps=bitrate_bps, background=background,
         )
         async with self._lock:
@@ -854,12 +1070,10 @@ class ParallelTelegramStreamManager:
         start_block = start_offset // B
         last_block = (end_offset - 1) // B
         gov_snap = self._governor_snapshot_safe()
-        plan = self.compute_stream_buffer_plan(
-            key=key, bitrate_bps=bitrate_bps, background=background, gov_snapshot=gov_snap,
-        )
+        plan = self._viewer_stream_buffer_plan(key, bitrate_bps, background, gov_snap)
         read_ahead_blocks = plan.read_ahead_blocks
 
-        consumer_token = object()
+        consumer_token = _Consumer()
         registered_jobs: Dict[Tuple[str, int], _Job] = {}
         current_pinned: Optional[_CacheEntry] = None
         idle = _IdleTracker(get_transfer_metrics(), background)
@@ -874,6 +1088,11 @@ class ParallelTelegramStreamManager:
                 if self._closed:
                     raise RuntimeError("ParallelTelegramStreamManager is closed")
 
+                if await self._superseded_reader_stopped(
+                    consumer_token, key, cur_blk, background, playback_session_id,
+                ):
+                    return
+
                 if cur_blk > start_block and cur_blk % 4 == 0:
                     read_ahead_blocks = await self._maybe_refresh_adaptive_plan(
                         key, effective_job_key, bitrate_bps, background,
@@ -882,19 +1101,24 @@ class ParallelTelegramStreamManager:
                 # SEEK79 B3: mark demand_in_flight before acquiring the block.
                 # Bytes fetched during acquisition are demand-driven, not idle.
                 idle.note_fetch_start()
-                entry, job, from_cache = await self._acquire_block(
-                    key, effective_job_key, cur_blk, total, fetch, consumer_token, registered_jobs,
-                    last_block, read_ahead_blocks, account_id=effective_account_id,
-                    background=background,
-                )
-                current_pinned = entry
+                try:
+                    entry, job, from_cache, owns_pin = await self._acquire_block(
+                        key, effective_job_key, cur_blk, total, fetch, consumer_token,
+                        registered_jobs, last_block, read_ahead_blocks,
+                        account_id=effective_account_id, background=background,
+                    )
+                except _SupersededWindowStopped:
+                    return
+                # Only the owner unpins.  Serving an entry this reader never pinned
+                # (a prefetched block) must not spend another reader's reference.
+                current_pinned = entry if owns_pin else None
 
-                # Remove completed registered jobs and consumer tokens to avoid retaining entire movie
+                # The reader now holds the entry (and, if it owns one, the pin), so the
+                # job stops tracking it. Extracted to keep ``stream`` within C901.
                 async with self._lock:
-                    if job is not None:
-                        job.consumers.discard(consumer_token)
-                        job.demand_consumers.discard(consumer_token)
-                    registered_jobs.pop((effective_job_key, cur_blk), None)
+                    self._retire_served_job_locked(
+                        job, consumer_token, registered_jobs, (effective_job_key, cur_blk),
+                    )
 
                 # Slice chunk
                 chunk = self._slice_block_chunk(entry, cur_blk, start_offset, end_offset)
@@ -920,6 +1144,19 @@ class ParallelTelegramStreamManager:
 
             await self._release_registered_jobs(registered_jobs, consumer_token)
 
+    def _retire_served_job_locked(
+        self,
+        job: Optional[_Job],
+        consumer_token: object,
+        registered_jobs: Dict[Tuple[str, int], _Job],
+        job_map_key: Tuple[str, int],
+    ) -> None:
+        """Stop tracking a reader that has taken delivery of its block."""
+        if job is not None:
+            job.consumers.discard(consumer_token)
+            job.demand_consumers.discard(consumer_token)
+        registered_jobs.pop(job_map_key, None)
+
     @staticmethod
     def _record_served_chunk(
         entry: _CacheEntry, chunk: bytes, from_cache: bool, background: bool
@@ -940,7 +1177,11 @@ class ParallelTelegramStreamManager:
 
     async def _unpin(self, entry: _CacheEntry) -> None:
         async with self._lock:
-            entry.pinned_count -= 1
+            # Ownership in _acquire_block/_release_consumer_locked keeps this count
+            # exact; the clamp only stops a missed release from leaving an entry the
+            # reader still serves permanently unevictable.
+            if entry.pinned_count > 0:
+                entry.pinned_count -= 1
             self._mem_cond.notify_all()
 
     async def _acquire_block(
@@ -956,17 +1197,20 @@ class ParallelTelegramStreamManager:
         read_ahead_blocks: int,
         account_id: Optional[str] = None,
         background: bool = False,
-    ) -> Tuple[_CacheEntry, Optional[_Job], bool]:
+    ) -> Tuple[_CacheEntry, Optional[_Job], bool, bool]:
         """Pin the cache entry for one block, waiting for its fetch if needed.
 
-        Returns ``(entry, job, from_cache)``. ``from_cache`` is True when the
-        entry was found already cached by ``_attach_cached_locked`` on any
-        retry iteration (i.e. no provider fetch was needed for this reader).
+        Returns ``(entry, job, from_cache, owns_pin)``. ``from_cache`` is True when
+        the entry was found already cached by ``_attach_cached_locked`` on any retry
+        iteration (i.e. no provider fetch was needed for this reader). ``owns_pin``
+        says whether this reader holds the entry's one reference: a pin granted by a
+        completed job and claimed on resume belongs to the claimer, never to both.
         """
         cache_key = (key, cur_blk)
         entry: Optional[_CacheEntry] = None
         job: Optional[_Job] = None
         from_cache: bool = False
+        owns_pin: bool = False
         _acquire_attempts = 0
 
         # Retry if a prefetch entry was evicted before we pinned it:
@@ -987,7 +1231,10 @@ class ParallelTelegramStreamManager:
                 )
                 if entry is not None:
                     from_cache = True
+                    owns_pin = True
                 else:
+                    if not background and getattr(consumer_token, "superseded", False):
+                        raise _SupersededWindowStopped
                     job = self._attach_demand_locked(
                         key, job_key, cur_blk, total, fetch, consumer_token, registered_jobs,
                         account_id=account_id, background=background,
@@ -1015,9 +1262,11 @@ class ParallelTelegramStreamManager:
                     entry = self._cache.get(cache_key)
                     if entry is not None:
                         self._cache.move_to_end(cache_key)
+                        owns_pin = consumer_token in job.pin_owned
+                        job.pin_owned.discard(consumer_token)
                     # else: evicted before pinning; loop re-acquires.
 
-        return entry, job, from_cache
+        return entry, job, from_cache, owns_pin
 
     def _attach_cached_locked(
         self, key: str, cache_key: Tuple[str, int], cur_blk: int, now: float,
@@ -1094,6 +1343,12 @@ class ParallelTelegramStreamManager:
         account_id: Optional[str] = None,
         background: bool = False,
     ) -> None:
+        # A superseded reader must not extend the window its session left behind.
+        # Blocks already resident are still served for free; nothing new is asked
+        # of the provider, so the stale pipeline drains instead of self-refilling.
+        # getattr keeps foreign tokens (unit-test doubles pass a bare object) inert.
+        if getattr(consumer_token, "superseded", False):
+            return
         prefetch_end = min(last_block + 1, cur_blk + 1 + read_ahead_blocks)
         for ahead_blk in range(cur_blk + 1, prefetch_end):
             self._schedule_prefetch_block_locked(
@@ -1146,16 +1401,22 @@ class ParallelTelegramStreamManager:
     ) -> None:
         async with self._lock:
             for j in list(registered_jobs.values()):
-                self._release_consumer_locked(j, consumer_token)
+                self._release_consumer_locked(j, consumer_token, reason="teardown")
             registered_jobs.clear()
             self._mem_cond.notify_all()
             self._maybe_start_workers()
 
-    def _release_consumer_locked(self, j: _Job, consumer_token: object) -> None:
-        was_demand = consumer_token in j.demand_consumers
+    def _release_consumer_locked(
+        self, j: _Job, consumer_token: object, *, reason: Optional[str] = None
+    ) -> None:
+        # Ownership, not demand membership: only a reader the completion actually
+        # pinned may return that pin, so releasing one superseded reader can never
+        # make the entry another reader is serving evictable.
+        owned = consumer_token in j.pin_owned
         j.consumers.discard(consumer_token)
         j.demand_consumers.discard(consumer_token)
-        if was_demand and j.future.done() and not j.future.cancelled() and j.future.exception() is None:
+        j.pin_owned.discard(consumer_token)
+        if owned and j.future.done() and not j.future.cancelled() and j.future.exception() is None:
             cached = self._cache.get((j.cache_key, j.block_index))
             if cached is not None and cached.pinned_count > 0:
                 cached.pinned_count -= 1
@@ -1166,6 +1427,9 @@ class ParallelTelegramStreamManager:
                 if not j.future.done():
                     j.future.cancel()
             elif not j.future.done() and j.fetch_task and not j.fetch_task.done():
+                # Reaching here means no other reader shares the block: a superseded
+                # window never interrupts a concurrent viewer or background task.
+                j.cancel_reason = reason or "teardown"
                 j.fetch_task.cancel()
 
     @staticmethod
@@ -1216,6 +1480,9 @@ class ParallelTelegramStreamManager:
             self._cache.clear()
             self._current_cache_bytes = 0
             self._reserved_inflight_bytes = 0
+            self._viewing_streams.clear()
+            self._key_bitrate_bps.clear()
+            self._reserve.clear()
             self._running_jobs_by_key.clear()
             self._running_jobs_by_account.clear()
             self._active_workers = 0
