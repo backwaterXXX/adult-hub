@@ -115,6 +115,9 @@ services:
       - TELEGRAM_READ_AHEAD_BYTES=${TELEGRAM_READ_AHEAD_BYTES:-67108864}
       - TELEGRAM_STREAM_CACHE_BYTES=${TELEGRAM_STREAM_CACHE_BYTES:-268435456}
       - TELEGRAM_STREAM_CACHE_TTL_SECONDS=${TELEGRAM_STREAM_CACHE_TTL_SECONDS:-300}
+      # Committed playback reserve (0.8.24); ships off, set true to hold the read-ahead
+      # window against jittery samples instead of following every instantaneous plan.
+      - PLAYBACK_BUFFER_HYSTERESIS_ENABLED=${PLAYBACK_BUFFER_HYSTERESIS_ENABLED:-false}
       - TELEGRAM_DOWNLOAD_BLOCK_TIMEOUT_SECONDS=${TELEGRAM_DOWNLOAD_BLOCK_TIMEOUT_SECONDS:-45}
       # Playback-first transfer priority (0.8.4); set PLAYBACK_PRIORITY_ENABLED=false to roll back.
       - PLAYBACK_PRIORITY_ENABLED=${PLAYBACK_PRIORITY_ENABLED:-true}
