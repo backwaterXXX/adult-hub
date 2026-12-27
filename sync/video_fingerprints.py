@@ -169,6 +169,11 @@ class FingerprintBudget:
         self.total_size: Optional[int] = None
         self.lock = threading.Lock()
         self.cache_segments: list[tuple[int, bytes]] = []
+        # A block only becomes readable once its download finished, so concurrent
+        # FFmpeg connections on this budget used to each fetch the same block.
+        # One slot per block in flight, owned by the thread that fills it.
+        self._block_gate = threading.Lock()
+        self._inflight_blocks: dict[int, tuple[int, threading.Event]] = {}
         self.prefetch_bytes = prefetch_bytes()
         self.http_client = httpx
         self.max_bytes_per_second = max_bytes_per_second
@@ -272,15 +277,33 @@ class FingerprintBudget:
             if os.path.exists(temporary):
                 os.unlink(temporary)
 
-    def _cached_block(self, start: int) -> Optional[bytes]:
+    def _cached_block(self, start: int, offset: int, size: int) -> Optional[tuple[bytes, int]]:
+        """Read one window of a persisted block: at most `size` bytes from `offset`.
+
+        Returns the window together with the stored block size, or None when the block
+        was never persisted. The size comes back because the caller still has to reject
+        a block that outgrew its slot, which a bounded read can no longer see.
+        """
         if self.cache_dir is None:
             return None
         path = os.path.join(self.cache_dir, f"{start}.range")
         try:
-            with open(path, "rb") as handle:
-                return handle.read()
+            fd = os.open(path, os.O_RDONLY)
         except FileNotFoundError:
             return None
+        try:
+            stored = os.fstat(fd).st_size
+            wanted = min(size, stored - offset)
+            window = bytearray()
+            while len(window) < wanted:
+                # A short read is allowed on a regular file; only an empty one is the end.
+                chunk = os.pread(fd, wanted - len(window), offset + len(window))
+                if not chunk:
+                    break
+                window.extend(chunk)
+            return bytes(window), stored
+        finally:
+            os.close(fd)
 
     def _store_block(self, start: int, data: bytes) -> None:
         if self.cache_dir is None:
@@ -297,6 +320,55 @@ class FingerprintBudget:
         finally:
             if os.path.exists(temporary):
                 os.unlink(temporary)
+
+    def _published_block(self, fetch_start: int, cursor: int) -> bool:
+        """Whether a finished fetch already covers `cursor`, checked without reading it."""
+        with self.lock:
+            for cached_start, cached_data in self.cache_segments:
+                if cached_start == fetch_start and cursor < cached_start + len(cached_data):
+                    return True
+        if self.cache_dir is None:
+            return False
+        try:
+            stored = os.stat(os.path.join(self.cache_dir, f"{fetch_start}.range")).st_size
+        except OSError:
+            return False
+        return fetch_start <= cursor < fetch_start + stored
+
+    def _block_wait_seconds(self) -> float:
+        """How long a follower waits for the leader before fetching the block itself."""
+        return min(DEFAULT_TIMEOUT_SECONDS, block_timeout_seconds() * block_attempts())
+
+    def _await_block(self, fetch_start: int, cursor: int) -> bool:
+        """Gate one aligned block, so readers racing on it pay for it once.
+
+        True means the caller should retry the cache, False that it now owns the
+        block and must release it in a ``finally``. A follower whose leader is
+        still fetching when the wait expires downloads the block itself rather
+        than holding its FFmpeg connection open any longer.
+        """
+        with self._block_gate:
+            waiting = self._inflight_blocks.get(fetch_start)
+        if waiting is None:
+            if self._published_block(fetch_start, cursor):
+                return True
+            with self._block_gate:
+                waiting = self._inflight_blocks.get(fetch_start)
+                if waiting is None:
+                    self._inflight_blocks[fetch_start] = (threading.get_ident(),
+                                                           threading.Event())
+                    return False
+        _owner, done = waiting
+        return done.wait(self._block_wait_seconds()) or self._published_block(fetch_start, cursor)
+
+    def _release_block(self, fetch_start: int) -> None:
+        """Hand a finished - or failed - block to the threads that waited on it."""
+        with self._block_gate:
+            waiting = self._inflight_blocks.get(fetch_start)
+            if waiting is None or waiting[0] != threading.get_ident():
+                return
+            del self._inflight_blocks[fetch_start]
+        waiting[1].set()
 
     def _check_playback_gate(self) -> None:
         if transfer_priority.priority_enabled() and transfer_priority.playback_active():
@@ -361,17 +433,21 @@ class FingerprintBudget:
     def _disk_step(self, fetch_start: int, cursor: int, data: bytearray,
                    target_length: int, length: int) -> int:
         """Serve from a persisted aligned block. Returns the number of bytes served (0 when unused)."""
-        cached_block = self._cached_block(fetch_start)
-        if cached_block is None:
+        # FFmpeg asks for a few dozen kilobytes while a block is a megabyte: read the
+        # window this iteration can use, never the whole persisted block.
+        window = self._cached_block(fetch_start, cursor - fetch_start,
+                                    min(target_length - len(data), length))
+        if window is None:
             return 0
-        if len(cached_block) > length:
+        cached_block, stored = window
+        if stored > length:
             raise ValueError("Cached pHash range has an unexpected size")
-        if not (fetch_start <= cursor < fetch_start + len(cached_block)):
+        if not (fetch_start <= cursor < fetch_start + stored):
             return 0
-        take = min(target_length - len(data), fetch_start + len(cached_block) - cursor)
-        data.extend(cached_block[cursor - fetch_start:cursor - fetch_start + take])
+        take = min(len(cached_block), target_length - len(data), fetch_start + stored - cursor)
+        data.extend(cached_block[:take])
         if self._probe is not None:
-            self._probe.note_local_read("disk", cursor, cursor + take, take, len(cached_block))
+            self._probe.note_local_read("disk", cursor, cursor + take, take, stored)
         return take
 
     def _budgeted_length(self, length: int) -> Optional[int]:
@@ -496,12 +572,17 @@ class FingerprintBudget:
             if served:
                 cursor += served
                 continue
-            length = self._budgeted_length(length)
-            if length is None:
-                break
-            if self._probe is not None:
-                self._probe.note_reserve(fetch_start, length)
-            self._store_block(fetch_start, self._download_block(fetch_start, length))
+            if self._await_block(fetch_start, cursor):
+                continue
+            try:
+                length = self._budgeted_length(length)
+                if length is None:
+                    break
+                if self._probe is not None:
+                    self._probe.note_reserve(fetch_start, length)
+                self._store_block(fetch_start, self._download_block(fetch_start, length))
+            finally:
+                self._release_block(fetch_start)
         if not data:
             raise FingerprintBudgetExceeded("Video fingerprint byte budget exhausted")
         return start + len(data) - 1, bytes(data)

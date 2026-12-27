@@ -160,6 +160,14 @@ class PaceTestCase(unittest.TestCase):
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
         self.state_path = str(Path(self.tmp.name) / "face-pace-state.json")
+        # The wiring helpers consult the process-wide governor, and a single streamed
+        # response leaves that singleton above level 0 for its resume dwell, so an exact
+        # batch size would otherwise depend on which module ran last in this process.
+        # Tests that exercise the ladder build their own governor and pass it in.
+        ambient = patch("common.face_pace._default_governor",
+                        return_value=FakeGovernor(known_snapshot()))
+        ambient.start()
+        self.addCleanup(ambient.stop)
 
     def settings(self, **overrides) -> pace.PaceSettings:
         values = {"enabled": True, "base_batch": 20, "max_batch": 100, "step": 20,

@@ -25,6 +25,9 @@ KIND_SCAN = "scan"
 
 USAGE_EVENT_RETENTION_DAYS = 14
 USAGE_MAX_RANGE_DAYS = 3650
+# resolver_usage_events.detail is capped on write; the event-time load token has
+# to fit inside the same budget or it truncates itself.
+_DETAIL_COLUMN_LIMIT = 240
 _PRUNE_EVERY_EVENTS = 512
 PLAYBACK_QUALITY_RETENTION_DAYS = 14
 
@@ -67,11 +70,50 @@ def record_playback_quality_event(conn, *, session_id, device_id, client_ip, use
         )
 
 
+def _event_load_detail(kind, status, detail):
+    """Annotate a *successful* playback/prewarm event with the server load available
+    at event time.  Kept additive and non-personal, on an existing column, so no
+    migration is needed and error-reason aggregation (status>=400) is untouched.
+    """
+    try:
+        if kind not in (KIND_PLAYBACK, KIND_PREWARM):
+            return detail
+        if int(status) >= 400:
+            return detail
+        from common.adaptive_throttle import get_default_governor
+        from resolver.playback_session_diagnostics import (
+            _EVENT_LOAD_MARKER,
+            build_event_load_token,
+        )
+        if detail and _EVENT_LOAD_MARKER in str(detail):
+            # Already annotated - a streamed response samples the load when its body
+            # starts, and the insert must not pay for a second snapshot.
+            return detail
+        snap = get_default_governor().snapshot()
+        token = build_event_load_token(
+            {k: snap.get(k) for k in ("level", "cpu_utilization", "memory_utilization")}
+        )
+        if not token:
+            return detail
+        # The insert below caps `detail` at the same limit; if the token did not
+        # fit inside it, its own tail (the UTC timestamp) would be sliced off.
+        # `str(detail)[:240]` must fit the token: the insert applies the same cap
+        # (below) and a fixed base budget would slice the token's own timestamp off.
+        if len(token) > _DETAIL_COLUMN_LIMIT:
+            return detail
+        base = str(detail)[:_DETAIL_COLUMN_LIMIT - len(token)] if detail else ""
+        return base + token
+    except Exception:
+        # Diagnostics must never break the request it belongs to.
+        return detail
+
+
 def _insert_event(kind, video_id, status, *, client_ip=None, user_agent=None,
                   bytes_sent=0, detail=None, device_id=None, start_ms=None,
                   playback_session_id=None) -> None:
     global _events_since_prune
     conn = None
+    detail = _event_load_detail(kind, status, detail)
     try:
         conn = db.connect()
         conn.execute(
@@ -80,7 +122,7 @@ def _insert_event(kind, video_id, status, *, client_ip=None, user_agent=None,
             "VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s)",
             (str(kind), str(video_id), client_ip, user_agent,
              int(status), int(bytes_sent),
-             str(detail)[:240] if detail else detail, device_id or "",
+             str(detail)[:_DETAIL_COLUMN_LIMIT] if detail else detail, device_id or "",
              int(start_ms) if start_ms is not None else None,
              playback_session_id),
         )
@@ -175,6 +217,11 @@ def record_stream_usage(request, response, *, kind, video_id, status=None, detai
                            detail=detail, device_id=device_id,
                            start_ms=_elapsed_ms(request), **session_extra)
         return
+
+    # The event row is written when the body ends, so the load record has to be
+    # sampled now: built in the finally it would describe the end of a long Range
+    # response instead of the state the viewer started the response against.
+    detail = _event_load_detail(kind, status, detail)
 
     async def _counting(iterator):
         served = 0
