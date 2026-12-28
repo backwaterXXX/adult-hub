@@ -23,6 +23,7 @@ _PHASH_ERRORS = {
     "unsupported_format", "decode_failed", "timeout", "storage_failed",
     "fingerprint_conflict", "generation_failed", "daily_transfer_budget_exhausted",
     "transfer_budget_unavailable", "byte_budget_exhausted", "source_unavailable",
+    "incomplete_media_read",
     "invalid_video",
 }
 

@@ -105,6 +105,7 @@ REASONS: dict[str, str] = {
     "timeout": "the extraction process exceeded its wall-clock budget",
     "generation_failed": "the extraction process failed and may be retried",
     "invalid_video": "the film could not be read as a stream",
+    "incomplete_media_read": ("the bytes of the film's MP4 structure did not arrive; the read was too little, not wrong"),
     "auto_mode_enabled": "cast auto mode is on; this analysis-only route refused to run",
     "worker_disabled": "the analysis queue is off, so no worker would consume the rows",
     "disabled": "the face-only opt-in is off, so nothing was read or written",

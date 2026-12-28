@@ -10,6 +10,7 @@ from unittest import mock
 
 from sync.fingerprint_mp4 import (
     ADAPTIVE_COVER_SECONDS,
+    IncompleteMediaRead,
     FALLBACK_WINDOW_BYTES,
     MAX_ADAPTIVE_WINDOW_BYTES,
     MAX_RANGE_WINDOW_BYTES,
@@ -285,11 +286,13 @@ class TestTopLevelLayout(Mp4Harness):
         self.assertEqual(_top_level_layout(image[:len(ftyp()) + 12], budget)[0],
                          len(ftyp()) + len(padding))
 
-    def test_a_probe_cut_inside_a_sixty_four_bit_padding_header_gives_up(self):
+    def test_a_probe_cut_inside_a_sixty_four_bit_padding_header_reports_the_missing_bytes(self):
         budget = VirtualFile(ftyp() + b"\x00\x00\x00\x01free\x00\x00\x00\x00")
         budget.total_size = 10_000
 
-        with self.assertRaisesRegex(ValueError, "Could not find MP4 media data header"):
+        # The file promises 10 000 bytes and serves 32, so nothing here says the film
+        # has no media data header: only the read was incomplete (raport-nocny-skan-2812).
+        with self.assertRaisesRegex(IncompleteMediaRead, "Could not read the complete MP4"):
             _top_level_layout(budget.data, budget)
 
     def test_a_probe_that_stops_before_the_next_atom_header_asks_for_the_rest(self):
