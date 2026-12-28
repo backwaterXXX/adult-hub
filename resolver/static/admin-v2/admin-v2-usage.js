@@ -21,7 +21,7 @@
       qualifier: 'Accepted prewarm requests. The warmed bytes are not recorded, so no traffic is shown.',
     },
     scan: {
-      label: 'Scans / undeclared', color: 'var(--usage-scan)',
+      label: 'System traffic', color: 'var(--usage-scan)',
       qualifier: 'Internal scanner traffic plus any transfer no player declared as playback. '
         + 'Not a play count: a viewer on a client that does not declare usage appears here.',
     },
@@ -255,13 +255,13 @@
           sub: `${clientStats.requests.toLocaleString()} declared playback and prewarm requests`,
         }
         : { kicker: 'Client traffic', value: '—', sub: 'no client traffic recorded in this range' },
-      // Scans are shown apart and never folded into a play count.
+      // System transfers are shown apart and never folded into a play count.
       ...(includeInternal ? [{
-        kicker: 'Scans · not plays',
+        kicker: 'System · not plays',
         value: scanStats.rows ? humanBytes(scanStats.bytes) : '—',
         sub: scanStats.rows
-          ? `${scanStats.requests.toLocaleString()} requests · also holds playback nobody declared`
-          : 'no scanner or undeclared traffic recorded',
+          ? `${scanStats.requests.toLocaleString()} requests`
+          : 'no system traffic recorded',
         caveat: KIND_META.scan.qualifier,
       }] : []),
       {
@@ -705,7 +705,7 @@
     }
   }
 
-  function renderWeekdayHourHeatmap(rows, retainedDays, scope) {
+  function renderWeekdayHourHeatmap(rows) {
     const grid = $('#usageHeatmap');
     if (!grid) return;
     const totals = new Map();
@@ -762,12 +762,6 @@
       }
       grid.append(row);
     }
-
-    const note = $('#usageHeatmapNote');
-    if (note) {
-      const period = retainedDays === 1 ? 'last day' : `last ${retainedDays} days`;
-      note.textContent = `Recent events from the ${period}; intensity shows ${metric === 'requests' ? 'requests' : 'transfer'} in UTC.${scope}`;
-    }
   }
 
   function renderCharts() {
@@ -780,25 +774,7 @@
       && (!platformFilter || row.platform === platformFilter)
       && (!channelFilter || row.channel === channelFilter));
     const windowDays = Number(data.days) || days;
-    const filters = [
-      userFilter,
-      platformFilter && $('#usagePlatform option:checked')?.textContent,
-      channelFilter && $('#usageChannel option:checked')?.textContent,
-    ]
-      .filter(Boolean);
-    const scope = filters.length ? ` · ${filters.join(' · ')}` : '';
-    const chartTitle = $('#usageDailyTitle');
-    const note = chartTitle?.querySelector('.usage-chart-note');
-    if (note) {
-      const step = windowDays > 365 ? 'per month' : windowDays > 90 ? 'per week' : 'per day';
-      note.textContent = `${metric === 'requests' ? 'Requests' : 'Bytes'} ${step}.${scope}`;
-    }
-    const hourlyNote = $('#usageHourlyTitle')?.querySelector('.usage-chart-note');
-    if (hourlyNote) hourlyNote.textContent = `${metric === 'requests' ? 'Requests' : 'Bytes'} in a fixed rolling window of 48 hours.${scope}`;
-    const hourOfDayNote = $('#usageHourOfDayTitle')?.querySelector('.usage-chart-note');
-    if (hourOfDayNote) hourOfDayNote.textContent = `${metric === 'requests' ? 'Requests' : 'Bytes'} from retained days in the selected range, by hour of day, UTC.${scope}`;
-    renderWeekdayHourHeatmap(filteredRows(chartData.weekday_hour),
-      Number(data.heatmap_days) || Math.min(windowDays, 14), scope);
+    renderWeekdayHourHeatmap(filteredRows(chartData.weekday_hour));
     renderStackedChart($('#usageChart'), dailySlots(filteredRows(chartData.by_day), windowDays),
       slot => windowDays > 365 ? slot.label : slot.label.slice(5), { height: 260 });
     renderStackedChart($('#usageHourlyChart'), hourlySlots(filteredRows(chartData.by_hour)),
@@ -935,10 +911,7 @@
     metric = chartFilters.metric;
     hiddenChartKinds = new Set(chartFilters.hiddenKinds);
     const internalToggle = $('#usageInternalToggle');
-    if (internalToggle) {
-      internalToggle.textContent = includeInternal ? 'Hide scans & undeclared' : 'Show scans & undeclared';
-      internalToggle.setAttribute('aria-pressed', String(includeInternal));
-    }
+    if (internalToggle) internalToggle.setAttribute('aria-pressed', String(includeInternal));
     const select = $('#usageDays');
     if (select) select.value = String(days);
     const userSelect = $('#usageUser');
@@ -984,7 +957,6 @@
   });
   $('#usageInternalToggle')?.addEventListener('click', event => {
     includeInternal = !includeInternal;
-    event.currentTarget.textContent = includeInternal ? 'Hide scans & undeclared' : 'Show scans & undeclared';
     event.currentTarget.setAttribute('aria-pressed', String(includeInternal));
     const hash = usageHash();
     if (location.hash !== hash) history.replaceState({}, '', hash);

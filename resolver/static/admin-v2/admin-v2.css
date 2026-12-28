@@ -895,6 +895,11 @@ h2 { margin-bottom: 0; font-size: 17px; letter-spacing: -.4px; }
 .usage-filter select#usageChannel { min-width: 150px; max-width: 220px; }
 .usage-filter select#usageMetric { min-width: 112px; }
 .usage-control-row > button { white-space: nowrap; }
+.usage-toggle[aria-pressed="true"] {
+  color: var(--text);
+  border-color: var(--usage-scan);
+  background: color-mix(in srgb, var(--usage-scan) 22%, var(--surface));
+}
 .usage-retention { color: var(--subtle); font-size: 11px; }
 @media (max-width: 860px) {
   .usage-panel > .usage-heading { flex-direction: column; gap: 10px; }

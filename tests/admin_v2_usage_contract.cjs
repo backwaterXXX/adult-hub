@@ -5,7 +5,7 @@
 //   * it is its own section with its own address, not a redirect;
 //   * it reads the existing /admin/usage/summary endpoint and nothing else;
 //   * scanner traffic and playback nobody declared are never counted as plays;
-//   * a metric the server cannot support is labelled in English;
+//   * a metric the server cannot support is caveated on hover, never in a paragraph;
 //   * an unreported value prints as "no data", never as 0;
 //   * its filters, charts, heatmap, tables and sorting work on real payloads;
 //   * Maintenance service status and ML statistics are untouched by it.
@@ -245,6 +245,30 @@ assert.match(CSS, /@media \(min-width: 980px\)[\s\S]*?\.usage-chart-pair/,
   'the paired charts go side by side only on a desktop width');
 
 // ---------------------------------------------------------------------------
+// The one control that reveals system traffic: where it is, and that it is
+// reachable on a phone as well as on a desktop.
+// ---------------------------------------------------------------------------
+assert.equal((markup.match(/usageInternalToggle/g) || []).length, 1,
+  'Usage ships exactly one system-traffic control');
+const controlOrder = [...markup.matchAll(/<(?:select|button)\b[^>]*\bid="(usage[A-Za-z]+)"/g)]
+  .map(match => match[1]);
+assert.equal(controlOrder.indexOf('usageInternalToggle'), controlOrder.indexOf('usageDays') + 1,
+  `the toggle sits next to the range select, got ${controlOrder.join(' ')}`);
+assert.match(markup, /<button[^>]*id="usageInternalToggle"[^>]*aria-pressed="false"[^>]*>\s*Show system traffic\s*<\/button>/,
+  'the control is a pressed-state toggle with the short UI label, off by default');
+assert.doesNotMatch(MODULE, /usageInternalToggle[^;]*textContent/,
+  'the label never changes, so no state can leave stale wording behind');
+assert.match(CSS, /\.usage-toggle\[aria-pressed="true"\][\s\S]*?color-mix/,
+  'the pressed state is painted, not only announced');
+assert.match(CSS, /\.usage-control-row \{[^}]*flex-wrap: wrap/,
+  'the control row wraps, so a narrow screen cannot push the toggle out of reach');
+for (const [, selector, body] of CSS.matchAll(/([^{}]+)\{([^{}]*)\}/g)) {
+  if (!/\busage-control-row\b|\.usage-toggle|#usageInternalToggle/.test(selector)) continue;
+  assert.doesNotMatch(body, /display:\s*none|visibility:\s*hidden|opacity:\s*0\b/,
+    `nothing may hide the controls (${selector.trim().slice(0, 60)})`);
+}
+
+// ---------------------------------------------------------------------------
 // Accessibility of the restored markup, on the same page as the other sections
 // ---------------------------------------------------------------------------
 assert.equal((markup.match(/<h1\b/g) || []).length, 1, 'Usage adds exactly one page heading');
@@ -261,6 +285,59 @@ for (const [, id] of markup.matchAll(/<select id="([a-zA-Z]+)"/g)) {
 }
 assert.match(markup, /id="usageFeedback" role="status" aria-live="polite"/,
   'a load that fails or finishes is announced, not only painted');
+
+// ---------------------------------------------------------------------------
+// The panel says nothing about itself: no lead, no subtitles, no help blocks.
+// ---------------------------------------------------------------------------
+assert.doesNotMatch(markup, /usage-retention|page-intro/,
+  'no lead paragraph or help note ships inside the Usage view');
+assert.equal((markup.match(/class="usage-chart-note"[^>]*>[^<]+</g) || []).length, 0,
+  'and no subtitle or description paragraph ships with text in it');
+assert.equal(markup.includes('id="usageCaveats"'), false, 'the caveat block is gone from the markup');
+assert.doesNotMatch(MODULE, /\.usage-chart-note|usageCaveats|usageHeatmapNote/,
+  'and the module no longer writes prose into a chart heading');
+for (const heading of ['Daily traffic', 'Last 48 hours', 'Hour of day', 'Activity by weekday and hour',
+  'Playback quality', 'Clients', 'Playback traffic', 'Top channels', 'Failed requests']) {
+  assert.ok(markup.includes(heading), `the ${heading} section keeps its heading`);
+}
+for (const node of (function collect(root) {
+  const found = [];
+  const walk = el => {
+    if (el.localName === 'p') found.push(el);
+    for (const child of el.children) if (child instanceof El) walk(child);
+    return found;
+  };
+  return walk(parseFragment(markup));
+})()) {
+  assert.ok(node.textContent.trim().length > 0 || node.attributes.role === 'status',
+    'removing prose leaves no empty paragraph on the page');
+}
+assert.ok((markup.match(/class="usage-empty"/g) || []).length >= 5,
+  'every table keeps its own no-data message');
+assert.ok(markup.includes('data-usage-legend') && /usage-heatmap-key[\s\S]*Less[\s\S]*More/.test(markup),
+  'the series legend and the heatmap key survived the cleanup');
+
+// The two descriptions the user asked to have removed stay removed in every file
+// that can print them, so no state (filter, reload, either toggle side, no data)
+// can bring either back.
+const QUOTED = [
+  'Detailed events are kept for 14 days; daily totals are retained.',
+  'Playback counts only requests a player declared as playback',
+];
+const proseSource = name => fs.readFileSync(name, 'utf8');
+const UI_SOURCES = [
+  ...fs.readdirSync('resolver/static/admin-v2').map(name => `resolver/static/admin-v2/${name}`),
+  ...fs.readdirSync('resolver/templates')
+    .filter(name => name.endsWith('.html')).map(name => `resolver/templates/${name}`),
+];
+for (const source of UI_SOURCES) {
+  const body = proseSource(source);
+  for (const phrase of QUOTED) {
+    assert.ok(!body.includes(phrase), `${source} does not carry the removed description`);
+  }
+}
+assert.doesNotMatch(markup + MODULE, /Scans \/ undeclared|Hide scans|Show scans/,
+  'and no leftover wording calls it a scan view');
 
 // ---------------------------------------------------------------------------
 // Router contract: a section of its own, no redirect
@@ -312,6 +389,8 @@ assert.doesNotMatch(MODULE, /renderCaveats|Playback counts only requests|Per-req
   'the module renders neither of the removed descriptions');
 assert.doesNotMatch(TEMPLATE, /Detailed events are kept for|id="usageCaveats"/,
   'the template ships neither the retention line nor the caveats paragraph');
+assert.equal((MODULE.match(/const DEFAULT_DAYS = (\d+)/) || [])[1], retained,
+  'the default range still equals the retention it used to describe in prose');
 
 assert.doesNotMatch(MODULE, /postJson|putJson|deleteJson|fetch\(/,
   'Usage is read-only: it never posts through the panel');
@@ -525,7 +604,13 @@ const rowsOf = dom => id => dom.ids.get(id).children.map(row => row.children.map
     .every(bar => bar.children.some(child => child.tagName === 'TITLE')),
     'every bar carries a tooltip with its numbers');
   assert.equal(daily.attributes.viewBox, '0 0 900 260', 'the viewBox follows the host width');
-  assert.match(text(run1.ids.get('usageDailyTitle')), /Bytes per day/, 'the note states metric and step');
+  const axisLabels = node => node.children
+    .filter(child => child.classList.contains('usage-axis-label')).map(child => child.textContent);
+  assert.match(axisLabels(daily)[4], /B$/, 'the transfer axis still names its unit on the plot');
+  assert.equal(text(run1.ids.get('usageDailyTitle')), 'Daily traffic',
+    'the chart heading carries no metric subtitle any more');
+  assert.equal(run1.ids.get('usageDailyTitle').querySelector('.usage-chart-note'), null,
+    'no subtitle element is left under the chart');
   assert.ok(run1.ids.get('usageHourlyChart').children.length > 0, 'the 48-hour chart renders');
   assert.ok(run1.ids.get('usageHourOfDayChart').children.length > 0, 'the hour-of-day chart renders');
 
@@ -551,8 +636,10 @@ const rowsOf = dom => id => dom.ids.get(id).children.map(row => row.children.map
     'an idle cell is drawn as part of the retained window, not dropped');
   assert.equal(cellLabels().some(label => /312 requests/.test(label)), false,
     'scanner traffic is absent from the heatmap until it is asked for');
-  assert.match(text(run1.ids.get('usageHeatmapNote')), /last 14 days/,
-    'a one-year range still confines the heatmap to the retained detail window');
+  assert.equal(text(run1.ids.get('usageHeatmapTitle')), 'Activity by weekday and hour',
+    'the heatmap heading states nothing beyond its name');
+  assert.equal(rows.slice(1).every(row => row.children.filter(cell => cell.attributes.role === 'gridcell').length === 24),
+    true, 'and the grid still covers the whole retained week');
 
   const legendChips = () => run1.querySelector('[data-usage-legend]').children;
   assert.equal(legendChips().length, 2, 'the legend lists the visible kinds only');
@@ -563,7 +650,7 @@ const rowsOf = dom => id => dom.ids.get(id).children.map(row => row.children.map
   await run1.flush();
   assert.deepEqual(barClasses(), ['usage-bar usage-bar-playback', 'usage-bar usage-bar-prewarm'],
     'requests exist for a prewarm even where bytes do not');
-  assert.match(text(run1.ids.get('usageDailyTitle')), /Requests per day/, 'the axis follows the metric');
+  assert.doesNotMatch(axisLabels(daily)[4], /B$/, 'the plotted axis follows the metric, with no note to repeat it');
   assert.match(run1.state.hash, /metric=requests/, 'the metric switch is shareable');
   assert.equal(run1.state.calls.length, 1, 'a metric change is a client-side choice');
 
@@ -579,20 +666,25 @@ const rowsOf = dom => id => dom.ids.get(id).children.map(row => row.children.map
     'hiding a series removes its bars without refetching');
   assert.equal(run1.state.calls.length, 1, 'chart visibility never re-reads the server');
 
+  const dayBars = daily.children.filter(node => node.classList.contains('usage-bar')).length;
   run1.ids.get('usageDays').value = '365';
   run1.ids.get('usageDays').dispatch('change', { target: run1.ids.get('usageDays'), currentTarget: run1.ids.get('usageDays') });
   await run1.flush();
   assert.equal(run1.state.calls.at(-1), '/admin/usage/summary?days=365',
     'the range select re-reads the server');
   assert.match(run1.state.hash, /days=365/, 'the range stays in the address for a shared link');
-  assert.match(text(run1.ids.get('usageDailyTitle')), /Requests per week/,
-    'a long range buckets by week instead of printing 365 bars');
+  const weekBars = daily.children.filter(node => node.classList.contains('usage-bar')).length;
+  assert.ok(weekBars > 0 && weekBars < dayBars,
+    'a long range buckets days into weeks instead of printing one bar per day');
+  assert.equal(text(run1.ids.get('usageDailyTitle')), 'Daily traffic',
+    'and it does so without saying it in a subtitle');
 
   run1.ids.get('usageUser').value = 'bo';
   run1.ids.get('usageUser').dispatch('change', { target: run1.ids.get('usageUser'), currentTarget: run1.ids.get('usageUser') });
   await run1.flush();
   assert.match(run1.state.hash, /user=bo/, 'the user filter is shareable');
-  assert.match(text(run1.ids.get('usageHeatmapNote')), /· bo/, 'the charts state which filter narrowed them');
+  assert.equal(text(run1.ids.get('usageHeatmapTitle')), 'Activity by weekday and hour',
+    'the charts narrow without echoing the filter back as text');
   assert.equal(cellLabels().includes('Thu 09:00\u201310:00 UTC \u00b7 0 requests \u00b7 0 B'), true,
     'the heatmap narrows with the chart filters and says so in its note');
   assert.equal(rowsOf(run1)('usageClients').length, 1, 'the client table is not silently filtered by the chart filter');
@@ -616,35 +708,76 @@ const rowsOf = dom => id => dom.ids.get(id).children.map(row => row.children.map
   assert.equal(videoBytesHeader.querySelector('.table-sort-indicator').textContent, '↓',
     'the sort arrow matches the order');
 
-  // -- scanner traffic, when asked for, is labelled as what it is -----------
-  run1.ids.get('usageInternalToggle').dispatch('click', { currentTarget: run1.ids.get('usageInternalToggle') });
+  // -- system traffic, when asked for, is labelled as what it is ------------
+  const toggle = run1.ids.get('usageInternalToggle');
+  toggle.dispatch('click', { currentTarget: toggle });
   await run1.flush();
-  assert.equal(run1.ids.get('usageInternalToggle').textContent, 'Hide scans & undeclared',
-    'the toggle says what it reveals');
+  assert.equal(toggle.textContent, 'Show system traffic',
+    'the label stays put; the state is carried by aria-pressed');
+  assert.equal(toggle.attributes['aria-pressed'], 'true', 'the pressed state is announced');
   assert.match(run1.state.hash, /internal=1/, 'the reveal is part of the address');
   assert.equal(run1.state.calls.at(-1), '/admin/usage/summary?days=365&internal=1',
-    'showing scans asks the server, so totals stay exact');
+    'showing system traffic asks the server, so totals stay exact');
+  assert.doesNotMatch(text(run1.tree), new RegExp(QUOTED.map(phrase => phrase.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')).join('|')),
+    'turning the control on does not restore a removed description');
   const openCards = cards(run1);
-  const scanCard = openCards.find(card => /Scans/.test(card.kicker));
-  assert.equal(scanCard.kicker, 'Scans · not plays', 'scanner bytes are never presented as plays');
-  assert.match(scanCard.sub, /playback nobody declared|never a play/i, 'the card repeats the caveat inline');
-  assert.match(scanCard.title, /Not a play count/, 'the card explains itself on hover');
+  const systemCard = openCards.find(card => /System/.test(card.kicker));
+  assert.equal(systemCard.kicker, 'System · not plays', 'system bytes are never presented as plays');
+  assert.equal(systemCard.value, '858 MB', 'the revealed figure is the traffic the resolver served itself');
+  assert.equal(systemCard.sub, '300 requests', 'the card prints its value and unit, nothing else');
+  assert.match(systemCard.title, /Not a play count/, 'the card explains itself on hover');
   assert.equal(openCards.find(card => card.kicker === 'Client traffic').value, '4.8 MB',
-    'revealing scanner traffic does not move the client figure');
-  assert.equal(rowsOf(run1)('usageErrors').length, 2, 'scanner failures appear once they are shown');
+    'revealing system traffic does not move the client figure, so no byte is counted twice');
+  assert.equal(cards(run1).filter(card => /System/.test(card.kicker)).length, 1,
+    'system traffic appears once among the indicators');
+  assert.ok(run1.ids.get('usageKinds').children
+    .map(node => node.querySelector('.usage-kind-label').textContent)
+    .includes('System traffic'), 'the kind strip names the traffic it just added');
+  assert.equal(rowsOf(run1)('usageErrors').length, 2, 'system failures appear once they are shown');
   assert.equal(cellLabels().some(label => /312 requests/.test(label)), true,
-    'revealing scanner traffic puts it in the heatmap too, counted with its own hours');
+    'revealing system traffic puts it in the heatmap too, counted with its own hours');
+  assert.ok(daily.children.filter(node => node.classList.contains('usage-bar-scan')).length > 0,
+    'and it is stacked into the daily chart');
+  assert.equal(run1.state.calls.filter(call => /internal=1/.test(call)).length, 1,
+    'one click is one read, at the range that is selected');
 
   // -- the two descriptions are absent once rendered, the other caveats stay --
   assert.equal(run1.ids.get('usageCaveats'), undefined, 'the caveats paragraph is not part of the view');
   assert.doesNotMatch(run1.tree.textContent, /Playback counts only requests|no data, not a zero|daily totals are retained/,
     'a rendered Usage screen shows neither removed description');
-  assert.match(text(run1.ids.get('usageQualityNote')), /no data rather than a zero/,
-    'the quality table refuses to read silence as health');
-  assert.match(markup, /Declared playback only/, 'the playback tables say they are a floor');
+  toggle.dispatch('click', { currentTarget: toggle });
+  await run1.flush();
+  assert.equal(toggle.attributes['aria-pressed'], 'false', 'a second press hides it again');
+  assert.doesNotMatch(run1.state.hash, /internal=1/, 'the address follows the state');
+  assert.equal(cards(run1).filter(card => /System/.test(card.kicker)).length, 0,
+    'hiding it takes the figure back out of the indicators');
+  assert.equal(run1.ids.get('usageKinds').children
+    .map(node => node.querySelector('.usage-kind-label').textContent)
+    .includes('System traffic'), false, 'and out of the kind strip');
+  assert.equal(rowsOf(run1)('usageErrors').length, 1, 'its failures leave the table too');
+  assert.ok(daily.children.filter(node => node.classList.contains('usage-bar-scan')).length === 0,
+    'and out of the daily chart');
+  assert.equal(run1.state.calls.at(-1), '/admin/usage/summary?days=365',
+    'hiding it re-reads the server at the same range');
+  assert.equal(cards(run1).find(card => card.kicker === 'Client traffic').value, '4.8 MB',
+    'the client figure is the same on both sides of the toggle');
+
+  // -- what the screen cannot support is still said, but on hover ------------
+  assert.equal(run1.querySelectorAll('.usage-chart-note')
+    .filter(node => text(node) && node.attributes.role !== 'status').length, 0,
+    'no note carries prose; only a live status region may speak');
+  const cardTitles = cards(run1).map(card => card.title).filter(Boolean);
+  assert.ok(cardTitles.length >= 2, 'every metric card keeps its caveat as a tooltip');
+  assert.ok(cardTitles.some(title => /Declared playback only/.test(title)),
+    'the playback-only caveat survived as a hover note, not a paragraph');
   for (const item of run1.ids.get('usageKinds').children) {
     assert.ok(item.title.length > 10, 'every kind in the strip carries its caveat');
   }
+  for (const chip of legendChips()) {
+    assert.ok(chip.attributes.title.length > 10, 'every legend series explains itself on hover');
+  }
+  assert.equal(run1.querySelectorAll('.usage-card-sub').filter(node => !text(node)).length, 0,
+    'and no card is left with an empty description line');
 
   // -- no data is not zero --------------------------------------------------
   const empty = await run('#usage', { answer: EMPTY });
@@ -661,6 +794,58 @@ const rowsOf = dom => id => dom.ids.get(id).children.map(row => row.children.map
   assert.equal(text(empty.ids.get('usageVideosEmpty')), 'No playback traffic in this range.');
   assert.equal(empty.ids.get('usageErrorsWrap').hidden, true);
   assert.equal(empty.ids.get('usageQualityWrap').hidden, true);
+
+  // -- a range that holds nothing but system traffic -------------------------
+  const onlyScan = rows => (rows || []).filter(row => row.kind === 'scan');
+  const systemRange = payload(14);
+  const systemOnly = {
+    ...systemRange,
+    charts: {
+      by_day: onlyScan(systemRange.charts.by_day),
+      by_hour: onlyScan(systemRange.charts.by_hour),
+      hour_of_day: onlyScan(systemRange.charts.hour_of_day),
+      weekday_hour: onlyScan(systemRange.charts.weekday_hour),
+    },
+    by_day: onlyScan(systemRange.by_day),
+    by_kind: onlyScan(systemRange.by_kind),
+    by_client: [], by_video: [], by_channel: [], by_hour: [], hour_of_day: [],
+    errors: onlyScan(systemRange.errors),
+    start_time: EMPTY.start_time,
+    quality_summary: EMPTY.quality_summary,
+    quality_by_device: [],
+  };
+  const offOnly = await run('#usage', { answer: systemOnly });
+  assert.equal(cards(offOnly).find(card => card.kicker === 'Client traffic').value, '—',
+    'system traffic alone is never read as client traffic');
+  assert.equal(cards(offOnly).filter(card => /System/.test(card.kicker)).length, 0,
+    'and stays out of the panel until the toggle asks for it');
+  assert.equal(rowsOf(offOnly)('usageErrors').length, 0, 'its failures are hidden too');
+  assert.equal(text(offOnly.ids.get('usageErrorsEmpty')).length > 0, true,
+    'with nothing else in range the failures table states no data, not zero');
+
+  const onToggle = offOnly.ids.get('usageInternalToggle');
+  onToggle.dispatch('click', { currentTarget: onToggle });
+  await offOnly.flush();
+  assert.equal(cards(offOnly).find(card => /System/.test(card.kicker)).value, '858 MB',
+    'the sample that is only system traffic shows up when asked for');
+  assert.equal(text(offOnly.tree).includes('Show system traffic'), true,
+    'the control keeps its label and stays visible at that moment');
+  assert.doesNotMatch(text(offOnly.tree), /Detailed events are kept|Playback counts only/,
+    'and no description comes back for a range that holds nothing else');
+
+  // -- a reload of the revealed state ---------------------------------------
+  const reloaded = await run('#usage?days=30&internal=1', { answer: payload(30) });
+  assert.equal(reloaded.state.calls[0], '/admin/usage/summary?days=30&internal=1',
+    'the address restores both the range and the reveal on the first read');
+  assert.equal(reloaded.ids.get('usageInternalToggle').attributes['aria-pressed'], 'true',
+    'the control paints as pressed after a reload');
+  assert.equal(reloaded.ids.get('usageInternalToggle').textContent, 'Show system traffic',
+    'with the same short label, never the old wording');
+  assert.equal(reloaded.ids.get('usageDays').value, '30', 'the range select follows the address');
+  assert.ok(cards(reloaded).some(card => /System/.test(card.kicker)),
+    'the revealed figure is there from the first paint');
+  assert.doesNotMatch(text(reloaded.tree), /Detailed events are kept|Playback counts only|Scans \/ undeclared/,
+    'a reload of the revealed state still ships no description');
 
   // -- failure, retry and stale-response races ------------------------------
   const down = new Error('no route to host');
@@ -729,6 +914,7 @@ const rowsOf = dom => id => dom.ids.get(id).children.map(row => row.children.map
   }), 'the module degrades quietly when its markup is not on the page');
 
   console.log('PASS: Usage is a section of its own again — real endpoint, declared playback kept apart '
-    + 'from scanner traffic, uncertainty stated in English, no data never shown as zero, and its '
-    + 'filters, charts, heatmap, tables and sorting all working on synthetic payloads');
+    + 'from system traffic behind one always-visible toggle, its caveats carried on hover rather '
+    + 'than as prose, no data never shown as '
+    + 'zero, and its filters, charts, heatmap, tables and sorting all working on synthetic payloads');
 })();
