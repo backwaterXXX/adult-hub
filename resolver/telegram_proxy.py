@@ -4,7 +4,6 @@ from __future__ import annotations
 import logging
 import asyncio
 from dataclasses import dataclass
-import re
 from typing import Any, Callable, Optional
 import os
 
@@ -15,6 +14,7 @@ from starlette.background import BackgroundTask
 from starlette.requests import ClientDisconnect
 from common import telegram_playback_activity
 from common import transfer_priority
+from resolver import usage_stats
 from resolver.providers.telegram_errors import TelegramMessageNotFound
 
 _LOGGER = logging.getLogger(__name__)
@@ -25,18 +25,16 @@ _pending_size_records: set = set()
 # Nginx-style "client closed request": the connection went away before the
 # first response byte. It is not a provider or server failure.
 _CLIENT_CLOSED_REQUEST = 499
-_PLAYBACK_SESSION_RE = re.compile(r"^[A-Za-z0-9_-]{8,64}$")
 
 
 def _extract_playback_session_id(request: Request) -> Optional[str]:
-    try:
-        headers = getattr(request, "headers", None)
-        raw = (headers.get("x-playback-session-id") or "").strip() if headers else ""
-    except Exception:
-        return None
-    if raw and _PLAYBACK_SESSION_RE.fullmatch(raw):
-        return raw
-    return None
+    """The client's session for this request, bound once so rows and streams agree.
+
+    The accepted shape has one owner, `resolver.playback_advice_scope`, and binding it is
+    the usage row's job: the advice route, the download window and the row a request is
+    booked under cannot drift apart into three definitions of "the same session".
+    """
+    return usage_stats.bind_playback_session_id(request)
 
 
 @dataclass(frozen=True)
@@ -543,12 +541,9 @@ async def proxy_telegram_response(  # noqa: C901 - lease lifecycle and truthfuln
             disconnect_watcher_task = services.asyncio.create_task(
                 _watch_for_disconnect(receive, disconnect_event))
 
+        # Binding also writes request.state, so the usage row of this very request
+        # reports the session the download window was superseded by.
         playback_session_id = _extract_playback_session_id(request)
-        if playback_session_id and hasattr(request, "state"):
-            try:
-                request.state.playback_session_id = playback_session_id
-            except Exception:
-                pass
 
         with transfer_priority.transfer_role("background" if role in {"background", "probe"} else "playback"), \
              transfer_priority.playback_session_id_context(playback_session_id):

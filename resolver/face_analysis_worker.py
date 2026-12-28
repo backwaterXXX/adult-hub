@@ -33,7 +33,7 @@ from common.face_analysis_jobs import (
     recover_processing,
     stale_dirs,
 )
-from common.face_only_analysis import retry_or_exhaust
+from common.face_only_analysis import defer_for_playback, retry_or_exhaust
 from common.phash_schedule_face import (
     drop_frames_dir,
     publish_face_worker_status,
@@ -135,6 +135,17 @@ def process_one(conn, job: dict[str, Any]) -> dict[str, Any]:
             LOGGER.info("Scheduled face analysis job %s skipped (flag off)", job_id)
             return {"job_id": job_id, "state": "skipped", "reason": "disabled_while_queued"}
         payload = analyse_frames(frames_dir, job["video_id"])
+        if payload.get("status") == "deferred":
+            # A viewer took the machine while the film was being scored. The row keeps
+            # its attempt and its frames and goes back to the queue: charging a
+            # somebody else's playback session would spend the retries of this film,
+            # and closing it on the frames it managed to see would record half an
+            # answer. The claim gate keeps it parked until the session ends.
+            defer_for_playback(conn, job_id)
+            keep_frames = True
+            LOGGER.info("Face analysis job %s yielded to playback and is queued again", job_id)
+            return {"job_id": job_id, "state": "queued",
+                    "reason": str(payload.get("reason") or "playback_deferred")}
         if payload.get("status") != "ok":
             reason = str(payload.get("reason") or "unavailable")
             finish(conn, job_id, state="skipped", reason=reason,

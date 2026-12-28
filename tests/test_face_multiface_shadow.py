@@ -381,7 +381,7 @@ class CollectPayloadTest(unittest.TestCase):
         self.assertEqual(payload["frames"], {
             "frames_in": 2, "frames_without_face": 0, "frames_multiple_faces": 0,
             "frames_small_face": 0, "frames_invalid": 0, "frames_skipped_deadline": 0,
-            "faces_usable": 2,
+            "frames_skipped_cancelled": 0, "faces_usable": 2,
         })
         multiface = payload["multiface"]
         self.assertEqual(multiface["counters"]["frames_multi_face"], 1)

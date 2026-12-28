@@ -60,6 +60,7 @@ class VideoFaceObservations:
     frames_small_face: int = 0
     frames_invalid: int = 0
     frames_skipped_deadline: int = 0
+    frames_skipped_cancelled: int = 0
 
     def summary(self) -> dict:
         return {
@@ -69,6 +70,7 @@ class VideoFaceObservations:
             "frames_small_face": self.frames_small_face,
             "frames_invalid": self.frames_invalid,
             "frames_skipped_deadline": self.frames_skipped_deadline,
+            "frames_skipped_cancelled": self.frames_skipped_cancelled,
             "faces_usable": len(self.observations),
         }
 
@@ -106,19 +108,27 @@ def _ambiguous(faces: list[object], ratio: float = 0.9) -> bool:
 
 def observe_frames(frames: Iterable[FrameInput], detector: FaceDetector, *,
                    settings: MatchSettings | None = None,
-                   deadline: float | None = None) -> VideoFaceObservations:
+                   deadline: float | None = None,
+                   cancel: Callable[[], bool] | None = None) -> VideoFaceObservations:
     """Keep the most prominent face of every frame that has a usable one.
 
     ``deadline`` is a ``time.monotonic()`` stamp: a slow detector must not eat the
     budget of the pHash it runs beside, so the remaining frames are dropped and
     counted instead of analysed.
+    ``cancel`` (when given) stops the pass before the next frame, the same way the
+    all-faces pass does: a viewer owns the machine, and the frames it cut short are
+    counted, never silently reported as a video without faces.
     """
     settings = settings or MatchSettings()
     observations: list[FrameObservation] = []
     counters = {"frames_in": 0, "frames_without_face": 0, "frames_multiple_faces": 0,
-                "frames_small_face": 0, "frames_invalid": 0, "frames_skipped_deadline": 0}
+                "frames_small_face": 0, "frames_invalid": 0, "frames_skipped_deadline": 0,
+                "frames_skipped_cancelled": 0}
 
     for frame in frames:
+        if cancel is not None and cancel():
+            counters["frames_skipped_cancelled"] += 1
+            continue
         if deadline is not None and time.monotonic() >= deadline:
             counters["frames_skipped_deadline"] += 1
             continue
