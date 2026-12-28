@@ -444,10 +444,13 @@ _automation_last_mode = None
 AUTOMATION_OVERLAP_RETRY_SECONDS = 120
 
 
-def _run_independent_catalog_automation() -> tuple[bool, bool, int | None]:
+def _run_independent_catalog_automation(
+        rule_ids: tuple[str, ...] | list[str] | None = None) -> tuple[bool, bool, int | None]:
     """Run DB-only catalog automation without media, sources, or artwork.
 
-    Returns ``(success, skipped_overlap, delay_seconds)``.
+    Returns ``(success, skipped_overlap, delay_seconds)``. ``rule_ids`` narrows the
+    slot to one rule and the stages it owns; with nothing passed the slot runs the
+    whole pass, as it always did.
     """
     global _automation_empty_streak, _automation_fail_streak
     from common import automation, db
@@ -456,6 +459,9 @@ def _run_independent_catalog_automation() -> tuple[bool, bool, int | None]:
     if not getattr(sync_settings, "CATALOG_AUTOMATION_ENABLED", True):
         return True, False, None
     limit = int(getattr(sync_settings, "CATALOG_AUTOMATION_PER_RUN", 200))
+    scope = [str(rule_id) for rule_id in (rule_ids or ()) if str(rule_id or "").strip()]
+    if scope:
+        LOGGER.info("[sync-daemon] Catalog automation scoped to %s", ",".join(scope))
     conn = None
     try:
         from common import catalog_automation_control
@@ -475,7 +481,8 @@ def _run_independent_catalog_automation() -> tuple[bool, bool, int | None]:
             LOGGER.info("[sync-daemon] Catalog automation writes are stopped by the emergency switch.")
             return True, False, None
         with conn:
-            report = automation.run_with_advisory_lock(conn, limit=limit)
+            report = automation.run_with_advisory_lock(conn, limit=limit,
+                                                       rule_ids=scope or None)
     except Exception as e:
         _automation_fail_streak += 1
         LOGGER.warning("[sync-daemon] Independent catalog automation failed: %s", e)

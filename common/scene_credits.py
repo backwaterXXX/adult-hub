@@ -219,6 +219,26 @@ def _store_cursor(conn, value: str) -> None:
                  (CURSOR_KEY, str(value or "")))
 
 
+def _foreign_claim_blocks(conn, movie: dict[str, Any], entry: dict[str, Any]) -> bool:
+    """Whether filing this credit would reopen a row another source owns.
+
+    A policy archive of a *foreign* claim - a cast question some other source filed and
+    the triage closed - is reopened to ``pending`` by the shared upsert. That is a status
+    change outside this rule, so the credit is left unfiled instead. A closed claim this
+    source filed itself is still reopened: that is the rule's own queue.
+    """
+    from common.proposals import POLICY_ACTOR_PREFIX
+
+    row = conn.execute(
+        "SELECT 1 FROM video_proposals WHERE kind = 'cast'"
+        " AND video_id IS NOT DISTINCT FROM %s AND performer_id IS NOT DISTINCT FROM %s"
+        "   AND status = 'skipped' AND decided_by LIKE %s AND source <> %s"
+        " LIMIT 1",
+        (str(movie["id"]), entry["performer_id"], POLICY_ACTOR_PREFIX + "%",
+         SOURCE)).fetchone()
+    return row is not None
+
+
 def _file_claim(conn, movie: dict[str, Any], entry: dict[str, Any], *,
                 actor: str) -> str:
     """Queue one deterministic credit; returns how the queue took it.
@@ -291,6 +311,10 @@ def _file_page(conn, rows: list[Any], *, dry_run: bool, actor: str, cap: int | N
         report["films"] += 1
         report["credits"] += len(missing)
         for entry in missing:
+            if _foreign_claim_blocks(conn, movie, entry):
+                report["foreign_left_alone"] += 1
+                handled += 1
+                continue
             if dry_run:
                 report["would_queue"] += 1
             else:
@@ -318,14 +342,17 @@ def queue_confirmed_credits(conn, *, dry_run: bool = True, limit: int = DEFAULT_
     suppressed rather than being re-filed. The pass writes no cast - the engine's
     ``auto_apply`` decision does, with its journal entry - and refuses films a person
     edited by hand. ``dry_run`` reports the claims without filing any of them and
-    without moving the stored cursor.
+    without moving the stored cursor, and a credit whose only queue row is another
+    source's closed claim is counted in ``foreign_left_alone`` rather than reopened:
+    this pass moves no row it does not own.
     """
     from common import catalog_automation_control
 
     report: dict[str, Any] = {"dry_run": bool(dry_run), "rule_id": RULE_ID,
                               "rule_enabled": rule_enabled(conn), "scanned": 0,
                               "films": 0, "credits": 0, "queued": 0, "refreshed": 0,
-                              "suppressed": 0, "would_queue": 0, "skipped": "",
+                              "suppressed": 0, "would_queue": 0,
+                              "foreign_left_alone": 0, "skipped": "",
                               "next_after": "", "has_more": False, "capped": False,
                               "resumed_after": "", "cursor": ""}
     if respect_switch and not report["rule_enabled"]:

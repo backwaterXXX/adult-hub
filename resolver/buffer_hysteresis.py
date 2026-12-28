@@ -151,6 +151,10 @@ class ReserveHysteresis:
             return self._move(state, wanted, reason, stamp)
         if wanted.blocks == state.blocks or self._in_dead_band(wanted, state):
             _clear_pending(state)
+            if wanted.blocks == state.blocks:
+                # No byte reserve is actually being held here, so the dwell has nothing to
+                # protect: releasing a worker is not the under-provisioning that costs a stall.
+                state.workers = wanted.workers
             return self._hold(state, reason)
         if wanted.blocks > state.blocks:
             # Already past the dead band: deeper right away, because the cheap-looking shrink
