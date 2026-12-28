@@ -655,6 +655,11 @@ def _playback_quality(conn) -> tuple[dict, list[dict]]:
 
 def usage_summary(conn, *, days: int = 14, include_internal: bool = True) -> dict:
     """Aggregate the retained events by day, hour, kind, client, and video."""
+    # Imported here, not at module scope: the provider samples live in the resolver
+    # process only, and this module must keep importing without pulling resolver
+    # code into whatever hosts it.
+    from resolver.source_quality import telegram_source_summary
+
     window = str(max(1, min(int(days), USAGE_MAX_RANGE_DAYS)))
     chart_by_day = conn.execute(
         "SELECT to_char(usage.ts AT TIME ZONE 'UTC', 'YYYY-MM-DD') AS day, usage.kind, "
@@ -774,4 +779,8 @@ def usage_summary(conn, *, days: int = 14, include_internal: bool = True) -> dic
             {"status": int(row[0]), "kind": row[1], "reason": row[2], "requests": int(row[3])}
             for row in errors
         ],
+        # Provider-side quality, from counters this process already keeps: no query,
+        # and deliberately window-scoped, so it explains the current resolver rather
+        # than the requested `days` range. Carries its own age and coverage.
+        "telegram_source": telegram_source_summary(),
     }

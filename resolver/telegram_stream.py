@@ -29,6 +29,7 @@ from resolver.transfer_metrics import (
     current_provider_attempt,
     end_provider_attempt,
     get_transfer_metrics,
+    note_provider_attempt_stalled,
 )
 
 logger = logging.getLogger(__name__)
@@ -534,6 +535,10 @@ class ParallelTelegramStreamManager:
                     # nothing: pulled, counted, never handed to a reader.
                     metrics.add_provider_dropped(dropped, role)
                 if exc is None:
+                    if seen_timeout or seen_error:
+                        # TGMON2812: the block landed only after a resume, so the
+                        # window can show recovery separately from raw retries.
+                        metrics.note_provider_event(role, "resume")
                     break
                 if job.preempted:
                     preempted = True
@@ -550,8 +555,19 @@ class ParallelTelegramStreamManager:
                 delay = self._resume_delay(
                     exc, seen_timeout, seen_error, deadline,
                     timeout_allowance, error_allowance)
+                # TGMON2812: "retry exhausted" means the allowance was spent on a
+                # failure this loop would otherwise have resumed, not a fatal
+                # class (file reference, flood refusal) that was never retryable.
+                allowance_spent = (
+                    seen_timeout >= timeout_allowance
+                    if isinstance(exc, asyncio.TimeoutError)
+                    else seen_error >= error_allowance
+                )
                 if delay is None or not await self._block_still_wanted(job):
+                    if delay is None and allowance_spent:
+                        metrics.note_provider_event(role, "retry_exhausted")
                     break
+                metrics.note_provider_event(role, "retry")
                 logger.warning(
                     "Block fetch for %s block %s failed (%s: %s); resuming from "
                     "offset %d in %.1fs (timeouts %d/%d, errors %d/%d)",
@@ -609,7 +625,11 @@ class ParallelTelegramStreamManager:
             # The provider stopped answering *and* stopped honouring cancellation.
             # Waiting longer would pin this worker slot, and with it every reader
             # queued behind it, so the attempt is abandoned instead: its bytes are
-            # booked when it dies and can never reach the cache.
+            # booked when it dies and can never reach the cache. The same marker is
+            # what lets the dying read report itself as an aborted stall rather than
+            # a viewer leaving — the manager's wait expires before the read's own
+            # deadline, so nothing else here would ever see the difference.
+            note_provider_attempt_stalled()
             self._detach_fetch(job, fetch_task, attempt_token)
             return None, asyncio.TimeoutError(
                 f"Block fetch timed out after {self.download_timeout_seconds}s"), 0
