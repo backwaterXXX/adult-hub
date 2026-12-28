@@ -26,15 +26,6 @@
         + 'Not a play count: a viewer on a client that does not declare usage appears here.',
     },
   };
-  // A metric whose source cannot tell two kinds of request apart, or that only
-  // covers clients that report it, is labelled instead of quietly averaged in.
-  const UNCERTAIN = {
-    platform: 'Player type is inferred from the user agent, so it is a guess and never a device count.',
-    identity: 'A client without a paired device identity is grouped by address and user agent, '
-      + 'so one household can appear as several clients.',
-    retained: 'Per-request detail is kept for 14 days; older days come from daily totals, '
-      + 'which carry no per-client identity.',
-  };
   const DAY_CHOICES = [7, 14, 30, 90, 365, 3650];
   const DEFAULT_DAYS = 14;
   const WEEKDAY_LABELS = ['Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat', 'Sun'];
@@ -854,31 +845,10 @@
     select.value = channelFilter;
   }
 
-  // Every claim this screen cannot support is stated in the open, in English,
-  // rather than hidden behind a number that looks exact.
-  function renderCaveats(data) {
-    const note = $('#usageCaveats');
-    if (!note) return;
-    const qualityDays = Number(data?.quality_days) || 14;
-    const lines = [
-      'Playback counts only requests a player declared as playback; a viewer on a client '
-        + 'that does not declare it is recorded as a scan, never as a play.',
-      `Scanner and undeclared traffic is hidden by default and kept apart from every play figure${
-        includeInternal ? ' — it is shown now, labelled separately' : ''}.`,
-      UNCERTAIN.platform,
-      UNCERTAIN.identity,
-      UNCERTAIN.retained,
-      `Player reports cover the last ${qualityDays} days and only devices that report; `
-        + 'a missing value is no data, not a zero.',
-    ];
-    note.textContent = lines.join(' ');
-  }
-
   function render(data) {
     lastData = data;
     renderUserFilter(data);
     renderChannelFilter(data);
-    renderCaveats(data);
     const visible = visibleData(data);
     const totals = totalsFor(visible?.by_day);
     const failed = (visible?.errors || []).reduce((sum, row) => sum + (row.requests || 0), 0);
