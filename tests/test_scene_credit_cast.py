@@ -10,10 +10,12 @@ written, and no performer is created, merged or removed.
 from __future__ import annotations
 
 import json
+import threading
+import time
 import unittest
 
-from common import automation, catalog_automation_control, scene_credits
-from common.proposals import decide_proposal, upsert_proposal
+from common import automation, catalog_automation_control, db, scene_credits
+from common.proposals import apply_proposal, decide_proposal, dedupe_key, upsert_proposal
 from pg_helper import PgTestCase
 
 SCENE = "sc-2812"
@@ -70,10 +72,11 @@ class SceneCreditTests(PgTestCase):
     def claim(self, video_id: str = FILM, *, name: str = NAME,
               performer_id: str | None = PERFORMER, scene_id: str = SCENE,
               source: str = "stashdb:phash", provider: str = "stashdb",
-              external: str = "synthetic-one") -> str:
+              external: str = "synthetic-one",
+              claim_source: str = "scene_credit") -> str:
         with self.conn:
             created = upsert_proposal(
-                self.conn, kind="cast", source="scene_credit", video_id=video_id,
+                self.conn, kind="cast", source=claim_source, video_id=video_id,
                 performer_id=performer_id, payload={"performer_name": name},
                 evidence={"scene_match_source": source, "scene_match_external_id": scene_id,
                           "scene_credit_provider": provider,
@@ -328,6 +331,235 @@ class SceneCreditTests(PgTestCase):
         self.assertIn(OTHER, self.cast())
         self.assertEqual(self.cast(), [OTHER, NAME])
 
+    def test_a_claim_from_another_source_is_not_written(self):
+        # A pHash match borrows the shape of this evidence: the row cites the scene
+        # and an id, but it was not filed from a stated credit, so the rule abstains.
+        self.known_performer()
+        self.film(cast=[])
+        self.claim(claim_source="phash")
+        self.enable()
+        report = self.run_engine()
+
+        self.assertEqual(report["auto_applied"], 0)
+        self.assertEqual(self.cast(), [])
+        self.assertEqual(self.decisions("review.identity_assignment")[0]["decision"], "review")
+
+    def test_a_credit_already_bound_to_another_person_is_not_written(self):
+        # The payload maps its own id to one catalogue row and binds the credit to a
+        # different person: two statements about one position, so neither is taken.
+        self.known_performer()
+        self.performer("stashdb:synthetic-two", "stashdb", "synthetic-two", OTHER)
+        self.film(cast=[], body=resolution(performer_ids=["stashdb:synthetic-two"]))
+        self.claim()
+        self.enable()
+        report = self.run_engine()
+
+        self.assertEqual(report["auto_applied"], 0)
+        self.assertEqual(self.cast(), [])
+
+    # ------------------------------------------------------------------- races
+
+    def test_two_racing_passes_file_the_claim_once(self):
+        # The queue can be filled by the nightly loop and by an operator at the same
+        # time. One of them is refused by the pending index; it must recover the live
+        # row instead of aborting the pass or leaving a second claim behind.
+        self.known_performer()
+        self.film(cast=[])
+        self.enable()
+        barrier = threading.Barrier(2, timeout=15)
+        outcomes: list[dict] = []
+        failures: list[BaseException] = []
+
+        def file() -> None:
+            conn = db.connect(self.db_url)
+            try:
+                barrier.wait()
+                with conn:
+                    outcomes.append(scene_credits.queue_confirmed_credits(
+                        conn, dry_run=False, limit=10))
+            except BaseException as exc:  # reported on the main thread
+                conn.rollback()
+                failures.append(exc)
+            finally:
+                conn.close()
+
+        threads = [threading.Thread(target=file) for _ in range(2)]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join(60)
+        self.conn.rollback()
+
+        self.assertEqual([str(exc) for exc in failures], [])
+        self.assertEqual(len(outcomes), 2)
+        self.assertEqual(sum(item["queued"] for item in outcomes), 1)
+        self.assertEqual(sum(item["refreshed"] for item in outcomes), 1)
+        self.assertEqual(self.conn.execute(
+            "SELECT count(*) FROM video_proposals WHERE source = %s AND kind = 'cast'",
+            (scene_credits.SOURCE,)).fetchone()[0], 1)
+
+    def test_two_racing_writes_leave_each_name_exactly_once(self):
+        # Two approved claims for one film, written from two sessions at once: the
+        # writer locks the film, so the second read sees the first append rather than
+        # overwriting it. Without that lock this fixture loses one of the two names.
+        self.known_performer()
+        self.performer("stashdb:synthetic-two", "stashdb", "synthetic-two", OTHER)
+        self.film(cast=[])
+        first = self.claim()
+        second = self.claim(name=OTHER, performer_id="stashdb:synthetic-two",
+                            external="synthetic-two")
+        self.enable()
+        with self.conn:
+            for proposal in (first, second):
+                decide_proposal(self.conn, proposal, status="approved", actor="test")
+        barrier = threading.Barrier(2, timeout=15)
+        failures: list[BaseException] = []
+
+        def write(proposal: str) -> None:
+            conn = db.connect(self.db_url)
+            try:
+                with conn:
+                    barrier.wait()
+                    apply_proposal(conn, proposal, actor="test", dry_run=False)
+            except BaseException as exc:  # reported on the main thread
+                conn.rollback()
+                failures.append(exc)
+            finally:
+                conn.close()
+
+        threads = [threading.Thread(target=write, args=(proposal,))
+                   for proposal in (first, second)]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join(60)
+        self.conn.rollback()
+
+        self.assertEqual([str(exc) for exc in failures], [])
+        cast = self.cast()
+        self.assertEqual(sorted(cast), sorted([NAME, OTHER]))
+        self.assertEqual(len(cast), len({name.casefold() for name in cast}))
+        self.assertEqual(sorted(self.junction()), sorted([NAME, OTHER]))
+
+    def test_a_claim_a_committed_rival_filed_first_is_refreshed(self):
+        # The forced version of that race: the rival's row is still uncommitted while
+        # this pass reads the queue, so the pass inserts, is blocked by the unique
+        # pending index, and is refused when the rival commits. It must take the
+        # committed row as its own and finish, not abort on the violation.
+        self.known_performer()
+        self.film(cast=[])
+        self.enable()
+        # The pass opens its session before the rival transaction exists on purpose:
+        # a backend started while another session holds an open transaction parks in
+        # `starting` waiting for it, so the fixture would measure session startup
+        # instead of the contested write.
+        rival = db.connect(self.db_url)
+        self.addCleanup(rival.close)
+        passing_pid = int(rival.execute("SELECT pg_backend_pid()").fetchone()[0])
+        rival.commit()
+        self.conn.execute(
+            "INSERT INTO video_proposals (proposal_id, kind, video_id, performer_id,"
+            " source, payload, evidence, confidence, status, dedupe_key)"
+            " VALUES ('rival2812', 'cast', %s, %s, 'phash', %s::jsonb, '{}'::jsonb, 0.4,"
+            " 'pending', %s)",
+            (FILM, PERFORMER, json.dumps({"performer_name": NAME}),
+             dedupe_key("cast", video_id=FILM, performer_id=PERFORMER,
+                        claim={"performer_name": NAME})))
+        outcome: list[dict] = []
+        failures: list[BaseException] = []
+
+        def file() -> None:
+            try:
+                with rival:
+                    outcome.append(scene_credits.queue_confirmed_credits(
+                        rival, dry_run=False, limit=10))
+            except BaseException as exc:  # reported on the main thread
+                rival.rollback()
+                failures.append(exc)
+
+        thread = threading.Thread(target=file)
+        thread.start()
+        # Release the rival only once the pass is provably waiting on its insert, so
+        # the collision is the fixture and not a coincidence of scheduling. The lock
+        # table is what proves the wait: a blocked backend still reports the statement
+        # it last *started* in pg_stat_activity, so the query text cannot be the test.
+        blocked_pid = int(self.conn.execute("SELECT pg_backend_pid()").fetchone()[0])
+        deadline = time.time() + 30
+        waiting = 0
+        while time.time() < deadline and not waiting:
+            waiting = int(self.conn.execute(
+                "SELECT count(*) FROM pg_locks"
+                " WHERE pid = %s AND locktype = 'transactionid' AND NOT granted"
+                "   AND %s = ANY(pg_blocking_pids(pid))"
+                "   AND EXISTS (SELECT 1 FROM pg_locks reached"
+                "               WHERE reached.pid = pg_locks.pid"
+                "                 AND reached.locktype = 'relation'"
+                "                 AND reached.relation"
+                "                     = 'video_proposals_live_claim'::regclass)",
+                (passing_pid, blocked_pid)).fetchone()[0])
+            time.sleep(0.05)
+        self.conn.commit()
+        thread.join(60)
+
+        self.assertTrue(waiting, "the pass never reached the contested insert")
+        self.assertEqual([str(exc) for exc in failures], [])
+        self.assertEqual(len(outcome), 1)
+        self.assertEqual(outcome[0]["queued"], 0)
+        self.assertEqual(outcome[0]["refreshed"], 1)
+        self.assertEqual(self.conn.execute(
+            "SELECT count(*) FROM video_proposals WHERE kind = 'cast'").fetchone()[0], 1)
+        self.conn.rollback()
+
+    # ------------------------------------------------------------- after a sync
+
+    def test_a_second_sync_of_the_same_scene_adds_nothing(self):
+        self.known_performer()
+        self.film(cast=[])
+        self.enable()
+        with self.conn:
+            first = automation.run_with_advisory_lock(self.conn, limit=50, actor="test")
+        self.assertEqual(first["scene_credit_claims"]["queued"], 1)
+        self.assertEqual(first["changes"], 1)
+        self.conn.commit()
+
+        # The next round rewrites the resolution for the same scene id, as a refresh
+        # of the match does; the film keeps one entry and no new decision is filed.
+        with self.conn:
+            self.conn.execute(
+                "UPDATE videos SET performer_resolution = %s::jsonb,"
+                " scene_matched_at = CURRENT_TIMESTAMP WHERE id = %s",
+                (resolution(), FILM))
+            second = automation.run_with_advisory_lock(self.conn, limit=50, actor="test")
+
+        self.assertEqual(second["scene_credit_claims"]["queued"], 0)
+        self.assertEqual(second["changes"], 0)
+        self.assertEqual(self.cast(), [NAME])
+        self.assertEqual(self.junction(), [NAME])
+        self.assertEqual(len(self.decisions()), 1)
+
+    def test_a_credit_a_later_sync_adds_is_appended_once(self):
+        # Sync learns the scene was a two-person shoot: the first name is already on
+        # the film, the second is appended, and neither appears twice.
+        self.known_performer()
+        self.performer("stashdb:synthetic-two", "stashdb", "synthetic-two", OTHER)
+        self.film(cast=[])
+        self.enable()
+        with self.conn:
+            automation.run_with_advisory_lock(self.conn, limit=50, actor="test")
+        self.conn.commit()
+        with self.conn:
+            self.conn.execute(
+                "UPDATE videos SET performer_resolution = %s::jsonb WHERE id = %s",
+                (resolution(scene_performers=[NAME, OTHER],
+                            external_ids=[PERFORMER, "stashdb:synthetic-two"]), FILM))
+            second = automation.run_with_advisory_lock(self.conn, limit=50, actor="test")
+
+        self.assertEqual(second["scene_credit_claims"]["queued"], 1)
+        self.assertEqual(second["changes"], 1)
+        self.assertEqual(sorted(self.cast()), sorted([NAME, OTHER]))
+        self.assertEqual(sorted(self.junction()), sorted([NAME, OTHER]))
+        self.assertEqual(len([row for row in self.decisions() if row["changed"]]), 2)
+
     # ---------------------------------------------------------------- revert
 
     def test_reverting_the_decision_restores_the_cast(self):
@@ -389,6 +621,38 @@ class SceneCreditTests(PgTestCase):
 
         self.assertEqual(report["auto_applied"], 0)
         self.assertEqual(self.cast(), [])
+
+    def test_reverting_one_batch_restores_every_film_it_touched(self):
+        # The rollback the operator holds is per decision, so a batch is taken back by
+        # reverting its own decisions and nothing else: films the batch never touched
+        # keep their cast, and the reverted rows stay reverted across another pass.
+        self.known_performer()
+        self.film(FILM, cast=[])
+        self.film("telegram:-100:1:9", cast=[OTHER])
+        self.film("telegram:-100:1:8", cast=[OTHER])
+        self.claim()
+        self.claim(video_id="telegram:-100:1:9")
+        self.enable()
+        report = self.run_engine()
+        self.assertEqual(report["changes"], 2)
+        touched = self.conn.execute(
+            "SELECT video_id, details->'cast'->'before' FROM automation_decisions"
+            " WHERE rule_id = %s AND changed ORDER BY video_id",
+            (scene_credits.RULE_ID,)).fetchall()
+        self.assertEqual([row[0] for row in touched], [FILM, "telegram:-100:1:9"])
+        untouched_before = self.cast("telegram:-100:1:8")
+
+        for row in self.decisions():
+            with self.conn:
+                done = automation.revert_decision(self.conn, row["decision_id"],
+                                                  dry_run=False, actor="test")
+            self.assertTrue(done["ok"], done)
+
+        self.assertEqual(self.cast(), [])
+        self.assertEqual(self.cast("telegram:-100:1:9"), [OTHER])
+        self.assertEqual(self.junction("telegram:-100:1:9"), [OTHER])
+        self.assertEqual(self.cast("telegram:-100:1:8"), untouched_before)
+        self.assertEqual(self.run_engine()["changes"], 0)
 
     # -------------------------------------------------------- the queue source
 

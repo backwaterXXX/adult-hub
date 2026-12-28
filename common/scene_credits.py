@@ -31,6 +31,7 @@ from __future__ import annotations
 import json
 from typing import Any
 
+from common import db
 from common.cast_merge import SCENE_CAST_EVIDENCE_KEY, cast_names, flatten_name
 
 RULE_ID = "auto_apply.confirmed_scene_credit"
@@ -199,21 +200,43 @@ def _candidate_rows(conn, cursor: str, batch: int) -> list[Any]:
 
 def _file_claim(conn, movie: dict[str, Any], entry: dict[str, Any], *,
                 actor: str) -> str:
-    """Queue one deterministic credit; returns how the queue took it."""
+    """Queue one deterministic credit; returns how the queue took it.
+
+    The pass is not the only writer of this queue: a manual ``--apply`` can overlap
+    the nightly loop, and the pending-claim index is unique, so the later filer is
+    blocked and then refused instead of duplicating the row. That refusal is the
+    ordinary case, not a failure - the committed row is the very same claim - so the
+    write happens behind a savepoint and retries once, which refreshes the row a
+    racing pass had just filed. A second refusal still raises: two live rows for one
+    claim is a contradiction the pass must not walk over.
+    """
     from common.proposals import upsert_proposal
 
-    result = upsert_proposal(
-        conn, kind="cast", source=SOURCE, video_id=str(movie["id"]),
-        performer_id=entry["performer_id"],
-        payload={"performer_name": entry["performer_name"]},
-        evidence={"scene_match_source": str(movie.get("scene_match_source") or ""),
-                  "scene_match_external_id": str(movie.get("scene_match_external_id") or ""),
-                  "scene_credit_provider": entry["provider"],
-                  "scene_credit_source_id": entry["source_id"],
-                  "scene_credit_position": entry["position"],
-                  "credited_name": entry["name"]},
-        confidence=1.0, source_ref=f"{entry['provider']}:{entry['source_id']}",
-        claim={"performer_name": entry["performer_name"]}, actor=actor)
+    arguments = {
+        "kind": "cast", "source": SOURCE, "video_id": str(movie["id"]),
+        "performer_id": entry["performer_id"],
+        "payload": {"performer_name": entry["performer_name"]},
+        "evidence": {
+            "scene_match_source": str(movie.get("scene_match_source") or ""),
+            "scene_match_external_id": str(movie.get("scene_match_external_id") or ""),
+            "scene_credit_provider": entry["provider"],
+            "scene_credit_source_id": entry["source_id"],
+            "scene_credit_position": entry["position"],
+            "credited_name": entry["name"]},
+        "confidence": 1.0, "source_ref": f"{entry['provider']}:{entry['source_id']}",
+        "claim": {"performer_name": entry["performer_name"]}, "actor": actor}
+    conn.execute("SAVEPOINT scene_credit_claim")
+    try:
+        try:
+            result = upsert_proposal(conn, **arguments)
+        except db.IntegrityError:
+            conn.execute("ROLLBACK TO SAVEPOINT scene_credit_claim")
+            result = upsert_proposal(conn, **arguments)
+    except Exception:
+        conn.execute("ROLLBACK TO SAVEPOINT scene_credit_claim")
+        raise
+    finally:
+        conn.execute("RELEASE SAVEPOINT scene_credit_claim")
     if result.get("suppressed"):
         return "suppressed"
     return "queued" if result.get("created") else "refreshed"
@@ -269,6 +292,28 @@ def queue_confirmed_credits(conn, *, dry_run: bool = True, limit: int = DEFAULT_
     return report
 
 
+def _citation(record: dict[str, Any]) -> dict[str, str] | None:
+    """What a claim says it came from, or ``None`` when it says nothing usable.
+
+    Only the claims this path files: a row from another source can carry the same
+    evidence keys after a copy or a merge, and a lookalike match is not a credit the
+    provider published, so it stays a person's decision whatever its payload says.
+    """
+    if str(record.get("source") or "") != SOURCE:
+        return None
+    evidence = record.get("evidence") or {}
+    payload = record.get("payload") or {}
+    cited = {
+        "claimed": str(payload.get("performer_name")
+                       or evidence.get("credited_name") or "").strip(),
+        "provider": str(evidence.get("scene_credit_provider") or "").strip().casefold(),
+        "source_id": str(evidence.get("scene_credit_source_id") or "").strip(),
+        # The claim cites the scene it came from, and the film must still be that scene.
+        "scene": str(evidence.get("scene_match_external_id") or "").strip(),
+        "scene_source": str(evidence.get("scene_match_source") or "").strip()}
+    return cited if all(cited.values()) else None
+
+
 def credit_claim_is_deterministic(conn, record: dict[str, Any],
                                   performer_name: str) -> dict[str, Any] | None:
     """Whether one cast claim is a stated credit of the scene this film is linked to.
@@ -279,20 +324,11 @@ def credit_claim_is_deterministic(conn, record: dict[str, Any],
     scene - or a credit that no longer resolves to one known person - stops the
     write instead of endorsing it.
     """
-    evidence = record.get("evidence") or {}
-    payload = record.get("payload") or {}
-    claimed = str(payload.get("performer_name") or evidence.get("credited_name") or "").strip()
-    if not claimed or flatten_name(claimed) != flatten_name(performer_name):
+    cited = _citation(record)
+    if cited is None or flatten_name(cited["claimed"]) != flatten_name(performer_name):
         return None
-    provider = str(evidence.get("scene_credit_provider") or "").strip().casefold()
-    source_id = str(evidence.get("scene_credit_source_id") or "").strip()
-    if not provider or not source_id:
-        return None
-    # The claim cites the scene it came from, and the film must still be that scene.
-    cited_scene = str(evidence.get("scene_match_external_id") or "").strip()
-    cited_source = str(evidence.get("scene_match_source") or "").strip()
-    if not cited_scene or not cited_source:
-        return None
+    provider, source_id = cited["provider"], cited["source_id"]
+    cited_scene, cited_source = cited["scene"], cited["scene_source"]
     row = conn.execute(
         "SELECT id, scene_match_source, scene_match_external_id, performer_resolution"
         " FROM videos WHERE id = %s", (str(record.get("video_id") or ""),)).fetchone()
