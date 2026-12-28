@@ -305,8 +305,13 @@ assert.match(APP, /usage_kind = KIND_PLAYBACK if usage == "playback" and transfe
   'a transfer counts as playback only when the client declared both the usage and the role, '
   + 'so an undeclared read lands in the scan bucket rather than inflating a play count');
 const retained = (STATS.match(/^USAGE_EVENT_RETENTION_DAYS = (\d+)$/m) || [])[1];
-assert.equal(retained, '14', 'the panel states the retention it copies into its caveats');
-assert.match(MODULE, new RegExp(`kept for ${retained} days`), 'the stated retention matches the backend');
+assert.equal(retained, '14', 'the backend keeps this many days of per-request detail');
+// Usage states no retention window and no playback-definition paragraph in its own
+// words; the two descriptions were dropped and must not creep back into the view.
+assert.doesNotMatch(MODULE, /renderCaveats|Playback counts only requests|Per-request detail is kept/,
+  'the module renders neither of the removed descriptions');
+assert.doesNotMatch(TEMPLATE, /Detailed events are kept for|id="usageCaveats"/,
+  'the template ships neither the retention line nor the caveats paragraph');
 
 assert.doesNotMatch(MODULE, /postJson|putJson|deleteJson|fetch\(/,
   'Usage is read-only: it never posts through the panel');
@@ -630,13 +635,10 @@ const rowsOf = dom => id => dom.ids.get(id).children.map(row => row.children.map
   assert.equal(cellLabels().some(label => /312 requests/.test(label)), true,
     'revealing scanner traffic puts it in the heatmap too, counted with its own hours');
 
-  // -- the uncertainty statements are visible text, in English ---------------
-  const caveats = text(run1.ids.get('usageCaveats'));
-  assert.match(caveats, /never as a play/, caveats);
-  assert.match(caveats, /user agent/, 'the player-type guess is admitted');
-  assert.match(caveats, /grouped by address/, 'client identity limits are admitted');
-  assert.match(caveats, /no data, not/, 'a missing value is named as missing');
-  assert.match(caveats, /daily totals/, 'the 14-day detail boundary is stated');
+  // -- the two descriptions are absent once rendered, the other caveats stay --
+  assert.equal(run1.ids.get('usageCaveats'), undefined, 'the caveats paragraph is not part of the view');
+  assert.doesNotMatch(run1.tree.textContent, /Playback counts only requests|no data, not a zero|daily totals are retained/,
+    'a rendered Usage screen shows neither removed description');
   assert.match(text(run1.ids.get('usageQualityNote')), /no data rather than a zero/,
     'the quality table refuses to read silence as health');
   assert.match(markup, /Declared playback only/, 'the playback tables say they are a floor');
