@@ -24,6 +24,7 @@ import time
 from typing import Any
 
 from common import db
+from common import transfer_priority
 from common.adaptive_throttle import AdaptiveResourceGovernor
 from common.face_analysis_jobs import (
     abandon,
@@ -221,6 +222,11 @@ def _purge_stale(conn) -> int:
 
 def run_cycle(conn, resource_governor=None) -> dict[str, Any] | None:
     """Claim and finish one analysis, or return None when deferred/empty."""
+    if transfer_priority.playback_active():
+        # The governor only approximates a viewer and grants one claim once its
+        # defer budget is spent; analysis runs in the resolver's own CPU and
+        # memory budget, so a session blocks the claim outright.
+        return None
     if resource_governor is not None and resource_governor.should_defer("face"):
         return None
     job = claim_next(conn)

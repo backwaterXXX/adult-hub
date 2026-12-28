@@ -58,6 +58,7 @@ from common.client_auth.service import (
     verify_access_token,
 )
 from resolver import artwork_derivatives
+from resolver.playback_advice_scope import advice_session, unbound_advice_fields
 from resolver.playback_attempts import record_playback_attempt
 from resolver.usage_stats import (
     KIND_PLAYBACK,
@@ -2209,7 +2210,11 @@ async def get_playback_capabilities(request: Request) -> JSONResponse:
     try:
         from resolver.providers.telegram_download import _global_stream_manager
         if _global_stream_manager is not None and hasattr(_global_stream_manager, "get_adaptive_advice"):
-            capabilities["adaptive_buffering"] = _global_stream_manager.get_adaptive_advice()
+            # The session is what makes the answer this viewer's: the reserve is counted for
+            # the film their own session has bytes in and not for whichever key streamed last.
+            capabilities["adaptive_buffering"] = _global_stream_manager.get_adaptive_advice(
+                playback_session_id=advice_session(request.headers),
+            )
         else:
             from common.adaptive_throttle import get_default_governor
             mem_util = get_default_governor().snapshot().get("memory_utilization")
@@ -2222,6 +2227,9 @@ async def get_playback_capabilities(request: Request) -> JSONResponse:
                 "parallel_downloads": 1 if (mem_util is not None and mem_util >= 0.85) else 3,
                 "reason": "memory_pressure" if (mem_util is not None and mem_util >= 0.85) else "default",
                 "memory_pressure": mem_util,
+                # The governor fallback describes the process and no particular viewer, so it
+                # publishes the binding it can stand behind rather than leaving that to guess.
+                **unbound_advice_fields(),
             }
     except Exception:
         logger.debug("Adaptive buffering advice unavailable", exc_info=True)

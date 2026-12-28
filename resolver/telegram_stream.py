@@ -341,6 +341,11 @@ class ParallelTelegramStreamManager:
         # viewer, so the advice answers for that item instead of an arbitrary default.
         self._key_bitrate_bps: OrderedDict[str, int] = OrderedDict()
         self._viewing_streams: OrderedDict[str, int] = OrderedDict()
+        # Which film each playback session is on, recorded where the window itself is
+        # recorded.  A player asks for advice once, before its first Range, so the route
+        # needs the binding the transfer path already keeps: without it the answer is the
+        # reserve of whichever key streamed last, no matter whose film that was.
+        self._session_items: OrderedDict[str, str] = OrderedDict()
         self._reserve = ReserveHysteresis.from_governor(resource_governor)
 
     def _evict_unpinned_locked(self, needed_bytes: int) -> None:
@@ -949,24 +954,109 @@ class ParallelTelegramStreamManager:
             while len(self._key_bitrate_bps) > 128:
                 self._key_bitrate_bps.popitem(last=False)
 
-    def _advice_target(self) -> Tuple[str, Optional[int], bool]:
-        """(key, bitrate, watching) for the item the viewer is currently on."""
+    def _session_item(self, playback_session_id: Optional[str]) -> Optional[str]:
+        """The film a playback session is on, as the server watched it open.
+
+        The binding is recorded where the window is recorded, so a name supplied on the
+        advice route can never rename what a session is pulling bytes for.  The scan over
+        live windows covers a session whose entry has already left the bounded map.
+        """
+        if not playback_session_id:
+            return None
+        key = self._session_items.get(playback_session_id)
+        if key:
+            return key
+        for stream_key, session in reversed(self._session_streams):
+            if session == playback_session_id:
+                return stream_key
+        return None
+
+    def _note_session_item_locked(self, playback_session_id: str, key: str) -> None:
+        """One film per playback session, the most recent opening winning."""
+        if self._session_items.get(playback_session_id) == key:
+            self._session_items.move_to_end(playback_session_id)
+            return
+        self._session_items[playback_session_id] = key
+        while len(self._session_items) > 64:
+            self._session_items.popitem(last=False)
+
+    def _advice_target(
+        self,
+        *,
+        playback_session_id: Optional[str] = None,
+    ) -> Tuple[str, Optional[int], bool, str]:
+        """(key, bitrate, watching, scope) for the item the advice has to answer for.
+
+        ``scope`` says whose film the numbers describe: ``session`` is the film this
+        session has bytes in, ``global`` is the process-wide fallback for a caller that
+        named no session or opened no window yet.  A caller cannot name a film of its own
+        here: a stream key belongs to the server's vocabulary, and answering an outside
+        name would let one viewer read another's traffic off the reserve it is handed.
+        """
+        if playback_session_id:
+            watched = self._session_item(playback_session_id)
+            if watched:
+                return (
+                    watched, self._key_bitrate_bps.get(watched),
+                    bool(self._viewing_streams.get(watched)), "session",
+                )
+            # A named session with nothing on screen does not borrow another viewer's
+            # film: the fallback answer is the one that admits it is unbound.
+            return "", None, False, "global"
         for key in reversed(self._viewing_streams):
             if self._viewing_streams.get(key):
-                return key, self._key_bitrate_bps.get(key), True
+                return key, self._key_bitrate_bps.get(key), True, "global"
         key = next(reversed(self._key_bitrate_bps), "")
-        return key, (self._key_bitrate_bps.get(key) if key else None), False
+        return key, (self._key_bitrate_bps.get(key) if key else None), False, "global"
 
-    def get_adaptive_advice(self, *, bitrate_bps: Optional[int] = None) -> Dict[str, Any]:
-        """Return client buffering recommendations aligned with server telemetry."""
-        key, item_bitrate, watching = self._advice_target()
+    def _reserve_scope(self, key: str) -> Tuple[str, int]:
+        """(scope, live items): how many films the process-wide reserve is holding.
+
+        Named apart from ``advice_scope`` when the session binding landed.  ``advice_scope``
+        answers *whose* film the numbers describe (``session``/``global``); this answers how
+        many films are live in the process (``idle``/``item``/``global``).  One live film
+        makes the reserve about that film; several make it a global hint about whichever was
+        watched last (rev824 §"Advice globalny").
+        """
+        live = [watched for watched, count in self._viewing_streams.items() if count]
+        if not live:
+            return "idle", 0
+        if len(live) == 1 and live[0] == key:
+            return "item", 1
+        return "global", len(live)
+
+    def get_adaptive_advice(
+        self,
+        *,
+        bitrate_bps: Optional[int] = None,
+        playback_session_id: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """Return client buffering recommendations aligned with server telemetry.
+
+        ``playback_session_id`` is the session the asking player will stream under.  The
+        film the answer describes is the one the transfer path recorded for that session,
+        which is what stops a second viewer of an account from being handed the reserve the
+        first one's film needed.
+        """
+        key, item_bitrate, watching, scope = self._advice_target(
+            playback_session_id=playback_session_id,
+        )
+        bound = scope == "session" and bool(key)
+        reserve_scope, live_items = self._reserve_scope(key)
         gov_snap = self._governor_snapshot_safe()
         desired = self.compute_stream_buffer_plan(
             key=key, bitrate_bps=bitrate_bps or item_bitrate, gov_snapshot=gov_snap,
         )
-        plan = self.committed_stream_buffer_plan(
-            key=key, bitrate_bps=bitrate_bps or item_bitrate, gov_snapshot=gov_snap,
-        )
+        if watching:
+            plan = self.committed_stream_buffer_plan(
+                key=key, bitrate_bps=bitrate_bps or item_bitrate, gov_snapshot=gov_snap,
+            )
+        else:
+            # Nobody is playing, so this call is observation: a client polling capabilities or
+            # the Admin V2 diagnostics panel must not open a reserve under a stale or empty key.
+            # That state would spend a slot of the bounded registry -- evicting a real film's
+            # hold -- and charge ``reserve_budget`` with a window no viewer ever reads.
+            plan = desired
         desired_reason = plan.desired_reason or plan.reason
         snap = gov_snap or {}
         if desired_reason == "memory_pressure":
@@ -1003,6 +1093,49 @@ class ParallelTelegramStreamManager:
             "reserve_transitions": self._reserve.transitions,
             "reserve_for_active_item": watching,
             "abandoned_cancel_bytes": self._abandoned_cancel_bytes,
+            # Additive since 0.8.25: whose film the numbers describe.  Only a bound answer
+            # names one, and it only ever names the asking session's own stream, so a
+            # fallback reply cannot tell a caller what somebody else is streaming.
+            "advice_scope": scope,
+            "advice_bound": bound,
+            "advice_item_id": (key if bound else None),
+            # Additive since 0.8.25: how much of "the current film" the process reserve can
+            # claim, and the committed state behind it, so a pilot can see churn instead of
+            # guessing.  Separate words for a separate question -- see ``_reserve_scope``.
+            "reserve_scope": reserve_scope,
+            "reserve_live_items": live_items,
+            "reserve_item_diagnostics": self._reserve.diagnostics(key),
+            "reserve_budget": self._reserve_budget(),
+        }
+
+    def _reserve_budget(self) -> Dict[str, Any]:
+        """RAM cost of the committed reserve, summed over files and in the pilot's own units.
+
+        ``reserve_item_diagnostics`` describes one film; the hold is per film, so an operator
+        weighing the switch against the ring buffer needs the total.  Bytes, not guesses: the
+        ceiling is the same number ``committed_stream_buffer_plan`` is clamped to.
+        """
+        block = max(1, int(self.block_size))
+        summary = self._reserve.aggregate()
+        ceiling = self._reserve_ceiling_blocks()
+        mib = block / 1048576.0
+        return {
+            "enabled": summary["enabled"],
+            "retire_dwell_seconds": summary["retire_dwell_seconds"],
+            "dead_band_seconds": summary["dead_band_seconds"],
+            "max_keys": summary["max_keys"],
+            "tracked_keys": summary["tracked_keys"],
+            "committed_blocks": summary["committed_blocks"],
+            "committed_mib": round(summary["committed_blocks"] * mib, 2),
+            "deepest_file_blocks": summary["deepest_file_blocks"],
+            "deepest_file_mib": round(summary["deepest_file_blocks"] * mib, 2),
+            "per_file_ceiling_blocks": ceiling,
+            "per_file_ceiling_mib": round(ceiling * mib, 2),
+            "block_bytes": block,
+            "cache_budget_bytes": int(self.max_cache_bytes),
+            "reserved_inflight_bytes": int(self._reserved_inflight_bytes),
+            "holds": summary["holds"],
+            "transitions": summary["transitions"],
         }
 
     def _cancel_superseded_session_locked(
@@ -1153,6 +1286,9 @@ class ParallelTelegramStreamManager:
                 # The new window is recorded after the supersession pass, so a reader
                 # never retires itself; the token keeps it addressable while other
                 # readers of the same session continue.
+                # Recorded under the same lock as the window itself, so the film a session
+                # is on is server evidence and never only whatever the client last said.
+                self._note_session_item_locked(playback_session_id, key)
                 self._session_streams.setdefault((key, playback_session_id), {})[
                     consumer_token
                 ] = (registered_jobs, start_block, window_end)

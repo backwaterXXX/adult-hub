@@ -120,7 +120,8 @@ class ReserveHysteresisRuleTest(unittest.TestCase):
             held = self._commit("k", 12.0, 7, "fast_stable_link")
             self.assertEqual(held.read_ahead_blocks, 24, "retiring inside the dwell re-stalls the link")
             self.assertTrue(held.reason.endswith("+held"))
-        self.now[0] += 12.0
+        # The target has to be held for the dwell itself, not just seen after an old change.
+        self.now[0] += 15.0
         retired = self._commit("k", 12.0, 7, "fast_stable_link")
         self.assertEqual((retired.read_ahead_blocks, retired.reason), (7, "fast_stable_link"))
 

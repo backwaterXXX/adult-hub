@@ -237,6 +237,27 @@ def is_deferred_response(status_code: int, headers) -> bool:
     return deferred_reason(status_code, headers) == "playback"
 
 
+class PlaybackYieldGate:
+    """Stop hook for a bounded background batch: pauses when a viewer appears.
+
+    ``yielded`` separates a viewer pause (requeue, no retry spent) from a shutdown
+    stop and from a batch that simply finished.
+    """
+
+    def __init__(self, action: str, *, base=None) -> None:
+        self.action = action
+        self._base = base
+        self.yielded = False
+
+    def __call__(self) -> bool:
+        if self._base is not None and self._base():
+            return True
+        if action_deferred(self.action):
+            self.yielded = True
+            return True
+        return False
+
+
 def wait_for_playback_end(*, stop=None, sleep=time.sleep, max_wait: float | None = None) -> bool:
     """Block a background worker until no viewer remains.
 
