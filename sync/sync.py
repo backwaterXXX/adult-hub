@@ -860,17 +860,19 @@ def _performer_enrichment_services():
     )
 
 
-def run_catalog_automation(conn: db.Connection, limit: int = 200) -> dict:
+def run_catalog_automation(conn: db.Connection, limit: int = 200,
+                           rule_ids: list[str] | None = None) -> dict:
     """Review the waiting proposal queue, in its own transaction.
 
     The rules and the history live in ``common.automation``; this wrapper exists so
     the sync pass calls the facade like every other stage, and so the pass tests
-    can stub the whole thing without a database.
+    can stub the whole thing without a database. ``rule_ids`` narrows the pass to one
+    rule and the stages it owns; left unset it is the scheduled full pass.
     """
     from common.automation import run_with_advisory_lock as _run_automation
 
     with conn:
-        return _run_automation(conn, limit=limit)
+        return _run_automation(conn, limit=limit, rule_ids=rule_ids)
 
 
 def backfill_performers_from_titles(conn: db.Connection, media_dir: Path) -> int:

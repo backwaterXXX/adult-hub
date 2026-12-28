@@ -6,6 +6,8 @@ Usage:
     python3 tools/catalog_automation.py --rules
     python3 tools/catalog_automation.py --limit 200                  # dry run
     python3 tools/catalog_automation.py --apply --limit 200
+    python3 tools/catalog_automation.py --rule auto_apply.confirmed_scene_credit
+    python3 tools/catalog_automation.py --rule auto_apply.confirmed_scene_credit --apply --limit 25
     python3 tools/catalog_automation.py --disable defer.stale_audit
     python3 tools/catalog_automation.py --enable  defer.stale_audit
     python3 tools/catalog_automation.py --revert 41                  # dry run
@@ -29,6 +31,11 @@ revert restores the value the automation replaced and refuses when somebody has
 edited the film since - ``--force`` is the deliberate exception. Optional
 suggestions are archived as policy history, not treated as human rejections; the
 same command can preview, resume by cursor, and revert an old-suggestion batch.
+
+``--rule`` isolates the pass to the rules named: only the stages those rules own run,
+and every other stage reports ``skipped: outside_rule_scope`` in the same output, so a
+bounded batch of one rule cannot move another automation's rows or cursors. Without
+``--rule`` the pass is exactly the scheduled one.
 """
 
 from __future__ import annotations
@@ -203,34 +210,44 @@ def _cmd_revert(conn, args) -> int:
 
 def _cmd_run(conn, args) -> int:
     with conn:
-        automation.ensure_rules(conn)
+        automation.ensure_rules(conn, args.rule or None)
         report = automation.run_with_advisory_lock(
             conn, dry_run=not args.apply, limit=args.limit, actor=args.actor,
             rule_ids=args.rule or None)
         if not args.apply:
             conn.rollback()
-    _emit({"ok": True, "applied": bool(args.apply), **report})
-    return 0
+    refused = bool(report.get("scope_refused"))
+    _emit({"ok": not refused, "applied": bool(args.apply), **report})
+    return 2 if refused else 0
 
 
 def _dispatch(conn, args) -> int:
     commands = (
-        (bool(args.stop), _cmd_stop),
-        (bool(args.resume), _cmd_resume),
-        (bool(args.status), _cmd_status),
-        (bool(args.stats), _cmd_stats),
-        (bool(args.rules), _cmd_rules),
-        (bool(args.disable or args.enable), _cmd_switch),
-        (bool(args.policy_summary), _cmd_policy_summary),
-        (bool(args.dry_run_candidates), _cmd_dry_run_candidates),
-        (bool(args.archive_optional), _cmd_archive_optional),
-        (bool(args.revert_batch), _cmd_revert_batch),
-        (bool(args.correct_cast), _cmd_correct_cast),
-        (args.revert is not None, _cmd_revert),
+        ("--stop", bool(args.stop), _cmd_stop),
+        ("--resume", bool(args.resume), _cmd_resume),
+        ("--status", bool(args.status), _cmd_status),
+        ("--stats", bool(args.stats), _cmd_stats),
+        ("--rules", bool(args.rules), _cmd_rules),
+        ("--enable/--disable", bool(args.disable or args.enable), _cmd_switch),
+        ("--policy-summary", bool(args.policy_summary), _cmd_policy_summary),
+        ("--dry-run-candidates", bool(args.dry_run_candidates), _cmd_dry_run_candidates),
+        ("--archive-optional", bool(args.archive_optional), _cmd_archive_optional),
+        ("--revert-batch", bool(args.revert_batch), _cmd_revert_batch),
+        ("--correct-cast", bool(args.correct_cast), _cmd_correct_cast),
+        ("--revert", args.revert is not None, _cmd_revert),
     )
-    for selected, handler in commands:
-        if selected:
-            return handler(conn, args)
+    for flag, selected, handler in commands:
+        if not selected:
+            continue
+        if args.rule:
+            # A scope that another command quietly ignores would report a bounded run
+            # that wrote whatever it likes, so the combination is refused instead.
+            _emit({"ok": False, "mode": "scope_refused",
+                   "error": f"--rule cannot be combined with {flag}: that command"
+                            " has its own scope",
+                   "requested_rule_ids": args.rule})
+            return 2
+        return handler(conn, args)
     return _cmd_run(conn, args)
 
 
@@ -242,7 +259,9 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--apply", action="store_true", help="Write the decisions")
     parser.add_argument("--limit", type=int, default=automation.DEFAULT_BATCH)
     parser.add_argument("--rule", action="append", default=[],
-                        help="Only act on this rule id (repeatable)")
+                        help="Run ONLY this rule (repeatable): the decision loop is narrowed"
+                             " to it and the pass skips the stages it does not own - no"
+                             " spelling corrections, no legacy policy triage")
     parser.add_argument("--hours", type=int, default=168)
     parser.add_argument("--disable", action="append", default=[],
                         help="Switch a rule off (repeatable)")

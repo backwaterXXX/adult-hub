@@ -193,9 +193,24 @@ def rule(rule_id: str) -> Rule:
 # --------------------------------------------------------------------------- #
 
 
-def ensure_rules(conn) -> None:
-    """Write the registry without touching an operator's on/off choice."""
+def ensure_rules(conn, rule_ids: Iterable[str] | None = None) -> None:
+    """Write the registry without touching an operator's on/off choice.
+
+    A rule scope still needs every row to exist - the decision loop reads another
+    rule's switch before it reaches its own - but it only rewrites the rows it was
+    asked for, so an isolated pass leaves a foreign registry row untouched.
+    """
+    wanted = {str(rule_id) for rule_id in rule_ids} if rule_ids else None
     for entry in RULES:
+        if wanted is not None and entry.rule_id not in wanted:
+            conn.execute(
+                "INSERT INTO automation_rules (rule_id, decision, title, reason,"
+                " rule_version, enabled) VALUES (%s, %s, %s, %s, %s, %s)"
+                " ON CONFLICT (rule_id) DO NOTHING",
+                (entry.rule_id, entry.decision, entry.title, entry.reason,
+                 entry.version, entry.default_enabled),
+            )
+            continue
         conn.execute(
             "INSERT INTO automation_rules (rule_id, decision, title, reason, rule_version,"
             " enabled) VALUES (%s, %s, %s, %s, %s, %s)"
@@ -1363,6 +1378,41 @@ def _scene_credit_claims(conn, *, dry_run: bool, limit: int, actor: str) -> dict
         return {"skipped": f"pass_failed:{type(exc).__name__}"}
 
 
+#: Every stage of one pass except the decision loop, and the rule that answers for it.
+#: ``None`` means no rule switch owns the stage: the legacy policy triage defers
+#: foreign rows on every batch, so a scoped pass must never run it as a side effect.
+STAGE_OWNERS: dict[str, str | None] = {
+    "scene_credit_claims": "auto_apply.confirmed_scene_credit",
+    "cast_corrections": "auto_apply.canonical_credit_spelling",
+    "legacy_policy": None,
+}
+
+
+def stage_scope(rule_ids: Iterable[str] | None) -> dict[str, Any]:
+    """Which stages a rule scope runs, and which it leaves out.
+
+    No scope is the whole pass - what the scheduled run has always done, and what it
+    will keep doing. A scope keeps the decision loop (narrowed to the requested
+    rules) and only the stages those rules own. An id the engine does not implement
+    is reported as unknown instead of silently widening or emptying the pass.
+    """
+    requested = sorted({str(rule_id) for rule_id in (rule_ids or ()) if str(rule_id or "").strip()})
+    if not requested:
+        return {"requested": None, "unknown": [], "stages": ["decisions", *STAGE_OWNERS]}
+    known = {entry.rule_id for entry in RULES}
+    stages = ["decisions"] + [stage for stage, owner in STAGE_OWNERS.items()
+                              if owner is not None and owner in requested]
+    return {"requested": requested,
+            "unknown": [rule_id for rule_id in requested if rule_id not in known],
+            "stages": stages}
+
+
+def _scope_marker(stage: str, *, dry_run: bool) -> dict[str, Any]:
+    """What a stage that was not run reports, so the absence is evidence and not a gap."""
+    return {"skipped": "outside_rule_scope", "rule_id": STAGE_OWNERS[stage],
+            "dry_run": bool(dry_run), "changed": 0}
+
+
 def run_with_advisory_lock(
     conn,
     *,
@@ -1372,7 +1422,11 @@ def run_with_advisory_lock(
     rule_ids: Iterable[str] | None = None,
     now: float | None = None,
 ) -> dict[str, Any]:
-    """Run ``run()`` under a non-blocking PostgreSQL transaction advisory lock."""
+    """Run ``run()`` under a non-blocking PostgreSQL transaction advisory lock.
+
+    ``rule_ids`` is a real scope, not a hint: only the decision loop for those rules
+    and the stages they own run, and everything else reports itself skipped.
+    """
     stopped, stop_error = _stop_flag(conn)
     if stopped:
         return _idle_report(dry_run=dry_run, stopped=True, stop_error=stop_error)
@@ -1380,11 +1434,24 @@ def run_with_advisory_lock(
         row = conn.execute("SELECT pg_try_advisory_xact_lock(%s)", (AUTOMATION_RUN_LOCK_ID,)).fetchone()
         if row is not None and not bool(row[0]):
             return _idle_report(dry_run=False, busy=True)
+    scope = stage_scope(rule_ids)
+    if scope["unknown"]:
+        # A typo must not turn into a full pass, nor into an empty one that looks
+        # like a clean run: refuse, write nothing, name the ids.
+        report = _idle_report(dry_run=dry_run)
+        report["busy"] = False
+        report["scope_refused"] = True
+        report["unknown_rule_ids"] = scope["unknown"]
+        report["scope"] = {**scope, "stages": []}
+        return report
+    ran = set(scope["stages"])
     # Queue the deterministic claims first, so one pass files and decides them. The
     # claim source reads the rule's switch, which needs the registry row to exist.
-    ensure_rules(conn)
-    claims = _scene_credit_claims(conn, dry_run=dry_run, limit=limit, actor=actor)
-    report = run(conn, dry_run=dry_run, limit=limit, actor=actor, rule_ids=rule_ids, now=now)
+    ensure_rules(conn, scope["requested"])
+    claims = (_scene_credit_claims(conn, dry_run=dry_run, limit=limit, actor=actor)
+              if "scene_credit_claims" in ran else _scope_marker("scene_credit_claims", dry_run=dry_run))
+    report = run(conn, dry_run=dry_run, limit=limit, actor=actor,
+                 rule_ids=scope["requested"], now=now)
     report["busy"] = False
     if not report.get("stopped"):
         stopped, stop_error = _stop_flag(conn)
@@ -1393,16 +1460,25 @@ def run_with_advisory_lock(
             report["stop_error"] = stop_error
     if not report.get("stopped"):
         report["scene_credit_claims"] = claims
-        from common.cast_corrections import DEFAULT_LIMIT, correct_confirmed_cast_spellings
+        if "cast_corrections" in ran:
+            from common.cast_corrections import DEFAULT_LIMIT, correct_confirmed_cast_spellings
 
-        report["cast_corrections"] = correct_confirmed_cast_spellings(
-            conn, dry_run=bool(dry_run), limit=min(max(1, int(limit)), DEFAULT_LIMIT),
-            actor=actor)
-        from common.legacy_proposal_policy import run_legacy_policy
+            report["cast_corrections"] = correct_confirmed_cast_spellings(
+                conn, dry_run=bool(dry_run), limit=min(max(1, int(limit)), DEFAULT_LIMIT),
+                actor=actor)
+        else:
+            report["cast_corrections"] = _scope_marker("cast_corrections", dry_run=dry_run)
+        if "legacy_policy" in ran:
+            from common.legacy_proposal_policy import run_legacy_policy
 
-        report["legacy_policy"] = run_legacy_policy(
-            conn, dry_run=bool(dry_run), limit=min(max(1, int(limit)), DEFAULT_LIMIT),
-            actor=actor)
+            report["legacy_policy"] = run_legacy_policy(
+                conn, dry_run=bool(dry_run), limit=min(max(1, int(limit)), DEFAULT_LIMIT),
+                actor=actor)
+        else:
+            report["legacy_policy"] = _scope_marker("legacy_policy", dry_run=dry_run)
+    report["scope"] = {"requested": scope["requested"], "ran": sorted(ran),
+                       "skipped_stages": [stage for stage in STAGE_OWNERS
+                                          if stage not in ran]}
     return report
 
 
@@ -1461,16 +1537,26 @@ def _process_claim_record(conn, record: dict[str, Any], report: dict[str, Any], 
                           names_now: str) -> None:
     report["considered"] += 1
     evaluation = None
+    # Until the row is known to answer to a requested rule, nothing about it may be
+    # touched - not the film lock a re-decision takes, not a failure deferral.
+    in_scope = not wanted
     try:
         evaluation = evaluate(conn, record, rules=rules, now=current,
                               answers_fn=batch_lookup)
+        if wanted and evaluation.rule_id not in wanted:
+            report["out_of_scope"] += 1
+            return
+        in_scope = True
         if not dry_run:
             evaluation = _reheld_cast_write(conn, record, evaluation, rules=rules,
                                             current=current, answers_fn=batch_lookup)
+            # Re-deciding on the locked film can move the conclusion to a blocking
+            # rule; a scoped pass stops there and writes nothing.
+            if wanted and evaluation.rule_id not in wanted:
+                in_scope = False
+                report["out_of_scope"] += 1
+                return
         version = int((rules.get(evaluation.rule_id) or {}).get("rule_version") or 1)
-        if wanted and evaluation.rule_id not in wanted:
-            report["unchanged"] += 1
-            return
         if _state_matches(conn, record, version, current, rule_id=evaluation.rule_id):
             if not dry_run:
                 _refresh_state_inputs(conn, record)
@@ -1485,6 +1571,13 @@ def _process_claim_record(conn, record: dict[str, Any], report: dict[str, Any], 
             rule_version=version, defer_count=defer_count, names_now=names_now)
         _reflect(report, evaluation, outcome)
     except Exception as exc:
+        if not in_scope:
+            # A row the pass does not own stays exactly as it was: counted so the
+            # operator sees it, journaled nowhere, not deferred to a later attempt.
+            report["scope_untouched_errors"] += 1
+            _add_sample(report, {"proposal_id": record.get("proposal_id"),
+                                 "scope": "untouched", "error": type(exc).__name__})
+            return
         report["failed"] += 1
         _record_failure(conn, record, evaluation, exc, actor=actor, now=current)
         _add_sample(report, {"proposal_id": record.get("proposal_id"),
@@ -1508,6 +1601,10 @@ def run(conn, *, dry_run: bool = False, limit: int = DEFAULT_BATCH,
     workers split the queue instead of both deciding the same row. A failing
     proposal is rolled back to its own savepoint and reported, so one bad row
     cannot stop the rest.
+
+    ``rule_ids`` narrows the pass to the rules named: a row another rule answers
+    for is counted in ``out_of_scope`` and left exactly as it was, with no state
+    row, no deferral and no failure journal.
     """
     current = float(now) if now is not None else time.time()
     batch = max(1, min(int(limit), MAX_BATCH))
@@ -1515,7 +1612,7 @@ def run(conn, *, dry_run: bool = False, limit: int = DEFAULT_BATCH,
     stopped, stop_error = _stop_flag(conn)
     if stopped:
         return _idle_report(dry_run=dry_run, stopped=True, stop_error=stop_error)
-    ensure_rules(conn)
+    ensure_rules(conn, sorted(wanted) if wanted else None)
     rules = load_rules(conn)
     # A proposal whose conclusion still holds is not selected at all. Without this
     # the pass always read the oldest ``batch`` pending rows, so a queue holding more
@@ -1579,6 +1676,7 @@ def run(conn, *, dry_run: bool = False, limit: int = DEFAULT_BATCH,
         return _name_answers(_conn, rec)
 
     report: dict[str, Any] = {"dry_run": bool(dry_run), "considered": 0, "unchanged": 0,
+                              "out_of_scope": 0, "scope_untouched_errors": 0,
                               "auto_applied": 0, "closed": 0, "archived": 0,
                               "deferred": 0, "review": 0, "rejected": 0, "failed": 0,
                               "changes": 0, "cast_first": 0, "cast_widened": 0,
