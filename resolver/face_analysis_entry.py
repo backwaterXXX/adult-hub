@@ -23,9 +23,12 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
+from common import transfer_priority  # noqa: E402 - path set up above
 from resolver.face_shadow import (  # noqa: E402 - path set up above
+    PLAYBACK_DEFERRED_REASON,
     collect_shadow_observations,
     detection_budget_seconds,
+    playback_cut_short,
 )
 from sync.video_fingerprints import ml_frame_manifest_path  # noqa: E402
 
@@ -61,9 +64,18 @@ def analyse(payload: dict, *, detector_factory=None) -> dict:
     budget = detection_budget_seconds()
     deadline = time.monotonic() + budget if budget > 0 else None
     try:
-        result = collect_shadow_observations(frames, detector, deadline=deadline)
+        # The child outlives the claim: the worker checked the ledger before taking the
+        # row, but a viewer that starts while the film is being scored has to be served
+        # by the frames still to come, not by the ones already spent.
+        result = collect_shadow_observations(frames, detector, deadline=deadline,
+                                            cancel=transfer_priority.playback_active)
     except Exception as exc:
         return {"status": "skipped", "reason": type(exc).__name__, "video_id": video_id}
+    if playback_cut_short(result):
+        # Not a skip: the row goes back to the queue with its attempt and its frames,
+        # so the next quiet window scores the whole film.
+        result["status"] = "deferred"
+        result["reason"] = PLAYBACK_DEFERRED_REASON
     result["video_id"] = video_id
     result["model_version"] = str(getattr(detector_factory_used, "model_version", "unknown"))
     return result

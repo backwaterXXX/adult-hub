@@ -27,7 +27,7 @@ class AnalyseTest(unittest.TestCase):
             _manifest(root, [4.0, 2.0])
             captured = {}
 
-            def fake_collect(frames, detector, *, settings=None, deadline=None):
+            def fake_collect(frames, detector, *, settings=None, deadline=None, cancel=None):
                 captured["frames"] = frames
                 captured["deadline"] = deadline
                 return {"status": "ok", "frames": {"frames_in": len(frames)}, "observations": []}

@@ -455,7 +455,7 @@ class TestFaceShadowEndToEnd(unittest.TestCase):
             clock["now"] += 90.0          # one and a half budgets spent on reading
             return [{"path": __file__, "timestamp": 1.0}]
 
-        def fake_collect(frames, detector, *, settings=None, deadline=None):
+        def fake_collect(frames, detector, *, settings=None, deadline=None, cancel=None):
             seen["deadline"] = deadline
             seen["budget"] = None if deadline is None else deadline - clock["now"]
             return {"status": "ok", "frames": {"frames_in": len(frames)}, "observations": []}

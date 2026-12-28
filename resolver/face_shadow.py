@@ -35,6 +35,7 @@ import time
 from typing import Any, Callable
 
 from common import db
+from common import transfer_priority
 from common.face_run_attribution import new_run_token, normalize_run_token
 from common.image_utils import face_crop_jpeg
 from common.performer_gallery_matching import (
@@ -98,6 +99,19 @@ def detection_budget_seconds() -> float:
 # this is not a face crop and is dropped instead of shipped.
 MAX_EVIDENCE_CROP_BYTES = 64 * 1024
 
+# A viewer that appears mid-film stops the frame pass; the attempt reports this
+# reason instead of a decision built on the frames it managed to see.
+PLAYBACK_DEFERRED_REASON = "playback_deferred"
+
+
+def playback_cut_short(payload: dict[str, Any] | None) -> bool:
+    """True when an active viewer ended the frame pass before its last frame."""
+    frames = (payload or {}).get("frames") or {}
+    try:
+        return int(frames.get("frames_skipped_cancelled") or 0) > 0
+    except (TypeError, ValueError):
+        return False
+
 
 def collect_shadow_observations(
     frames: list[dict[str, Any]],
@@ -105,6 +119,7 @@ def collect_shadow_observations(
     *,
     settings: MatchSettings | None = None,
     deadline: float | None = None,
+    cancel: Callable[[], bool] | None = None,
 ) -> dict[str, Any]:
     """Run face detection on Stage 5 frames and return JSON-safe observations.
 
@@ -117,6 +132,10 @@ def collect_shadow_observations(
     and embeddings only, never a crop - so the all-faces view costs no second
     download, decode or detection run. With the flag off this function returns
     exactly what it always did.
+
+    ``cancel`` (when given) is asked before every frame and stops the pass when it
+    answers True; the frames it dropped are counted, so the caller can tell a film
+    it never looked at from a film with no faces in it.
     """
     from common.face_multiface_shadow import multiface_limits, multiface_shadow_enabled
 
@@ -131,12 +150,13 @@ def collect_shadow_observations(
     if multiface_enabled:
         per_frame, per_video = multiface_limits()
         scan = observe_frames_multiface(
-            inputs, detector, settings=settings, deadline=deadline,
+            inputs, detector, settings=settings, deadline=deadline, cancel=cancel,
             max_faces_per_frame=per_frame, max_faces_total=per_video)
         observations = scan.legacy
     else:
         scan = None
-        observations = observe_frames(inputs, detector, settings=settings, deadline=deadline)
+        observations = observe_frames(
+            inputs, detector, settings=settings, deadline=deadline, cancel=cancel)
 
     by_stamp = {round(float(item.timestamp), 3): item.image_bytes for item in inputs}
     payloads = []
@@ -158,6 +178,9 @@ def collect_shadow_observations(
         "observations": payloads,
     }
     if scan is not None:
+        # The all-faces pass counts the frames a viewer cut short on its own side;
+        # the shared view has to carry the number or the deferral would be invisible.
+        result["frames"]["frames_skipped_cancelled"] = scan.frames_skipped_cancelled
         counters = scan.frame_counters()
         # The legacy ambiguous-frame counter, folded in so the multiface ledger
         # can contrast "frames skipped as ambiguous" with true multi-face frames.
@@ -180,8 +203,15 @@ def make_shadow_callback(
     settings: MatchSettings | None = None,
     video_id: str = "",
     budget_seconds: float | None = None,
+    cancel: Callable[[], bool] | None = None,
 ) -> tuple[Callable[[list[dict[str, Any]]], None] | None, dict[str, Any]]:
-    """Build a Stage 5 callback for child-side face detection, or skip safely."""
+    """Build a Stage 5 callback for child-side face detection, or skip safely.
+
+    ``cancel`` defaults to the shared playback ledger: detection is background work
+    and a viewer owns the machine, so the pass stops at the next frame instead of
+    finishing the film on the CPU the player is streaming to.
+    """
+    gate = transfer_priority.playback_active if cancel is None else cancel
     try:
         if detector_factory is None:
             from resolver.biometric_faces import FaceExtractor
@@ -210,7 +240,12 @@ def make_shadow_callback(
             deadline = time.monotonic() + budget if budget > 0 else None
             state.clear()
             state.update(collect_shadow_observations(
-                frames, detector, settings=settings, deadline=deadline))
+                frames, detector, settings=settings, deadline=deadline, cancel=gate))
+            if playback_cut_short(state):
+                # Half a film is not an answer about the film: the attempt says what
+                # stopped it, so a viewer never shows up as a video without faces.
+                state["status"] = "skipped"
+                state["reason"] = PLAYBACK_DEFERRED_REASON
         except Exception as exc:
             state.clear()
             state.update({"status": "skipped", "reason": type(exc).__name__})
