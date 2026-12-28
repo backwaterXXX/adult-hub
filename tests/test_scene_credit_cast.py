@@ -731,5 +731,135 @@ class SceneCreditTests(PgTestCase):
         self.assertEqual(self.cast(), [NAME])
 
 
+    # ---------------------------------------------------------------- the sweep
+
+    def file(self, **kwargs) -> dict:
+        with self.conn:
+            return scene_credits.queue_confirmed_credits(self.conn, dry_run=False, **kwargs)
+
+    def films(self, count: int, *, eligible: list[int] | None = None) -> list[str]:
+        """Films whose ids sort 01..NN, credited except at the ``eligible`` positions."""
+        ids = [f"telegram:-100:1:{index:02d}" for index in range(1, count + 1)]
+        wanted = set(range(1, count + 1)) if eligible is None else set(eligible)
+        for position, video_id in enumerate(ids, start=1):
+            self.film(video_id, cast=[] if position in wanted else [NAME])
+        return ids
+
+    def stored_cursor(self) -> str:
+        return scene_credits.stored_cursor(self.conn)
+
+    def test_a_deep_claim_is_reached_by_a_later_pass_not_the_same_one(self):
+        # A pass is bounded, so a credit deeper in the catalogue than its page must not
+        # be invisible forever: the sweep resumes where the last pass stopped.
+        self.known_performer()
+        ids = self.films(6, eligible=[6])
+        self.enable()
+
+        first = self.file(limit=2)
+        self.assertEqual((first["resumed_after"], first["queued"], first["scanned"]),
+                         ("", 0, 2))
+        self.assertEqual(first["cursor"], ids[1])
+        second = self.file(limit=2)
+        self.assertEqual((second["resumed_after"], second["queued"]), (ids[1], 0))
+        third = self.file(limit=2)
+        self.assertEqual((third["resumed_after"], third["queued"]), (ids[3], 1))
+        self.assertEqual(third["cursor"], ids[5])
+        self.assertEqual(self.conn.execute(
+            "SELECT count(*) FROM video_proposals WHERE source = 'scene_credit'").fetchone()[0], 1)
+
+        fourth = self.file(limit=2)
+        self.assertEqual((fourth["scanned"], fourth["cursor"]), (0, ""))
+        # Rewound, so the next sweep starts at film 01 again: the claim it reaches at
+        # film 06 is the row it filed before, refreshed rather than stacked.
+        wrapped = self.file(limit=6)
+        self.assertEqual((wrapped["resumed_after"], wrapped["scanned"], wrapped["queued"],
+                          wrapped["refreshed"]), ("", 6, 0, 1))
+
+    def test_repeated_small_passes_cover_every_film_exactly_once(self):
+        # The page is ordered by the same key it filters on, so a sweep can neither
+        # re-file a film nor walk past one that was never examined.
+        self.known_performer()
+        ids = self.films(6)
+        self.enable()
+
+        filed = [self.file(limit=2)["queued"] for _ in range(3)]
+        self.assertEqual(filed, [2, 2, 2])
+        rows = self.conn.execute(
+            "SELECT video_id, count(*) FROM video_proposals WHERE source = 'scene_credit'"
+            " GROUP BY video_id ORDER BY video_id").fetchall()
+        self.assertEqual([str(row[0]) for row in rows], ids)
+        self.assertEqual([int(row[1]) for row in rows], [1] * 6)
+        self.assertEqual(self.file(limit=2)["queued"], 0)
+
+    def test_the_claim_cap_bounds_a_batch_without_blinding_the_scan(self):
+        # A first batch has to be small while the scan still sees the catalogue, so the
+        # bound is on claims filed, not on films looked at.
+        self.known_performer()
+        ids = self.films(4)
+        self.enable()
+
+        one = self.file(limit=50, max_claims=1)
+        self.assertEqual((one["queued"], one["scanned"], one["capped"], one["cursor"]),
+                         (1, 1, True, ids[0]))
+        two = self.file(limit=50, max_claims=2)
+        self.assertEqual((two["queued"], two["scanned"], two["capped"], two["cursor"]),
+                         (2, 2, True, ids[2]))
+        three = self.file(limit=50, max_claims=5)
+        self.assertEqual((three["queued"], three["capped"], three["cursor"]), (1, False, ""))
+        self.assertEqual(self.conn.execute(
+            "SELECT count(*) FROM video_proposals WHERE source = 'scene_credit'").fetchone()[0], 4)
+
+    def test_a_preview_leaves_the_sweep_position_alone(self):
+        self.known_performer()
+        ids = self.films(4, eligible=[3, 4])
+        self.enable()
+
+        preview = scene_credits.queue_confirmed_credits(self.conn, dry_run=True, limit=2)
+        self.conn.rollback()
+        self.assertEqual((preview["queued"], preview["would_queue"]), (0, 0))
+        self.assertEqual(self.stored_cursor(), "")
+
+        with self.conn:
+            scene_credits.queue_confirmed_credits(self.conn, dry_run=False, limit=2)
+        self.assertEqual(self.stored_cursor(), ids[1])
+        again = scene_credits.queue_confirmed_credits(self.conn, dry_run=True, limit=2)
+        self.conn.rollback()
+        self.assertEqual(again["resumed_after"], ids[1])
+        self.assertEqual(self.stored_cursor(), ids[1])
+
+    def test_a_film_that_becomes_eligible_later_is_still_reached(self):
+        self.known_performer()
+        self.film("telegram:-100:1:01", cast=[])
+        self.enable()
+        self.assertEqual((self.file(limit=5)["queued"], self.stored_cursor()), (1, ""))
+
+        self.film("telegram:-100:1:02", cast=[])          # synced after the sweep
+        report = self.file(limit=5)
+        self.assertEqual((report["resumed_after"], report["queued"]), ("", 1))
+        self.assertEqual(self.conn.execute(
+            "SELECT count(*) FROM video_proposals WHERE source = 'scene_credit'").fetchone()[0], 2)
+
+    def test_the_nightly_loop_reaches_a_credit_beyond_its_page(self):
+        self.known_performer()
+        self.films(5, eligible=[5])
+        self.enable()
+        deep = "telegram:-100:1:05"
+
+        for _ in range(2):
+            with self.conn:
+                report = automation.run_with_advisory_lock(self.conn, limit=2, actor="test")
+            self.assertEqual(report["scene_credit_claims"]["queued"], 0)
+            self.conn.commit()
+            self.assertEqual(self.cast(deep), [])
+
+        with self.conn:
+            report = automation.run_with_advisory_lock(self.conn, limit=2, actor="test")
+        self.assertEqual(report["scene_credit_claims"]["queued"], 1)
+        self.assertEqual(report["auto_applied"], 1)
+        self.conn.commit()
+        self.assertEqual(self.cast(deep), [NAME])
+        self.assertEqual(self.junction(deep), [NAME])
+
+
 if __name__ == "__main__":
     unittest.main()
