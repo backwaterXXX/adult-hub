@@ -70,6 +70,7 @@ RULE_CLASS: dict[str, str] = {
     "auto_apply.formatting_only": WAITING,
     "auto_apply.published_metadata": WAITING,
     "auto_apply.canonical_credit_spelling": WAITING,
+    "auto_apply.confirmed_scene_credit": WAITING,
     "reject.unknown_video": WAITING,
     "reject.invalid_claim": WAITING,
     "reject.repeated_rejection": WAITING,
