@@ -170,6 +170,26 @@ class ReserveHysteresisRuleTest(unittest.TestCase):
         self.assertEqual((held.read_ahead_blocks, held.stream_workers), (18, 4),
                          "a held reserve must not leak the unconfirmed worker count")
 
+    def test_an_unchanged_window_does_not_pin_the_worker_count(self) -> None:
+        # soak-ab 11:02-14:03, arm ON: committed workers diverged from the plan in 30143 of
+        # 42200 samples while the committed blocks matched in 42029 of them, and ON was the
+        # only arm with hung reads.  The dwell protects bytes; it must not hold concurrency.
+        self.rs = self._rules(retire_dwell_seconds=600.0)
+        self._commit("k", 20.0, 8, "balanced", workers=2)
+        for _ in range(3):
+            self.now[0] += 1.0
+            held = self._commit("k", 20.0, 8, "memory_pressure", workers=1)
+            self.assertEqual(held.read_ahead_blocks, 8)
+            self.assertTrue(held.held)
+            self.assertEqual(held.stream_workers, 1,
+                             "a sample that asks for fewer workers at the same window is obeyed")
+            self.assertEqual(self.rs.peek("k").stream_workers, 1)
+        self.now[0] += 1.0
+        self.assertEqual(
+            self._commit("k", 20.0, 8, "balanced", workers=2).stream_workers, 2,
+            "without a deeper window the committed count still follows the sample up",
+        )
+
     def test_the_kill_switch_replays_the_instantaneous_sample(self) -> None:
         self.rs = self._rules(enabled=False)
         samples = [
