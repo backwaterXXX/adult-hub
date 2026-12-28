@@ -20,9 +20,15 @@ says what kind of attention a proposal deserves *before* a person looks at it:
 
 Three deliberate constraints:
 
-* a person's identity is never assigned automatically. Cast and name claims are
+* a person's identity is not assigned from an inference. Cast and name claims are
   ``human_only`` in the registry and end at ``review`` here, whatever the
-  evidence says, because a wrong credit is worse than a waiting proposal;
+  evidence says, because a wrong credit is worse than a waiting proposal. The one
+  exception is a rule an operator must switch on first,
+  ``auto_apply.confirmed_scene_credit``: a credit the provider itself published for
+  the exact scene this film is proven to be, identified by the provider's own performer
+  id resolving to one known catalogue person. It appends a name the catalogue already
+  has, journals before/after for a selective revert, and never creates, merges,
+  replaces or removes a person;
 * the stale-audit gate: a rule that would lean on the stored lookalike audit
   refuses to decide while that audit no longer describes the catalog;
 * every evaluation is remembered with the hash of its inputs and the version of
@@ -128,6 +134,13 @@ RULES: tuple[Rule, ...] = (
          "An existing cast entry names a performer through a confirmed alias and can "
          "be rewritten to that performer's canonical spelling without adding a person "
          "or changing the film's cast. The correction is journaled and reversible."),
+    Rule("auto_apply.confirmed_scene_credit", DECISION_AUTO_APPLY,
+         "Credit the provider stated for this exact scene",
+         "A confirmed fingerprint match proved this film is that scene, and the "
+         "provider's own payload credits one person by its own id, which the "
+         "catalogue knows as exactly one active performer. The name is not the "
+         "evidence, the scene id is. Off until an operator switches it on.",
+         default_enabled=False),
     Rule("defer.name_unknown_in_catalog", DECISION_DEFER, "Name the catalog does not know",
          "The claimed name answers to no performer and no approved alias. Nobody can "
          "decide this yet; the claim waits for the catalog to learn the name."),
@@ -830,6 +843,34 @@ def _memoized_answers_fn(answers_fn):
     return _lookup
 
 
+def _confirmed_scene_credit(conn, record: dict[str, Any],
+                            answers: list[str]) -> dict[str, Any] | None:
+    """The one identity an ``auto_apply`` may write: a credit the provider stated.
+
+    Not a name match. The film must still be linked to the exact scene the claim
+    cites, the scene's payload must carry the provider's own id for this person, and
+    that id must resolve to one active catalogue row whose spelling the claim
+    repeats. Anything weaker - a title match, an id the catalogue does not know, two
+    rows for one id, a hand-set cast - abstains and the claim stays a person's call.
+    """
+    from common.scene_credits import credit_claim_is_deterministic
+
+    if str(record.get("kind") or "") != "cast" or len(answers) != 1:
+        return None
+    if "performers" in _manual_override_fields(conn, str(record.get("video_id") or "")):
+        return None
+    return credit_claim_is_deterministic(conn, record, answers[0])
+
+
+def _scene_credit_evaluation(conn, record: dict[str, Any], answers: list[str],
+                             enabled: set[str]) -> Evaluation | None:
+    """The operator-switched exception, or nothing at all when it does not hold."""
+    if "auto_apply.confirmed_scene_credit" not in enabled:
+        return None
+    credit = _confirmed_scene_credit(conn, record, answers)
+    return _decide("auto_apply.confirmed_scene_credit", credit) if credit else None
+
+
 def _evaluate_name(conn, record: dict[str, Any], movie: dict[str, Any],
                    enabled: set[str], *, answers_fn=None) -> Evaluation | None:
     """Names: close what is true, wait for what is unknown, ask about the rest."""
@@ -852,6 +893,9 @@ def _evaluate_name(conn, record: dict[str, Any], movie: dict[str, Any],
     evidence = record.get("evidence") or {}
     if evidence.get("resolved_by_alias") and "review.name_alias_confirmed" in enabled:
         return _decide("review.name_alias_confirmed", {"performer_name": answers[0]})
+    credit = _scene_credit_evaluation(conn, record, answers, enabled)
+    if credit is not None:
+        return credit
     if "review.identity_assignment" in enabled:
         return _decide("review.identity_assignment", {"performer_name": answers[0]})
     return None
@@ -1302,6 +1346,23 @@ def _idle_report(*, dry_run: bool = False, stopped: bool = False,
     }
 
 
+def _scene_credit_claims(conn, *, dry_run: bool, limit: int, actor: str) -> dict[str, Any]:
+    """File the deterministic scene credits the queue does not hold yet.
+
+    Part of the same pass, because a claim source that runs on its own schedule can
+    queue work nobody decided to enable: this one asks the rule's own switch first and
+    writes nothing in a dry run. A failure here is reported, never fatal - the queue
+    keeps the claims it already has.
+    """
+    from common.scene_credits import queue_confirmed_credits
+
+    try:
+        return queue_confirmed_credits(
+            conn, dry_run=bool(dry_run), limit=min(max(1, int(limit)), 500), actor=actor)
+    except Exception as exc:  # pragma: no cover - defensive: a claim source cannot stop a pass
+        return {"skipped": f"pass_failed:{type(exc).__name__}"}
+
+
 def run_with_advisory_lock(
     conn,
     *,
@@ -1319,6 +1380,10 @@ def run_with_advisory_lock(
         row = conn.execute("SELECT pg_try_advisory_xact_lock(%s)", (AUTOMATION_RUN_LOCK_ID,)).fetchone()
         if row is not None and not bool(row[0]):
             return _idle_report(dry_run=False, busy=True)
+    # Queue the deterministic claims first, so one pass files and decides them. The
+    # claim source reads the rule's switch, which needs the registry row to exist.
+    ensure_rules(conn)
+    claims = _scene_credit_claims(conn, dry_run=dry_run, limit=limit, actor=actor)
     report = run(conn, dry_run=dry_run, limit=limit, actor=actor, rule_ids=rule_ids, now=now)
     report["busy"] = False
     if not report.get("stopped"):
@@ -1327,6 +1392,7 @@ def run_with_advisory_lock(
             report["stopped"] = True
             report["stop_error"] = stop_error
     if not report.get("stopped"):
+        report["scene_credit_claims"] = claims
         from common.cast_corrections import DEFAULT_LIMIT, correct_confirmed_cast_spellings
 
         report["cast_corrections"] = correct_confirmed_cast_spellings(

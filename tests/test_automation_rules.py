@@ -33,11 +33,19 @@ class RuleRegistryTest(unittest.TestCase):
             prefix = rule.rule_id.split(".", 1)[0]
             self.assertEqual(prefix, rule.decision, f"{rule.rule_id} decides {rule.decision}")
 
-    def test_no_rule_assigns_a_person_to_a_film(self):
-        # Identity is a human decision, whatever the evidence says: no auto_apply
-        # rule may exist for a kind the proposal registry marks human_only.
+    def test_no_rule_assigns_a_person_to_a_film_on_an_inference(self):
+        # Identity is a human decision, whatever the evidence says: an ``auto_apply``
+        # rule cannot exist for a kind the proposal registry marks human_only, with one
+        # documented exception - a credit the provider itself published for the exact
+        # scene, which has to ship switched off. Its behaviour is pinned in
+        # tests/test_scene_credit_cast.py.
+        exceptions = {"auto_apply.confirmed_scene_credit"}
         for rule in automation.RULES:
             if rule.decision != automation.DECISION_AUTO_APPLY:
+                continue
+            if rule.rule_id in exceptions:
+                self.assertFalse(rule.default_enabled,
+                                 f"{rule.rule_id} must not be on by default")
                 continue
             for kind in ("cast", "performer_name", "alias"):
                 self.assertNotIn(kind, rule.rule_id,

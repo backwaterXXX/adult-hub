@@ -20,6 +20,9 @@ OPERATOR_TOOLS = (
     "tools/face_cast_control.py",
     "tools/apply_approved_cast.py",
     "tools/undo_performer_merge.py",
+    # The confirmed-scene claim queue is the operator's only way to see the backlog
+    # before switching the rule on, so it has to be in the image the docs point at.
+    "tools/scene_credit_claims.py",
     # Night batch and its measurement: a tool that is only in a checkout is not
     # available from the image, and the batch has to spend the container's own
     # transfer register - so the packaging gap must fail here, not at 01:00.

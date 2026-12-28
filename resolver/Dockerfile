@@ -43,6 +43,7 @@ COPY tools/__init__.py ./tools/__init__.py
 COPY tools/catalog_automation.py ./tools/catalog_automation.py
 COPY tools/face_cast_control.py ./tools/face_cast_control.py
 COPY tools/apply_approved_cast.py ./tools/apply_approved_cast.py
+COPY tools/scene_credit_claims.py ./tools/scene_credit_claims.py
 COPY tools/undo_performer_merge.py ./tools/undo_performer_merge.py
 COPY tools/export_video_duplicate_review_corpus.py ./tools/export_video_duplicate_review_corpus.py
 COPY tools/backfill_telegram_file_sizes.py ./tools/backfill_telegram_file_sizes.py
