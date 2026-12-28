@@ -16,6 +16,7 @@ import logging
 import time
 
 from common import db
+from resolver.playback_advice_scope import advice_session
 
 logger = logging.getLogger("resolver.usage")
 
@@ -368,11 +369,44 @@ def _chunk_length(chunk) -> int:
         return 0
 
 
+def bind_playback_session_id(request) -> str | None:
+    """Adopt the session the client reported for this request, once and at most once.
+
+    Rows used to be linked only when the byte-moving part of the proxy had already
+    annotated the request, so a response that never reaches it -- a HEAD range probe,
+    a buffered pre-play error, a source served without the download stream -- lost the
+    link even though the client had sent it. Binding here means every row of one
+    request says the same thing, whoever wrote it.
+
+    The accepted shape is the shipped one from `playback_advice_scope`: the advice route,
+    the stream route and the usage row cannot disagree about what one session is.
+    """
+    state = getattr(request, "state", None)
+    bound = getattr(state, "playback_session_id", None) if state is not None else None
+    if bound:
+        return str(bound)
+    try:
+        # A request whose scope cannot even answer for headers must still book its row,
+        # so a broken `headers` property is a missing session and never an error path.
+        headers = getattr(request, "headers", None)
+        raw = advice_session(headers) if headers is not None else None
+    except Exception:
+        return None
+    if not raw:
+        return None
+    try:
+        state.playback_session_id = raw
+    except Exception:
+        # A request without a writable state still books its own rows correctly.
+        pass
+    return raw
+
+
 def record_stream_usage(request, response, *, kind, video_id, status=None, detail=None) -> None:
     """Record one response, counting the bytes a streaming body actually serves."""
     client_ip, user_agent = client_from_request(request)
     device_id = getattr(getattr(request, "state", None), "usage_device_id", None)
-    playback_session_id = getattr(getattr(request, "state", None), "playback_session_id", None)
+    playback_session_id = bind_playback_session_id(request)
     session_extra = {"playback_session_id": playback_session_id} if playback_session_id else {}
     status = response.status_code if status is None else int(status)
     body = getattr(response, "body_iterator", None)
