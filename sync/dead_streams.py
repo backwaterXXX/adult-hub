@@ -22,7 +22,6 @@ RESOLVER_DEAD_MARKERS: Tuple[str, ...] = (
     "freshly resolved url is dead",
     "could not resolve",
     "upstream playlist unavailable",
-    "not found",
     "failed to resolve stream: client error '403",
     "failed to resolve stream: client error '404",
     "failed to resolve stream: client error '410",
@@ -32,6 +31,39 @@ RESOLVER_DEAD_MARKERS: Tuple[str, ...] = (
 )
 
 TRANSIENT_HTTP_STATUSES = frozenset({408, 425, 429, 500, 502, 503, 504})
+
+# The resolver reports a Telegram ref that it could not look up both as 404 and,
+# when a download wrapper re-raises it, as 502.  Neither wording proves the media
+# is gone — 297 videos hidden on 25.11 by this signal were re-checked on 28.12 with
+# the same "message not found for ref" answer — so it must never become a strike.
+REF_UNRESOLVED_MARKERS: Tuple[str, ...] = (
+    "message not found for ref",
+    "no video found for",
+    "video variants are unavailable",
+)
+
+UNKNOWN_REF_UNRESOLVED = "unknown:ref_unresolved"
+
+
+def _ref_lookup_failed(body: str) -> bool:
+    lowered = body.lower()
+    return any(marker in lowered for marker in REF_UNRESOLVED_MARKERS)
+
+
+def classify_inconclusive_probe(status: int, chunk: bytes) -> str:
+    """Name why a probe answer cannot decide availability.
+
+    Returns a canonical ``unknown`` outcome, optionally with a ``:reason`` suffix so
+    the availability register records which class was inconclusive.
+    """
+    body = chunk.decode("utf-8", errors="ignore")
+    if _ref_lookup_failed(body):
+        return UNKNOWN_REF_UNRESOLVED
+    if status in (404, 410):
+        return "unknown:not_reported"
+    if status in (200, 206):
+        return "unknown:unrecognised_first_chunk"
+    return f"unknown:http_{status}"
 
 
 @dataclass(frozen=True)
@@ -188,21 +220,28 @@ def _probe_playlist_outcome(url: str, *, user_agent: str) -> str:
 def _outcome_from_redirect_mode(services: DeadStreamServices, status: int, location, chunk: bytes) -> str:
     if status == 302 and location:
         return _probe_playlist_outcome(location, user_agent=services.default_headers.get("User-Agent", "Mozilla/5.0"))
-    body = chunk.decode("utf-8", errors="ignore").lower()
-    if status == 502 and any(marker in body for marker in RESOLVER_DEAD_MARKERS):
+    body = chunk.decode("utf-8", errors="ignore")
+    if _ref_lookup_failed(body):
+        return UNKNOWN_REF_UNRESOLVED
+    lowered = body.lower()
+    if status == 502 and any(marker in lowered for marker in RESOLVER_DEAD_MARKERS):
         return "unavailable"
-    return "transient_error" if status in TRANSIENT_HTTP_STATUSES else "unknown"
+    if status in TRANSIENT_HTTP_STATUSES:
+        return "transient_error"
+    return classify_inconclusive_probe(status, chunk)
 
 
 def _outcome_from_proxy_mode(status: int, chunk: bytes) -> str:
     body = chunk.decode("utf-8", errors="ignore")
     if status in (200, 206) and ("#EXTM3U" in body.upper() or b"ftyp" in chunk[:32]):
         return "available"
+    if _ref_lookup_failed(body):
+        return UNKNOWN_REF_UNRESOLVED
     if status == 502 and any(marker in body.lower() for marker in RESOLVER_DEAD_MARKERS):
         return "unavailable"
     if status in TRANSIENT_HTTP_STATUSES:
         return "transient_error"
-    return "unknown"
+    return classify_inconclusive_probe(status, chunk)
 
 
 def probe_stream_via_resolver_outcome(comp_id: str, *, services: DeadStreamServices) -> str:
@@ -227,7 +266,7 @@ def probe_stream_via_resolver_outcome(comp_id: str, *, services: DeadStreamServi
                         break
     except Exception as exc:
         services.logger.debug("Detailed stream availability probe failed (%s)", type(exc).__name__)
-        return "transient_error" if _network_failure(exc) else "unknown"
+        return "transient_error" if _network_failure(exc) else "unknown:probe_exception"
     if mode == "redirect":
         return _outcome_from_redirect_mode(services, status, location, chunk)
     return _outcome_from_proxy_mode(status, chunk)
