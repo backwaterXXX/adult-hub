@@ -181,6 +181,12 @@ def _has_cast_override(conn, video_id: str) -> bool:
 _COLUMNS = ("id", "performers", "scene_match_source", "scene_match_external_id",
             "performer_resolution")
 
+#: Where the sweep parks itself between passes, in the key/value table the automation
+#: switch already uses. Newest-first cannot be a paging key: the films a pass looked at
+#: are not the films with the greatest ids, so the next pass re-reads some of them and
+#: never reaches the rest.
+CURSOR_KEY = "scene_credit_scan_after"
+
 
 def _candidate_rows(conn, cursor: str, batch: int) -> list[Any]:
     sql = ("SELECT id, performers, scene_match_source, scene_match_external_id,"
@@ -193,9 +199,24 @@ def _candidate_rows(conn, cursor: str, batch: int) -> list[Any]:
     if cursor:
         sql += " AND id > %s"
         params.append(cursor)
-    sql += " ORDER BY scene_matched_at DESC NULLS LAST, id ASC LIMIT %s"
+    sql += " ORDER BY id ASC LIMIT %s"
     params.append(batch)
     return conn.execute(sql, tuple(params)).fetchall()
+
+
+def stored_cursor(conn) -> str:
+    """Where the last pass stopped; unreadable or absent means start at the beginning."""
+    try:
+        row = conn.execute("SELECT value FROM meta WHERE key = %s", (CURSOR_KEY,)).fetchone()
+    except Exception:
+        return ""
+    return str(row[0] or "") if row is not None else ""
+
+
+def _store_cursor(conn, value: str) -> None:
+    conn.execute("INSERT INTO meta (key, value) VALUES (%s, %s)"
+                 " ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value",
+                 (CURSOR_KEY, str(value or "")))
 
 
 def _file_claim(conn, movie: dict[str, Any], entry: dict[str, Any], *,
@@ -242,17 +263,62 @@ def _file_claim(conn, movie: dict[str, Any], entry: dict[str, Any], *,
     return "queued" if result.get("created") else "refreshed"
 
 
+def _appendable_credits(conn, movie: dict[str, Any]) -> list[dict[str, Any]]:
+    """The credits this film still lacks; a cast a person set by hand lacks nothing."""
+    if _has_cast_override(conn, str(movie["id"])):
+        return []
+    return _missing_from_cast(movie, confirmed_credits(conn, movie))
+
+
+def _file_page(conn, rows: list[Any], *, dry_run: bool, actor: str, cap: int | None,
+               report: dict[str, Any]) -> tuple[str, bool]:
+    """File one page of claims; returns the last film looked at and whether capped.
+
+    A film whose credits would overshoot the cap is left whole for the next pass: the
+    cursor parks before it, so bounding a batch never strands part of a scene credit.
+    """
+    examined = ""
+    handled = 0
+    for raw in rows:
+        movie = dict(zip(_COLUMNS, raw))
+        missing = _appendable_credits(conn, movie)
+        if cap is not None and handled + len(missing) > cap:
+            return examined, True
+        report["scanned"] += 1
+        examined = str(movie["id"])
+        if not missing:
+            continue
+        report["films"] += 1
+        report["credits"] += len(missing)
+        for entry in missing:
+            if dry_run:
+                report["would_queue"] += 1
+            else:
+                report[_file_claim(conn, movie, entry, actor=actor)] += 1
+            handled += 1
+    return examined, False
+
+
 def queue_confirmed_credits(conn, *, dry_run: bool = True, limit: int = DEFAULT_LIMIT,
                             after_id: str | None = None, actor: str = "automation",
+                            max_claims: int | None = None,
                             respect_switch: bool = True) -> dict[str, Any]:
     """File the deterministic scene credits the cast does not hold yet.
 
-    Bounded, resumable, idempotent: one claim per (film, person) through the shared
-    queue, so a rerun refreshes the live row instead of stacking a second question,
-    and a claim a person rejected stays suppressed rather than being re-filed. The
-    pass writes no cast - the engine's ``auto_apply`` decision does, with its
-    journal entry - and refuses films a person edited by hand. ``dry_run`` reports the
-    claims without filing any of them.
+    Bounded, resumable, idempotent. The scan is a keyset page over ``videos.id`` and
+    its resume position is kept in :data:`CURSOR_KEY`, so a periodic caller with a
+    small ``limit`` walks the whole catalogue instead of rereading the same films: a
+    pass that reaches the end of a sweep parks the cursor at the start again, and
+    ``next_after``/``capped`` say where the page ended. ``max_claims`` bounds how much
+    one pass may file rather than how much it may look at, which is what keeps a first
+    batch small while the scan still covers the catalogue.
+
+    One claim per (film, person) through the shared queue, so a rerun refreshes the
+    live row instead of stacking a second question, and a claim a person rejected stays
+    suppressed rather than being re-filed. The pass writes no cast - the engine's
+    ``auto_apply`` decision does, with its journal entry - and refuses films a person
+    edited by hand. ``dry_run`` reports the claims without filing any of them and
+    without moving the stored cursor.
     """
     from common import catalog_automation_control
 
@@ -260,7 +326,8 @@ def queue_confirmed_credits(conn, *, dry_run: bool = True, limit: int = DEFAULT_
                               "rule_enabled": rule_enabled(conn), "scanned": 0,
                               "films": 0, "credits": 0, "queued": 0, "refreshed": 0,
                               "suppressed": 0, "would_queue": 0, "skipped": "",
-                              "next_after": "", "has_more": False}
+                              "next_after": "", "has_more": False, "capped": False,
+                              "resumed_after": "", "cursor": ""}
     if respect_switch and not report["rule_enabled"]:
         report["skipped"] = "rule_disabled"
         return report
@@ -269,26 +336,24 @@ def queue_confirmed_credits(conn, *, dry_run: bool = True, limit: int = DEFAULT_
         return report
 
     batch = max(1, min(int(limit), MAX_LIMIT))
-    rows = _candidate_rows(conn, str(after_id or ""), batch)
+    cap = None if max_claims is None else max(0, int(max_claims))
+    cursor = str(after_id or "") or stored_cursor(conn)
+    report["resumed_after"] = cursor
+    rows = _candidate_rows(conn, cursor, batch)
     report["has_more"] = len(rows) >= batch
-    if rows:
-        report["next_after"] = str(rows[-1][0])
+    report["next_after"] = str(rows[-1][0]) if rows else ""
 
-    for raw in rows:
-        movie = dict(zip(_COLUMNS, raw))
-        report["scanned"] += 1
-        if _has_cast_override(conn, str(movie["id"])):
-            continue
-        missing = _missing_from_cast(movie, confirmed_credits(conn, movie))
-        if not missing:
-            continue
-        report["films"] += 1
-        report["credits"] += len(missing)
-        for entry in missing:
-            if dry_run:
-                report["would_queue"] += 1
-                continue
-            report[_file_claim(conn, movie, entry, actor=actor)] += 1
+    examined, capped = _file_page(conn, rows, dry_run=bool(dry_run), actor=actor,
+                                  cap=cap, report=report)
+    report["capped"] = capped
+    if capped:
+        report["cursor"] = examined or cursor
+    elif report["has_more"]:
+        report["cursor"] = report["next_after"]
+    else:
+        report["cursor"] = ""
+    if not dry_run:
+        _store_cursor(conn, report["cursor"])
     return report
 
 

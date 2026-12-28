@@ -3,9 +3,15 @@
 
 Usage:
     python3 tools/scene_credit_claims.py --stats
-    python3 tools/scene_credit_claims.py                 # preview, writes nothing
-    python3 tools/scene_credit_claims.py --apply --limit 3
+    python3 tools/scene_credit_claims.py                          # preview, writes nothing
+    python3 tools/scene_credit_claims.py --apply --max-claims 3
+    python3 tools/scene_credit_claims.py --apply --limit 200 --max-claims 3
     python3 tools/scene_credit_claims.py --apply --after telegram:123 --limit 200
+
+``--limit`` is how many films one pass looks at and ``--max-claims`` is how many it may
+file, so a small first batch does not have to mean a small scan. The pass resumes where
+the previous one stopped (``meta.scene_credit_scan_after``) and rewinds after a sweep, so
+the periodic loop reaches every film instead of rereading the newest ones.
 
 A confirmed fingerprint scene match records the provider's own cast credit, and where
 the provider's performer id resolves to exactly one active catalogue person, the credit
@@ -77,7 +83,10 @@ def _stats(conn, *, sample: int = 2000) -> dict:
                            " AND changed", (RULE_ID,)).fetchone()
     reverted = conn.execute("SELECT count(*) FROM automation_decisions WHERE rule_id = %s"
                             " AND outcome = 'reverted'", (RULE_ID,)).fetchone()
+    from common.scene_credits import CURSOR_KEY, stored_cursor
+
     return {"rule_id": RULE_ID, "rule_enabled": rule_enabled(conn),
+            "scan_cursor_key": CURSOR_KEY, "scan_cursor": stored_cursor(conn),
             "films_with_scene_credit": int(totals[0] or 0),
             "films_with_proven_scene_credit": int(totals[1] or 0),
             "sampled": len(rows), "deterministic_films": films,
@@ -91,7 +100,11 @@ def main(argv: list[str] | None = None) -> int:
                                      formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--stats", action="store_true", help="Only count, queue nothing")
     parser.add_argument("--apply", action="store_true", help="File the claims in the queue")
-    parser.add_argument("--limit", type=int, default=200, help="Films to look at")
+    parser.add_argument("--limit", type=int, default=200,
+                        help="Films to look at in this pass (the scan resumes where the "
+                             "last pass stopped)")
+    parser.add_argument("--max-claims", type=int, default=None,
+                        help="File at most this many claims in this pass")
     parser.add_argument("--after", default=None, help="Resume after this film id")
     parser.add_argument("--sample", type=int, default=2000, help="Films --stats reads")
     parser.add_argument("--actor", default="cli", help="Who filed the claims")
@@ -109,7 +122,7 @@ def main(argv: list[str] | None = None) -> int:
         with conn:
             report = queue_confirmed_credits(
                 conn, dry_run=not args.apply, limit=args.limit, after_id=args.after,
-                actor=args.actor)
+                actor=args.actor, max_claims=args.max_claims)
             if not args.apply:
                 conn.rollback()
         print(json.dumps({"ok": True, "mode": "apply" if args.apply else "dry_run",
