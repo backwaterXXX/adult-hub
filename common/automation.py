@@ -1417,6 +1417,44 @@ def _stop_mid_run(conn, report: dict[str, Any]) -> bool:
     return True
 
 
+#: The claims whose writer appends a name to ``videos.performers`` and journals the
+#: list it changed, so their ``cast_before`` has to be the cast the write meets.
+_CAST_WRITE_KINDS = frozenset({"cast", "duplicate_cast"})
+
+
+def _reheld_cast_write(conn, record: dict[str, Any], evaluation: Evaluation, *,
+                       rules: dict[str, Any], current: float, answers_fn) -> Evaluation:
+    """Decide a cast write again on the film the write will actually change.
+
+    The batch read this record came from is a copy of an older moment: a sync can
+    relink the film to another scene, or a person can set a cast list of their own,
+    after the claim was evaluated and before the writer holds the row. Taking the
+    film's lock here and drawing the conclusion again means the write stands on the
+    state it changes, and that ``cast_before`` is that state rather than the batch's
+    stale copy - which is what lets one append be taken back without erasing the
+    others of the same film.
+
+    Nothing is decided differently: :func:`evaluate` runs again, so the same identity,
+    consent and operator-switch conditions answer, and abstain the moment they stop
+    holding. The film row is locked before the override row, the order the cast
+    writers already use, and that same film lock is what a concurrent override insert
+    waits on through its foreign key.
+    """
+    if (evaluation.decision != DECISION_AUTO_APPLY
+            or str(record.get("kind") or "") not in _CAST_WRITE_KINDS):
+        return evaluation
+    video_id = str(record.get("video_id") or "")
+    if not video_id:
+        return evaluation
+    row = conn.execute("SELECT performers FROM videos WHERE id = %s FOR UPDATE",
+                       (video_id,)).fetchone()
+    conn.execute("SELECT 1 FROM video_metadata_overrides WHERE video_id = %s FOR UPDATE",
+                 (video_id,))
+    if row is not None:
+        record["_cast_before"] = row[0]
+    return evaluate(conn, record, rules=rules, now=current, answers_fn=answers_fn)
+
+
 def _process_claim_record(conn, record: dict[str, Any], report: dict[str, Any], *,
                           dry_run: bool, rules: dict[str, Any], current: float,
                           wanted: set[str] | None, batch_lookup, actor: str,
@@ -1426,6 +1464,9 @@ def _process_claim_record(conn, record: dict[str, Any], report: dict[str, Any], 
     try:
         evaluation = evaluate(conn, record, rules=rules, now=current,
                               answers_fn=batch_lookup)
+        if not dry_run:
+            evaluation = _reheld_cast_write(conn, record, evaluation, rules=rules,
+                                            current=current, answers_fn=batch_lookup)
         version = int((rules.get(evaluation.rule_id) or {}).get("rule_version") or 1)
         if wanted and evaluation.rule_id not in wanted:
             report["unchanged"] += 1
@@ -1704,7 +1745,12 @@ def revert_decision(conn, decision_id: int, *, dry_run: bool = True,
                           " the metadata history.",
                 "decision_id": int(decision_id)}
 
-    movie = conn.execute("SELECT performers FROM videos WHERE id = %s",
+    # The film is read under its own lock, the way the cast writer takes it, so what
+    # is compared below is what the restore finds: a write that landed after this
+    # pass reported itself as a conflict instead of being overwritten. A preview stays
+    # a reader.
+    movie = conn.execute("SELECT performers FROM videos WHERE id = %s"
+                         + ("" if dry_run else " FOR UPDATE"),
                          (video_id,)).fetchone()
     if movie is None:
         return {"ok": False, "reason": "unknown_video", "decision_id": int(decision_id)}
