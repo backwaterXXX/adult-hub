@@ -66,6 +66,7 @@ class _KeyState:
     reason: str
     changed_at: float
     pending_blocks: Optional[int] = None
+    pending_since: Optional[float] = None
     transitions: int = 0
     holds: int = 0
 
@@ -161,8 +162,14 @@ class ReserveHysteresis:
         """Shrink at once under memory pressure, otherwise only after the dwell."""
         if reason in FORCED_RETIRE_REASONS:
             return self._move(state, wanted, reason, stamp)
-        if self._agrees(state, wanted.blocks):
-            if stamp - state.changed_at >= self.retire_dwell_seconds:
+        if self._agrees(state, wanted.blocks, stamp):
+            # The dwell is how long the shallower target has to have been *held*, so it counts
+            # from its first sighting. Measuring it from the last change lets a single pair of
+            # samples confirm a retreat whenever the state happens to be old -- and the advice
+            # endpoint commits a second sample on top of the stream's own refresh, which turns
+            # one client poll into a retreat and the reserve into an oscillator.
+            seen = state.pending_since if state.pending_since is not None else state.changed_at
+            if stamp - seen >= self.retire_dwell_seconds:
                 return self._move(state, wanted, reason, stamp)
         return self._hold(state, reason)
 
@@ -170,13 +177,14 @@ class ReserveHysteresis:
         band = max(self.dead_band_seconds, self.dead_band_ratio * abs(state.seconds))
         return abs(wanted.seconds - state.seconds) <= band
 
-    def _agrees(self, state: _KeyState, blocks: int) -> bool:
+    def _agrees(self, state: _KeyState, blocks: int, stamp: float) -> bool:
         """The shallower target has to be seen twice before it is believed."""
         if blocks >= state.blocks:
             _clear_pending(state)
             return False
         if state.pending_blocks != blocks:
             state.pending_blocks = blocks
+            state.pending_since = stamp
             return False
         return True
 
@@ -195,7 +203,7 @@ class ReserveHysteresis:
         state.workers = wanted.workers
         state.reason = reason
         state.changed_at = now
-        state.pending_blocks = None
+        _clear_pending(state)
         state.transitions += 1
         return HeldReserve(
             wanted.seconds, wanted.blocks, wanted.workers, reason,
@@ -225,6 +233,12 @@ class ReserveHysteresis:
         )
 
     def diagnostics(self, key: str) -> Dict[str, object]:
+        """State of one file; only the switch when nothing is committed for it.
+
+        The empty case stays the two-key shape the released advice was frozen on, and process
+        settings are reported by :meth:`aggregate` instead: a fresh key has no state to describe,
+        and repeating the settings per file would put the same numbers in two places.
+        """
         state = self._by_key.get(key)
         if state is None:
             return {"enabled": self._enabled, "committed": None}
@@ -233,10 +247,34 @@ class ReserveHysteresis:
             "committed_seconds": state.seconds,
             "committed_blocks": state.blocks,
             "pending_blocks": state.pending_blocks,
+            "pending_age_seconds": (
+                None if state.pending_since is None
+                else round(self._clock() - state.pending_since, 3)
+            ),
             "transitions": state.transitions,
             "holds": state.holds,
             "seconds_since_change": round(self._clock() - state.changed_at, 3),
             "retire_dwell_seconds": self.retire_dwell_seconds,
+        }
+
+    def aggregate(self) -> Dict[str, object]:
+        """What every committed window costs together, plus the rules that produced it.
+
+        The per-file ceiling keeps one film inside the reservation budget, but the hold is
+        per file, so several flapping films can each keep a window the link no longer asks
+        for.  Only the sum says whether the reserve is what is squeezing the ring buffer.
+        """
+        states = list(self._by_key.values())
+        return {
+            "enabled": self._enabled,
+            "retire_dwell_seconds": self.retire_dwell_seconds,
+            "dead_band_seconds": self.dead_band_seconds,
+            "max_keys": self._max_keys,
+            "tracked_keys": len(states),
+            "committed_blocks": sum(state.blocks for state in states),
+            "deepest_file_blocks": max((state.blocks for state in states), default=0),
+            "transitions": sum(state.transitions for state in states),
+            "holds": sum(state.holds for state in states),
         }
 
     @property
@@ -246,6 +284,7 @@ class ReserveHysteresis:
 
 def _clear_pending(state: _KeyState) -> None:
     state.pending_blocks = None
+    state.pending_since = None
 
 
 def _clamp_to_ceiling(

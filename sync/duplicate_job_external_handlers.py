@@ -17,6 +17,15 @@ class ChannelRemovalStillActive(RuntimeError):
     """Channel removal is still active; the re-add job should be requeued."""
 
 
+def _sync_stop_requested():
+    """The worker's shutdown flag, so a batch stop never loses a running pass."""
+    try:
+        from sync.sync_shutdown import stop_requested
+        return stop_requested
+    except ImportError:
+        return None
+
+
 def _is_channel_removal_active_db(conn, channel_id: str) -> bool:
     from common.managed_sources import canonical_channel_id
     clean = canonical_channel_id(channel_id)
@@ -350,7 +359,10 @@ def _action_telegram_fingerprint_scan(conn, job_id, payload, media_dir, services
     if services.telegram_fingerprint_scan is None:
         raise RuntimeError("Telegram fingerprint scanning is unavailable in this worker.")
 
+    progress = {"completed": 0, "total": 0}
+
     def report_scan_progress(completed, total, _job_id=job_id):
+        progress["completed"], progress["total"] = int(completed), int(total)
         _core._record_job_progress(
             conn, _job_id, "metadata_scenes", completed=completed, total=total,
         )
@@ -358,7 +370,10 @@ def _action_telegram_fingerprint_scan(conn, job_id, payload, media_dir, services
     checked, enriched = services.telegram_fingerprint_scan(
         conn, media_dir, video_ids, report_scan_progress,
     )
-    if transfer_priority.action_deferred("telegram_fingerprint_scan"):
+    # The scan stops on its own when a viewer appears, so a batch that reported
+    # every row is finished work: discarding it would re-scan under the next pass.
+    if (transfer_priority.action_deferred("telegram_fingerprint_scan")
+            and progress["completed"] < progress["total"]):
         raise PlaybackDeferred("fingerprint scan paused for active playback")
     return {
         "videos_requested": len(video_ids),
@@ -988,8 +1003,9 @@ def _action_scene_backfill(conn, job_id, payload, media_dir, services):
     if not isinstance(limit, int) or limit < 1:
         limit = int(_core.os.getenv("SCENE_BACKFILL_PER_RUN", "500"))
     _core._record_job_progress(conn, job_id, "metadata_scenes", total=limit)
-    matched, enriched = backfill_scenes(conn, media_dir, limit=limit)
-    if transfer_priority.action_deferred("scene_backfill"):
+    gate = transfer_priority.PlaybackYieldGate("scene_backfill", base=_sync_stop_requested())
+    matched, enriched = backfill_scenes(conn, media_dir, limit=limit, stop_requested=gate)
+    if gate.yielded:
         raise PlaybackDeferred("scene backfill paused for active playback")
     return {
         "scene_identified": matched,

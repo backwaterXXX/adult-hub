@@ -68,6 +68,41 @@ Configure these settings in `.env` or Compose only when tuning specific performa
 | `TELEGRAM_PLAYBACK_GRACE_SECONDS` | `5` | Short protection kept after a stream ends so a seek/next Range has no unprotected gap. |
 | `TELEGRAM_PLAYBACK_ERROR_GRACE_SECONDS` | `30` | Bounded fail-closed window when the shared lease file/lock is unreadable; afterwards background resumes. |
 
+#### Committed playback reserve (0.8.24+, off by default)
+
+`PLAYBACK_BUFFER_HYSTERESIS_ENABLED` decides how the resolver *holds* the read-ahead window of the
+film being watched: with the switch off every block-interval sample is obeyed as it arrives, with it
+on a deeper window is taken immediately while a shallower one is applied only after the same target
+is seen twice and has been held for `sync.background_resume_stable_seconds` (the governor's dwell,
+`15` by default — there is no separate variable for it on purpose). Memory pressure and the
+reservation budget override the dwell in both directions, so the retreat under load stays immediate.
+
+The variable is read once, when the resolver builds its stream manager, so **either direction needs
+a process restart** (`docker compose up -d --force-recreate resolver`); editing the environment of a
+running container changes nothing, which is also why a rollback must be confirmed by reading the
+advice again after the restart rather than by reading the file.
+
+Nothing about the flag is guesswork at runtime: `GET /api/v1/playback/capabilities` reports
+`adaptive_buffering.reserve_item_diagnostics.enabled` (the effective switch, visible even with no
+viewer), `reserve_budget.retire_dwell_seconds` / `dead_band_seconds` / `max_keys` (the rules that
+process actually applies, not the ones the file suggests), `reserve_budget.committed_mib` and
+`reserve_budget.per_file_ceiling_mib` (RAM the held windows cost, against `TELEGRAM_STREAM_CACHE_BYTES`),
+`reserve_budget.transitions` (advice churn, the roadmap's stop signal is > 4 changes/h),
+`reserve_item_diagnostics.pending_age_seconds` (how long a shallower target has been held, so the
+retreat can be watched coming) and `reserve_scope` (`item` only when exactly one film is watched,
+`global` when several are, `idle` when none is — the endpoint takes no item parameter, so a client
+cannot be handed another film's window as if it were its own).  Since the session binding landed,
+`reserve_scope` is distinct from `advice_scope`: the first counts films in the process, the second
+says whether the answer is bound to the asking session's own film (`session`/`global`). The per-file ceiling is
+`min(TELEGRAM_READ_AHEAD_BYTES / TELEGRAM_DOWNLOAD_BLOCK_BYTES,
+(TELEGRAM_STREAM_CACHE_BYTES - in-flight reservations) / TELEGRAM_DOWNLOAD_BLOCK_BYTES)` blocks, and
+the committed window of every file together is what `reserve_budget.committed_mib` sums.
+
+It ships off because its only measured gain so far is a simulation, and because the released clients
+(Android TV 0.1.126, web 0.2.11, desktop 0.2.103) either lack a buffer actuator or are not calibrated;
+the switch is therefore a server-side experiment for one canary window, with the pilot's stop
+criteria applied rather than a tuning pass. See `docs/ROADMAP.md`, *Następnie 1*.
+
 #### Adaptive background resource policy
 
 #### Face analysis pace profile (off by default)
