@@ -39,6 +39,33 @@ SOCKET_SEND_BUFFER_BYTES = 64 * 1024
 SOCKET_UNSENT_LOWAT_BYTES = 16 * 1024
 
 
+class IncompleteMediaRead(RuntimeError):
+    """Bytes the declared file size promised never arrived.
+
+    The film's structure is *unknown*, not wrong, so this belongs to the transfer
+    side: a retry reads the window that is still missing, and the queue must not
+    record a verdict on the film.
+    """
+
+
+class MediaAllowanceExhausted(RuntimeError):
+    """The film's own transfer allowance is too small to reach its MP4 structure.
+
+    Nothing was lost on the wire: the reader stopped because it had spent what it
+    was given.  Retrying with the same allowance re-reads the same window, so this
+    is terminal for the attempt while still being no claim about the film itself.
+    """
+
+
+def structure_read_error(budget: Optional[FingerprintBudget], purpose: str,
+                         promised: int, received: int) -> RuntimeError:
+    """The error for a structure read that came back short, named by its real cause."""
+    detail = f"Could not read the complete MP4 {purpose} ({received} of {promised} bytes)"
+    if budget is not None and budget.bytes_read >= budget.budget:
+        return MediaAllowanceExhausted(f"{detail} at the film's {budget.budget}-byte allowance")
+    return IncompleteMediaRead(detail)
+
+
 def adaptive_window(total_size: int, duration: Optional[float],
                     scale: float = 1.0) -> int:
     """Bytes one range response may carry before FFmpeg is satisfied at its start.
@@ -215,8 +242,14 @@ def _box_header(data: bytes, offset: int) -> tuple[int, bytes, int]:
     return size, kind, header_size
 
 
-def _window_at(budget: FingerprintBudget, offset: int, total_size: int) -> bytes:
-    _end, buf = budget.fetch(offset, min(offset + 65535, total_size - 1))
+def _window_at(budget: FingerprintBudget, offset: int, total_size: int,
+               purpose: str = "probe") -> bytes:
+    """One structure window, refused when it arrives short of the bytes the file promises."""
+    limit = min(offset + 65535, total_size - 1)
+    _end, buf = budget.fetch(offset, limit)
+    promised = limit - offset + 1
+    if len(buf) < promised:
+        raise structure_read_error(budget, purpose, promised, len(buf))
     return buf
 
 
@@ -225,7 +258,7 @@ def _refetch_if_short(buf: bytes, buffer_offset: int, offset: int, need: int,
     """Refetch a window starting at offset when the buffered bytes are too short for `need` bytes."""
     rel = offset - buffer_offset
     if rel + need > len(buf) and budget is not None:
-        buf = _window_at(budget, offset, total_size)
+        buf = _window_at(budget, offset, total_size, "atom header")
         buffer_offset = offset
         rel = 0
     return buf, buffer_offset, rel
@@ -251,7 +284,7 @@ def _top_level_layout(header: bytes, budget: Optional[FingerprintBudget] = None)
         if rel + 8 > len(buf):
             if budget is None:
                 break
-            buf = _window_at(budget, offset, total_size)
+            buf = _window_at(budget, offset, total_size, "media data header")
             buffer_offset = offset
             rel = 0
         size = int.from_bytes(buf[rel:rel + 4], "big")
@@ -333,7 +366,7 @@ class _FaststartMP4:
         self.budget = budget
         self.total_size = budget.total_size
         assert self.total_size is not None
-        _header_end, header = budget.fetch(0, min(65535, self.total_size - 1))
+        header = _window_at(budget, 0, self.total_size, "file header")
         self.mdat_start, front_moov = _top_level_layout(header, budget)
         if front_moov:
             moov_start, moov_size = front_moov
@@ -354,8 +387,7 @@ class _FaststartMP4:
         moov_location = None
         min_start = max(0, self.total_size - (budget.budget - budget.bytes_read))
         while scan_start >= min_start:
-            scan_end = min(self.total_size - 1, scan_start + TELEGRAM_BLOCK_BYTES - 1)
-            _end, chunk = budget.fetch(scan_start, scan_end)
+            chunk = _window_at(budget, scan_start, self.total_size, "moov scan")
             pos = chunk.find(b"moov")
             while pos >= 4:
                 atom_start = scan_start + pos - 4
@@ -368,13 +400,14 @@ class _FaststartMP4:
                 break
             scan_start = max(0, scan_start - TELEGRAM_BLOCK_BYTES + 7)
         if not moov_location:
-            raise RuntimeError("Could not locate MP4 moov atom within the byte budget")
+            raise MediaAllowanceExhausted(
+                "Could not locate MP4 moov atom within the byte budget")
         self.moov_start, self.moov_size = moov_location
         if self.moov_start < self.mdat_start:
             raise ValueError("MP4 already has a front-loaded moov atom")
         _end, raw_moov = budget.fetch(self.moov_start, self.moov_start + self.moov_size - 1)
         if len(raw_moov) != self.moov_size:
-            raise RuntimeError("Could not read the complete MP4 moov atom within the byte budget")
+            raise structure_read_error(budget, "moov atom", self.moov_size, len(raw_moov))
         self.moov = _relocated_moov(raw_moov, self.moov_size)
         self.header_bytes = self.moov_size
         self.moov_virtual_start = self.mdat_start

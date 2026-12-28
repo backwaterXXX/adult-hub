@@ -83,18 +83,26 @@ def _validate_video_ids(payload: dict) -> list:
     return video_ids
 
 
-def _probe_availability_status(services, video_id: str) -> str:
+def _probe_availability_outcome(services, video_id: str) -> tuple:
+    """(status, reason) — reason names why an inconclusive probe could not decide."""
     try:
         if services.probe_stream_detailed is not None:
             result = services.probe_stream_detailed(video_id)
-            if result not in {'available', 'unavailable', 'transient_error', 'unknown'}:
-                result = 'unknown'
-            return result
+            status, _, reason = str(result).partition(':')
+            if status not in {'available', 'unavailable', 'transient_error', 'unknown'}:
+                return 'unknown', None
+            return status, (reason or None)
         result = services.probe_stream(video_id)
     except Exception as exc:
         error_name = type(exc).__name__.lower()
-        return 'transient_error' if any((marker in error_name for marker in ('timeout', 'connect', 'network'))) else 'unknown'
-    return 'available' if result is True else 'unavailable' if result is False else 'unknown'
+        if any((marker in error_name for marker in ('timeout', 'connect', 'network'))):
+            return 'transient_error', None
+        return 'unknown', f'probe_exception:{error_name}'
+    return ('available', None) if result is True else ('unavailable', None) if result is False else ('unknown', None)
+
+
+def _probe_availability_status(services, video_id: str) -> str:
+    return _probe_availability_outcome(services, video_id)[0]
 
 
 def _probe_telegram_metadata_only(conn, services, video_id: str) -> tuple[str, str | None, str | None]:  # noqa: C901
@@ -185,25 +193,42 @@ def _probe_telegram_metadata_only(conn, services, video_id: str) -> tuple[str, s
     return 'unavailable', None, None
 
 
-def _store_availability_status(  # noqa: C901
+PLAYBACK_EVIDENCE = {
+    'available': 'A media byte range was served by the resolver playback chain.',
+    'unavailable': 'The resolver confirmed a missing or non-playable upstream item.',
+    'transient_error': 'The playback probe failed because of a transient network error.',
+    'unknown': 'The playback probe was inconclusive; no availability change was made.',
+}
+
+METADATA_EVIDENCE = {
+    'available': 'Telegram message-check confirmed an active metadata copy without reading media bytes.',
+    'unavailable': 'Telegram message-check confirmed no active copy remains.',
+    'transient_error': 'Telegram message-check failed because of a transient error.',
+    'unknown': 'Telegram message-check was inconclusive; no availability change was made.',
+}
+
+
+def availability_evidence(status: str, *, metadata_only: bool = False, reason: str | None = None) -> str:
+    """Register text for one outcome; an inconclusive playback probe names its class."""
+    if metadata_only:
+        return METADATA_EVIDENCE[status]
+    if status == 'unknown' and reason:
+        return (f'The playback probe was inconclusive ({reason}); no availability change was made.')
+    return PLAYBACK_EVIDENCE[status]
+
+
+def _store_availability_status(
     conn,
     job_id: str,
     video_id: str,
     status: str,
     *,
     metadata_only: bool = False,
+    reason: str | None = None,
     confirmed_source_id: str | None = None,
     confirmed_channel_id: str | None = None,
 ) -> None:
-    if metadata_only:
-        evidence = {
-            'available': 'Telegram message-check confirmed an active metadata copy without reading media bytes.',
-            'unavailable': 'Telegram message-check confirmed no active copy remains.',
-            'transient_error': 'Telegram message-check failed because of a transient error.',
-            'unknown': 'Telegram message-check was inconclusive; no availability change was made.',
-        }[status]
-    else:
-        evidence = {'available': 'A media byte range was served by the resolver playback chain.', 'unavailable': 'The resolver confirmed a missing or non-playable upstream item.', 'transient_error': 'The playback probe failed because of a transient network error.', 'unknown': 'The playback probe was inconclusive; no availability change was made.'}[status]
+    evidence = availability_evidence(status, metadata_only=metadata_only, reason=reason)
     now = int(_core.time.time())
     with conn:
         conn.execute('INSERT INTO video_availability_checks (job_id,video_id,status,checked_at,evidence) VALUES (%s,%s,%s,to_timestamp(%s),%s) ON CONFLICT(job_id,video_id) DO UPDATE SET status=EXCLUDED.status,checked_at=EXCLUDED.checked_at,evidence=EXCLUDED.evidence', (job_id, video_id, status, now, evidence))
@@ -257,13 +282,15 @@ def _availability_check(conn, job_id: str, payload: dict, services) -> dict:
             continue
         confirmed_source_id = None
         confirmed_channel_id = None
+        reason = None
         if metadata_only and str(video_id).startswith('telegram:'):
             status, confirmed_source_id, confirmed_channel_id = _probe_telegram_metadata_only(conn, services, video_id)
         else:
-            status = _probe_availability_status(services, video_id)
+            status, reason = _probe_availability_outcome(services, video_id)
         _store_availability_status(
             conn, job_id, video_id, status,
             metadata_only=metadata_only,
+            reason=reason,
             confirmed_source_id=confirmed_source_id,
             confirmed_channel_id=confirmed_channel_id,
         )
@@ -298,8 +325,8 @@ def _availability_sweep(conn, job_id: str, payload: dict, services) -> dict:
     completed = {'available': 0, 'unavailable': 0, 'transient_error': 0, 'unknown': 0, 'skipped': 0}
     for index, video_id in enumerate(video_ids, start=1):
         _core._record_job_progress(conn, job_id, 'checking_availability', completed=index - 1, total=len(video_ids))
-        status = _probe_availability_status(services, video_id)
-        _store_availability_status(conn, job_id, video_id, status)
+        status, reason = _probe_availability_outcome(services, video_id)
+        _store_availability_status(conn, job_id, video_id, status, reason=reason)
         completed[status] += 1
         _core._record_job_progress(conn, job_id, 'checking_availability', completed=index, total=len(video_ids))
     return {'checked': len(video_ids), 'selected': len(video_ids), 'counts': completed, 'local_state': 'availability_checked'}

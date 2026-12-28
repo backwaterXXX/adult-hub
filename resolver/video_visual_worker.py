@@ -16,6 +16,7 @@ from common.transfer_priority import PlaybackDeferred
 from common.video_visual_jobs import (claim_next, defer_for_playback, finish_comparison,
                                      finish_failure, finish_signature, heartbeat, recover_expired)
 from sync.video_visual import compare_pair
+from sync.fingerprint_mp4 import IncompleteMediaRead, MediaAllowanceExhausted
 from sync.video_fingerprints import telegram_phash
 
 LOG = logging.getLogger("resolver.video_visual_worker")
@@ -141,6 +142,15 @@ def _process_claimed_job(job) -> bool:
         # visual queue has to say the same thing (raport-recheck-2612 R3).
         LOG.warning("Visual job %s refused: %s", job["id"], exc.reason)
         finish_failure(DB_URL, job, exc.reason, retryable=False)
+    except MediaAllowanceExhausted as exc:
+        # Too little allowance for this film's structure: an identical retry reads the
+        # same window, so the row names the allowance instead of an exception class.
+        LOG.warning("Visual job %s stopped at the byte allowance: %s", job["id"], exc)
+        finish_failure(DB_URL, job, "byte_budget_exhausted", retryable=False)
+    except IncompleteMediaRead as exc:
+        # The film is not on trial here: the missing bytes are re-read on the retry.
+        LOG.warning("Visual job %s read an incomplete MP4 structure: %s", job["id"], exc)
+        finish_failure(DB_URL, job, "incomplete_media_read", retryable=True)
     except Exception as exc:
         LOG.exception("Visual job %s failed", job["id"])
         finish_failure(DB_URL, job, type(exc).__name__[:80], retryable=True)

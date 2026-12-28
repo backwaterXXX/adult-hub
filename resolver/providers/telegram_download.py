@@ -2,10 +2,21 @@
 import asyncio
 import inspect
 import os
+import time
 from typing import Optional
 import logging
 
 logger = logging.getLogger(__name__)
+
+# Failures that break an in-flight read at the transport level (a dropped link),
+# matched by class name so this stays importable without telethon — the same
+# convention telegram_retry uses. Anything else (file reference, logic) is not a
+# connection drop and is not counted as one.
+_LINK_INTERRUPT_TYPE_NAMES = frozenset({"TimedOutError", "InvalidBufferError"})
+
+
+def _is_link_interrupt(exc: BaseException) -> bool:
+    return isinstance(exc, OSError) or type(exc).__name__ in _LINK_INTERRUPT_TYPE_NAMES
 
 
 def _int_env(name: str, default: int) -> int:
@@ -161,6 +172,43 @@ async def _close_download_iterator(iterator):
             logger.debug("Ignored exception in _close_download_iterator", exc_info=True)
 
 
+async def _next_chunk(chunks, timeout_seconds: float, metrics, role: str):
+    """Await one provider chunk, timed strictly around the await (TGMON2812).
+
+    Returns ``(chunk, waited_s)``. Timing the await alone is what keeps client
+    backpressure — the time this generator spends parked on ``yield`` — out of
+    the provider silence figures.
+    """
+    awaited_at = time.monotonic()
+    try:
+        chunk = await asyncio.wait_for(chunks.__anext__(), timeout=timeout_seconds)
+    except StopAsyncIteration:
+        raise
+    except asyncio.TimeoutError:
+        metrics.note_provider_silence(
+            role, time.monotonic() - awaited_at, aborted=True
+        )
+        raise
+    except asyncio.CancelledError:
+        from resolver.transfer_metrics import provider_attempt_was_stalled
+
+        waited_s = time.monotonic() - awaited_at
+        if provider_attempt_was_stalled():
+            # The owner gave up because the provider stopped answering: the read is
+            # abandoned, but the cause is the link, not the viewer leaving. Booking
+            # it here (and nowhere else) keeps one stall as exactly one sample.
+            metrics.note_provider_silence(role, waited_s, aborted=True)
+        else:
+            # The reader went away (seek, disconnect, shutdown): not a fault.
+            metrics.note_provider_cancelled(role, waited_s)
+        raise
+    except BaseException as exc:
+        if _is_link_interrupt(exc):
+            metrics.note_provider_event(role, "disconnect")
+        raise
+    return chunk, time.monotonic() - awaited_at
+
+
 async def _download_sequential(
     client,
     media,
@@ -191,7 +239,20 @@ async def _download_sequential(
     skip = prefix_skip
     timeout_seconds = _get_download_timeout_seconds()
     chunks = iterator.__aiter__()
+    # TGMON2812 source-quality sampling. The role is read once per read rather
+    # than per chunk: it is set by the task driving this generator, and a read
+    # never changes owner. Timings wrap the provider await only, so time the
+    # consumer spends parked on ``yield`` (client backpressure) is never
+    # reported as provider silence.
+    from common.transfer_priority import current_transfer_role
+    from resolver.transfer_metrics import get_transfer_metrics
+
+    metrics = get_transfer_metrics()
+    role = current_transfer_role()
+    read_opened = time.monotonic()
+    first_chunk = True
     try:
+        metrics.note_provider_read_start(role)
         # Telethon's DirectDownloadIter implements both async iteration and
         # async context management, but __aexit__ calls close() directly. If
         # _init() fails before setting _sender, that close raises
@@ -203,7 +264,9 @@ async def _download_sequential(
             # playback stream stays valid as long as chunks keep arriving, while
             # a hung connection fails in the configured time.
             try:
-                chunk = await asyncio.wait_for(chunks.__anext__(), timeout=timeout_seconds)
+                chunk, waited_s = await _next_chunk(
+                    chunks, timeout_seconds, metrics, role
+                )
             except StopAsyncIteration:
                 break
             except asyncio.TimeoutError as exc:
@@ -217,12 +280,13 @@ async def _download_sequential(
             if not data:
                 continue
             # Actual payload observed from the provider (not ordered length).
-            from common.transfer_priority import current_transfer_role
-            from resolver.transfer_metrics import get_transfer_metrics
-
-            get_transfer_metrics().add_provider_payload(
-                len(data), current_transfer_role()
-            )
+            metrics.add_provider_payload(len(data), role)
+            metrics.note_provider_chunk(role, waited_s, len(data), first=first_chunk)
+            if first_chunk:
+                first_chunk = False
+                metrics.note_provider_first_data(
+                    role, time.monotonic() - read_opened
+                )
             out, skip, remaining, stop = _consume_chunk(data, skip, remaining)
             if out:
                 yield out

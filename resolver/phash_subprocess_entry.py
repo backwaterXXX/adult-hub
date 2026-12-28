@@ -21,6 +21,7 @@ from common.telegram_transfer_budget import (
 from common.telegram_playback_activity import has_active_playback
 from common.transfer_priority import PlaybackDeferred, SourceUnavailableDeferred
 from resolver.face_shadow import make_shadow_callback
+from sync.fingerprint_mp4 import IncompleteMediaRead, MediaAllowanceExhausted
 from sync.video_fingerprints import (
     FingerprintBudgetExceeded,
     cleanup_active_ml_dirs,
@@ -133,6 +134,11 @@ _FAILURES = (
     (PlaybackDeferred, "playback_deferred", False),
     (SourceUnavailableDeferred, "source_unavailable", False),
     (FingerprintBudgetExceeded, "byte_budget_exhausted", False),
+    # An MP4 structure read that stopped for lack of bytes says something about the
+    # transfer, not about the film, so it must not fall through to ``invalid_video``
+    # (raport-nocny-skan-2812: 8 failures on 4 films, one of them condemned outright).
+    (MediaAllowanceExhausted, "byte_budget_exhausted", False),
+    (IncompleteMediaRead, "incomplete_media_read", True),
     (TimeoutError, "timeout", True),
     (OSError, "source_unavailable", True),
     (ValueError, "invalid_video", False),

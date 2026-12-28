@@ -98,6 +98,49 @@ def _gives_up(exc: BaseException, delay: float) -> bool:
     return flood is not None and flood > MAX_FLOOD_WAIT_SECONDS
 
 
+def _note_source_event(name: str, flood_wait_s: Optional[float] = None) -> None:
+    """Book one retry-cycle event against the caller's transfer role.
+
+    Retries decided here are counted here, and the stream manager's own block
+    resume budget is counted where it resumes, so a window shows both layers
+    without one being attributed to the other. A dropped link is not a retry:
+    that sample belongs to the read that broke.
+    """
+    from common.transfer_priority import current_transfer_role
+    from resolver.transfer_metrics import get_transfer_metrics
+
+    get_transfer_metrics().note_provider_event(
+        current_transfer_role(), name, flood_wait_s
+    )
+
+
+def _retry_action(
+    exc: BaseException,
+    attempt: int,
+    is_allowed: Callable[[BaseException], bool],
+    *,
+    yielded: bool,
+    total_wait: float,
+    delay: float,
+    elapsed: float,
+) -> str:
+    """Classify a failed attempt as "retry", "exhausted", "deadline" or "raise".
+
+    "exhausted" means work this loop could still have re-run was dropped because
+    the bounded budget ran out; a loss after bytes reached the client and an
+    error that was never retryable are neither.
+    """
+    if yielded or not is_allowed(exc):
+        return "raise"
+    if attempt >= MAX_ATTEMPTS:
+        return "exhausted"
+    if _gives_up(exc, delay) or total_wait + delay > MAX_TOTAL_WAIT_SECONDS:
+        return "exhausted"
+    if elapsed + delay > MAX_TOTAL_RETRY_DEADLINE_SECONDS:
+        return "deadline"
+    return "retry"
+
+
 async def retry_stream(factory: Callable[[], "object"], *,
                        on_retry: Optional[Callable[[BaseException, int], None]] = None,
                        retryable: Optional[Callable[[BaseException], bool]] = None,
@@ -112,25 +155,32 @@ async def retry_stream(factory: Callable[[], "object"], *,
             async for chunk in factory():
                 yielded = True
                 yield chunk
+            if attempt > 1:
+                _note_source_event("resume")
             return
         except asyncio.CancelledError:
             raise
         except Exception as exc:
-            if yielded or attempt >= MAX_ATTEMPTS or not is_allowed(exc):
-                raise
             delay = retry_delay(exc, attempt, random_fn=random_fn)
-            if _gives_up(exc, delay) or total_wait + delay > MAX_TOTAL_WAIT_SECONDS:
-                raise
-            # Check overall deadline
-            elapsed = time.monotonic() - start_time
-            if elapsed + delay > MAX_TOTAL_RETRY_DEADLINE_SECONDS:
-                logger.warning(
-                    "Telegram download retry deadline reached after %.1fs; giving up on %s: %s",
-                    elapsed, type(exc).__name__, exc)
+            action = _retry_action(
+                exc, attempt, is_allowed, yielded=yielded,
+                total_wait=total_wait, delay=delay,
+                elapsed=time.monotonic() - start_time,
+            )
+            if action != "retry":
+                if action in ("exhausted", "deadline"):
+                    # Out of attempts or out of the whole retry window: both are
+                    # budget exhaustion, unlike a loss the loop could not retry.
+                    _note_source_event("retry_exhausted", flood_wait_seconds(exc))
+                if action == "deadline":
+                    logger.warning(
+                        "Telegram download retry deadline reached after %.1fs; giving up on %s: %s",
+                        time.monotonic() - start_time, type(exc).__name__, exc)
                 raise
             logger.warning(
                 "Telegram download attempt %d failed (%s: %s); retrying in %.1fs",
                 attempt, type(exc).__name__, exc, delay)
+            _note_source_event("retry", flood_wait_seconds(exc))
             if on_retry is not None:
                 on_retry(exc, attempt)
             total_wait += delay
@@ -147,25 +197,33 @@ async def retry_call(func: Callable[[], Awaitable], *,
     is_allowed = retryable or is_retryable
     for attempt in range(1, MAX_ATTEMPTS + 1):
         try:
-            return await func()
+            result = await func()
+            if attempt > 1:
+                _note_source_event("resume")
+            return result
         except asyncio.CancelledError:
             raise
         except Exception as exc:
-            if attempt >= MAX_ATTEMPTS or not is_allowed(exc):
-                raise
             delay = retry_delay(exc, attempt, random_fn=random_fn)
-            if _gives_up(exc, delay) or total_wait + delay > MAX_TOTAL_WAIT_SECONDS:
-                raise
-            # Check overall deadline
-            elapsed = time.monotonic() - start_time
-            if elapsed + delay > MAX_TOTAL_RETRY_DEADLINE_SECONDS:
-                logger.warning(
-                    "Telegram fetch retry deadline reached after %.1fs; giving up on %s: %s",
-                    elapsed, type(exc).__name__, exc)
+            action = _retry_action(
+                exc, attempt, is_allowed, yielded=False,
+                total_wait=total_wait, delay=delay,
+                elapsed=time.monotonic() - start_time,
+            )
+            if action != "retry":
+                if action in ("exhausted", "deadline"):
+                    # Out of attempts or out of the whole retry window: both are
+                    # budget exhaustion, unlike a loss the loop could not retry.
+                    _note_source_event("retry_exhausted", flood_wait_seconds(exc))
+                if action == "deadline":
+                    logger.warning(
+                        "Telegram fetch retry deadline reached after %.1fs; giving up on %s: %s",
+                        time.monotonic() - start_time, type(exc).__name__, exc)
                 raise
             logger.warning(
                 "Telegram fetch attempt %d failed (%s: %s); retrying in %.1fs",
                 attempt, type(exc).__name__, exc, delay)
+            _note_source_event("retry", flood_wait_seconds(exc))
             if on_retry is not None:
                 on_retry(exc, attempt)
             total_wait += delay

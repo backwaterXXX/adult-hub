@@ -29,6 +29,7 @@ from resolver.transfer_metrics import (
     current_provider_attempt,
     end_provider_attempt,
     get_transfer_metrics,
+    note_provider_attempt_stalled,
 )
 
 logger = logging.getLogger(__name__)
@@ -125,6 +126,13 @@ class _Consumer:
         self.superseded: bool = False
 
 
+# Cause strength for an abandoned read.  A block retired by a jump is routinely also
+# preempted for a slot and released by a teardown, and the order those land in is a
+# scheduling accident: the strongest cause has to win, or a supersession that really
+# interrupted a transfer gets booked as unattributed abandonment.
+_CANCEL_CAUSE_RANK = {"seek": 3, "preempt": 2, "teardown": 1}
+
+
 class _Job:
     __slots__ = (
         "key",
@@ -146,6 +154,7 @@ class _Job:
         "metrics_role",
         "preempted",
         "cancel_reason",
+        "cause_booked_attempt",
         "pin_owned",
         "abandoned",
     )
@@ -179,6 +188,10 @@ class _Job:
         self.preempted: bool = False
         # Why the fetch was cancelled: only "seek" counts as post-seek transfer saved.
         self.cancel_reason: Optional[str] = None
+        # The attempt whose abandoned bytes were already split by cause.  A block two
+        # readers share is fetched once, so the counters follow the attempt and never a
+        # release: otherwise one interrupted read would be credited once per consumer.
+        self.cause_booked_attempt: Optional[Any] = None
         self.created_at: float = time.monotonic()
         # Readiness signal only: never holds block bytes, so completed jobs
         # retained in registered_jobs cannot keep evicted blocks alive.
@@ -425,6 +438,7 @@ class ParallelTelegramStreamManager:
             0 if j.key not in demand_keys else 1, -j.priority, j.created_at))
         victim = prefetches[0]
         victim.preempted = True
+        self._note_cancel_cause(victim, "preempt")
         victim.fetch_task.cancel()
         return True
 
@@ -528,18 +542,27 @@ class ParallelTelegramStreamManager:
         role = job.metrics_role
         try:
             while True:
-                data, exc, dropped = await self._run_fetch_attempt(job, deadline)
+                data, exc, dropped, attempt = await self._run_fetch_attempt(job, deadline)
                 if dropped > 0:
                     # Bytes the provider sent for an attempt that delivered
                     # nothing: pulled, counted, never handed to a reader.
                     metrics.add_provider_dropped(dropped, role)
                 if exc is None:
+                    if seen_timeout or seen_error:
+                        # TGMON2812: the block landed only after a resume, so the
+                        # window can show recovery separately from raw retries.
+                        metrics.note_provider_event(role, "resume")
+                    break
+                if isinstance(exc, asyncio.CancelledError):
+                    # Preemption ends an attempt exactly as often as a jump does and
+                    # used to break ahead of this line, so the split by cause happens
+                    # first and the break reason stays a scheduling matter.
+                    self._account_cancelled_bytes(job, dropped, attempt)
+                    if job.preempted:
+                        preempted = True
                     break
                 if job.preempted:
                     preempted = True
-                    break
-                if isinstance(exc, asyncio.CancelledError):
-                    self._account_cancelled_bytes(job, dropped)
                     break
                 if isinstance(exc, asyncio.TimeoutError):
                     seen_timeout += 1
@@ -550,8 +573,19 @@ class ParallelTelegramStreamManager:
                 delay = self._resume_delay(
                     exc, seen_timeout, seen_error, deadline,
                     timeout_allowance, error_allowance)
+                # TGMON2812: "retry exhausted" means the allowance was spent on a
+                # failure this loop would otherwise have resumed, not a fatal
+                # class (file reference, flood refusal) that was never retryable.
+                allowance_spent = (
+                    seen_timeout >= timeout_allowance
+                    if isinstance(exc, asyncio.TimeoutError)
+                    else seen_error >= error_allowance
+                )
                 if delay is None or not await self._block_still_wanted(job):
+                    if delay is None and allowance_spent:
+                        metrics.note_provider_event(role, "retry_exhausted")
                     break
+                metrics.note_provider_event(role, "retry")
                 logger.warning(
                     "Block fetch for %s block %s failed (%s: %s); resuming from "
                     "offset %d in %.1fs (timeouts %d/%d, errors %d/%d)",
@@ -584,8 +618,8 @@ class ParallelTelegramStreamManager:
 
     async def _run_fetch_attempt(
         self, job: _Job, deadline: float
-    ) -> tuple[Optional[bytes], Optional[BaseException], int]:
-        """One provider attempt for the whole block: (data, exc, dropped_bytes).
+    ) -> tuple[Optional[bytes], Optional[BaseException], int, Any]:
+        """One provider attempt: (data, exc, dropped_bytes, attempt holder).
 
         A block is only ever fetched at its own offset with its exact length, and
         nothing is cached before ``_validate_fetched_block`` accepts it, so a
@@ -595,6 +629,7 @@ class ParallelTelegramStreamManager:
         # begin/end wrap create_task so the fetch task shares the Attempt holder
         # by reference (context copy keeps the same object).
         attempt_token = begin_provider_attempt()
+        attempt = current_provider_attempt()
         with transfer_role(job.metrics_role):
             fetch_task = asyncio.create_task(job.fetch_fn(job.offset, job.length))
         job.fetch_task = fetch_task
@@ -609,19 +644,23 @@ class ParallelTelegramStreamManager:
             # The provider stopped answering *and* stopped honouring cancellation.
             # Waiting longer would pin this worker slot, and with it every reader
             # queued behind it, so the attempt is abandoned instead: its bytes are
-            # booked when it dies and can never reach the cache.
+            # booked when it dies and can never reach the cache. The same marker is
+            # what lets the dying read report itself as an aborted stall rather than
+            # a viewer leaving — the manager's wait expires before the read's own
+            # deadline, so nothing else here would ever see the difference.
+            note_provider_attempt_stalled()
             self._detach_fetch(job, fetch_task, attempt_token)
             return None, asyncio.TimeoutError(
-                f"Block fetch timed out after {self.download_timeout_seconds}s"), 0
+                f"Block fetch timed out after {self.download_timeout_seconds}s"), 0, attempt
         job.fetch_task = None
         try:
             raw = fetch_task.result()
             data = _validate_fetched_block(job, raw)
         except BaseException as exc:
             dropped = end_provider_attempt(attempt_token)
-            return None, exc, dropped
+            return None, exc, dropped, attempt
         end_provider_attempt(attempt_token)
-        return data, None, 0
+        return data, None, 0, attempt
 
     def _detach_fetch(
         self, job: _Job, fetch_task: "asyncio.Task", attempt_token: Any
@@ -633,10 +672,15 @@ class ParallelTelegramStreamManager:
         fetch_task.cancel()
         self._orphan_fetches.add(fetch_task)
 
-        def _reap(task, holder=payload, role=job.metrics_role):
+        def _reap(task, holder=payload, role=job.metrics_role, j=job):
             self._orphan_fetches.discard(task)
-            if holder is not None and holder.bytes > 0:
-                get_transfer_metrics().add_provider_dropped(holder.bytes, role)
+            dropped = holder.bytes if holder is not None else 0
+            # One read of the dying attempt's ledger feeds both counters, so the cause
+            # split and the dropped total cannot disagree, and the cause is whatever the
+            # job stands on here: a jump that landed after the wait was abandoned is
+            # still why nobody will ever serve this block.
+            self._account_cancelled_bytes(j, dropped, holder)
+            get_transfer_metrics().add_provider_dropped(dropped, role)
 
         fetch_task.add_done_callback(_reap)
         count = len(self._orphan_fetches)
@@ -703,12 +747,36 @@ class ParallelTelegramStreamManager:
             return None
         return delay
 
-    def _account_cancelled_bytes(self, job: _Job, dropped: int) -> None:
-        """Split abandoned bytes by cause: only a superseded seek counts as transfer avoided.
+    def _note_cancel_cause(self, job: _Job, reason: str) -> None:
+        """Record why this read is being abandoned, strongest cause first.
 
-        Called from the fetch task, so no await sits between the two counter updates and
-        the event loop cannot interleave another writer here.
+        A jump, a slot steal and a teardown routinely reach one shared block in an order
+        the scheduler picks, so last-write-wins let a teardown erase the seek that
+        ordered the cancel and hand its bytes to the unattributed counter.
         """
+        current = job.cancel_reason
+        if current is None or _CANCEL_CAUSE_RANK.get(reason, 0) > (
+                _CANCEL_CAUSE_RANK.get(current, 0)):
+            job.cancel_reason = reason
+
+    def _account_cancelled_bytes(self, job: _Job, dropped: int, attempt: Any = None) -> None:
+        """The only writer of the two cancel counters: one attempt, one number, once.
+
+        Only a superseded seek counts as transfer avoided. ``dropped`` is the bytes the
+        provider ledger recorded for this attempt and nothing else -- never
+        ``job.length`` -- so a read interrupted before it transferred anything books
+        zero here and the rest of its block is avoidance, not traffic. ``attempt`` is
+        the ledger object itself, which makes a second booking of the same read a no-op:
+        the block two readers share is fetched once, so it is counted once too.
+
+        Called from the worker task and from an orphan's done callback, neither of which
+        awaits between the two counter updates, so no other writer can interleave here.
+        """
+        if attempt is not None and job.cause_booked_attempt is attempt:
+            return
+        job.cause_booked_attempt = attempt
+        if dropped <= 0:
+            return
         if job.cancel_reason == "seek":
             self._cancelled_post_seek_bytes += dropped
         else:
@@ -1785,6 +1853,10 @@ class ParallelTelegramStreamManager:
                 cached.pinned_count -= 1
 
         if len(j.consumers) == 0:
+            # Stamped before the branch below, so a read that is no longer reachable
+            # through ``fetch_task`` -- abandoned by a timeout, still dying -- keeps the
+            # cause that retired it instead of losing it.
+            self._note_cancel_cause(j, reason or "teardown")
             if not j.started:
                 self._forget_job_locked(j)
                 if not j.future.done():
@@ -1792,7 +1864,6 @@ class ParallelTelegramStreamManager:
             elif not j.future.done() and j.fetch_task and not j.fetch_task.done():
                 # Reaching here means no other reader shares the block: a superseded
                 # window never interrupts a concurrent viewer or background task.
-                j.cancel_reason = reason or "teardown"
                 j.fetch_task.cancel()
             # The cancel above can land on an attempt that already timed out, in which
             # case it changes nothing. ``abandoned`` is what actually stops a resume,

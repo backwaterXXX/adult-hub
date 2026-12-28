@@ -71,6 +71,39 @@ acquisition and note_playback_yield() when the chunk is ready.
 Limitations (SEEK77 L1/L2): a global yield timer masks one viewer's pause when
 another is active; full client buffer and slow source produce similar signals.
 Do not use idle fields for prefetch decisions without correlation.
+
+Source-quality measurement (TGMON2812)
+--------------------------------------
+The ``source`` object in each periodic record reports provider-side *time* and
+*event* signals for Telegram reads that were actually in flight, per class:
+  playback   — a viewer request
+  probe      — HEAD / availability-style small reads (automation)
+  background — indexer, artwork, prewarm traffic (automation)
+The classes are never summed with each other: an automation stall is not a
+viewer stall. Fields are window-scoped, like ``idle`` (reset after a record):
+  reads, first_data_ms_avg/max, active_s (seconds spent inside a provider
+  await), silence_episodes/silence_s_max/silence_aborted (awaits past
+  _SILENCE_THRESHOLD_S; aborted = past the download deadline), provider_bps
+  (this window's payload bytes / active_s), disconnects, cancelled, retries,
+  resumes, retry_exhausted, floodwait_s.
+Gaps are timed strictly around the provider await, so a slow client parked on
+``yield`` cannot show up as provider silence (that stays in ``idle``), and a
+read abandoned by cancellation lands in ``cancelled`` rather than counting as
+a failure. Absence of activity is not a fault: ``state`` names why a class has
+no samples (``no_provider_read`` = nothing was requested, ``active`` = reads
+were open), and ``provider_bps`` is null instead of 0 when nothing arrived.
+Payload bytes stay in the role counters above — only ``provider_bps`` is
+derived from them, so no byte counter is duplicated here.
+
+Consuming the samples (TGBRIDGE2812)
+------------------------------------
+``source_state()`` is the read path for a live consumer (the admin Usage panel):
+the open ``window`` plus ``since_start``, the same classes merged at every closed
+boundary. It closes nothing — reading the panel must not move a log boundary — and
+carries ``window_age_s``/``windows_closed`` so a consumer can tell "quiet since the
+last record" from "the logger never ran". Merging keeps sums, extrema and the
+time-to-first-data average exact (numerator and denominator accumulate together);
+it never averages a window average, and never sums the classes with each other.
 """
 
 from __future__ import annotations
@@ -107,12 +140,18 @@ _LOGGER_LOCK = threading.Lock()
 
 
 class _AttemptPayload:
-    """Mutable per-fetch-attempt payload accumulator (shared across task context copy)."""
+    """Mutable per-fetch-attempt payload accumulator (shared across task context copy).
 
-    __slots__ = ("bytes",)
+    ``stalled`` is set by whoever abandons the attempt on a no-progress deadline, so
+    the read still inside the provider await can tell "the viewer left" from "the
+    provider stopped answering" when the cancellation reaches it.
+    """
+
+    __slots__ = ("bytes", "stalled")
 
     def __init__(self) -> None:
         self.bytes = 0
+        self.stalled = False
 
 
 _ATTEMPT: contextvars.ContextVar[Optional[_AttemptPayload]] = contextvars.ContextVar(
@@ -137,6 +176,24 @@ def current_provider_attempt() -> Optional[_AttemptPayload]:
     adding to this object, so its payload can only be booked once it finishes.
     """
     return _ATTEMPT.get()
+
+
+def note_provider_attempt_stalled() -> None:
+    """Mark the live attempt as abandoned by a no-progress deadline.
+
+    The flag travels through the same holder the fetch task inherited, so the
+    booking happens where the await actually dies — no extra timing, no lock, and
+    the cancellation itself is not delayed.
+    """
+    att = _ATTEMPT.get()
+    if att is not None:
+        att.stalled = True
+
+
+def provider_attempt_was_stalled() -> bool:
+    """Whether the enclosing attempt was given up on by its owner."""
+    att = _ATTEMPT.get()
+    return att is not None and att.stalled
 
 
 class RoleTransferCounters:
@@ -176,6 +233,193 @@ class RoleTransferCounters:
         }
 
 
+# --- Telegram source quality (TGMON2812) -----------------------------------
+# Provider traffic classes. ``probe`` and every automation role (phash,
+# thumbnail, ossh, background) stay split from viewer traffic so a scan stall
+# can never be read as a playback stall. Bounded: no identifiers, no per-read
+# rows, and the record size does not grow with traffic.
+_PROVIDER_CLASSES = ("playback", "probe", "background")
+
+# Roles that are automation work rather than a viewer waiting. Same set the
+# priority layer already marks; anything unrecognised defaults to playback.
+_AUTOMATION_ROLES = frozenset({"background", "phash", "thumbnail", "oshash"})
+
+# An await on the provider longer than this is a silence sample even when it
+# stays under the abort deadline (the download timeout only ever aborts).
+_SILENCE_THRESHOLD_S = 5.0
+
+# Bounded event names; anything else is ignored so a caller typo cannot add a
+# key to every periodic log line.
+_PROVIDER_EVENTS = ("disconnect", "retry", "resume", "retry_exhausted")
+
+# Folded as extrema when a window closes into the since-start rollup; every other
+# field is a plain sum. Averages stay exact because the numerator and the
+# denominator both accumulate — the rollup never averages an average.
+_SOURCE_MAX_FIELDS = frozenset({"first_data_ms_max", "silence_s_max"})
+
+
+class SourceQuality:
+    """Window-scoped provider timing/event samples for one traffic class.
+
+    Every field is a scalar; ``reads`` is the denominator that tells a consumer
+    whether the window had anything to judge at all. Not thread-safe alone —
+    always reached through ``TransferMetrics`` under its lock.
+    """
+
+    __slots__ = (
+        "reads",
+        "first_data_n",
+        "first_data_ms_sum",
+        "first_data_ms_max",
+        "silence_episodes",
+        "silence_s_max",
+        "silence_aborted",
+        "active_s",
+        "payload_bytes",
+        "rate_bps_min",
+        "disconnects",
+        "cancelled",
+        "retries",
+        "resumes",
+        "retry_exhausted",
+        "floodwait_s",
+    )
+
+    def __init__(self) -> None:
+        for name in self.__slots__:
+            setattr(self, name, 0)
+
+    def note_first_data(self, elapsed_s: float) -> None:
+        if elapsed_s < 0:
+            return
+        self.first_data_n += 1
+        ms = elapsed_s * 1000.0
+        self.first_data_ms_sum += ms
+        if ms > self.first_data_ms_max:
+            self.first_data_ms_max = ms
+
+    def note_arrival(self, waited_s: float, n_bytes: int, first: bool) -> None:
+        """One provider chunk: ``waited_s`` was spent inside the provider await.
+
+        Silence is a gap *between* chunks of a read that was already flowing;
+        the cold-start gap is reported as time-to-first-data instead, so the
+        same seconds are never counted twice. The same rule has to hold for the
+        slowest-chunk figure: a connection handshake is not a throughput sample,
+        and because the rollup folds this field as a minimum, counting it once
+        would pin the panel's slowest rate to a single cold start forever.
+        """
+        if waited_s > 0:
+            self.active_s += waited_s
+            if not first:
+                rate = n_bytes / waited_s
+                if self.rate_bps_min == 0 or rate < self.rate_bps_min:
+                    self.rate_bps_min = rate
+                if waited_s >= _SILENCE_THRESHOLD_S:
+                    self.silence_episodes += 1
+                    if waited_s > self.silence_s_max:
+                        self.silence_s_max = waited_s
+        self.payload_bytes += n_bytes
+
+    def note_silence(self, gap_s: float, aborted: bool) -> None:
+        if gap_s > 0:
+            self.active_s += gap_s
+        self.silence_episodes += 1
+        if gap_s > self.silence_s_max:
+            self.silence_s_max = gap_s
+        if aborted:
+            self.silence_aborted += 1
+
+    def note_cancelled(self, waited_s: float) -> None:
+        if waited_s > 0:
+            self.active_s += waited_s
+        self.cancelled += 1
+
+    def note_event(self, name: str, flood_wait_s: Optional[float] = None) -> None:
+        if name == "disconnect":
+            self.disconnects += 1
+        elif name == "retry":
+            self.retries += 1
+        elif name == "resume":
+            self.resumes += 1
+        elif name == "retry_exhausted":
+            self.retry_exhausted += 1
+        if flood_wait_s and flood_wait_s > 0:
+            self.floodwait_s += flood_wait_s
+
+    def record(self) -> Dict[str, object]:
+        """JSON-safe view of this window. Nulls mark "not measured", never 0."""
+        # Any sample counts: a retry decided in this window can belong to a read
+        # that opened in the previous one, so ``reads`` alone would understate.
+        observed = (
+            self.reads
+            or self.active_s
+            or self.payload_bytes
+            or self.disconnects
+            or self.retries
+            or self.resumes
+            or self.retry_exhausted
+            or self.cancelled
+        )
+        return {
+            "reads": self.reads,
+            "state": "active" if observed else "no_provider_read",
+            "active_s": round(self.active_s, 3),
+            "first_data_reads": self.first_data_n,
+            "first_data_ms_avg": (
+                round(self.first_data_ms_sum / self.first_data_n)
+                if self.first_data_n
+                else None
+            ),
+            "first_data_ms_max": (
+                round(self.first_data_ms_max) if self.first_data_n else None
+            ),
+            "silence_episodes": self.silence_episodes,
+            "silence_s_max": round(self.silence_s_max, 3),
+            "silence_aborted": self.silence_aborted,
+            "provider_bps": (
+                round(self.payload_bytes / self.active_s)
+                if self.active_s > 0 and self.payload_bytes
+                else None
+            ),
+            "provider_chunk_bps_min": round(self.rate_bps_min) if self.rate_bps_min else None,
+            "disconnects": self.disconnects,
+            "cancelled": self.cancelled,
+            "retries": self.retries,
+            "resumes": self.resumes,
+            "retry_exhausted": self.retry_exhausted,
+            "floodwait_s": round(self.floodwait_s, 3),
+        }
+
+    def copy(self) -> "SourceQuality":
+        clone = SourceQuality()
+        for name in self.__slots__:
+            setattr(clone, name, getattr(self, name))
+        return clone
+
+    def merge(self, other: "SourceQuality") -> "SourceQuality":
+        """Fold one closed window into this accumulator and return self.
+
+        Used by the since-start rollup the Usage panel reads (TGBRIDGE2812). The
+        rules are not uniform on purpose: counts and seconds add, extrema keep the
+        extremum, and an unsampled ``rate_bps_min`` (0) must not out-rank a real
+        rate — otherwise one idle window would report the slowest speed as 0 B/s.
+        """
+        for name in self.__slots__:
+            value = getattr(other, name)
+            if value == 0:
+                continue
+            current = getattr(self, name)
+            if name in _SOURCE_MAX_FIELDS:
+                if value > current:
+                    setattr(self, name, value)
+            elif name == "rate_bps_min":
+                if not current or value < current:
+                    setattr(self, name, value)
+            else:
+                setattr(self, name, current + value)
+        return self
+
+
 class TransferMetrics:
     """Lock-guarded process-wide transfer aggregates."""
 
@@ -207,6 +451,19 @@ class TransferMetrics:
         self._demand_in_flight = False  # SEEK79 B3: generator actively fetching
         self._consumer_idle_s_max = 0.0  # per-window max, reset each record
         self._provider_bytes_while_idle = 0  # per-window, reset each record
+        # TGMON2812: provider-side timing/event samples per traffic class,
+        # window-scoped (reset with each periodic record, like the idle block).
+        self._source: Dict[str, SourceQuality] = {
+            cls: SourceQuality() for cls in _PROVIDER_CLASSES
+        }
+        # TGBRIDGE2812: a consumer that is not the log (the admin Usage panel)
+        # needs the same samples since process start, plus how old the still-open
+        # window is — a window nobody closed yet is not an idle provider.
+        self._source_total: Dict[str, SourceQuality] = {
+            cls: SourceQuality() for cls in _PROVIDER_CLASSES
+        }
+        self._source_window_started = self._started_monotonic
+        self._source_windows_closed = 0
 
     @staticmethod
     def _bucket(role: str) -> str:
@@ -363,6 +620,139 @@ class TransferMetrics:
             self._update_idle_locked(now)
             self._demand_in_flight = True
 
+    # --- TGMON2812: Telegram source-quality signals -------------------------
+
+    @staticmethod
+    def _provider_class(role: str) -> str:
+        """Map a transfer role to a provider traffic class.
+
+        Viewer traffic stays alone; HEAD-style probes keep their own class
+        because an availability sweep is not a viewer experience, and every
+        other automation role (phash, thumbnail, ossh, background) aggregates
+        into ``background``. Unknown roles default to ``playback``, matching
+        ``_bucket`` — a viewer must never be hidden in automation totals.
+        """
+        if role == "probe":
+            return "probe"
+        if role in _AUTOMATION_ROLES:
+            return "background"
+        return "playback"
+
+    def note_provider_read_start(self, role: str) -> None:
+        """A provider read is open: the window had traffic to judge."""
+        with self._lock:
+            self._source[self._provider_class(role)].reads += 1
+
+    def note_provider_first_data(self, role: str, elapsed_s: float) -> None:
+        """Time from opening the read to the first payload byte."""
+        with self._lock:
+            self._source[self._provider_class(role)].note_first_data(elapsed_s)
+
+    def note_provider_chunk(
+        self, role: str, waited_s: float, n_bytes: int, first: bool = False
+    ) -> None:
+        """One chunk arrival; ``waited_s`` was spent inside the provider await."""
+        if n_bytes <= 0:
+            return
+        with self._lock:
+            self._source[self._provider_class(role)].note_arrival(
+                waited_s, n_bytes, first
+            )
+
+    def note_provider_silence(
+        self, role: str, gap_s: float, aborted: bool = False
+    ) -> None:
+        """Provider said nothing for ``gap_s`` while a read was open."""
+        if gap_s <= 0:
+            return
+        with self._lock:
+            self._source[self._provider_class(role)].note_silence(gap_s, aborted)
+
+    def note_provider_cancelled(self, role: str, waited_s: float) -> None:
+        """Read abandoned by cancellation — not a disconnect, not a failure."""
+        with self._lock:
+            self._source[self._provider_class(role)].note_cancelled(waited_s)
+
+    def note_provider_event(
+        self, role: str, name: str, flood_wait_s: Optional[float] = None
+    ) -> None:
+        """Bounded source event: disconnect / retry / resume / retry_exhausted."""
+        if name not in _PROVIDER_EVENTS:
+            return
+        with self._lock:
+            self._source[self._provider_class(role)].note_event(name, flood_wait_s)
+
+    def _source_records_locked(self) -> Dict[str, object]:
+        """Window view of every traffic class (caller holds the lock)."""
+        return {cls: self._source[cls].record() for cls in _PROVIDER_CLASSES}
+
+    def _source_checkpoint_locked(self) -> Dict[str, SourceQuality]:
+        """Copy the open windows so a failed emission can restore them."""
+        return {cls: self._source[cls].copy() for cls in _PROVIDER_CLASSES}
+
+    def _source_restore_locked(
+        self, saved: Dict[str, SourceQuality]
+    ) -> None:
+        for cls in _PROVIDER_CLASSES:
+            state = saved.get(cls)
+            if state is not None:
+                self._source[cls] = state
+
+    def _source_roll_forward_locked(self, now: float) -> None:
+        """Close the open source windows into the since-start rollup.
+
+        Called once per emitted record, so a window contributes exactly once.
+        """
+        for cls in _PROVIDER_CLASSES:
+            self._source_total[cls].merge(self._source[cls])
+        self._source_window_started = now
+        self._source_windows_closed += 1
+
+    def _source_rollup_checkpoint_locked(self) -> Dict[str, object]:
+        """Saved rollup for the failed-emission rollback (same rule as windows)."""
+        return {
+            "totals": {
+                cls: self._source_total[cls].copy() for cls in _PROVIDER_CLASSES
+            },
+            "started": self._source_window_started,
+            "closed": self._source_windows_closed,
+        }
+
+    def _source_rollup_restore_locked(self, saved: Dict[str, object]) -> None:
+        totals = saved.get("totals") or {}
+        for cls in _PROVIDER_CLASSES:
+            state = totals.get(cls)
+            if state is not None:
+                self._source_total[cls] = state
+        started = saved.get("started")
+        if started is not None:
+            self._source_window_started = started
+        closed = saved.get("closed")
+        if closed is not None:
+            self._source_windows_closed = closed
+
+    def source_state(self) -> Dict[str, object]:
+        """Read-only view of the provider samples for a live consumer (Usage panel).
+
+        ``window`` is what the next periodic line will report; ``since_start`` is the
+        same classes rolled up since process start, *including* the still-open window.
+        Neither closes a window, so this never moves a log boundary. Process-local and
+        anonymous: no identifiers, and nothing here spans more than one process.
+        """
+        with self._lock:
+            now = time.monotonic()
+            return {
+                "run_id": _RUN_ID,
+                "uptime_s": round(now - self._started_monotonic, 3),
+                "window_age_s": round(now - self._source_window_started, 3),
+                "windows_closed": self._source_windows_closed,
+                "window": self._source_records_locked(),
+                "since_start": {
+                    cls: self._source_total[cls].copy().merge(self._source[cls]).record()
+                    for cls in _PROVIDER_CLASSES
+                },
+            }
+
     def _update_idle_locked(self, now: float) -> None:
         """Update per-window idle max. Called under lock before snapshotting.
 
@@ -384,13 +774,18 @@ class TransferMetrics:
             self._consumer_idle_s_max = max(self._consumer_idle_s_max, idle_s)
 
     def snapshot(self) -> Dict[str, object]:
-        """JSON-safe snapshot. resident is a gauge; roles are period sums."""
+        """JSON-safe snapshot. resident is a gauge; roles are period sums.
+
+        ``source`` is window-scoped (TGMON2812): the samples accumulated since
+        the last periodic record, not since process start.
+        """
         with self._lock:
             return {
                 "cache_resident_bytes": self._cache_resident_bytes,
                 "playback": self._roles["playback"].snapshot(),
                 "background": self._roles["background"].snapshot(),
                 "totals": self._totals_locked(),
+                "source": self._source_records_locked(),
             }
 
     def _totals_locked(self) -> Dict[str, int]:
@@ -475,7 +870,13 @@ class TransferMetrics:
                 "playback": self._roles["playback"].snapshot(),
                 "background": self._roles["background"].snapshot(),
                 "idle": idle_record,
+                "source": self._source_records_locked(),
             }
+            # TGMON2812: source samples are window-scoped, so a window is
+            # reported once. The periodic loop restores these on a failed
+            # emission, keeping the interval intact (same rule as idle).
+            self._source_roll_forward_locked(now)
+            self._source = {cls: SourceQuality() for cls in _PROVIDER_CLASSES}
             # Reset per-window idle metrics.
             self._consumer_idle_s_max = 0.0
             self._provider_bytes_while_idle = 0
@@ -506,6 +907,12 @@ class TransferMetrics:
             self._demand_in_flight = False
             self._consumer_idle_s_max = 0.0
             self._provider_bytes_while_idle = 0
+            self._source = {cls: SourceQuality() for cls in _PROVIDER_CLASSES}
+            self._source_total = {
+                cls: SourceQuality() for cls in _PROVIDER_CLASSES
+            }
+            self._source_window_started = self._started_monotonic
+            self._source_windows_closed = 0
 
 
 _METRICS = TransferMetrics()
@@ -559,6 +966,10 @@ async def _periodic_log_loop(interval_s: float) -> None:
                 # SEEK79 B4: also save per-window idle fields.
                 saved_idle_max = metrics._consumer_idle_s_max
                 saved_idle_bytes = metrics._provider_bytes_while_idle
+                # TGMON2812: source windows follow the same rollback rule.
+                saved_source = metrics._source_checkpoint_locked()
+                # TGBRIDGE2812: so does the since-start rollup they feed.
+                saved_rollup = metrics._source_rollup_checkpoint_locked()
             try:
                 record = metrics.period_log_record()
                 line = format_period_log_line(record)
@@ -574,6 +985,8 @@ async def _periodic_log_loop(interval_s: float) -> None:
                     # SEEK79 B4: restore idle fields too.
                     metrics._consumer_idle_s_max = saved_idle_max
                     metrics._provider_bytes_while_idle = saved_idle_bytes
+                    metrics._source_restore_locked(saved_source)
+                    metrics._source_rollup_restore_locked(saved_rollup)
                 raise
         except asyncio.CancelledError:
             raise
