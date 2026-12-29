@@ -374,6 +374,13 @@ def _purge_expired_range_caches(now: float | None = None) -> int:
     )
 
 
+def _enforce_range_cache_byte_cap(now: float | None = None) -> int:
+    """Drop least recently used range blocks past PHASH_RANGE_CACHE_MAX_BYTES."""
+    return phash_range_cache.purge_over_byte_budget(
+        PHASH_RANGE_CACHE_DIR, phash_range_cache.configured_byte_cap(), now=now,
+    ).removed
+
+
 def _maintain_lease(job: dict, leader, heartbeat_stop: threading.Event,
                     lease_lost: threading.Event) -> None:
     """Heartbeat loop run on a helper thread while a job is processed."""
@@ -720,6 +727,12 @@ def _purge_range_caches_logged() -> None:
             LOGGER.info("Removed %d expired pHash range caches", removed)
     except Exception as exc:
         LOGGER.warning("Could not purge expired pHash range caches (%s)", type(exc).__name__)
+    try:
+        evicted = _enforce_range_cache_byte_cap()
+        if evicted:
+            LOGGER.info("Evicted %d pHash range blocks past the byte cap", evicted)
+    except Exception as exc:
+        LOGGER.warning("Could not cap the pHash range cache by bytes (%s)", type(exc).__name__)
 
 
 def _requeue_expired_leases() -> None:

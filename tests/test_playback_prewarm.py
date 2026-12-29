@@ -14,16 +14,20 @@ from __future__ import annotations
 
 import asyncio
 import os
+from pathlib import Path
+import tempfile
 from types import SimpleNamespace
 import unittest
 from unittest.mock import ANY, MagicMock, patch
 
 from starlette.testclient import TestClient
 
+from common import telegram_playback_activity as activity
 from common.telegram_access_guard import TelegramAccessDeferred
 from resolver.desktop_api import create_desktop_integration_app
 from resolver.playback_prewarm import (
     PREWARM_PROBE_BYTES,
+    _prewarm_tasks,
     _read_range,
     prewarm_stream_chain,
     reset_prewarm_state,
@@ -31,6 +35,40 @@ from resolver.playback_prewarm import (
 )
 
 desktop_test_app = create_desktop_integration_app()
+
+
+async def drain_prewarms(timeout: float = 10.0) -> None:
+    """Let the fire-and-forget tasks reach their end instead of guessing a yield count.
+
+    Dedup flips from ``inflight`` to ``recent`` in the task's ``finally``, and the
+    parallel branch of the chain hands the loop over to a thread on the way there, so a
+    fixed number of ``sleep(0)`` is not a bound on when that bookkeeping lands.  The wait
+    is bounded on purpose: a task that never finishes is a fault to report, not a suite to
+    hang.
+    """
+    pending = list(_prewarm_tasks)
+    if pending:
+        await asyncio.wait(pending, timeout=timeout)
+
+
+def _own_the_playback_ledger(test: unittest.TestCase) -> None:
+    """Point the background-yield gate at a ledger this case creates and controls.
+
+    `playback_active()` reads a file. Left ambient, a lease another suite leaked - or a default
+    path this runner cannot create, which fails closed for a bounded error grace - decides
+    whether a warm starts at all: awaiting the task cannot settle a question the environment
+    answers, and a lease that outlives the case keeps the chain waiting past its bounded drain.
+    """
+    tmp = tempfile.TemporaryDirectory(prefix="prewarm-ledger-")
+    test.addCleanup(tmp.cleanup)
+    env = patch.dict(os.environ, {
+        "TELEGRAM_PLAYBACK_ACTIVITY_PATH": str(Path(tmp.name) / "playbacks.json"),
+        "TELEGRAM_PLAYBACK_GRACE_SECONDS": "0",
+        "PLAYBACK_PRIORITY_ENABLED": "true",
+        "PLAYBACK_PRIORITY_POLL_SECONDS": "0.02",
+    }, clear=False)
+    env.start()
+    test.addCleanup(env.stop)
 
 
 class FakeRangeProvider:
@@ -58,6 +96,7 @@ class FakeRangeProvider:
 
 class TestPrewarmStreamChain(unittest.IsolatedAsyncioTestCase):
     def setUp(self):
+        _own_the_playback_ledger(self)
         reset_prewarm_state()
         guard = patch("resolver.playback_prewarm._assert_raw_id_read_allowed")
         self.access_guard = guard.start()
@@ -126,6 +165,7 @@ class TestPrewarmStreamChain(unittest.IsolatedAsyncioTestCase):
 
 class TestBoundedRangeRead(unittest.IsolatedAsyncioTestCase):
     def setUp(self):
+        _own_the_playback_ledger(self)
         guard = patch("resolver.playback_prewarm._assert_raw_id_read_allowed")
         self.access_guard = guard.start()
         self.addCleanup(guard.stop)
@@ -193,10 +233,42 @@ class TestBoundedRangeRead(unittest.IsolatedAsyncioTestCase):
 
 class TestPrewarmDedup(unittest.IsolatedAsyncioTestCase):
     def setUp(self):
+        _own_the_playback_ledger(self)
         reset_prewarm_state()
         guard = patch("resolver.playback_prewarm._assert_raw_id_read_allowed")
         self.access_guard = guard.start()
         self.addCleanup(guard.stop)
+
+    async def test_a_warmer_waits_for_the_viewer_before_it_touches_the_wire(self):
+        """The dedup states only mean something while playback outranks the warmer."""
+        release = asyncio.Event()
+        calls: list[tuple[int, int | None]] = []
+
+        class Slow:
+            async def download_range(self, ref: str, offset: int, length: int | None):
+                calls.append((offset, length))
+
+                async def _gen():
+                    await release.wait()
+                    yield b"x"
+
+                return _gen()
+
+        handle = activity.begin_playback()
+        try:
+            with patch("resolver.providers.get_provider", return_value=Slow()):
+                self.assertEqual(start_prewarm("-100:7:7"), "started")
+                await asyncio.sleep(0.2)
+                self.assertEqual(start_prewarm("-100:7:7"), "inflight")
+                self.assertEqual(calls, [], "a viewer is watching: nothing was fetched")
+                release.set()
+        finally:
+            activity.end_playback(handle)
+
+        await drain_prewarms()
+        self.assertFalse(_prewarm_tasks, "the warm ended without recording its state")
+        self.assertEqual(calls, [(0, ANY)])
+        self.assertEqual(start_prewarm("-100:7:7"), "recent")
 
     async def test_inflight_and_recent_are_free(self):
         """A second prewarm for a warming or recently warmed file does no work."""
@@ -214,8 +286,7 @@ class TestPrewarmDedup(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(start_prewarm("-100:5:6"), "started")
             self.assertEqual(start_prewarm("-100:5:6"), "inflight")
             release.set()
-            await asyncio.sleep(0)
-            await asyncio.sleep(0)
+            await drain_prewarms()
             self.assertEqual(start_prewarm("-100:5:6"), "recent")
 
     async def test_failure_is_recorded_not_retried(self):
@@ -228,8 +299,7 @@ class TestPrewarmDedup(unittest.IsolatedAsyncioTestCase):
 
         with patch("resolver.providers.get_provider", return_value=Broken()):
             self.assertEqual(start_prewarm("-100:9:9"), "started")
-            for _ in range(4):
-                await asyncio.sleep(0)
+            await drain_prewarms()
         self.assertEqual(start_prewarm("-100:9:9"), "recent")
 
 
@@ -306,6 +376,7 @@ class TestPrewarmAccessFilter(unittest.TestCase):
 class TestPrewarmEndpoint(unittest.TestCase):
     def setUp(self):
         reset_prewarm_state()
+        _own_the_playback_ledger(self)
 
     def _auth_patch(self, prov=None):
         patches = [

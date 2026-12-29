@@ -64,6 +64,11 @@ SESSION_ERROR_NAMES = frozenset({
     "UnauthorizedError",
 })
 
+# The subset with no transient reading: the server states the auth key itself is gone,
+# so the session cannot serve any channel until it is re-created. UnauthorizedError is
+# excluded because it also appears for a single rejected query on a live session.
+SESSION_DEATH_NAMES = SESSION_ERROR_NAMES - {"UnauthorizedError"}
+
 NETWORK_ERROR_NAMES = frozenset({
     "TimedOutError",
     "TimeoutError",

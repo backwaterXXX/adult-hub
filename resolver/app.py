@@ -45,6 +45,7 @@ from common.client_auth.service import verify_access_token
 from resolver.usage_stats import (
     KIND_SCAN,
     KIND_PLAYBACK,
+    bind_playback_session_id,
     client_from_request,
     record_stream_usage,
     record_usage_event,
@@ -1164,7 +1165,8 @@ async def play_stream(  # noqa: C901 - request classification and failover route
         record_playback_attempt(request.method, video_id, exc.status_code)
         client_ip, user_agent = client_from_request(request)
         record_usage_event(usage_kind, video_id, exc.status_code, client_ip=client_ip,
-                           user_agent=user_agent, detail=str(exc.__cause__ or exc.detail))
+                           user_agent=user_agent, detail=str(exc.__cause__ or exc.detail),
+                           playback_session_id=bind_playback_session_id(request))
         raise
     last_error = None
     if background_access_check and not candidates:
@@ -1231,13 +1233,15 @@ async def play_stream(  # noqa: C901 - request classification and failover route
         )
         client_ip, user_agent = client_from_request(request)
         record_usage_event(usage_kind, video_id, last_error.status_code, client_ip=client_ip,
-                           user_agent=user_agent, detail=str(last_error.__cause__ or last_error.detail))
+                           user_agent=user_agent, detail=str(last_error.__cause__ or last_error.detail),
+                           playback_session_id=bind_playback_session_id(request))
         raise last_error
     logger.error("Failed to resolve stream for %s: %s", video_id, last_error)
     record_playback_attempt(request.method, video_id, 502, error=last_error)
     client_ip, user_agent = client_from_request(request)
     record_usage_event(usage_kind, video_id, 502, client_ip=client_ip, user_agent=user_agent,
-                       detail=str(last_error) if last_error is not None else "no candidate resolved")
+                       detail=str(last_error) if last_error is not None else "no candidate resolved",
+                       playback_session_id=bind_playback_session_id(request))
     raise HTTPException(status_code=502, detail="Failed to resolve stream")
 
 

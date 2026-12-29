@@ -120,10 +120,13 @@ class _Consumer:
     instead of re-opening the window it was just evicted from.
     """
 
-    __slots__ = ("superseded",)
+    __slots__ = ("superseded", "session_id")
 
-    def __init__(self) -> None:
+    def __init__(self, session_id: Optional[str] = None) -> None:
         self.superseded: bool = False
+        # The session this reader streams for, carried onto the blocks it opens so an
+        # abandoned transfer can be named afterwards.
+        self.session_id: Optional[str] = session_id
 
 
 # Cause strength for an abandoned read.  A block retired by a jump is routinely also
@@ -131,6 +134,15 @@ class _Consumer:
 # scheduling accident: the strongest cause has to win, or a supersession that really
 # interrupted a transfer gets booked as unattributed abandonment.
 _CANCEL_CAUSE_RANK = {"seek": 3, "preempt": 2, "teardown": 1}
+
+#: How many playback sessions keep a post-cancel transfer number.  A viewer touches a
+#: handful of sessions a day, and an incident is read within hours, so the oldest
+#: evict first: a session that is dropped reports "not measured", never a stale sum.
+_SESSION_CANCEL_BYTES_TRACKED = 256
+
+#: Marks a session id that turned out to name more than one stream, so its number can
+#: never be read back as one viewer's transfer.
+_SESSION_CANCEL_AMBIGUOUS = object()
 
 
 class _Job:
@@ -157,6 +169,7 @@ class _Job:
         "cause_booked_attempt",
         "pin_owned",
         "abandoned",
+        "session_id",
     )
 
     def __init__(
@@ -210,6 +223,10 @@ class _Job:
         # No reader wants this block anymore (seek or disconnect). A retry must
         # never start for an abandoned job; a fresh consumer clears the flag.
         self.abandoned: bool = False
+        # The playback session whose window opened this block, which is what lets an
+        # abandoned transfer be named rather than only totalled.  A block two sessions
+        # share is fetched once, so it is booked to the one that opened it.
+        self.session_id: Optional[str] = None
 
     @staticmethod
     def _consume_future_exception(fut: asyncio.Future) -> None:
@@ -228,6 +245,24 @@ def _validate_stream_request(
         raise ValueError(f"length must be non-negative, got {length}")
     if total < 0:
         raise ValueError(f"total must be non-negative, got {total}")
+
+
+def _stream_identity(
+    key: str, job_key: Optional[str], account_id: Optional[str],
+) -> Tuple[Optional[str], str]:
+    """``(account, queue key)`` for one reader.
+
+    A caller may reuse one ``job_key`` across accounts. The queue slot, the worker caps
+    and the shared-fetch index are all per-account, so a queue key that drops the account
+    would let two accounts meet on one attempt. Where the caller already passes
+    ``job_key == account_id`` (the provider does) the key stays exactly as it was.
+    """
+    effective_account_id = account_id or job_key
+    if job_key and account_id and account_id != job_key:
+        return effective_account_id, f"{key}::{account_id}::{job_key}"
+    if job_key:
+        return effective_account_id, f"{key}::{job_key}"
+    return effective_account_id, key
 
 
 def _validate_fetched_block(job: _Job, data: object) -> bytes:
@@ -330,6 +365,12 @@ class ParallelTelegramStreamManager:
         self._mem_cond: asyncio.Condition = asyncio.Condition(self._lock)
 
         self._jobs: Dict[Tuple[str, int], _Job] = {}
+        # One in-flight fetch per (account, block), whichever job key asked for it.
+        # ``_jobs`` is keyed by ``(job_key, block)`` while the bytes live under
+        # ``(key, block)``, so without this index two tasks of the same account reading
+        # the same window each pay the provider for the identical block. The account is
+        # part of the key on purpose: an attempt is never handed to another account.
+        self._fetches_by_block: Dict[Tuple[str, str, int], _Job] = {}
         self._running_jobs_by_key: Dict[str, int] = defaultdict(int)
         self._running_jobs_by_account: Dict[str, int] = defaultdict(int)
         self._active_workers: int = 0
@@ -350,6 +391,12 @@ class ParallelTelegramStreamManager:
         self._cancelled_post_seek_jobs: int = 0
         self._cancelled_post_seek_bytes: int = 0
         self._abandoned_cancel_bytes: int = 0
+        # Provider bytes a playback session caused to be pulled after it stopped
+        # wanting them, per session.  Absent means "nothing was booked for this
+        # session", which is not the same claim as zero, so the reader returns None.
+        # value: (stream key, bytes) while the id names one film, or the ambiguous
+        # sentinel once it turns out to name more than one.
+        self._session_cancel_bytes: OrderedDict[str, Any] = OrderedDict()
         # Per-file bitrate of the position being watched and which files have a live
         # viewer, so the advice answers for that item instead of an arbitrary default.
         self._key_bitrate_bps: OrderedDict[str, int] = OrderedDict()
@@ -781,6 +828,47 @@ class ParallelTelegramStreamManager:
             self._cancelled_post_seek_bytes += dropped
         else:
             self._abandoned_cancel_bytes += dropped
+        if job.session_id:
+            self._book_session_cancel_bytes(job.session_id, job.key, dropped)
+
+    def _book_session_cancel_bytes(self, session_id: str, marker: str, dropped: int) -> None:
+        """Accumulate one session's abandoned transfer, or retire the id as ambiguous.
+
+        The session name is the client's, so two viewers or one viewer who started a new
+        session can arrive under the same string. Blocks are fetched once per film, so an
+        id that shows up on a second stream key cannot be one session's transfer, and
+        adding the two would bill a stranger's bytes to whoever reports first. Such an id
+        is retired instead: both sessions then read "not measured", which is what the
+        server actually knows.
+        """
+        booked = self._session_cancel_bytes.get(session_id)
+        if booked is _SESSION_CANCEL_AMBIGUOUS:
+            return
+        if booked is not None and booked[0] != marker:
+            self._session_cancel_bytes[session_id] = _SESSION_CANCEL_AMBIGUOUS
+        else:
+            previous = 0 if booked is None else booked[1]
+            self._session_cancel_bytes[session_id] = (marker, previous + dropped)
+        self._session_cancel_bytes.move_to_end(session_id)
+        while len(self._session_cancel_bytes) > _SESSION_CANCEL_BYTES_TRACKED:
+            self._session_cancel_bytes.popitem(last=False)
+
+    def session_post_cancel_bytes(self, playback_session_id: Optional[str]) -> Optional[int]:
+        """Transfer this session caused the provider to finish after it stopped caring.
+
+        ``None`` means the server booked nothing for this session -- it is not a zero,
+        and a caller must not write one: a session that ended cleanly and a session
+        whose cancel cost three megabytes have to stay distinguishable.  The number is
+        the same evidence the process-wide ``cancelled_post_seek_bytes`` and
+        ``abandoned_cancel_bytes`` counters carry, split by the session that owns the
+        abandoned window, so the two cannot disagree about a byte.
+        """
+        if not playback_session_id:
+            return None
+        booked = self._session_cancel_bytes.get(playback_session_id)
+        if booked is None or booked is _SESSION_CANCEL_AMBIGUOUS:
+            return None
+        return booked[1]
 
     def _update_resident_gauge(self) -> None:
         get_transfer_metrics().set_cache_resident_bytes(self._current_cache_bytes)
@@ -823,6 +911,34 @@ class ParallelTelegramStreamManager:
         """
         if self._jobs.get((job.key, job.block_index)) is job:
             self._jobs.pop((job.key, job.block_index), None)
+        if job.account_id:
+            shared = self._fetches_by_block.get((job.account_id, job.cache_key,
+                                                 job.block_index))
+            if shared is job:
+                del self._fetches_by_block[(job.account_id, job.cache_key,
+                                            job.block_index)]
+
+    def _shared_fetch_locked(self, job_key: str, cur_blk: int, key: str,
+                             account_id: Optional[str],
+                             blk_len: int) -> Optional[_Job]:
+        """The attempt another task of this account already has running for this block.
+
+        Only a fetch still on its way is reusable. A finished attempt left its bytes in
+        the cache (or lost them to eviction), an abandoned one must not gain a reader, and
+        a job that left the queue cannot be woken -- each of those needs a fresh attempt,
+        exactly as it did before. The length check is what makes the join safe on content:
+        two readers of one block ask for the same bytes only while their totals agree.
+        """
+        if not account_id:
+            return None
+        job = self._fetches_by_block.get((account_id, key, cur_blk))
+        if job is None or job.key == job_key or job.future.done() or job.abandoned:
+            return None
+        if job.length != blk_len:
+            return None
+        if self._jobs.get((job.key, job.block_index)) is not job:
+            return None
+        return job
 
     def _release_job_locked(self, job: _Job) -> None:
         if job.key in self._running_jobs_by_key:
@@ -1446,8 +1562,8 @@ class ParallelTelegramStreamManager:
         if offset >= total or length == 0:
             return
 
-        effective_account_id = account_id or job_key
-        effective_job_key = f"{key}::{job_key}" if job_key else key
+        effective_account_id, effective_job_key = _stream_identity(
+            key, job_key, account_id)
 
         start_offset = offset
         end_offset = total if length is None else min(total, offset + length)
@@ -1461,7 +1577,7 @@ class ParallelTelegramStreamManager:
         plan = self._viewer_stream_buffer_plan(key, bitrate_bps, background, gov_snap)
         read_ahead_blocks = plan.read_ahead_blocks
 
-        consumer_token = _Consumer()
+        consumer_token = _Consumer(playback_session_id)
         registered_jobs: Dict[Tuple[str, int], _Job] = {}
         current_pinned: Optional[_CacheEntry] = None
         idle = _IdleTracker(get_transfer_metrics(), background)
@@ -1715,6 +1831,17 @@ class ParallelTelegramStreamManager:
             return e
         return None
 
+    @staticmethod
+    def _name_job_session(job: _Job, consumer_token: object) -> None:
+        """Which playback session opened this block, for whoever later abandons it.
+
+        The viewer that opened a shared block owns its abandoned transfer: a second
+        session joining a fetch already on its way reads bytes paid for once, so
+        booking them a second time would invent traffic nobody transferred.
+        """
+        if job.session_id is None:
+            job.session_id = getattr(consumer_token, "session_id", None)
+
     def _attach_demand_locked(
         self,
         key: str,
@@ -1732,7 +1859,8 @@ class ParallelTelegramStreamManager:
         self.on_cache_miss(key, cur_blk)
         blk_off = cur_blk * self.block_size
         blk_len = min(self.block_size, total - blk_off)
-        job = self._jobs.get(job_map_key)
+        job = self._jobs.get(job_map_key) or self._shared_fetch_locked(
+            job_key, cur_blk, key, account_id, blk_len)
         if job is not None:
             job.consumers.add(consumer_token)
             job.demand_consumers.add(consumer_token)
@@ -1740,6 +1868,7 @@ class ParallelTelegramStreamManager:
             # abandonment flag only stops a resume while nobody wants the block.
             job.abandoned = False
             registered_jobs[job_map_key] = job
+            self._name_job_session(job, consumer_token)
             if not background:
                 # A viewer needs this exact block now, even if background work
                 # started fetching it first: promote the shared job to viewer
@@ -1756,7 +1885,10 @@ class ParallelTelegramStreamManager:
             job.consumers.add(consumer_token)
             job.demand_consumers.add(consumer_token)
             self._jobs[job_map_key] = job
+            if account_id:
+                self._fetches_by_block[(account_id, key, cur_blk)] = job
             registered_jobs[job_map_key] = job
+            self._name_job_session(job, consumer_token)
         return job
 
     def _schedule_prefetch_locked(
@@ -1811,10 +1943,12 @@ class ParallelTelegramStreamManager:
             return
 
         ahead_job_key = (job_key, ahead_blk)
-        existing_job = self._jobs.get(ahead_job_key)
+        existing_job = self._jobs.get(ahead_job_key) or self._shared_fetch_locked(
+            job_key, ahead_blk, key, account_id, blk_len)
         if existing_job is not None:
             existing_job.consumers.add(consumer_token)
             registered_jobs[ahead_job_key] = existing_job
+            self._name_job_session(existing_job, consumer_token)
         else:
             new_job = _Job(
                 job_key, ahead_blk, blk_off, blk_len, fetch, priority=1,
@@ -1822,7 +1956,10 @@ class ParallelTelegramStreamManager:
             )
             new_job.consumers.add(consumer_token)
             self._jobs[ahead_job_key] = new_job
+            if account_id:
+                self._fetches_by_block[(account_id, key, ahead_blk)] = new_job
             registered_jobs[ahead_job_key] = new_job
+            self._name_job_session(new_job, consumer_token)
             self.on_prefetch_scheduled(key, ahead_blk)
 
     async def _release_registered_jobs(
@@ -1916,6 +2053,7 @@ class ParallelTelegramStreamManager:
                 if not job.future.done():
                     job.future.cancel()
             self._jobs.clear()
+            self._fetches_by_block.clear()
             # SEEK72 D5: count unserved cache entries as evicted_unused BEFORE
             # clearing, so close() doesn't silently drop unserved prefetched
             # blocks from the metrics balance.

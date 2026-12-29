@@ -466,8 +466,8 @@ class TestRangeGateway(FingerprintHarness):
             self.budget().fetch(0, 31)
 
     def test_a_truncated_response_is_retried_before_the_block_is_given_up(self):
-        # A short read is the one failure a second attempt can survive: the bytes
-        # were already reserved, so a retry costs only the block it replaces.
+        # A short read is the one failure a second attempt can survive, and the
+        # retry is charged for its own bytes before it sends them.
         self.resolver.drop_bytes = 16
 
         with patch.dict(os.environ, {"PHASH_BLOCK_ATTEMPTS": "2"}):
@@ -475,6 +475,8 @@ class TestRangeGateway(FingerprintHarness):
                 self.budget().fetch(0, 31)
 
         self.assertEqual(len(self.resolver.requested_ranges()), 2, "the block is retried once")
+        self.assertEqual([charge[0] for charge in self.ledger.charges], [PREFETCH, PREFETCH],
+                         "each attempt is charged before it sends")
         self.assertEqual(self.time.sleeps, [1.0], "the retry waits a second, not the whole job")
 
     def test_a_response_split_into_pieces_is_still_one_block(self):
@@ -574,12 +576,21 @@ class TestTransferLedgerFiles(FingerprintHarness):
 
         self.assertEqual(os.listdir(self.cache_dir_for()), [])
 
-    def test_a_failed_block_rename_leaves_no_temp_file_behind(self):
+    def test_a_failed_ledger_rename_costs_no_reservation(self):
         budget = self.cached_budget()
         self.module.os = FlakyOS(fail_on=2)
 
-        with self.assertRaises(OSError):
+        with self.assertRaisesRegex(RuntimeError, "budget exhausted"):
             budget.fetch(0, 31)
+
+        self.assertEqual(budget.bytes_read, 0)
+        self.assertEqual(os.listdir(budget.cache_dir), ["usage.json"])
+
+    def test_a_failed_block_rename_leaves_no_temp_file_behind(self):
+        budget = self.cached_budget()
+        self.module.os = FlakyOS(fail_on=3)
+
+        self.assertEqual(budget.fetch(0, 31), (31, SOURCE[:32]))
 
         self.assertEqual(os.listdir(budget.cache_dir), ["usage.json"])
 

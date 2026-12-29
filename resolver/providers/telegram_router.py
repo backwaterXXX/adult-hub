@@ -985,6 +985,7 @@ class TelegramAccountRouter:
 
         from resolver.providers.telegram_channel_access import (
             classify_telegram_access_exception,
+            SESSION_DEATH_NAMES,
             _previous_account_status,
         )
         from common.managed_sources import canonical_channel_id
@@ -995,6 +996,12 @@ class TelegramAccountRouter:
             # A concrete exception settles any half-open retry attempt on this pair.
             self._channel_retry_inflight.pop(pair_key, None)
         status, code, _channel_wide, safe_msg = classify_telegram_access_exception(exc)
+        if code == "session_error" and exc_type in SESSION_DEATH_NAMES:
+            # The channel penalty below is per pair, but a dead session fails every
+            # channel the account has not read yet. Dropping the cached authorization
+            # pass makes the next selection re-probe, so one failed read is enough.
+            from resolver.providers.telegram_authorization import invalidate
+            invalidate(valid_id)
 
         # Check FloodWait
         seconds = getattr(exc, "seconds", None)

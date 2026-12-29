@@ -1250,7 +1250,7 @@ class TestScheduledResolverRace(unittest.TestCase):
             backfill._fetch_phash_candidate_rows(conn, None, 5)
         off_sql, off_params = conn.queries[-1]
         self.assertNotIn("video_phash_jobs", off_sql)
-        self.assertEqual(off_params, (5,))
+        self.assertEqual(off_params, (1, 5, 5, 5))
         with self._env(True):
             backfill._fetch_phash_candidate_rows(conn, None, 5)
         on_sql, on_params = conn.queries[-1]
@@ -1259,6 +1259,38 @@ class TestScheduledResolverRace(unittest.TestCase):
         self.assertIn(PHASH_ALGORITHM_VERSION, on_params)
         self.assertIn(PHASH_DECODER_PROFILE, on_params)
         self.assertIn("phash-generation", on_params)
+        # The retry share is a property of the queue, not of the dedup variant that decorates it,
+        # so the guarded query must still carry the same four slot parameters as the plain one.
+        self.assertEqual(on_params[-4:], off_params)
+
+    def test_explicit_ids_only_add_the_foreign_job_guard(self):
+        import sync.scene_scraper_fingerprint_backfill as backfill
+        conn = ScheduledConn(self.store)
+        with self._env(False):
+            backfill._fetch_phash_candidate_rows(conn, ["telegram:-100:1:1"], 5)
+        off_sql, off_params = conn.queries[-1]
+        self.assertNotIn("video_phash_jobs", off_sql)
+        self.assertEqual(off_params, (["telegram:-100:1:1"],))
+        with self._env(True):
+            backfill._fetch_phash_candidate_rows(conn, ["telegram:-100:1:1"], 5)
+        on_sql, on_params = conn.queries[-1]
+        self.assertIn("video_phash_jobs", on_sql)
+        self.assertEqual(on_params[0], ["telegram:-100:1:1"])
+
+    def test_named_ids_keep_their_batch_without_retry_slots(self):
+        # A caller that names the films already chose them; the retry share exists to reach
+        # backlog the queue ordering would starve, so it must not filter an explicit batch.
+        import sync.scene_scraper_fingerprint_backfill as backfill
+        conn = ScheduledConn(self.store)
+        for flag in (False, True):
+            with self._env(flag):
+                backfill._fetch_phash_candidate_rows(conn, ["telegram:-100:1:1"], 5)
+            sql, params = conn.queries[-1]
+            self.assertIn("order by v.id", sql)
+            self.assertNotIn("greatest", sql)
+            self.assertNotIn("with candidates", sql)
+            self.assertNotIn("retry", sql)
+            self.assertEqual(len(params), 1 if not flag else 5)
 
     def _reset(self):
         self.store.downloads.clear()

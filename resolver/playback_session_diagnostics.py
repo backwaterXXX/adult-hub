@@ -242,6 +242,58 @@ def classify_session_root_cause(
     return "unknown", "Insufficient telemetry to attribute playback outcome"
 
 
+def _stated(value: Any) -> str:
+    """What a row actually names, and the empty string for what it does not."""
+    return "" if value is None else str(value).strip()
+
+
+def usage_row_ownership(row: dict[str, Any], *, device_id: Any, video_id: Any) -> str:
+    """Whether one usage row confirms, contradicts or cannot tell a session apart.
+
+    ``playback_session_id`` is a string the *player* chose, so two devices, two films or two
+    people can carry the same one.  A row that names this session's device or film and nothing
+    contradicting it belongs to it; a row naming a different device or a different film is
+    somebody else's traffic even when it also names this device, because the two claims cannot
+    both be about one session; a row naming neither is only attributable while nothing
+    contradicts, since handing it to every claimant would book the same bytes to each of them.
+    """
+    wanted_device, wanted_video = _stated(device_id), _stated(video_id)
+    stated_device, stated_video = _stated(row.get("device_id")), _stated(row.get("video_id"))
+    if ((wanted_device and stated_device and stated_device != wanted_device)
+            or (wanted_video and stated_video and stated_video != wanted_video)):
+        return "foreign"
+    if (wanted_device and stated_device == wanted_device) or (
+            wanted_video and stated_video == wanted_video):
+        return "own"
+    return "unstated"
+
+
+def _identifier_claimed_rows(
+    usage_rows: list[dict[str, Any]],
+    *,
+    session_id: str,
+    device_id: str,
+    video_id: Optional[str],
+) -> list[dict[str, Any]]:
+    """Rows naming this identifier, narrowed to the ones no other carrier can claim.
+
+    An empty answer means the identifier proves nothing here and the proximity rule below
+    still gets its chance; it never means "attach everything".
+    """
+    claimed = [row for row in usage_rows if _stated(row.get("playback_session_id")) == session_id]
+    if not claimed:
+        return []
+    owners = [usage_row_ownership(row, device_id=device_id, video_id=video_id) for row in claimed]
+    if "foreign" not in owners:
+        # Nothing in the window says these rows are anybody else's, so the identifier still
+        # answers on its own and no session loses its traffic.
+        return claimed
+    # A second session carries this identifier too, so only the rows that confirm this one are
+    # attached; the contradicted rows and the ones naming nothing are left out rather than
+    # counted twice.
+    return [row for row, owner in zip(claimed, owners) if owner == "own"]
+
+
 def _correlate_usage_rows(
     usage_rows: list[dict[str, Any]],
     *,
@@ -251,9 +303,12 @@ def _correlate_usage_rows(
     ended_epoch: float,
     duration_ms: Optional[int],
 ) -> list[dict[str, Any]]:
-    matched = [r for r in usage_rows if r.get("playback_session_id") == session_id]
-    if matched:
-        return matched
+    wanted = _stated(session_id)
+    if wanted:
+        attributed = _identifier_claimed_rows(
+            usage_rows, session_id=wanted, device_id=device_id, video_id=video_id)
+        if attributed:
+            return attributed
     window_s = max(120.0, min(14400.0, float(duration_ms or 0) / 1000.0 + 30.0))
     win_start = ended_epoch - window_s
     win_end = ended_epoch + 15.0
@@ -262,11 +317,26 @@ def _correlate_usage_rows(
         ts_val = row.get("ts_epoch")
         if ts_val is None or ts_val < win_start or ts_val > win_end:
             continue
+        # A row that names a *different* session is that session's, however close it sits:
+        # proximity is a fallback for traffic nobody labelled, not a way to share it out.
+        stated_session = _stated(row.get("playback_session_id"))
+        if wanted and stated_session and stated_session != wanted:
+            continue
         if device_id and row.get("device_id") and row.get("device_id") != device_id:
             continue
         if video_id and row.get("video_id") and row.get("video_id") != video_id:
             continue
-        if device_id or video_id:
+        # The window is anchored on the report's own timestamp, which is the instant
+        # it *arrived*: a set-top that replayed its film days earlier, or a box that
+        # queued the report offline, would otherwise borrow whatever another viewer
+        # did at that moment.  So proximity alone never matches - the row has to
+        # confirm the session it is being attached to, on device or on film.
+        confirmed = (
+            bool(device_id) and row.get("device_id") == device_id
+        ) or (
+            bool(video_id) and row.get("video_id") == video_id
+        )
+        if confirmed:
             out.append(row)
     return out
 
@@ -418,10 +488,13 @@ def read_playback_sessions(
 
     ff_vals = [s["first_frame_ms"] for s in filtered if s["first_frame_ms"] is not None]
     seek_vals = [s["seek_resume_avg_ms"] for s in filtered if s["seek_resume_avg_ms"] is not None]
+    # No released client reports post_cancel_bytes at all, so an all-NULL window is the
+    # normal state, not an empty one. Summing NULL as 0 here would print "0 B" on the
+    # admin card for a fleet that never measured the number.
+    post_cancel_vals = [s["post_cancel_bytes"] for s in filtered if s["post_cancel_bytes"] is not None]
     total_dur_ms = sum(s["playback_duration_ms"] or 0 for s in filtered)
     total_rebuffers = sum(s["rebuffer_count"] for s in filtered)
     total_rebuffer_ms = sum(s["rebuffer_duration_ms"] for s in filtered)
-    total_post_cancel = sum(s["post_cancel_bytes"] or 0 for s in filtered)
 
     return {
         "ok": True,
@@ -436,7 +509,7 @@ def read_playback_sessions(
             "stalls_per_hour": compute_stalls_per_hour(total_rebuffers, total_dur_ms),
             "rebuffer_count": total_rebuffers,
             "rebuffer_duration_ms": total_rebuffer_ms,
-            "post_cancel_bytes": total_post_cancel,
+            "post_cancel_bytes": sum(post_cancel_vals) if post_cancel_vals else None,
             "cause_counts": cause_counts,
         },
         "server_buffer_advice": live_snap.get("stream_advice"),

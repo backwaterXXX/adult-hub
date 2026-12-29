@@ -74,6 +74,7 @@ from resolver.providers.telegram_config import (
 )
 from resolver.providers.telegram_download import (
     LEGAL_REQUEST_SIZES,  # noqa: F401 - compatibility export
+    _check_declared_span,
     _close_global_stream_manager,
     _download_block,
     _download_sequential,
@@ -485,14 +486,17 @@ class ChannelRestrictedError(Exception):
     """Raised when Telegram marks a channel entity as restricted."""
 
 
-async def _stream_sequential_metered(client, download_target, *, offset: int, length):
+async def _stream_sequential_metered(client, download_target, *, offset: int, length,
+                                     declared_size: Optional[int] = None):
     """SEEK72 D1 + SEEK75 R1 + SEEK79 B2/B3: sequential download with correct
     byte accounting and idle tracking.
 
     R1 fix: ``dropped`` must exclude bytes already delivered to the client
     via ``yield``. On interruption (error or ``aclose()``), only the
     undelivered portion of the attempt payload is counted as dropped:
-    ``dropped = max(0, attempt_payload - delivered)``.
+    ``dropped = max(0, attempt_payload - delivered)``.  N2912 W1 extends the
+    same rule to successful steps: alignment skip and tail trim are delivered
+    to no reader and must close the payload ledger.
 
     SEEK79 B2: registers as a ``"sequential"`` playback stream so
     ``idle_measurement`` distinguishes it from ``"no_active_playback_stream"``.
@@ -502,6 +506,10 @@ async def _stream_sequential_metered(client, download_target, *, offset: int, le
 
     Extracted from ``_download_range_once`` to keep its cyclomatic complexity
     within the lint limit.
+
+    ``declared_size`` is the file size the resolve behind this request produced.
+    When the provider stops before the requested window and that window still sits
+    inside it, the read fails as a source loss instead of ending the stream short.
     """
     from common.transfer_priority import current_transfer_role
     from resolver.transfer_metrics import (
@@ -516,6 +524,7 @@ async def _stream_sequential_metered(client, download_target, *, offset: int, le
     gen = _download_sequential(
         client, download_target, offset=offset, length=length
     )
+    delivered = 0
     try:
         while True:
             # SEEK79 B3: mark demand_in_flight before fetching.
@@ -528,7 +537,9 @@ async def _stream_sequential_metered(client, download_target, *, offset: int, le
             try:
                 chunk = await gen.__anext__()
             except StopAsyncIteration:
-                end_provider_attempt(token)  # success: payload not dropped
+                dropped = end_provider_attempt(token)
+                if dropped > 0:
+                    metrics.add_provider_dropped(dropped, role)
                 break
             except BaseException:
                 dropped = end_provider_attempt(token)
@@ -536,11 +547,22 @@ async def _stream_sequential_metered(client, download_target, *, offset: int, le
                     metrics.add_provider_dropped(dropped, role)
                 raise
             else:
-                # Success: bytes fetched in this step are delivered below.
-                end_provider_attempt(token)
+                # N2912 W1: an aligned or trimmed step pulls more than it
+                # delivers -- the leading skip and the trailing trim reach the
+                # process and no reader. They are dropped bytes, not invisible
+                # ones, so the payload ledger closes against the provider.
+                fetched = end_provider_attempt(token)
+                wasted = fetched - len(chunk)
+                if wasted > 0:
+                    metrics.add_provider_dropped(wasted, role)
             metrics.add_client_bytes(len(chunk), role)
             metrics.note_playback_yield()
+            delivered += len(chunk)
             yield chunk
+        # The stream ended on its own. If the window it was asked for sits inside
+        # the size this document just declared, that end is a lie: a source that
+        # vanished mid-range has to fail instead of closing the response short.
+        _check_declared_span(offset, length, delivered, declared_size, metrics, role)
     finally:
         # SEEK79 B2: unregister sequential stream.
         metrics.note_playback_stream_close(mode="sequential")
@@ -1157,7 +1179,8 @@ class TelegramProvider(BaseProvider):
 
             if not use_parallel:
                 async for chunk in _stream_sequential_metered(
-                    client, download_target, offset=offset or 0, length=length
+                    client, download_target, offset=offset or 0, length=length,
+                    declared_size=total,
                 ):
                     yield chunk
                 return

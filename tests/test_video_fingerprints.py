@@ -576,7 +576,9 @@ if __name__ == "__main__":
 
 class TestBlockRetry(unittest.TestCase):
     def _budget(self, client):
-        budget = FingerprintBudget("telegram:-1001234567890:42:999", budget=1024 * 1024)
+        # One block costs one reservation per attempt, so a job that must survive
+        # ``block_attempts()`` stalls has to be able to pay for all of them.
+        budget = FingerprintBudget("telegram:-1001234567890:42:999", budget=4 * 1024 * 1024)
         budget.total_size = 1024 * 1024
         budget.http_client = client
         return budget

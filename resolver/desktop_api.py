@@ -63,6 +63,7 @@ from resolver.playback_attempts import record_playback_attempt
 from resolver.usage_stats import (
     KIND_PLAYBACK,
     KIND_PREWARM,
+    bind_playback_session_id,
     client_from_request,
     record_playback_progress_event,
     record_playback_quality_event,
@@ -1800,6 +1801,9 @@ _PLAYBACK_QUALITY_OPTIONAL_TEXT = {
     "video_id": 160,
     "buffer_profile": 32,
 }
+#: One session can never be worth more transfer than this; a number outside it comes
+#: from a broken client or a broken counter, and a stored row has to stay readable.
+_PLAYBACK_QUALITY_POST_CANCEL_MAX = 10_000_000_000
 _PLAYBACK_QUALITY_PLATFORMS = frozenset({"web", "desktop", "android_tv", "android", "unknown"})
 _PLAYBACK_QUALITY_ERROR_CATEGORIES = frozenset({"decoder", "network", "http", "none", "unknown"})
 
@@ -1817,7 +1821,7 @@ def _playback_quality_diagnostics(payload: dict[str, Any]) -> dict[str, Any]:
     out: dict[str, Any] = {}
     int_limits = {
         "playback_duration_ms": 86_400_000,
-        "post_cancel_bytes": 10_000_000_000,
+        "post_cancel_bytes": _PLAYBACK_QUALITY_POST_CANCEL_MAX,
         "bitrate_bps": 500_000_000,
     }
     for name, maximum in int_limits.items():
@@ -1847,6 +1851,31 @@ def _playback_quality_diagnostics(payload: dict[str, Any]) -> dict[str, Any]:
     if err_cat is not None:
         out["error_category"] = err_cat
     return out
+
+
+def _server_post_cancel_bytes(session_id: str) -> int | None:
+    """What the resolver itself measured for this session's abandoned transfer.
+
+    No released player reports ``post_cancel_bytes``, and the transfer the field
+    describes is paid for on the server, so the server books its own number.  A session
+    with no measured cost answers NULL, which is not the claim of a zero nobody
+    measured, and a client that does report the field is never overwritten here.
+    """
+    try:
+        from resolver.providers.telegram_download import _global_stream_manager
+    except Exception:
+        return None
+    reader = getattr(_global_stream_manager, "session_post_cancel_bytes", None)
+    if reader is None:
+        return None
+    try:
+        measured = reader(session_id)
+    except Exception:
+        # Telemetry must not cost a session its whole report.
+        return None
+    if type(measured) is not int or not 0 < measured <= _PLAYBACK_QUALITY_POST_CANCEL_MAX:
+        return None
+    return measured
 
 
 def _validate_playback_quality_payload(payload: dict[str, Any]) -> tuple[str, dict[str, Any]]:
@@ -2123,6 +2152,9 @@ async def post_playback_quality(request: Request) -> JSONResponse:
                     if session_db_id else ""
                 )
             client_ip, user_agent = client_from_request(request)
+            # Absent stays NULL: a session that cancelled and cost nothing is a different
+            # claim from one nobody measured, and a client number is never overwritten.
+            metrics.setdefault("post_cancel_bytes", _server_post_cancel_bytes(session_id))
             record_playback_quality_event(
                 conn,
                 session_id=session_id,
@@ -2574,6 +2606,7 @@ async def play_stream_direct(
         record_usage_event(KIND_PLAYBACK, clean_id, 404, client_ip=client_ip, user_agent=user_agent,
                            device_id=getattr(request.state, "usage_device_id", None),
                            detail="video not found or unavailable",
+                           playback_session_id=bind_playback_session_id(request),
                            start_ms=None if request.state.usage_start is None else
                            max(0, round((time.monotonic() - request.state.usage_start) * 1000)))
         return _api_response(
