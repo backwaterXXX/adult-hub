@@ -4,6 +4,8 @@ from __future__ import annotations
 from typing import List
 import logging
 
+from sync.provider_common import record_failure
+
 logger = logging.getLogger(__name__)
 
 
@@ -236,11 +238,9 @@ def _backfill_pbc(conn, limit, sleep, fetch, search, _core):
             if _store_performer(conn, name, fetch, search, _core, lock_profile_enrichment, get_override_fields):
                 updated += 1
         except Exception as e:
-            try:
-                _core.record_attempt(conn, "performer", _core.entity_key(name), "pbc", "error", error=e)
-            except Exception:
-                _core.logger.debug("Could not save PBC retry state for %r", name)
-            _core.logger.warning("backfill_pbc(%r) failed: %s", name, e)
+            record_failure(_core.logger, conn=conn, entity_type="performer",
+                           key=_core.entity_key(name), source="pbc", error=e,
+                           message="backfill_pbc(%r) failed", args=(name,), record=_core.record_attempt)
             continue
     if checked:
         _core.logger.info("PBC performer backfill: checked=%d records_written=%d", checked, updated)

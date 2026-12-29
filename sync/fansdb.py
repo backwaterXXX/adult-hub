@@ -25,6 +25,7 @@ from common.performer_catalog import normalize_name
 from common.performer_profiles import get_override_fields, lock_profile_enrichment
 
 from sync.provider_common import (
+    HttpStatusError,
     decode_http_payload,
     empty_profile_read,
     link_aliases,
@@ -32,6 +33,7 @@ from sync.provider_common import (
     merge_stored_aliases,
     normalize_provider_uuid,
     pause_between_requests,
+    record_failure,
     performer_aliases,
     profile_read_result,
     resolve_api_token,
@@ -138,7 +140,7 @@ def _post_performer_query(headers: dict, payload: dict, http_post: Optional[Call
         if status_code is None and isinstance(raw, dict):
             status_code = raw.get("status_code") or raw.get("status")
         if status_code is not None and status_code != 200:
-            raise RuntimeError(f"FansDB HTTP error {status_code}")
+            raise HttpStatusError("FansDB", status_code)
         data = _decode_http_payload(raw)
         if data is None and not (isinstance(raw, dict) and "data" in raw):
             raise RuntimeError("FansDB returned invalid or unparseable response")
@@ -150,7 +152,7 @@ def _post_performer_query(headers: dict, payload: dict, http_post: Optional[Call
         )
         status_code = getattr(resp, "status_code", 200)
         if status_code != 200:
-            raise RuntimeError(f"FansDB HTTP error {status_code}")
+            raise HttpStatusError("FansDB", status_code)
         return resp.json()
     return None
 
@@ -235,7 +237,7 @@ def search_performer(  # noqa: C901
         if performers is None or not isinstance(performers, list):
             raise RuntimeError("FansDB response missing performers list")
     except Exception as e:
-        logger.warning("FansDB search_performer(%r) request failed: %s", name, e)
+        logger.debug("FansDB search_performer(%r) request failed: %s", name, e)
         if raise_on_error:
             raise
         return None
@@ -370,11 +372,9 @@ def backfill_fansdb(
                         name, bool(info.get("birth") or ""), bool(info.get("nationality") or ""),
                         len(info.get("aliases") or []), bool(info.get("photo") or ""))
         except Exception as e:
-            try:
-                record_attempt(conn, "performer", entity_key(name), "fansdb", "error", error=e)
-            except Exception:
-                logger.debug("Could not save FansDB retry state for %r", name)
-            logger.warning("backfill_fansdb(%r) failed: %s", name, e)
+            record_failure(logger, conn=conn, entity_type="performer",
+                           key=entity_key(name), source="fansdb", error=e,
+                           message="backfill_fansdb(%r) failed", args=(name,), record=record_attempt)
 
     if checked:
         logger.info("FansDB performer backfill: checked=%d enriched=%d", checked, updated)

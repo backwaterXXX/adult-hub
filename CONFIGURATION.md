@@ -301,6 +301,48 @@ When a run finds the sync pass holding the lock, the schedule records
 `skipped_overlap` ("Previous run still active") and retries after about two minutes instead of
 waiting for the full interval. A run an operator queued in the meantime always wins.
 
+### 2.8 External Source Fates & Hold Windows
+
+| Variable | Default | Description |
+| :--- | :--- | :--- |
+| `EXTERNAL_SOURCE_HOLD_SECONDS` | `21600` | How long a source that stopped answering (transport failure, HTTP 5xx, flood-wait, revoked credentials, disabled source) holds its records instead of burning retries on them. Clamped to 60–604800; anything that is not a positive number keeps the shipped default. |
+| `EXTERNAL_SOURCE_ERROR_MAX_STREAK` | `6` | Consecutive failures after which an unclassified error stops walking the backoff ladder and is filed as `exhausted` for 30 days — the window `no_match` already earns. Clamped to 2–1000. |
+
+Both knobs change only how long a record waits. Neither needs a migration.
+
+**What a decision is.** Every fate is one row in `automation_decisions` with
+`kind='source_attempt'`, `actor='source-fate'`, `decision='defer'`, `changed=false`
+and `proposal_id=NULL`, so it is a note about an automatic choice rather than a
+proposal, and it cannot move a qualification onto an administrator. The three rule
+ids (`defer.source_quarantine`, `defer.source_exhausted`,
+`defer.source_unsupported`) are registered in `common/automation_attention.py` as
+`WAITING`: the system is holding the work, nobody owes it a click. `details` carries
+the facts that explain the row — `entity_type`, `source`, `cause`, `fate`, `scope`,
+`error_streak`, `recheck_seconds`, a sanitized `last_error_code` and a `note` of at
+most 160 characters. No credential, URL or response body is ever stored.
+
+**Two scopes, so one outage costs one row.** `scope='source'` files a single episode
+per hold window however many films or performers the outage touched. `scope='record'`
+belongs to one entity and is filed only when that entity crosses a line: a fate that
+changed, or the last retry turning into `exhausted`. A provider that is down for a
+day is therefore a handful of rows and one warning, not one per record.
+
+**When it ends.** The horizon is a `next_attempt_at` value on
+`external_metadata_attempts` and never a status column, so the pools that already run
+on `next_attempt_at <= CURRENT_TIMESTAMP` take the row back without anyone editing it.
+Any answer from the source closes the journal row: `reverted_at` is stamped and
+`reverted_by` names the reason — `source-fate:answered` when the source replies,
+`source-fate:superseded` when a different failure took over, `source-fate:released`
+for an operator. `release_source_fate(conn, source=..., actor=...)` lifts a hold
+without rewriting history.
+
+**Retention.** `common/history_retention.py` prunes an
+`external_metadata_attempts` row ten days after its horizon passed and never touches
+`automation_decisions`, so the journal keeps the reasoning while the register stays
+small. The rows it keeps are each worth reading: one per record per transition, plus
+at most about four source episodes a day for a provider that is genuinely down.
+Nothing is swept aside, and no row waits for a human to delete it.
+
 ---
 
 ## 3. Supported Deployment Topologies

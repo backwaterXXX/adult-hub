@@ -20,7 +20,10 @@ FAILURE_MESSAGES = {
     "artwork_destination_unsafe": "The artwork destination is unsafe, so no file was written.",
     "artwork_source_unavailable": "The video could not be read to generate artwork.",
     "artwork_frame_extraction_failed": "Could not extract an artwork frame from the video.",
-    "attempts_exhausted": "The job was abandoned by dead workers too many times and will not run again automatically. Retry it from the task view.",
+    "attempts_exhausted": "The job was abandoned by dead workers and retired after burning its "
+                          "claim budget, so it cannot wedge the single worker. The retired row "
+                          "blocks nothing: the next pass that finds the same work files it again "
+                          "on its own. Retrying it from the task view only starts that sooner.",
 }
 
 _SAFE_CODES = frozenset(FAILURE_MESSAGES)

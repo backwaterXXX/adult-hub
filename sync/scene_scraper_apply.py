@@ -13,6 +13,7 @@ logger = logging.getLogger(__name__)
 from sync.scene_scraper_models import ScrapedScene  # noqa: E402
 
 from sync import scene_scrapers as _core  # noqa: E402
+from sync.provider_common import record_failure  # noqa: E402
 
 def _scene_match_provenance(scene: ScrapedScene) -> Tuple[str, str, str, float]:
     """Return safe, bounded provenance fields for persistence on the video row."""
@@ -381,12 +382,10 @@ def _link_artwork_for_video(conn: Any, media_dir: Path, video_id: Any, external_
         if _core.record_attempt:
             _core.record_attempt(conn, "video", video_id, attempt_source, outcome)
     except Exception as exc:
-        if _core.record_attempt:
-            try:
-                _core.record_attempt(conn, "video", video_id, attempt_source, "error", error=exc)
-            except Exception:
-                _core.logger.debug("Could not save linked artwork retry state for %s", video_id)
-        _core.logger.warning("Linked scene artwork lookup failed for %s (%s)", video_id, type(exc).__name__)
+        record_failure(_core.logger, conn=conn, entity_type="video", key=video_id,
+                       source=attempt_source, error=exc,
+                       message="Linked scene artwork lookup failed for %s (%s)",
+                       args=(video_id, type(exc).__name__), record=_core.record_attempt)
     return updated
 
 
