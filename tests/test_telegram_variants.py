@@ -23,6 +23,17 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 from telethon.tl import types
 
+try:
+    from tests import pg_helper
+except ImportError:  # pragma: no cover - direct unittest discover -s tests
+    import pg_helper
+
+# The variants endpoints resolve their source candidates through the catalog, so
+# without a bound URL they answer 503 and every HTTP case here fails on an
+# unrelated missing dependency. Bind it the way the other resolver-HTTP modules
+# do; assertions stay exactly as written.
+if pg_helper.TEST_URL:
+    os.environ["DATABASE_URL"] = pg_helper.TEST_URL
 
 from resolver.providers.telegram_variants import (
     extract_message_variants,
@@ -534,7 +545,9 @@ class TestHttpVariantsEndpoints(unittest.TestCase):
                     attempts += 1
                     if attempts == 1:
                         raise FileReferenceExpiredError("file reference expired")
-                    yield b"REFRESHED_CHUNK"
+                    # A 3 MB document must be able to fill the whole 100-byte window:
+                    # stopping short is a source loss, not a finished read.
+                    yield b"REFRESHED_CHUNK" * 7
 
                 with patch("resolver.providers.telegram._download_sequential", side_effect=fake_seq_dl):
                     with patch("resolver.providers.telegram._evict_cached_message") as mock_evict:
@@ -544,7 +557,7 @@ class TestHttpVariantsEndpoints(unittest.TestCase):
                                 chunks.append(chunk)
 
                         asyncio.run(run_dl())
-                        self.assertEqual(chunks, [b"REFRESHED_CHUNK"])
+                        self.assertEqual(chunks, [b"REFRESHED_CHUNK" * 7])
                         self.assertEqual(attempts, 2)
                         mock_evict.assert_called_with(self.channel_id, 42)
 

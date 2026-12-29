@@ -574,12 +574,21 @@ class TestTransferLedgerFiles(FingerprintHarness):
 
         self.assertEqual(os.listdir(self.cache_dir_for()), [])
 
-    def test_a_failed_block_rename_leaves_no_temp_file_behind(self):
+    def test_a_failed_ledger_rename_costs_no_reservation(self):
         budget = self.cached_budget()
         self.module.os = FlakyOS(fail_on=2)
 
-        with self.assertRaises(OSError):
+        with self.assertRaisesRegex(RuntimeError, "budget exhausted"):
             budget.fetch(0, 31)
+
+        self.assertEqual(budget.bytes_read, 0)
+        self.assertEqual(os.listdir(budget.cache_dir), ["usage.json"])
+
+    def test_a_failed_block_rename_leaves_no_temp_file_behind(self):
+        budget = self.cached_budget()
+        self.module.os = FlakyOS(fail_on=3)
+
+        self.assertEqual(budget.fetch(0, 31), (31, SOURCE[:32]))
 
         self.assertEqual(os.listdir(budget.cache_dir), ["usage.json"])
 

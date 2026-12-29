@@ -6,6 +6,8 @@ import time
 from typing import Optional
 import logging
 
+from resolver.providers.telegram_errors import TelegramSourceTruncated
+
 logger = logging.getLogger(__name__)
 
 # Failures that break an in-flight read at the transport level (a dropped link),
@@ -294,6 +296,36 @@ async def _download_sequential(
                 break
     finally:
         await _close_download_iterator(iterator)
+
+
+def _check_declared_span(offset, length, delivered, declared_size, metrics, role) -> None:
+    """Make a provider stop inside the declared file a fault, not a clean end."""
+    fault = _truncation_fault(offset, length, delivered, declared_size)
+    if fault is None:
+        return
+    metrics.note_provider_event(role, "disconnect")
+    logger.warning("Telegram source stopped mid-range: %s", fault)
+    raise TelegramSourceTruncated(fault)
+
+
+def _truncation_fault(offset: int, length: Optional[int], delivered: int,
+                      declared_size: Optional[int]) -> Optional[str]:
+    """Message when the stream ended short inside the declared size, else None.
+
+    A window that reaches past the declared end stops short legitimately: the tail
+    is all the file has. Only a stop before ``declared_size`` contradicts the
+    metadata the response was justified by, and passing that off as a finished
+    stream is what hides a source that vanished mid-range.
+    """
+    if declared_size is None or length is None or delivered >= length:
+        return None
+    declared = int(declared_size)
+    start = max(0, int(offset))
+    if start + length > declared:
+        return None
+    missing = length - delivered
+    return (f"requested {length} bytes from offset {start}: source ended at "
+            f"{start + delivered} with {missing} bytes missing inside a declared size of {declared}")
 
 
 def _plan_download(offset: int, length: Optional[int], request_size: Optional[int]):

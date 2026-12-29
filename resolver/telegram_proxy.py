@@ -58,9 +58,23 @@ def _heartbeat_interval_seconds() -> float:
     return max(0.05, min(60.0, value))
 
 
-async def _heartbeat_loop(services: TelegramProxyServices, handle: str) -> None:
+async def _heartbeat_loop(services: TelegramProxyServices, handle: str, *,
+                          disconnect_event=None) -> None:
+    """Keep the lease warm while the stream lives, and retire it once the client left.
+
+    The loop is cancelled by the stream's own cleanup; a request that was abandoned
+    before that cleanup can run has no other owner, and a renewal that outlives the
+    connection parks every background queue for as long as the task lives.
+    """
     while True:
         await services.asyncio.sleep(_heartbeat_interval_seconds())
+        if disconnect_event is not None and disconnect_event.is_set():
+            try:
+                await services.asyncio.to_thread(
+                    telegram_playback_activity.end_playback, handle)
+            except Exception:
+                _LOGGER.debug("Ignored exception retiring playback lease", exc_info=True)
+            return
         try:
             await services.asyncio.to_thread(telegram_playback_activity.refresh_playback, handle)
         except Exception:
@@ -400,9 +414,11 @@ async def _open_first_chunk(  # noqa: C901 - legacy + disconnect-race branches
 
 
 async def _tg_gen(services: TelegramProxyServices, iterator, ref: str, playback_handle,
-                  first_chunk: bytes = b"", *, heartbeat_task=None, role: str = "playback"):
+                  first_chunk: bytes = b"", *, heartbeat_task=None, role: str = "playback",
+                  disconnect_event=None):
     if playback_handle and heartbeat_task is None:
-        heartbeat_task = services.asyncio.create_task(_heartbeat_loop(services, playback_handle))
+        heartbeat_task = services.asyncio.create_task(
+            _heartbeat_loop(services, playback_handle, disconnect_event=disconnect_event))
 
     try:
         if first_chunk:
@@ -491,6 +507,12 @@ async def proxy_telegram_response(  # noqa: C901 - lease lifecycle and truthfuln
     lease_transferred = False
     disconnect_event = None
     disconnect_watcher_task = None
+    receive = getattr(request, "receive", None)
+    if callable(receive) and not is_head:
+        # The event exists before the lease so the heartbeat loop can see the
+        # client leaving; exactly one reader of the ASGI receive channel is
+        # started below, before the first chunk is awaited.
+        disconnect_event = services.asyncio.Event()
     try:
         if role == "playback" and not is_head and transfer_priority.priority_enabled():
             # The lease starts before file_size/first block, so startup and a
@@ -498,7 +520,8 @@ async def proxy_telegram_response(  # noqa: C901 - lease lifecycle and truthfuln
             playback_handle = await _begin_playback_lease(services)
             if playback_handle:
                 heartbeat_task = services.asyncio.create_task(
-                    _heartbeat_loop(services, playback_handle))
+                    _heartbeat_loop(services, playback_handle,
+                                    disconnect_event=disconnect_event))
 
         rng_raw = request.headers.get("range")
         # File-size probe is only required when the client requests a range; normal playback streams safely without it.
@@ -535,9 +558,7 @@ async def proxy_telegram_response(  # noqa: C901 - lease lifecycle and truthfuln
         # immediately instead of holding queue slots until the first block
         # completes.  The same watcher/event is handed to the streaming response
         # below, keeping exactly one reader of the ASGI receive channel.
-        receive = getattr(request, "receive", None)
-        if callable(receive) and not is_head:
-            disconnect_event = services.asyncio.Event()
+        if disconnect_event is not None and callable(receive):
             disconnect_watcher_task = services.asyncio.create_task(
                 _watch_for_disconnect(receive, disconnect_event))
 
@@ -560,14 +581,15 @@ async def proxy_telegram_response(  # noqa: C901 - lease lifecycle and truthfuln
                 playback_handle = await _start_playback(services, ref, total)
                 if playback_handle:
                     heartbeat_task = services.asyncio.create_task(
-                        _heartbeat_loop(services, playback_handle))
+                        _heartbeat_loop(services, playback_handle,
+                                        disconnect_event=disconnect_event))
         elif role == "playback":
             # Feature disabled: keep the old post-first-chunk lease behaviour.
             playback_handle = await _start_playback(services, ref, total)
 
         body = _tg_gen(
             services, iterator, ref, playback_handle, first_chunk,
-            heartbeat_task=heartbeat_task, role=role,
+            heartbeat_task=heartbeat_task, role=role, disconnect_event=disconnect_event,
         )
         response_kwargs = {}
         if disconnect_event is not None:

@@ -230,6 +230,24 @@ def _validate_stream_request(
         raise ValueError(f"total must be non-negative, got {total}")
 
 
+def _stream_identity(
+    key: str, job_key: Optional[str], account_id: Optional[str],
+) -> Tuple[Optional[str], str]:
+    """``(account, queue key)`` for one reader.
+
+    A caller may reuse one ``job_key`` across accounts. The queue slot, the worker caps
+    and the shared-fetch index are all per-account, so a queue key that drops the account
+    would let two accounts meet on one attempt. Where the caller already passes
+    ``job_key == account_id`` (the provider does) the key stays exactly as it was.
+    """
+    effective_account_id = account_id or job_key
+    if job_key and account_id and account_id != job_key:
+        return effective_account_id, f"{key}::{account_id}::{job_key}"
+    if job_key:
+        return effective_account_id, f"{key}::{job_key}"
+    return effective_account_id, key
+
+
 def _validate_fetched_block(job: _Job, data: object) -> bytes:
     if not isinstance(data, (bytes, bytearray)):
         raise TypeError(f"fetch must return bytes, got {type(data).__name__}")
@@ -330,6 +348,12 @@ class ParallelTelegramStreamManager:
         self._mem_cond: asyncio.Condition = asyncio.Condition(self._lock)
 
         self._jobs: Dict[Tuple[str, int], _Job] = {}
+        # One in-flight fetch per (account, block), whichever job key asked for it.
+        # ``_jobs`` is keyed by ``(job_key, block)`` while the bytes live under
+        # ``(key, block)``, so without this index two tasks of the same account reading
+        # the same window each pay the provider for the identical block. The account is
+        # part of the key on purpose: an attempt is never handed to another account.
+        self._fetches_by_block: Dict[Tuple[str, str, int], _Job] = {}
         self._running_jobs_by_key: Dict[str, int] = defaultdict(int)
         self._running_jobs_by_account: Dict[str, int] = defaultdict(int)
         self._active_workers: int = 0
@@ -823,6 +847,34 @@ class ParallelTelegramStreamManager:
         """
         if self._jobs.get((job.key, job.block_index)) is job:
             self._jobs.pop((job.key, job.block_index), None)
+        if job.account_id:
+            shared = self._fetches_by_block.get((job.account_id, job.cache_key,
+                                                 job.block_index))
+            if shared is job:
+                del self._fetches_by_block[(job.account_id, job.cache_key,
+                                            job.block_index)]
+
+    def _shared_fetch_locked(self, job_key: str, cur_blk: int, key: str,
+                             account_id: Optional[str],
+                             blk_len: int) -> Optional[_Job]:
+        """The attempt another task of this account already has running for this block.
+
+        Only a fetch still on its way is reusable. A finished attempt left its bytes in
+        the cache (or lost them to eviction), an abandoned one must not gain a reader, and
+        a job that left the queue cannot be woken -- each of those needs a fresh attempt,
+        exactly as it did before. The length check is what makes the join safe on content:
+        two readers of one block ask for the same bytes only while their totals agree.
+        """
+        if not account_id:
+            return None
+        job = self._fetches_by_block.get((account_id, key, cur_blk))
+        if job is None or job.key == job_key or job.future.done() or job.abandoned:
+            return None
+        if job.length != blk_len:
+            return None
+        if self._jobs.get((job.key, job.block_index)) is not job:
+            return None
+        return job
 
     def _release_job_locked(self, job: _Job) -> None:
         if job.key in self._running_jobs_by_key:
@@ -1446,8 +1498,8 @@ class ParallelTelegramStreamManager:
         if offset >= total or length == 0:
             return
 
-        effective_account_id = account_id or job_key
-        effective_job_key = f"{key}::{job_key}" if job_key else key
+        effective_account_id, effective_job_key = _stream_identity(
+            key, job_key, account_id)
 
         start_offset = offset
         end_offset = total if length is None else min(total, offset + length)
@@ -1732,7 +1784,8 @@ class ParallelTelegramStreamManager:
         self.on_cache_miss(key, cur_blk)
         blk_off = cur_blk * self.block_size
         blk_len = min(self.block_size, total - blk_off)
-        job = self._jobs.get(job_map_key)
+        job = self._jobs.get(job_map_key) or self._shared_fetch_locked(
+            job_key, cur_blk, key, account_id, blk_len)
         if job is not None:
             job.consumers.add(consumer_token)
             job.demand_consumers.add(consumer_token)
@@ -1756,6 +1809,8 @@ class ParallelTelegramStreamManager:
             job.consumers.add(consumer_token)
             job.demand_consumers.add(consumer_token)
             self._jobs[job_map_key] = job
+            if account_id:
+                self._fetches_by_block[(account_id, key, cur_blk)] = job
             registered_jobs[job_map_key] = job
         return job
 
@@ -1811,7 +1866,8 @@ class ParallelTelegramStreamManager:
             return
 
         ahead_job_key = (job_key, ahead_blk)
-        existing_job = self._jobs.get(ahead_job_key)
+        existing_job = self._jobs.get(ahead_job_key) or self._shared_fetch_locked(
+            job_key, ahead_blk, key, account_id, blk_len)
         if existing_job is not None:
             existing_job.consumers.add(consumer_token)
             registered_jobs[ahead_job_key] = existing_job
@@ -1822,6 +1878,8 @@ class ParallelTelegramStreamManager:
             )
             new_job.consumers.add(consumer_token)
             self._jobs[ahead_job_key] = new_job
+            if account_id:
+                self._fetches_by_block[(account_id, key, ahead_blk)] = new_job
             registered_jobs[ahead_job_key] = new_job
             self.on_prefetch_scheduled(key, ahead_blk)
 
@@ -1916,6 +1974,7 @@ class ParallelTelegramStreamManager:
                 if not job.future.done():
                     job.future.cancel()
             self._jobs.clear()
+            self._fetches_by_block.clear()
             # SEEK72 D5: count unserved cache entries as evicted_unused BEFORE
             # clearing, so close() doesn't silently drop unserved prefetched
             # blocks from the metrics balance.
