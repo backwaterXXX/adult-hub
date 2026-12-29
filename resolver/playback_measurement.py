@@ -48,8 +48,8 @@ from typing import Any, Iterable, Optional, Sequence
 
 from resolver.playback_session_diagnostics import (
     _SERVER_OVERLOAD_STATUSES,
-    _correlate_usage_rows,
     _percentile,
+    attribute_usage_rows,
     compute_stalls_per_hour,
     infer_client_platform,
     usage_row_ownership,
@@ -409,23 +409,16 @@ def _server_slice(session: dict[str, Any], events: Sequence[dict[str, Any]]) -> 
     }
 
 
-def _correlated_events(session: dict[str, Any], usage_rows: Sequence[dict[str, Any]],
+def _correlated_events(session: dict[str, Any], events: Sequence[dict[str, Any]],
                        *, shared_identifier: bool) -> tuple[list[dict[str, Any]], str]:
-    """Server rows of one session, and whether the identifier or only the window matched.
+    """What one session's attributed rows say about how they were matched.
 
-    The released ``_correlate_usage_rows`` is the single rule for this: a session
-    identifier wins outright, and only a row that confirms the session on device or film
-    may be attached by proximity. An attachment made that way is still not an
-    identifier-confirmed one, so the report names the difference.
+    The released ``attribute_usage_rows`` is the single rule for the attachment itself: a
+    session identifier wins outright, only a row that confirms the session on device or film
+    may be attached by proximity, and a row two parallel sessions could both take is booked
+    by neither. An attachment made by proximity is still not an identifier-confirmed one, so
+    the report names the difference.
     """
-    events = _correlate_usage_rows(
-        usage_rows,
-        session_id=session["session_id"],
-        device_id=session["device_id"],
-        video_id=session.get("video_id"),
-        ended_epoch=session.get("ts_epoch") or 0.0,
-        duration_ms=session.get("denominator_ms"),
-    )
     if shared_identifier:
         # More than one session carries this identifier, so a row that names no device and no
         # film cannot be placed after the fact however honestly it was labelled at the time.
@@ -529,18 +522,32 @@ def measurement_sessions(
                for device_id, session_id in samples]
     shared = _shared_session_identifiers(quality_rows, playback_usage, sampled)
     reports = _fold_repeated_reports(quality_rows)
-    rows: list[dict[str, Any]] = []
-    sealed = set()
+    bases: dict[tuple[str, str], dict[str, Any]] = {}
+    order: list[tuple[str, str]] = []
     for key in sorted(reports):
-        session_id = key[1]
-        rows.append(_one_session(key, reports[key], samples.get(key), playback_usage,
-                                 shared_identifier=session_id in shared))
-        sealed.add(key)
-    for key in sorted(set(samples) - sealed):
+        bases[key] = _session_base(key, reports[key], samples.get(key),
+                                   shared_identifier=key[1] in shared)
+        order.append(key)
+    for key in sorted(set(samples) - set(bases)):
         # A session the player never got to seal still has a denominator and still
         # belongs in the baseline - leaving it out is how the 27.12 incident went unseen.
-        rows.append(_one_session(key, None, samples[key], playback_usage,
-                                 shared_identifier=key[1] in shared))
+        bases[key] = _session_base(key, None, samples[key],
+                                   shared_identifier=key[1] in shared)
+        order.append(key)
+    # One attribution pass over the whole window: a row that two parallel sessions can both
+    # name is booked by neither, so one transfer cannot inflate two cohorts.
+    attributed = attribute_usage_rows(playback_usage, {
+        key: {"session_id": row["session_id"], "device_id": row["device_id"],
+              "video_id": row["video_id"], "ended_epoch": row["ts_epoch"],
+              "duration_ms": row["denominator_ms"]} for key, row in bases.items()})
+    rows: list[dict[str, Any]] = []
+    for key in order:
+        session = bases[key]
+        events, correlated_by = _correlated_events(session, attributed.get(key, []),
+                                                   shared_identifier=session["identifier_shared"])
+        session["correlated_by"] = correlated_by
+        session.update(_server_slice(session, events))
+        rows.append(session)
     return rows
 
 
@@ -558,10 +565,9 @@ def _report_contract(platform: Any) -> tuple[str, frozenset[str]]:
     return CONTRACT_PARTLY_STATED, stated
 
 
-def _one_session(key: tuple[str, str], report: Optional[dict[str, Any]],
-                 sample: Optional[dict[str, Any]],
-                 usage_rows: Sequence[dict[str, Any]], *,
-                 shared_identifier: bool = False) -> dict[str, Any]:
+def _session_base(key: tuple[str, str], report: Optional[dict[str, Any]],
+                  sample: Optional[dict[str, Any]], *,
+                  shared_identifier: bool) -> dict[str, Any]:
     device_id, session_id = key
     report = report or {}
     sample = sample or {}
@@ -650,10 +656,6 @@ def _one_session(key: tuple[str, str], report: Optional[dict[str, Any]],
     hidden_stall_ms = session["stall_hidden_ms"]
     session["stall_delivery_ms"] = (
         max(0, rebuffer_ms - (hidden_stall_ms or 0)) if rebuffer_ms is not None else None)
-    events, correlated_by = _correlated_events(session, usage_rows,
-                                               shared_identifier=shared_identifier)
-    session["correlated_by"] = correlated_by
-    session.update(_server_slice(session, events))
     return session
 
 

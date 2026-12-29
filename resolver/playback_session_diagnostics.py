@@ -5,7 +5,7 @@ from __future__ import annotations
 from datetime import datetime, timezone
 import logging
 import re
-from typing import Any, Optional
+from typing import Any, Mapping, Optional, Sequence
 
 logger = logging.getLogger(__name__)
 
@@ -268,22 +268,24 @@ def usage_row_ownership(row: dict[str, Any], *, device_id: Any, video_id: Any) -
     return "unstated"
 
 
-def _identifier_claimed_rows(
-    usage_rows: list[dict[str, Any]],
+def _identifier_claimed_indexes(
+    usage_rows: Sequence[dict[str, Any]],
     *,
     session_id: str,
     device_id: str,
     video_id: Optional[str],
-) -> list[dict[str, Any]]:
+) -> list[int]:
     """Rows naming this identifier, narrowed to the ones no other carrier can claim.
 
     An empty answer means the identifier proves nothing here and the proximity rule below
     still gets its chance; it never means "attach everything".
     """
-    claimed = [row for row in usage_rows if _stated(row.get("playback_session_id")) == session_id]
+    claimed = [index for index, row in enumerate(usage_rows)
+               if _stated(row.get("playback_session_id")) == session_id]
     if not claimed:
         return []
-    owners = [usage_row_ownership(row, device_id=device_id, video_id=video_id) for row in claimed]
+    owners = [usage_row_ownership(usage_rows[index], device_id=device_id, video_id=video_id)
+              for index in claimed]
     if "foreign" not in owners:
         # Nothing in the window says these rows are anybody else's, so the identifier still
         # answers on its own and no session loses its traffic.
@@ -291,21 +293,22 @@ def _identifier_claimed_rows(
     # A second session carries this identifier too, so only the rows that confirm this one are
     # attached; the contradicted rows and the ones naming nothing are left out rather than
     # counted twice.
-    return [row for row, owner in zip(claimed, owners) if owner == "own"]
+    return [index for index, owner in zip(claimed, owners) if owner == "own"]
 
 
-def _correlate_usage_rows(
-    usage_rows: list[dict[str, Any]],
+def _claimed_row_indexes(
+    usage_rows: Sequence[dict[str, Any]],
     *,
     session_id: str,
     device_id: str,
     video_id: Optional[str],
     ended_epoch: float,
     duration_ms: Optional[int],
-) -> list[dict[str, Any]]:
+) -> list[int]:
+    """Positions in ``usage_rows`` this one session could take, blind to the other sessions."""
     wanted = _stated(session_id)
     if wanted:
-        attributed = _identifier_claimed_rows(
+        attributed = _identifier_claimed_indexes(
             usage_rows, session_id=wanted, device_id=device_id, video_id=video_id)
         if attributed:
             return attributed
@@ -313,7 +316,7 @@ def _correlate_usage_rows(
     win_start = ended_epoch - window_s
     win_end = ended_epoch + 15.0
     out = []
-    for row in usage_rows:
+    for index, row in enumerate(usage_rows):
         ts_val = row.get("ts_epoch")
         if ts_val is None or ts_val < win_start or ts_val > win_end:
             continue
@@ -337,8 +340,54 @@ def _correlate_usage_rows(
             bool(video_id) and row.get("video_id") == video_id
         )
         if confirmed:
-            out.append(row)
+            out.append(index)
     return out
+
+
+def _session_identity(session_id: Any, device_id: Any, key: Any) -> tuple:
+    """The claimant a session entry stands for: two entries of one stored session are one."""
+    stated_session, stated_device = _stated(session_id), _stated(device_id)
+    return (stated_session, stated_device) if stated_session else ("entry", key)
+
+
+def attribute_usage_rows(
+    usage_rows: Sequence[dict[str, Any]],
+    sessions: Mapping[Any, Mapping[str, Any]],
+) -> dict[Any, list[dict[str, Any]]]:
+    """Usage rows per session, with every row booked by at most one of them.
+
+    Each session is offered the rows it may take on the rule above, and a row that more than one
+    of them takes is booked to nobody.  Such a row states no device and no identifier of its own:
+    it says only "this film", or repeats a player-chosen string two viewers carry, which is a
+    signal two parallel sessions answer to equally - and handing it to each of them is what put
+    1 800 000 B of one 900 000 B transfer into a single cohort.  Left unattributed, the row stays
+    in the window's background: uncounted here, never counted twice, and never read as a zero.
+    A row only one session can take keeps its attribution, so a lone viewer that names no device
+    still gets its traffic and a client that names its device never loses any.
+
+    ``sessions`` maps a caller's own key to ``session_id``, ``device_id``, ``video_id``,
+    ``ended_epoch`` and ``duration_ms``; the answer is indexed by that key, and an empty list
+    means the session had no traffic it could claim on its own.
+    """
+    claims = {key: _claimed_row_indexes(
+        usage_rows,
+        session_id=_stated(ctx.get("session_id")),
+        device_id=_stated(ctx.get("device_id")),
+        video_id=ctx.get("video_id"),
+        ended_epoch=float(ctx.get("ended_epoch") or 0.0),
+        duration_ms=ctx.get("duration_ms"),
+    ) for key, ctx in sessions.items()}
+    identities = {key: _session_identity(ctx.get("session_id"), ctx.get("device_id"), key)
+                  for key, ctx in sessions.items()}
+    claimants: dict[int, set[tuple]] = {}
+    for key, indexes in claims.items():
+        for index in indexes:
+            claimants.setdefault(index, set()).add(identities[key])
+    return {
+        key: [usage_rows[index] for index in indexes
+              if len(claimants.get(index, ())) <= 1 or claimants[index] == {identities[key]}]
+        for key, indexes in claims.items()
+    }
 
 
 def _iso_timestamp(value: Any) -> Optional[str]:
@@ -430,7 +479,13 @@ def read_playback_sessions(
 
     enriched: list[dict[str, Any]] = []
     cause_counts: dict[str, int] = dict.fromkeys(VALID_ROOT_CAUSES, 0)
-    for row in quality_rows:
+    # One pass over the whole window, so a byte a second parallel session can also name is
+    # booked by neither rather than by both.
+    attributed = attribute_usage_rows(usage_rows, {
+        position: {"session_id": row[2], "device_id": row[3], "video_id": row[14],
+                   "ended_epoch": float(row[1] or 0.0), "duration_ms": row[16]}
+        for position, row in enumerate(quality_rows)})
+    for position, row in enumerate(quality_rows):
         session_dict = {
             "recorded_at": _iso_timestamp(row[0]),
             "session_id": row[2],
@@ -453,14 +508,7 @@ def read_playback_sessions(
             "buffer_profile": row[19],
             "bitrate_bps": int(row[20]) if row[20] is not None else None,
         }
-        matched_server = _correlate_usage_rows(
-            usage_rows,
-            session_id=row[2],
-            device_id=row[3] or "",
-            video_id=row[14],
-            ended_epoch=float(row[1] or 0.0),
-            duration_ms=session_dict["playback_duration_ms"],
-        )
+        matched_server = attributed.get(position, [])
         cause, reason = classify_session_root_cause(session_dict, matched_server)
         stalls_h = compute_stalls_per_hour(session_dict["rebuffer_count"], session_dict["playback_duration_ms"])
         server_start_ms = [ev["start_ms"] for ev in matched_server if ev.get("start_ms") is not None]
