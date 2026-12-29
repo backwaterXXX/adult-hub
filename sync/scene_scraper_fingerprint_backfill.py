@@ -596,28 +596,37 @@ def backfill_telegram_fingerprints(
     )
 
 
-def _fetch_phash_candidate_rows(conn: Any, video_ids: Optional[List[str]], batch_limit: int):
-    from common import phash_dedup
-    if video_ids is not None:
-        if phash_dedup.enabled():
-            from common.phash_backfill import PHASH_ALGORITHM_VERSION, PHASH_DECODER_PROFILE
-            from common.phash_schedule_face import ACTIVE_PHASH_STATES, SCHEDULED_PHASH_OWNER
-            return conn.execute(
-                """SELECT v.id, v.duration
-                   FROM videos v
-                   LEFT JOIN video_fingerprints f ON f.video_id=v.id AND f.algorithm='PHASH'
-                   WHERE v.id = ANY(%s) AND v.provider='telegram' AND v.duration > 0
-                     AND f.video_id IS NULL
+def _foreign_phash_job_guard() -> tuple[str, tuple]:
+    """Predicate and parameters that skip films a live resolver job already owns."""
+    from common.phash_backfill import PHASH_ALGORITHM_VERSION, PHASH_DECODER_PROFILE
+    from common.phash_schedule_face import ACTIVE_PHASH_STATES, SCHEDULED_PHASH_OWNER
+    return (
+        """
                      AND NOT EXISTS (
                          SELECT 1 FROM video_phash_jobs j
                          WHERE j.video_id = v.id AND j.algorithm_version = %s
                            AND j.decoder_profile = %s AND j.job_kind = 'phash'
                            AND j.state = ANY(%s)
                            AND j.submitted_by_user_id IS DISTINCT FROM %s
-                     )
+                     )""",
+        (PHASH_ALGORITHM_VERSION, PHASH_DECODER_PROFILE,
+         list(ACTIVE_PHASH_STATES), SCHEDULED_PHASH_OWNER),
+    )
+
+
+def _fetch_phash_candidate_rows(conn: Any, video_ids: Optional[List[str]], batch_limit: int):
+    from common import phash_dedup
+    if video_ids is not None:
+        if phash_dedup.enabled():
+            guard, guard_params = _foreign_phash_job_guard()
+            return conn.execute(
+                f"""SELECT v.id, v.duration
+                   FROM videos v
+                   LEFT JOIN video_fingerprints f ON f.video_id=v.id AND f.algorithm='PHASH'
+                   WHERE v.id = ANY(%s) AND v.provider='telegram' AND v.duration > 0
+                     AND f.video_id IS NULL{guard}
                    ORDER BY v.id""",
-                (video_ids, PHASH_ALGORITHM_VERSION, PHASH_DECODER_PROFILE,
-                 list(ACTIVE_PHASH_STATES), SCHEDULED_PHASH_OWNER),
+                (video_ids, *guard_params),
             ).fetchall()
         return conn.execute(
             """SELECT v.id, v.duration
@@ -628,36 +637,14 @@ def _fetch_phash_candidate_rows(conn: Any, video_ids: Optional[List[str]], batch
                ORDER BY v.id""",
             (video_ids,),
         ).fetchall()
-    if phash_dedup.enabled():
-        from common.phash_backfill import PHASH_ALGORITHM_VERSION, PHASH_DECODER_PROFILE
-        from common.phash_schedule_face import ACTIVE_PHASH_STATES, SCHEDULED_PHASH_OWNER
-        return conn.execute(
-            """SELECT v.id, v.duration
-               FROM videos v
-               LEFT JOIN video_fingerprints f ON f.video_id=v.id AND f.algorithm='PHASH'
-               LEFT JOIN external_metadata_attempts a
-                 ON a.entity_type='video' AND a.entity_key=v.id AND a.source='telegram_phash_gen'
-               WHERE v.provider='telegram' AND v.duration > 0 AND f.video_id IS NULL
-                 AND NOT EXISTS (
-                     SELECT 1 FROM video_phash_jobs j
-                     WHERE j.video_id = v.id AND j.algorithm_version = %s
-                       AND j.decoder_profile = %s AND j.job_kind = 'phash'
-                       AND j.state = ANY(%s)
-                       AND j.submitted_by_user_id IS DISTINCT FROM %s
-                 )
-                 AND (a.entity_key IS NULL OR a.outcome <> 'error' OR a.next_attempt_at <= CURRENT_TIMESTAMP)
-               ORDER BY a.last_attempt_at ASC NULLS FIRST, v.first_seen DESC NULLS LAST, v.id DESC
-               LIMIT %s""",
-            (PHASH_ALGORITHM_VERSION, PHASH_DECODER_PROFILE,
-             list(ACTIVE_PHASH_STATES), SCHEDULED_PHASH_OWNER, batch_limit),
-        ).fetchall()
     # The pool is drained newest-first among films that were never attempted, so a retry whose
     # backoff expired years ago still sorts behind all of them. Ranking inside each class keeps
     # that order and lets a bounded share of the batch go to the matured retries - and all of it,
     # when there are not enough unattempted films to spend the batch on.
     retry_slots = max(1, int(batch_limit) // RETRY_SLOT_SHARE)
+    guard, guard_params = _foreign_phash_job_guard() if phash_dedup.enabled() else ("", ())
     return conn.execute(
-        """WITH candidates AS (
+        f"""WITH candidates AS (
                SELECT v.id, v.duration,
                       COALESCE(a.outcome = 'error'
                                AND a.next_attempt_at <= CURRENT_TIMESTAMP, false) AS matured,
@@ -671,7 +658,7 @@ def _fetch_phash_candidate_rows(conn: Any, video_ids: Optional[List[str]], batch
                LEFT JOIN video_fingerprints f ON f.video_id=v.id AND f.algorithm='PHASH'
                LEFT JOIN external_metadata_attempts a
                  ON a.entity_type='video' AND a.entity_key=v.id AND a.source='telegram_phash_gen'
-               WHERE v.provider='telegram' AND v.duration > 0 AND f.video_id IS NULL
+               WHERE v.provider='telegram' AND v.duration > 0 AND f.video_id IS NULL{guard}
                  AND (a.entity_key IS NULL OR a.outcome <> 'error'
                       OR a.next_attempt_at <= CURRENT_TIMESTAMP)
            ), pool AS (
@@ -683,7 +670,7 @@ def _fetch_phash_candidate_rows(conn: Any, video_ids: Optional[List[str]], batch
               OR (NOT c.matured AND c.slot <= %s)
            ORDER BY c.matured DESC, c.slot, c.id DESC
            LIMIT %s""",
-        (retry_slots, batch_limit, batch_limit, batch_limit),
+        (*guard_params, retry_slots, batch_limit, batch_limit, batch_limit),
     ).fetchall()
 
 
