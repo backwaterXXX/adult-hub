@@ -85,22 +85,104 @@ def _known_names(conn) -> set[str]:
     return known
 
 
-def _unresolved_credits(conn, limit: int) -> dict:
-    """Credits that no performer row or alias claims, so no profile ever shows them."""
+def _published_films(conn) -> str:
+    """SQL predicate: a film the catalog can show a performer page for.
+
+    ``resolver.client_catalog._build_visibility_conditions`` owns the full
+    contract and has seven groups; this repeats groups 1-4, the ones that are
+    intrinsic to the film and hide it from every reader at once (active loser of
+    a duplicate decision, ``playable``, ``duration``, dead streams). Groups 5-7
+    hide a film through operator configuration (disabled, hidden or withdrawn
+    channels, quarantine) and flip without any catalog change, so they stay out:
+    a credit they hide is still counted by ``unresolved_credits``, never dropped.
+    ``common`` must not import ``resolver``, so these clauses are pinned one per
+    test in ``tests/test_catalog_audit.py``.
+
+    ``video_performers`` has one row per film and name (``video_performers_pkey``)
+    and cannot outlive its film (``video_performers_video_id_fkey``, ON DELETE
+    CASCADE), so a counted credit is exactly one film.
+    """
+    tables = set(db.table_names(conn))
+    clauses = [
+        "COALESCE(v.playable, 1) <> 0",
+        "(v.duration IS NULL OR v.duration > 0)",
+    ]
+    if "video_duplicate_decisions" in tables:
+        clauses.append(
+            "NOT EXISTS (SELECT 1 FROM video_duplicate_decisions d"
+            " WHERE d.loser_id = v.id AND d.state = 'active')"
+        )
+    if "dead_streams" in tables:
+        clauses.append("NOT EXISTS (SELECT 1 FROM dead_streams ds WHERE ds.video_id = v.id)")
+    return " AND ".join(clauses)
+
+
+def _unclaimed_credits(conn) -> tuple[list[dict], list[dict]]:
+    """Split unclaimed credits into ``(published, inactive)`` in one pass.
+
+    Both lists hold names the audit accepts as a person: unknown to
+    ``performer_stats`` and free of studio/channel labels. A published credit is
+    damage a profile refused; an inactive one sits on a film the catalog does not
+    publish, so no page could ever have shown it. One name may appear in both
+    lists, with the film count of each side.
+    """
     known = _known_names(conn)
-    rows = conn.execute("""
-        SELECT btrim(performer_name) AS name, count(*) AS videos
-        FROM video_performers
+    published = _published_films(conn)
+    rows = conn.execute(f"""
+        WITH credits AS (
+            SELECT btrim(vp.performer_name) AS name,
+                   (v.id IS NOT NULL AND {published}) AS is_published
+            FROM video_performers vp
+            LEFT JOIN videos v ON v.id = vp.video_id
+        )
+        SELECT name,
+               count(*) FILTER (WHERE is_published) AS films,
+               count(*) FILTER (WHERE NOT is_published) AS inactive_films
+        FROM credits WHERE name <> ''
         GROUP BY 1
-        ORDER BY videos DESC, name
+        ORDER BY films DESC, name
     """).fetchall()
-    misses = [{"name": name, "videos": int(videos)} for name, videos in rows
-              if name and name.lower() not in known
-              and not is_non_performer_name(name)
-              and not is_known_non_performer_label(name)]
-    lost = sum(item["videos"] for item in misses)
-    return _check("unresolved_credits", "Credits no performer profile claims", WARNING,
-                  len(misses), misses[:limit], note=f"{lost} video credit(s) affected")
+    published_rows: list[dict] = []
+    inactive_rows: list[dict] = []
+    for name, films, inactive_films in rows:
+        if (not name or name.lower() in known or is_non_performer_name(name)
+                or is_known_non_performer_label(name)):
+            continue
+        if films:
+            published_rows.append({"name": name, "videos": int(films)})
+        if inactive_films:
+            inactive_rows.append({"name": name, "videos": int(inactive_films)})
+    return published_rows, inactive_rows
+
+
+def _unresolved_credits(conn, limit: int) -> tuple[dict, dict]:
+    """Credits no performer profile claims, and the inactive ones kept countable.
+
+    ``performer_stats`` describes published films only, so comparing it against
+    every ``video_performers`` row used to report credits of hidden duplicates,
+    unplayable files and dead streams as damage the resolver could repair. They
+    are their own check now, INFO so the gate stays where the operator put it,
+    and never only prose in a note.
+    """
+    published, inactive = _unclaimed_credits(conn)
+    lost = sum(one["videos"] for one in published)
+    inactive_credits = sum(one["videos"] for one in inactive)
+    note = f"{lost} video credit(s) affected"
+    inactive_note = ""
+    if inactive:
+        published_names = {one["name"] for one in published}
+        hidden = sum(1 for one in inactive if one["name"] not in published_names)
+        note += (f"; {inactive_credits} credit(s) on {len(inactive)} name(s) of films the"
+                 " catalog does not publish are counted by unresolved_credits_inactive")
+        inactive_note = (f"{inactive_credits} credit(s) on {len(inactive)} name(s);"
+                         f" {hidden} name(s) have no published film at all")
+    return (
+        _check("unresolved_credits", "Credits no performer profile claims", WARNING,
+               len(published), published[:limit], note=note),
+        _check("unresolved_credits_inactive",
+               "Unclaimed credits on films the catalog does not publish", INFO,
+               len(inactive), inactive[:limit], note=inactive_note),
+    )
 
 
 def _missing_photo_reason(
@@ -247,10 +329,12 @@ def _stats_freshness(conn, max_age_hours: int) -> dict:
 
 def build_report(conn, limit: int = 10, max_age_hours: int = DEFAULT_MAX_AGE_HOURS,
                  media_root=None) -> dict:
+    credits, credits_inactive = _unresolved_credits(conn, limit)
     checks = [
         _duplicate_identities(conn, limit),
         _studio_prefixed_names(conn, limit),
-        _unresolved_credits(conn, limit),
+        credits,
+        credits_inactive,
         _missing_photos(conn, limit, media_root=media_root),
         _stats_freshness(conn, max_age_hours),
     ]
@@ -264,11 +348,21 @@ def build_report(conn, limit: int = 10, max_age_hours: int = DEFAULT_MAX_AGE_HOU
 
 
 def summary_line(report: dict) -> str:
-    """One log line: the failing checks with their counts."""
+    """One log line: the failing checks with their counts, and the inactive credits.
+
+    The inactive counter is named even when nothing fails: it is excluded from the
+    gate by severity, so a line that only counted ``failing`` would let it drop out
+    of the worker log entirely.
+    """
+    inactive = next((one for one in report["checks"]
+                     if one["key"] == "unresolved_credits_inactive"), None)
+    tail = (f"; unresolved_credits_inactive={inactive['count']}"
+            if inactive is not None and inactive["count"] else "")
     if not report["failing"]:
-        return "catalog audit: clean"
+        return f"catalog audit: clean{tail}"
     parts = [f"{one['key']}={one['count']}" for one in report["checks"]
              if one["severity"] in (ERROR, WARNING) and one["count"] > 0]
-    return f"catalog audit: {report['failing']} check(s) need attention ({', '.join(parts)})"
+    return (f"catalog audit: {report['failing']} check(s) need attention"
+            f" ({', '.join(parts)}){tail}")
 
 

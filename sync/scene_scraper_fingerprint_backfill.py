@@ -4,7 +4,11 @@ from __future__ import annotations
 from pathlib import Path
 from typing import Any, Callable, List, Optional, Tuple
 from common import transfer_priority
-from common.external_metadata import RETRY_SLOT_SHARE
+from common.external_metadata import (
+    CAUSE_INACTIVE_SOURCE,
+    CAUSE_UNSUPPORTED_MATERIAL,
+    RETRY_SLOT_SHARE,
+)
 from common.telegram_transfer_budget import (
     DailyTelegramTransferBudgetExceeded,
     DailyTelegramTransferBudgetUnavailable,
@@ -48,16 +52,36 @@ def _is_undecodable(exc: BaseException) -> bool:
     return isinstance(exc, RuntimeError) and "could not extract pHash frame" in str(exc)
 
 
+def _attempt_cause(exc: BaseException) -> Optional[str]:
+    """The class of failure only this layer can see, or None to let the evidence speak.
+
+    `FrameDecodeFailed` says ffmpeg was served the film and still could not read a frame
+    from it, which the next attempt cannot pass either - so it is the material, not the
+    source. A withdrawn source is the source's own state. Everything else is left
+    unlabelled: a transport error is classified from its type, and guessing here would
+    be the string matching this module exists to avoid.
+    """
+    from sync.video_fingerprints import FrameDecodeFailed
+
+    if isinstance(exc, FrameDecodeFailed):
+        return CAUSE_UNSUPPORTED_MATERIAL
+    if isinstance(exc, SourceUnavailableDeferred):
+        return CAUSE_INACTIVE_SOURCE
+    return None
+
+
 def _record_error_attempt(conn: Any, record_id: Any, source: str, exc: BaseException,
-                          debug_message: str) -> None:
+                          debug_message: str) -> dict:
     """Store a failed attempt; a failure to store it is only logged at debug level."""
-    if _core.record_attempt:
-        retry_seconds = UNDECODABLE_RETRY_SECONDS if _is_undecodable(exc) else None
-        try:
-            _core.record_attempt(conn, "video", record_id, source, "error", error=exc,
-                                 retry_seconds=retry_seconds)
-        except Exception:
-            _core.logger.debug(debug_message, record_id)
+    if not _core.record_attempt:
+        return {}
+    retry_seconds = UNDECODABLE_RETRY_SECONDS if _is_undecodable(exc) else None
+    try:
+        return _core.record_attempt(conn, "video", record_id, source, "error", error=exc,
+                                    retry_seconds=retry_seconds, cause=_attempt_cause(exc)) or {}
+    except Exception:
+        _core.logger.debug(debug_message, record_id)
+        return {}
 
 
 def _end_read_transaction(conn: Any) -> None:
@@ -774,9 +798,15 @@ def _generate_one_telegram_phash(
             if _resolver_unreachable(exc):
                 _core.logger.warning("pHash batch stopped because the resolver is unreachable (%s)", video_id)
                 return False, True
-            _record_error_attempt(conn, video_id, "telegram_phash_gen", exc,
-                                  "Could not save pHash generation retry state for %s")
-            _core.logger.warning("pHash generation failed for %s (%s)", video_id, type(exc).__name__)
+            # A harness replaces the recorder and answers with nothing, and no verdict is
+            # a reason to stay quiet.
+            verdict = _record_error_attempt(conn, video_id, "telegram_phash_gen", exc,
+                                           "Could not save pHash generation retry state for %s") or {}
+            # One outage fails a whole pass, so only the attempt that opened the episode (or
+            # ran this film out of retries) is worth more than a debug line.
+            log = _core.logger.warning if verdict.get("episode") else _core.logger.debug
+            log("pHash generation failed for %s (%s, fate=%s)", video_id, type(exc).__name__,
+                verdict.get("fate") or "retry")
             return False, False
     return False, True
 

@@ -7,8 +7,8 @@ import copy
 import math
 import logging
 from pathlib import Path
-from common import schedule_stages, transfer_priority
-from common.transfer_priority import PlaybackDeferred, SourceUnavailableDeferred
+from common import adaptive_throttle, schedule_stages, transfer_priority
+from common.transfer_priority import DiskFloorDeferred, PlaybackDeferred, SourceUnavailableDeferred
 
 logger = logging.getLogger(__name__)
 
@@ -157,7 +157,25 @@ def _action_source_readd(conn, job_id, payload, media_dir, services):
     return result, True
 
 
+def _disk_held_background(payload) -> str | None:
+    """Reason string when a cron-issued disk-writing run must wait, else ``None``.
+
+    Only the scheduler's own runs wait: an archive an operator asked for - from the
+    Admin backups panel (no schedule id) or from "run this schedule now"
+    (``_manual``) - is a deliberate write on a volume they are watching, and a backup
+    is what makes a full disk recoverable. ``_system_schedule_id`` alone is not
+    evidence of a person: it is on every scheduled job.
+    """
+    if payload.get("_system_schedule_id") and not payload.get("_manual"):
+        return adaptive_throttle.disk_floor_reason()
+    return None
+
+
 def _action_backup_create(conn, job_id, payload, media_dir, services):
+    reason = _disk_held_background(payload)
+    if reason:
+        raise DiskFloorDeferred(
+            f"scheduled database backup deferred while the disk floor holds ({reason})")
     _core._record_job_progress(conn, job_id, "creating_backup")
     backup_path = _core.db.pg_backup(
         getattr(conn, "_url", None) or _core.os.getenv("DATABASE_URL"),
@@ -211,6 +229,14 @@ def _action_backup_restore_test(conn, job_id, payload, media_dir, services):
         latest_backup_for_restore_test,
     )
     from common import backup_state
+    reason = _disk_held_background(payload)
+    if reason:
+        # The weekly verification restores a full archive into a temporary directory
+        # and is the larger of the two scheduled writes. Nothing is recorded for the
+        # held attempt: the slot stays claimed by this queued job, and no restore-test
+        # history row appears to say the database was verified when it was not.
+        raise DiskFloorDeferred(
+            f"scheduled backup restore test deferred while the disk floor holds ({reason})")
     _core._record_job_progress(conn, job_id, "testing_backup_restore")
     started_at = int(_core.time.time())
     started_mono = _core.time.monotonic()

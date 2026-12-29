@@ -10,6 +10,7 @@ import json
 import os
 import time
 import unittest
+from unittest import mock
 
 os.environ.setdefault(
     "CONFIG_PATH",
@@ -17,11 +18,37 @@ os.environ.setdefault(
 )
 os.environ.setdefault("DATABASE_URL", "")
 
+from resolver import transfer_metrics as transfer_metrics_module
 from resolver.transfer_metrics import (
     format_period_log_line,
     get_transfer_metrics,
     transfer_log_interval_seconds,
 )
+
+FIRST_WINDOW_S = 2.5
+SECOND_WINDOW_S = 7.0
+
+
+class _ClockAt:
+    """``time`` stand-in for one call: the monotonic clock reads exactly ``now``.
+
+    The metrics singleton stamps ``_started_monotonic`` at import, so the real
+    gap from import to the first tick is tens of microseconds on a warm cache
+    and ``round(..., 3)`` reports it as ``0.0`` — the contract in
+    ``resolver/transfer_metrics.py`` ("Periodic log semantics") says that value
+    is only reachable inside a unit test. Waiting for it with a sleep would
+    make the assertion depend on host speed, so the test names the instant
+    instead. Wall-clock ``time()`` still delegates: ``logged_at`` stays real.
+    """
+
+    def __init__(self, now: float) -> None:
+        self._now = now
+
+    def monotonic(self) -> float:
+        return self._now
+
+    def time(self) -> float:
+        return time.time()
 
 
 class PeriodLogFormatTest(unittest.TestCase):
@@ -32,6 +59,12 @@ class PeriodLogFormatTest(unittest.TestCase):
     def tearDown(self) -> None:
         self.m.reset()
 
+    def _tick(self, seconds_after_start: float):
+        return mock.patch.object(
+            transfer_metrics_module, "time",
+            _ClockAt(self.m._started_monotonic + seconds_after_start),
+        )
+
     def test_first_record_delta_equals_cumulative(self) -> None:
         """SEEK75 R3: first delta = cumulative (no pre-first-tick traffic loss).
 
@@ -40,9 +73,12 @@ class PeriodLogFormatTest(unittest.TestCase):
         cumulative at that point (no previous baseline to subtract).
         """
         self.m.add_provider_payload(100, "playback")
-        rec = self.m.period_log_record()
+        with self._tick(FIRST_WINDOW_S):
+            rec = self.m.period_log_record()
         self.assertEqual(rec["seq"], 1)
         self.assertGreater(rec["window_s"], 0.0)  # = uptime_s, not 0
+        self.assertEqual(rec["window_s"], FIRST_WINDOW_S)  # R3 span, not a floor
+        self.assertEqual(rec["uptime_s"], FIRST_WINDOW_S)
         self.assertEqual(rec["delta"]["provider_payload_bytes"], 100)  # = cumulative
         self.assertEqual(rec["cumulative"]["provider_payload_bytes"], 100)
         self.assertIn("logged_at", rec)  # R3: UTC wall-clock timestamp
@@ -50,16 +86,15 @@ class PeriodLogFormatTest(unittest.TestCase):
 
     def test_second_record_delta_matches_growth(self) -> None:
         self.m.add_provider_payload(100, "playback")
-        self.m.period_log_record()
-        # Ensure a measurable monotonic clock gap between the two records;
-        # without this the two calls can land on the same clock tick and
-        # window_s would be 0.0 (pre-existing flaky failure on fast machines).
-        time.sleep(0.001)
+        with self._tick(FIRST_WINDOW_S):
+            self.m.period_log_record()
         self.m.add_provider_payload(40, "playback")
         self.m.add_client_bytes(10, "playback")
-        rec = self.m.period_log_record()
+        with self._tick(FIRST_WINDOW_S + SECOND_WINDOW_S):
+            rec = self.m.period_log_record()
         self.assertEqual(rec["seq"], 2)
         self.assertGreater(rec["window_s"], 0.0)
+        self.assertEqual(rec["window_s"], SECOND_WINDOW_S)
         self.assertEqual(rec["delta"]["provider_payload_bytes"], 40)
         self.assertEqual(rec["delta"]["client_bytes"], 10)
         self.assertEqual(rec["cumulative"]["provider_payload_bytes"], 140)

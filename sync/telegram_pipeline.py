@@ -174,10 +174,21 @@ class _ChannelSync:
         return {"before_attempt": self._before_fetch}
 
     def _batch_limit(self, requested: int) -> int:
+        """Scale this page's fetch; the floor's zero must not become the endpoint's default.
+
+        ``/admin/api/telegram/history`` answers ``limit`` with ``max(1, min(limit, 500))``,
+        so forwarding a zero would walk the channel's history one message per page. The
+        page belongs to a pass that was already admitted, and admission is the sync stage
+        gate's call (``sync.sync_orchestration._skip_stage``), which does stop a channel
+        before it starts; a pass in flight keeps the size it was granted.
+        """
         governor = getattr(self.services, "resource_governor", None)
         if governor is None:
             return max(1, int(requested))
-        return governor.batch_size(requested)
+        scaled = governor.batch_size(requested)
+        if scaled is None or int(scaled) < 1:
+            return max(1, int(requested))
+        return max(1, int(scaled))
 
     def _defer_fetch(self, exc: Exception, stage: str) -> None:
         """Record a resumable stop/access boundary without failing the source."""

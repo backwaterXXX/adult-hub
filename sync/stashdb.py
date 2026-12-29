@@ -25,6 +25,7 @@ from common.performer_catalog import normalize_name
 from common.performer_profiles import get_override_fields, lock_profile_enrichment
 
 from sync.provider_common import (
+    HttpStatusError,
     decode_http_payload,
     empty_profile_read,
     link_aliases,
@@ -32,6 +33,8 @@ from sync.provider_common import (
     merge_stored_aliases,
     normalize_provider_uuid,
     pause_between_requests,
+    raise_for_status,
+    record_failure,
     performer_aliases,
     profile_read_result,
     resolve_api_token,
@@ -141,14 +144,17 @@ def _post_performer_query(headers: dict, payload: dict, http_post: Optional[Call
                 raw = http_post(endpoint, json=payload, timeout=TIMEOUT)
             except TypeError:
                 raw = http_post(endpoint, json=payload)
+        raise_for_status(raw, "StashDB")
         return _decode_http_payload(raw)
     if httpx is not None:
         resp = request_with_host_limit(
             httpx, "post", endpoint, headers=headers, json=payload,
             timeout=TIMEOUT, follow_redirects=follow_redirects,
         )
-        if getattr(resp, "status_code", 200) == 200:
-            return resp.json()
+        status_code = getattr(resp, "status_code", 200)
+        if status_code != 200:
+            raise HttpStatusError("StashDB", status_code)
+        return resp.json()
     return None
 
 
@@ -377,11 +383,9 @@ def backfill_stashdb(
                         name, bool(info.get("birth") or ""), bool(info.get("nationality") or ""),
                         len(info.get("aliases") or []), bool(info.get("photo") or ""))
         except Exception as e:
-            try:
-                record_attempt(conn, "performer", entity_key(name), "stashdb", "error", error=e)
-            except Exception:
-                logger.debug("Could not save StashDB retry state for %r", name)
-            logger.warning("backfill_stashdb(%r) failed: %s", name, e)
+            record_failure(logger, conn=conn, entity_type="performer",
+                           key=entity_key(name), source="stashdb", error=e,
+                           message="backfill_stashdb(%r) failed", args=(name,), record=record_attempt)
 
     if checked:
         logger.info("StashDB performer backfill: checked=%d enriched=%d", checked, updated)

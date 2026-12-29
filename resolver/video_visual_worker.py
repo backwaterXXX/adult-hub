@@ -10,7 +10,7 @@ import time
 import urllib.error
 import urllib.request
 
-from common import db, phash_range_cache, transfer_priority
+from common import adaptive_throttle, db, phash_range_cache, transfer_priority
 from common.extraction_causes import sanitize_detail
 from common.phash_endpoint import EndpointError
 from common.telegram_transfer_budget import (DailyTelegramTransferBudgetExceeded,
@@ -213,6 +213,11 @@ def _keep_lease(job, heartbeat_stop: threading.Event) -> None:
 def _run_cycle() -> None:
     if not _resolver_ready():
         time.sleep(2)
+        return
+    if adaptive_throttle.background_blocked_by_disk():
+        # A claimed signature pass fills the range cache the floor protects, so it
+        # is not started at all; jobs stay queued and resume on the next poll.
+        time.sleep(IDLE_SECONDS)
         return
     excluding = ()
     if transfer_priority.priority_enabled() and transfer_priority.playback_active():

@@ -8,7 +8,7 @@ logger = logging.getLogger(__name__)
 from sync import duplicate_jobs as _core  # noqa: E402
 from common.job_queue import MAX_JOB_ATTEMPTS, fail_exhausted_jobs  # noqa: E402
 from common import transfer_priority  # noqa: E402
-from common.transfer_priority import PlaybackDeferred  # noqa: E402
+from common.transfer_priority import DiskFloorDeferred, PlaybackDeferred  # noqa: E402
 from common.queue_primitives import generate_lease_token  # noqa: E402
 from sync import duplicate_job_external_handlers as _external_handlers  # noqa: E402
 from sync.duplicate_job_undo import _run_undo  # noqa: E402
@@ -321,10 +321,12 @@ def process_video_duplicate_jobs_locked(conn: _core.db.Connection, media_dir: _c
                 )
             deferred.append(job_id)
             services.logger.info("Channel removal is still active; deferred job %s to the next pass: %s", job_id, retry_exc)
-        except PlaybackDeferred as deferred_exc:
-            # A viewer is active: return the job to the queue without spending
-            # an attempt, and skip it for the rest of this pass so local jobs
-            # behind it (including backups) still make progress.
+        except (PlaybackDeferred, DiskFloorDeferred) as deferred_exc:
+            # A viewer is active or the data filesystem is under its floor: return the
+            # job to the queue without spending an attempt, and skip it for the rest of
+            # this pass so local jobs behind it (including backups) still make progress.
+            # The schedule row is left untouched on purpose - the slot stays claimed by
+            # this still-queued job, so no second run is dispatched while it waits.
             with conn:
                 conn.execute(
                     "UPDATE video_duplicate_jobs SET state='queued', "
@@ -333,7 +335,8 @@ def process_video_duplicate_jobs_locked(conn: _core.db.Connection, media_dir: _c
                     (int(_core.time.time()), job_id, lease_token),
                 )
             deferred.append(job_id)
-            services.logger.info("Duplicate job %s deferred for active playback: %s", job_id, deferred_exc)
+            services.logger.info("Duplicate job %s deferred (%s): %s", job_id,
+                                 type(deferred_exc).__name__, deferred_exc)
         except Exception as exc:
             if not run.catalog_committed and action != 'orphan_file_operation':
                 _compensate_moves(run.moved, services)

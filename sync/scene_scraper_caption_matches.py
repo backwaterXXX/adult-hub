@@ -10,6 +10,8 @@ logger = logging.getLogger(__name__)
 
 from sync import scene_scrapers as _core  # noqa: E402
 from sync.scene_scraper_models import PART_MARKER_SQL  # noqa: E402
+from common.external_metadata import RETRY_SLOT_SHARE  # noqa: E402
+
 
 def _load_official_stashdb_performers(conn: Any) -> list[dict]:
     """Load only active StashDB identities and their approved official aliases."""
@@ -45,9 +47,26 @@ def _load_official_stashdb_performers(conn: Any) -> list[dict]:
 
 def _fetch_caption_title_rows(conn: Any, attempt_source: str, limit: int):
     """Candidate videos for caption title lookup. None when the query is unavailable."""
+    batch_limit = max(1, int(limit))
+    # `NULLS FIRST` puts every film that was never attempted ahead of a film waiting on its
+    # backoff, so with an unattempted backlog measured in thousands a caption retry whose one-hour
+    # error backoff expired never reached the batch. A bounded share of each batch now goes to the
+    # matured error retries, and the whole batch when there are not enough other candidates to
+    # spend it on. Films due for a scheduled re-look keep the rank they always had. Eligibility,
+    # the ordering inside each class and the LIMIT are what the shipped query already had, so the
+    # pass still makes exactly as many upstream lookups - only which films come first changes.
+    retry_slots = max(1, batch_limit // RETRY_SLOT_SHARE)
     try:
         return conn.execute(
-            f"""SELECT v.id,v.source_text,v.duration
+            f"""WITH candidates AS (
+               SELECT v.id,v.source_text,v.duration,
+                      COALESCE(a.outcome = 'error'
+                               AND a.next_attempt_at<=CURRENT_TIMESTAMP, false) AS matured,
+                      ROW_NUMBER() OVER (
+                          PARTITION BY COALESCE(a.outcome = 'error'
+                                                AND a.next_attempt_at<=CURRENT_TIMESTAMP, false)
+                          ORDER BY a.last_attempt_at ASC NULLS FIRST,v.first_seen ASC,v.id ASC
+                      ) AS slot
                FROM videos v LEFT JOIN external_metadata_attempts a
                  ON a.entity_type='video' AND a.entity_key=v.id AND a.source=%s
                WHERE v.provider='telegram' AND v.source_text IS NOT NULL AND v.source_text<>''
@@ -55,8 +74,16 @@ def _fetch_caption_title_rows(conn: Any, attempt_source: str, limit: int):
                  AND v.scene_match_external_id IS NULL
                  AND NOT {PART_MARKER_SQL}
                  AND (a.entity_key IS NULL OR a.next_attempt_at<=CURRENT_TIMESTAMP)
-               ORDER BY a.last_attempt_at ASC NULLS FIRST,v.first_seen ASC,v.id ASC LIMIT %s""",
-            (attempt_source, max(1, int(limit))),
+           ), pool AS (
+               SELECT count(*) FILTER (WHERE NOT matured) AS unattempted FROM candidates
+           )
+           SELECT c.id,c.source_text,c.duration
+           FROM candidates c CROSS JOIN pool p
+           WHERE (c.matured AND c.slot <= GREATEST(%s, %s - p.unattempted))
+              OR (NOT c.matured AND c.slot <= %s)
+           ORDER BY c.matured DESC, c.slot, c.id ASC
+           LIMIT %s""",
+            (attempt_source, retry_slots, batch_limit, batch_limit, batch_limit),
         ).fetchall()
     except Exception as exc:
         _core.logger.debug("Caption title query unavailable: %s", type(exc).__name__)

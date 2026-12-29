@@ -139,6 +139,14 @@ The playback lease is only an **approximate activity signal**, not the player's 
 
 Set `sync.background_resource_optimization_enabled: false` or `BACKGROUND_RESOURCE_OPTIMIZATION_ENABLED=false` to restore the previous adaptive policy. The switches are independent: `PLAYBACK_PRIORITY_ENABLED=false` disables the older binary playback deferral but does not disable this governor, and disabling this governor does not disable that older behavior. The governor reads the shared playback lease directly as its approximate activity signal. Apply configuration through the normal operator restart process; no restart is performed by the optimization code itself.
 
+The disk floor is a separate protection from a cache's byte cap, and neither replaces the other: `PHASH_RANGE_CACHE_MAX_BYTES` bounds one directory, while `BACKGROUND_DISK_MIN_FREE_BYTES` / `BACKGROUND_DISK_MIN_FREE_INODES` stop **new** background work whenever the watched filesystem itself is at or below the floor. Nothing is written while it holds — no claim is issued, no sync stage is entered, no background slot is handed out — and nothing is undone: started units finish, viewer demand keeps its own slots, no process is killed, no byte is deleted and no budget is raised to make room. The floor is opt-in and reads the volume the way `df` does (`f_bavail x f_frsize`, so the super-user reserve is never counted as usable space) on the paths in `BACKGROUND_DISK_PATHS`, defaulting to the configured cache, media and data directories. Recovery is automatic on the next sample once free space has climbed past the floor by `BACKGROUND_DISK_RESUME_MARGIN_BYTES`; the CPU/memory ladder then returns each group one level per stable window, again with no operator step. Because one permitted claim past the floor is gigabytes nobody reclaims, the hard gate carries no anti-starvation allowance and stays in force even under `BACKGROUND_RESOURCE_OPTIMIZATION_ENABLED=false`, which switches off budget adaptation, not the refusal to fill a volume. A filesystem that cannot be measured never blocks work: `path_missing`, `statvfs_failed`, `unmeasured` or `floor_implausible` is reported with the other reasons and background continues, so a host without the data mount (tests, a fresh container, a probe that raises) keeps running. Continuing is not the same as saying nothing: the first sample that cannot use a configured floor logs one warning naming the paths it tried and the threshold it could not apply, and one more logs the recovery, so a floor that silently never engages is visible in the log instead of inferred after the volume is full.
+
+Two other places in this repository also ask how much space is left, and they are deliberately not the same mechanism. `UPDATE_MIN_FREE_DISK_MB` (`scripts/update.sh`, documented in `INSTALL.md`) is checked **once, at update time**, in **MiB** from `df -Pk`, and it **fails closed**: a release whose free space cannot be read refuses to change state, because an unreadable volume while migrating schema is a reason not to start. `BACKGROUND_DISK_MIN_FREE_BYTES` is read **repeatedly by a running process**, in **bytes** from `statvfs`, and it **fails open with a warning**: a governor that stopped every background job because a mount name is wrong on a host that never had the data mount would break the catalogue pipeline to protect a filesystem it cannot see. The directions differ for that reason, and setting one value does not set the other.
+
+A zero from `batch_size` is a decision and not a missing answer, and the places that ask for it act on it in the way their own work allows. The face-pace profile hands the run a batch of zero films, which stops it before the first frame is fetched. The schedule dispatcher leaves the slot unclaimed instead of queueing a pass whose size the floor just refused, so the run starts by itself once space returns. A Telegram channel that is already being synced keeps its page size, because `/admin/api/telegram/history` reads a zero limit as its own default and would walk the whole history one message at a time; admission for that channel is the sync stage gate, which does stop it.
+
+From 0.8.36 the zero reaches the work that never asked for a batch, and it reaches it with the pace profile switched off: `FACE_PACE_ENABLED` absent means the standing operator number is handed over, so the refusal now happens in `refuse_under_floor`, which zeroes that number and records `disk_floor` among the decision's reasons instead of pretending the operator configured nothing. The same reading holds the artwork derivative prewarm sweep the sync daemon runs for itself, and the two schedules whose whole job is a large write — the dump and the restore that verifies it. A dump queued while the volume is under its floor is held before it is queued (the slot stays owed, so it starts again on its own) and again when it runs, because space can go after a job was written. Held work is requeued without burning an attempt and records no result, so nothing in the schedule or the restore-test history reads as a pass that happened. Never held: a person's own request — playback, playing a copy, an admin backup from the panel, a schedule's run-now — and the cleanup that lifts a floor, since pruning and orphan removal are how a full volume gets away from it. See `advanced-configuration.md` for the five names and how they reach both services.
+
 Telegram access-state lookup normalizes numeric `-100`/canonical forms and `@name`/`name` aliases, but it does **not** map a `@username` to a numeric Telegram ID (or the reverse) without an explicit mapping. Store the restriction under the same channel form used by the caller, or provide that mapping separately. A missing row means only that no restriction was recorded; it is not proof that Telegram grants access. Database errors and conflicting alias rows fail closed in favor of the most restrictive state. Background prewarm applies this check before scheduling and again before each direct provider read; manual playback does not use the background candidate filter.
 
 ### 2.3 Fingerprinting & Video pHash Budgets
@@ -163,6 +171,8 @@ Telegram access-state lookup normalizes numeric `-100`/canonical forms and `@nam
 | `RANGE_PROBE_TTL_SECONDS` | `86400` | Event files older than this are pruned when a probe opens, clamped to 60–2592000. |
 
 The events are read offline by `python3 tools/report_range_repeats.py PROBE_DIR --top 10`, which needs no database and no network; `--demo` checks the tool's own arithmetic.
+
+**Neither analysis tool is inside an image, and that is the way to run them.** `sync/Dockerfile` and `resolver/Dockerfile` copy an explicit list of `tools/*.py` and `report_range_repeats.py` / `measure_sync_resources.py` are not in it, so `docker compose exec sync python tools/report_range_repeats.py …` fails on a missing file. Nothing is missing for the analysis itself: both tools read files and never a service, so they run from a host checkout against the host side of the mount — standalone `./data/cache/phash-ranges/_probe`, production the `DATA_DIR`/`CACHE_DIR` path that maps to `/data/cache`. If the events exist only inside a container, copy them out and analyse them there: `docker compose cp sync:/data/cache/phash-ranges/_probe ./probe` reads the event files, starts nothing and changes nothing in the running services. `tools/measure_sync_resources.py --policy adaptive --output ./report` is likewise a synthetic before/after on this host's own governor module, so it belongs to the checkout too, not to the deployed container. Do not "fix" the missing file by adding a COPY line for a measurement window: an image change mid-window moves the thing being measured.
 
 ### 2.4 Duplicate Detection & Upkeep
 
@@ -294,6 +304,48 @@ backoff stretches it when nothing waits.
 When a run finds the sync pass holding the lock, the schedule records
 `skipped_overlap` ("Previous run still active") and retries after about two minutes instead of
 waiting for the full interval. A run an operator queued in the meantime always wins.
+
+### 2.8 External Source Fates & Hold Windows
+
+| Variable | Default | Description |
+| :--- | :--- | :--- |
+| `EXTERNAL_SOURCE_HOLD_SECONDS` | `21600` | How long a source that stopped answering (transport failure, HTTP 5xx, flood-wait, revoked credentials, disabled source) holds its records instead of burning retries on them. Clamped to 60–604800; anything that is not a positive number keeps the shipped default. |
+| `EXTERNAL_SOURCE_ERROR_MAX_STREAK` | `6` | Consecutive failures after which an unclassified error stops walking the backoff ladder and is filed as `exhausted` for 30 days — the window `no_match` already earns. Clamped to 2–1000. |
+
+Both knobs change only how long a record waits. Neither needs a migration.
+
+**What a decision is.** Every fate is one row in `automation_decisions` with
+`kind='source_attempt'`, `actor='source-fate'`, `decision='defer'`, `changed=false`
+and `proposal_id=NULL`, so it is a note about an automatic choice rather than a
+proposal, and it cannot move a qualification onto an administrator. The three rule
+ids (`defer.source_quarantine`, `defer.source_exhausted`,
+`defer.source_unsupported`) are registered in `common/automation_attention.py` as
+`WAITING`: the system is holding the work, nobody owes it a click. `details` carries
+the facts that explain the row — `entity_type`, `source`, `cause`, `fate`, `scope`,
+`error_streak`, `recheck_seconds`, a sanitized `last_error_code` and a `note` of at
+most 160 characters. No credential, URL or response body is ever stored.
+
+**Two scopes, so one outage costs one row.** `scope='source'` files a single episode
+per hold window however many films or performers the outage touched. `scope='record'`
+belongs to one entity and is filed only when that entity crosses a line: a fate that
+changed, or the last retry turning into `exhausted`. A provider that is down for a
+day is therefore a handful of rows and one warning, not one per record.
+
+**When it ends.** The horizon is a `next_attempt_at` value on
+`external_metadata_attempts` and never a status column, so the pools that already run
+on `next_attempt_at <= CURRENT_TIMESTAMP` take the row back without anyone editing it.
+Any answer from the source closes the journal row: `reverted_at` is stamped and
+`reverted_by` names the reason — `source-fate:answered` when the source replies,
+`source-fate:superseded` when a different failure took over, `source-fate:released`
+for an operator. `release_source_fate(conn, source=..., actor=...)` lifts a hold
+without rewriting history.
+
+**Retention.** `common/history_retention.py` prunes an
+`external_metadata_attempts` row ten days after its horizon passed and never touches
+`automation_decisions`, so the journal keeps the reasoning while the register stays
+small. The rows it keeps are each worth reading: one per record per transition, plus
+at most about four source episodes a day for a provider that is genuinely down.
+Nothing is swept aside, and no row waits for a human to delete it.
 
 ---
 

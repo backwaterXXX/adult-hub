@@ -24,10 +24,12 @@ except ImportError:
 
 from sync.provider_common import (
     decode_http_payload,
+    raise_for_status,
     link_aliases,
     match_by_name_or_alias,
     merge_stored_aliases,
     pause_between_requests,
+    record_failure,
     performer_aliases,
     resolve_api_token,
     store_photo,
@@ -60,6 +62,7 @@ def _get_via_http_get(url: str, headers: dict, http_get: Callable):
             raw = http_get(url, timeout=TIMEOUT)
         except TypeError:
             raw = http_get(url)
+    raise_for_status(raw, "ThePornDB")
     return _decode_http_payload(raw)
 
 
@@ -427,11 +430,9 @@ def backfill_tpdb(
                         bool(info.get("nationality") or ""), len(info.get("aliases") or []),
                         bool(info.get("photo") or ""))
         except Exception as e:
-            try:
-                record_attempt(conn, "performer", entity_key(name), "theporndb", "error", error=e)
-            except Exception:
-                logger.debug("Could not save ThePornDB retry state for %r", name)
-            logger.warning("backfill_tpdb(%r) failed: %s", name, e)
+            record_failure(logger, conn=conn, entity_type="performer",
+                           key=entity_key(name), source="theporndb", error=e,
+                           message="backfill_tpdb(%r) failed", args=(name,), record=record_attempt)
 
     if checked:
         logger.info("ThePornDB performer backfill: checked=%d enriched=%d", checked, updated)

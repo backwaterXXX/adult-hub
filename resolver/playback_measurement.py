@@ -48,8 +48,8 @@ from typing import Any, Iterable, Optional, Sequence
 
 from resolver.playback_session_diagnostics import (
     _SERVER_OVERLOAD_STATUSES,
-    _correlate_usage_rows,
     _percentile,
+    attribute_usage_rows,
     compute_stalls_per_hour,
     infer_client_platform,
     usage_row_ownership,
@@ -142,8 +142,24 @@ RELEASED_V1_STATED_COUNTERS = {
 
 #: The number after these tokens is the *application* version. A transport engine (okhttp,
 #: Chrome, mpv) is not one, and inventing a version would split cohorts that never differed.
-APP_VERSION_TOKENS = ("adulthubtv", "adult-hub-tv", "adulthub-desktop", "adult-hub-desktop",
-                      "adulthub")
+#: The spaced spellings are what the released players actually put on the wire: the Android
+#: clients build ``"${CLIENT_NAME}/${VERSION_NAME} (${DEVICE_NAME})"`` with ``CLIENT_NAME``
+#: ``"Adult Hub TV"``/``"Adult Hub Mobile"``, and the web gateway forwards the browser UA,
+#: which carries no application token at all and therefore stays ``unknown``.
+APP_VERSION_TOKENS = ("adulthubtv", "adult-hub-tv", "adult hub tv", "adult hub mobile",
+                      "adulthub-desktop", "adult-hub-desktop", "adulthub")
+#: Which product each token above names, read off the released sources rather than inferred:
+#: ``CLIENT_NAME`` is ``"Adult Hub TV"``/``"Adult Hub Mobile"`` in ``app/build.gradle.kts`` of
+#: every tagged ``v0.1.*`` Android release and reaches the wire through
+#: ``PlayerManager.setUserAgent``, ``"AdultHub-Desktop"`` is ``playback_quality_user_agent`` of
+#: desktop PR #58 and a bare ``"AdultHub"`` is ``QUALITY_USER_AGENT`` of web PR #14 - the two
+#: last on the sealed quality report only. No released Android build ever sent a bare
+#: ``"AdultHub/"`` (checked with ``git log --all -S``), so a version may only be booked to the
+#: family its own name states.
+APP_VERSION_FAMILIES = {"adulthubtv": "android_tv", "adult-hub-tv": "android_tv",
+                        "adult hub tv": "android_tv", "adult hub mobile": "android",
+                        "adulthub-desktop": "desktop", "adult-hub-desktop": "desktop",
+                        "adulthub": "web"}
 ENGINE_TOKENS = ("okhttp", "chrome", "firefox", "safari", "mpv", "curl", "python-requests",
                  "tauri", "reqwest")
 #: The same vocabulary the offline tool and the ``B7.2`` provenance query used, so harness
@@ -157,6 +173,13 @@ SYNTHETIC_TOKENS = ("test", "pytest", "curl", "python", "synthetic", "fixture", 
 WALL_CLOCK_DURATION_BEFORE = {"android_tv": (0, 1, 126)}
 
 _VERSION_PARTS = re.compile(r"(\d+)(?:\.(\d+))?(?:\.(\d+))?")
+#: The shape a released client build has. Every version a released client ever announced is
+#: three dotted numbers: ``versionName`` of all 62 Android tags (0.1.61 … 0.1.128), ``VERSION``
+#: of every web tag (0.2.3 … 0.2.13) and ``workspace.package`` of all 75 desktop tags
+#: (0.2.5 … 0.2.105). A single number, a bare ``major.minor`` or a non-numeric part is prose,
+#: an engine build or a typed-in string, so it must not become a cohort - and the bound keeps
+#: ``99999999999999999999.1.1`` out of a release column while leaving real headroom.
+_APP_VERSION_SHAPE = re.compile(r"\d{1,6}\.\d{1,6}\.\d{1,6}")
 
 
 # ----------------------------------------------------------------- scalar helpers
@@ -236,6 +259,46 @@ def _ratio(numerator: Optional[float], denominator: Optional[float]) -> Optional
 
 # ------------------------------------------------------------------ attribution
 
+def _stated_ua(user_agent: Any) -> str:
+    """Lowercased UA with the ``usage_stats`` device-label frame removed.
+
+    ``record_usage_event`` stores ``"{device_name} · {UA}"`` in the very column the version is
+    read from, and ``device_name`` is free text a client picks at login (cross §5 B4). Only what
+    follows the last separator can be the transport's own header, so a label cannot donate a
+    release. A label carried with no header at all leaves no separator to split on and stays
+    unreadable as a version - which is why a claim still has to agree with a second signal.
+    """
+    return _lower(user_agent).rpartition(" · ")[2]
+
+
+def _stated_apps(user_agent: Any) -> tuple[frozenset[str], frozenset[str]]:
+    """``(families, versions)`` that application tokens name in *user_agent*.
+
+    One owner for the whole reading rule, so a version and the family it belongs to can never
+    be parsed apart and disagree about what a header said.
+    """
+    ua = _stated_ua(user_agent)
+    if not ua:
+        return frozenset(), frozenset()
+    families: set[str] = set()
+    versions: set[str] = set()
+    for token in APP_VERSION_TOKENS:
+        index = ua.find(token)
+        while index >= 0:
+            # A token is a name, not a fragment: the character before it must delimit a
+            # word, or "adulthub" would read the version out of "adulthubtv/…".
+            if index == 0 or not (ua[index - 1].isalnum() or ua[index - 1] in "-_"):
+                tail = ua[index + len(token):]
+                if tail.startswith("/"):
+                    candidate = tail[1:].split()[0].strip("(),;")
+                    if _APP_VERSION_SHAPE.fullmatch(candidate):
+                        families.add(APP_VERSION_FAMILIES[token])
+                        versions.add(candidate)
+            next_index = ua.find(token, index + 1)
+            index = next_index if next_index > index + len(token) else -1
+    return frozenset(families), frozenset(versions)
+
+
 def client_version_of(user_agent: Any) -> tuple[str, str]:
     """``(version, source)``: the released tables carry no version column.
 
@@ -243,17 +306,37 @@ def client_version_of(user_agent: Any) -> tuple[str, str]:
     before/after split honest - a cohort whose sessions cannot be attributed to a release
     is reported apart rather than pooled into one side of it.
     """
-    ua = _lower(user_agent)
-    if not ua:
-        return "unknown", "absent"
-    for token in APP_VERSION_TOKENS:
-        index = ua.find(token)
-        if index < 0 or not ua[index + len(token):].startswith("/"):
-            continue
-        candidate = ua[index + len(token) + 1:].split()[0].strip("(),;")
-        if candidate and any(ch.isdigit() for ch in candidate) and len(candidate) <= 24:
-            return candidate, "user_agent"
+    ua = _stated_ua(user_agent)
+    families, versions = _stated_apps(user_agent)
+    if len(versions) == 1 and len(families) == 1:
+        return next(iter(versions)), "user_agent"
+    if versions or families:
+        # One header naming two released builds - or two products - is a rewritten or forged
+        # UA, not evidence, and no tie-break (newest, majority) may rescue it.
+        return "unknown", "conflict"
     return "unknown", "engine_only" if any(t in ua for t in ENGINE_TOKENS) else "absent"
+
+
+def version_family_of(user_agent: Any) -> Optional[str]:
+    """The single product a header names for its version, or ``None`` when it names none."""
+    families, versions = _stated_apps(user_agent)
+    return next(iter(families)) if len(families) == 1 and len(versions) == 1 else None
+
+
+def _claim_conflicts(platform: Any, platform_source: Any, user_agent: Any) -> bool:
+    """Whether a header's version claim contradicts what else the row says about the product.
+
+    A media row booked to this session by its own identifier is written by the *player*, while
+    the session's platform comes from the report's ``client_platform`` field or from a sample -
+    independent statements. When they name different products, one session is being described by
+    two clients (an identifier reused across apps, or a device label made to look like a build),
+    so the version is not known. When the platform itself was read out of the same header there
+    is nothing to contradict it, and an unknown platform is not a contradiction either.
+    """
+    if platform_source == "user_agent" or not platform or platform == "unknown":
+        return False
+    stated = version_family_of(user_agent)
+    return stated is not None and stated != platform
 
 
 def _version_tuple(version: str) -> Optional[tuple[int, int, int]]:
@@ -292,12 +375,18 @@ def origin_of(user_agent: Any) -> str:
 
 
 def platform_of(explicit: Any, user_agent: Any, sample_platform: Any = None) -> tuple[str, str]:
-    """Delegate to the released inference, and say which evidence answered."""
+    """Delegate to the released inference, and say which evidence answered.
+
+    The stored column reads ``"{device_name} · {User-Agent}"`` (``usage_stats.client_from_request``)
+    and ``device_name`` is free login text, so only what follows the separator is allowed to file a
+    session under a product - otherwise the same label that must not donate a version (cross-result
+    §5 B4) would silently move the whole cohort.
+    """
     if _lower(explicit):
         return infer_client_platform(explicit, None), "report"
     if _lower(sample_platform):
         return infer_client_platform(sample_platform, None), "sample"
-    inferred = infer_client_platform(None, user_agent)
+    inferred = infer_client_platform(None, _stated_ua(user_agent))
     return inferred, "user_agent" if inferred != "unknown" else "absent"
 
 
@@ -409,23 +498,16 @@ def _server_slice(session: dict[str, Any], events: Sequence[dict[str, Any]]) -> 
     }
 
 
-def _correlated_events(session: dict[str, Any], usage_rows: Sequence[dict[str, Any]],
+def _correlated_events(session: dict[str, Any], events: Sequence[dict[str, Any]],
                        *, shared_identifier: bool) -> tuple[list[dict[str, Any]], str]:
-    """Server rows of one session, and whether the identifier or only the window matched.
+    """What one session's attributed rows say about how they were matched.
 
-    The released ``_correlate_usage_rows`` is the single rule for this: a session
-    identifier wins outright, and only a row that confirms the session on device or film
-    may be attached by proximity. An attachment made that way is still not an
-    identifier-confirmed one, so the report names the difference.
+    The released ``attribute_usage_rows`` is the single rule for the attachment itself: a
+    session identifier wins outright, only a row that confirms the session on device or film
+    may be attached by proximity, and a row two parallel sessions could both take is booked
+    by neither. An attachment made by proximity is still not an identifier-confirmed one, so
+    the report names the difference.
     """
-    events = _correlate_usage_rows(
-        usage_rows,
-        session_id=session["session_id"],
-        device_id=session["device_id"],
-        video_id=session.get("video_id"),
-        ended_epoch=session.get("ts_epoch") or 0.0,
-        duration_ms=session.get("denominator_ms"),
-    )
     if shared_identifier:
         # More than one session carries this identifier, so a row that names no device and no
         # film cannot be placed after the fact however honestly it was labelled at the time.
@@ -441,6 +523,74 @@ def _correlated_events(session: dict[str, Any], usage_rows: Sequence[dict[str, A
     if identified:
         return events, f"session_id_plus_window{label}"
     return events, "window_only" if events else "none"
+
+
+def _linked_row_evidence(session: dict[str, Any],
+                         events: Sequence[dict[str, Any]]) -> tuple[set[str], set[str]]:
+    """``(products, versions)`` stated by the media rows booked to *this* session alone.
+
+    A row qualifies only when it states the session's own identifier; a header that names two
+    builds or two products contributes the contradiction, not a candidate.
+    """
+    families: set[str] = set()
+    found: set[str] = set()
+    own = _text(session.get("session_id"))
+    for row in events:
+        stated = _text(row.get("playback_session_id"))
+        if not stated or stated != own:
+            continue
+        version, source = client_version_of(row.get("user_agent"))
+        if source == "conflict":
+            families.add("conflict")
+        elif source == "user_agent":
+            families.add(version_family_of(row.get("user_agent")) or "unknown")
+            found.add(version)
+    return families, found
+
+
+def version_from_linked_usage(session: dict[str, Any],
+                              events: Sequence[dict[str, Any]]) -> tuple[str, str]:
+    """Version read off the media rows of *this* session, or ``("", ...)`` when there is none.
+
+    A sealed report was the only row ever asked for a version, and no released client puts
+    one in it - the Android players state their build on the media request instead
+    (``PlayerManager.kt`` sets ``"${CLIENT_NAME}/${VERSION_NAME} (${DEVICE_NAME})"`` on the
+    data source). The media row is the released carrier; this reads it, it does not
+    look for one.
+
+    A row qualifies only when it was booked for this session alone by ``attribute_usage_rows``
+    *and* states this session's identifier - the trusted, consistent ``sid + device`` pair;
+    ``_linked_row_evidence`` collects exactly those. A row reached by film, by time window or by
+    device alone is never a source: two viewers of one film share those signals, so such a row
+    belongs to nobody or to both, and naming a version from it would move sessions between cohorts
+    on a guess. Sessions whose identifier more than one owner carries are excluded outright.
+
+    A row that names a *different product* than the session does is not a row of this session's
+    client either - it is a contradiction, and it is reported as one instead of being dropped,
+    because quietly keeping the surviving rows would turn a reused identifier into a confident
+    cohort. Versions that disagree - within one header, across the session's rows, or between
+    this session's report and its media rows - stay ``conflict`` rather than being resolved by
+    majority, by recency or by preferring the report.
+    """
+    if session.get("identifier_shared"):
+        return "", "identifier_shared"
+    families, found = _linked_row_evidence(session, events)
+    # The session's platform and its media rows are independent statements about the product;
+    # when they name different ones, this is not one client's build but an identifier reused
+    # across apps (or a device label made to look like a release).
+    platform = session.get("platform")
+    foreign = bool(platform and platform != "unknown" and families - {platform})
+    stated_by_report = _text(session.get("client_version"))
+    if stated_by_report and stated_by_report != "unknown":
+        # The sealed report already named a build; media rows can only confirm or contradict it.
+        if foreign or (found and found != {stated_by_report}):
+            return "unknown", "conflict"
+        return "", "report_states"
+    if foreign or "conflict" in families or len(found) > 1:
+        return "unknown", "conflict"
+    if len(found) == 1:
+        return found.pop(), "linked_usage"
+    return "", "no_stated_app_ua"
 
 
 #: Which owner each table names beside a session identifier. No released column ties the
@@ -508,6 +658,35 @@ def _fold_repeated_reports(rows: Sequence[dict[str, Any]]) -> dict[tuple[str, st
     return folded
 
 
+def _recover_session_version(session: dict[str, Any],
+                             events: Sequence[dict[str, Any]]) -> None:
+    """Book the session's version on the evidence of its own rows, and label which answered.
+
+    Which row answered - the sealed report, this same client's media rows, a conflict between
+    them, or nothing at all - travels apart from the version itself, because a version read off a
+    media row is a weaker provenance than one the client stated in its own report.
+    """
+    recovered, provenance = version_from_linked_usage(session, events)
+    if session["version_source"] == "conflict":
+        # The report's own header already contradicts the product this session is filed under. No
+        # recovery pass unmakes that, and a weaker label would hide that the row said two
+        # different things about itself.
+        recovered, provenance = "unknown", "conflict"
+    if provenance == "linked_usage":
+        session["client_version"] = recovered
+        session["version_source"] = "user_agent"
+    elif provenance == "conflict":
+        # Two statements about one session name different builds or different products. Reporting
+        # the stronger one anyway would put the session in a cohort it may never have been in, so
+        # a contradiction leaves the version unknown.
+        session["client_version"] = "unknown"
+        session["version_source"] = "conflict"
+    session["version_provenance"] = provenance
+    if session["client_version"] != "unknown":
+        session["duration_definition"] = duration_definition(
+            session["platform"], session["client_version"])
+
+
 def measurement_sessions(
     quality_rows: Sequence[dict[str, Any]],
     samples: dict[tuple[str, str], dict[str, Any]],
@@ -525,22 +704,43 @@ def measurement_sessions(
         if row.get("ts_epoch") is None and row.get("ts") is not None:
             row = {**row, "ts_epoch": _epoch(row["ts"])}
         playback_usage.append(row)
+    # ``user_agent`` is read for the version of a session, never as an owner beside an
+    # identifier: the media row and the sealed report of one TV legitimately name different
+    # clients (the player and the engine that posts the report), and treating that as a
+    # collision would silently widen ``identifier_shared`` across the released fleet.
     sampled = [{"session_id": session_id, "device_id": device_id}
                for device_id, session_id in samples]
-    shared = _shared_session_identifiers(quality_rows, playback_usage, sampled)
+    shared = _shared_session_identifiers(
+        quality_rows, [{key: value for key, value in row.items() if key != "user_agent"}
+                       for row in playback_usage], sampled)
     reports = _fold_repeated_reports(quality_rows)
-    rows: list[dict[str, Any]] = []
-    sealed = set()
+    bases: dict[tuple[str, str], dict[str, Any]] = {}
+    order: list[tuple[str, str]] = []
     for key in sorted(reports):
-        session_id = key[1]
-        rows.append(_one_session(key, reports[key], samples.get(key), playback_usage,
-                                 shared_identifier=session_id in shared))
-        sealed.add(key)
-    for key in sorted(set(samples) - sealed):
+        bases[key] = _session_base(key, reports[key], samples.get(key),
+                                   shared_identifier=key[1] in shared)
+        order.append(key)
+    for key in sorted(set(samples) - set(bases)):
         # A session the player never got to seal still has a denominator and still
         # belongs in the baseline - leaving it out is how the 27.12 incident went unseen.
-        rows.append(_one_session(key, None, samples[key], playback_usage,
-                                 shared_identifier=key[1] in shared))
+        bases[key] = _session_base(key, None, samples[key],
+                                   shared_identifier=key[1] in shared)
+        order.append(key)
+    # One attribution pass over the whole window: a row that two parallel sessions can both
+    # name is booked by neither, so one transfer cannot inflate two cohorts.
+    attributed = attribute_usage_rows(playback_usage, {
+        key: {"session_id": row["session_id"], "device_id": row["device_id"],
+              "video_id": row["video_id"], "ended_epoch": row["ts_epoch"],
+              "duration_ms": row["denominator_ms"]} for key, row in bases.items()})
+    rows: list[dict[str, Any]] = []
+    for key in order:
+        session = bases[key]
+        events, correlated_by = _correlated_events(session, attributed.get(key, []),
+                                                   shared_identifier=session["identifier_shared"])
+        session["correlated_by"] = correlated_by
+        session.update(_server_slice(session, events))
+        _recover_session_version(session, events)
+        rows.append(session)
     return rows
 
 
@@ -558,10 +758,9 @@ def _report_contract(platform: Any) -> tuple[str, frozenset[str]]:
     return CONTRACT_PARTLY_STATED, stated
 
 
-def _one_session(key: tuple[str, str], report: Optional[dict[str, Any]],
-                 sample: Optional[dict[str, Any]],
-                 usage_rows: Sequence[dict[str, Any]], *,
-                 shared_identifier: bool = False) -> dict[str, Any]:
+def _session_base(key: tuple[str, str], report: Optional[dict[str, Any]],
+                  sample: Optional[dict[str, Any]], *,
+                  shared_identifier: bool) -> dict[str, Any]:
     device_id, session_id = key
     report = report or {}
     sample = sample or {}
@@ -569,6 +768,9 @@ def _one_session(key: tuple[str, str], report: Optional[dict[str, Any]],
     platform, platform_source = platform_of(
         report.get("client_platform"), user_agent, sample.get("client_platform"))
     version, version_source = client_version_of(user_agent)
+    if version != "unknown" and _claim_conflicts(platform, platform_source, user_agent):
+        # The header named a build of another product than the one this session is filed under.
+        version, version_source = "unknown", "conflict"
     report_epoch = _epoch(report.get("ts")) if report else None
     ts_epoch = report_epoch if report_epoch is not None else sample.get("ts_epoch")
     sealed = bool(report)
@@ -595,6 +797,9 @@ def _one_session(key: tuple[str, str], report: Optional[dict[str, Any]],
         "platform_source": platform_source,
         "client_version": version,
         "version_source": version_source,
+        # Only a fallback: every session leaves the attribution pass below with its own
+        # provenance. A report that states a version needs no media row to name one.
+        "version_provenance": "report_states" if version != "unknown" else "no_linked_rows",
         "origin": origin_of(user_agent),
         # A sealed report is labelled by what storage can say about it, which is that the route
         # was never recorded; a session that only ever sampled has no report to attribute.
@@ -650,10 +855,6 @@ def _one_session(key: tuple[str, str], report: Optional[dict[str, Any]],
     hidden_stall_ms = session["stall_hidden_ms"]
     session["stall_delivery_ms"] = (
         max(0, rebuffer_ms - (hidden_stall_ms or 0)) if rebuffer_ms is not None else None)
-    events, correlated_by = _correlated_events(session, usage_rows,
-                                               shared_identifier=shared_identifier)
-    session["correlated_by"] = correlated_by
-    session.update(_server_slice(session, events))
     return session
 
 
@@ -795,6 +996,10 @@ def _cohort_block(sessions: list[dict[str, Any]], label: dict[str, Any]) -> dict
         "sessions_with_denominator": len(denominated),
         "denominator_basis": _dominant([row["denominator_basis"] for row in sessions]),
         "duration_definition": _dominant([row["duration_definition"] for row in sessions]),
+        # Whether this cohort's version came from its own reports or from media rows booked
+        # to exactly one session; a cohort mixing the two is named, not silently pooled.
+        "version_provenance": _dominant([row.get("version_provenance") or "no_linked_rows"
+                                         for row in sessions]),
         "denominator_hours": round(hours, 4) if hours else None,
         "sealed_sessions": sum(1 for row in sessions if row["has_report"]),
         "open_sessions": sum(1 for row in sessions if not row["has_report"]),
@@ -1103,7 +1308,7 @@ PROGRESS_COLUMNS = (
     "dropped_frames", "error_category",
 )
 USAGE_COLUMNS = ("ts", "kind", "video_id", "status", "bytes_sent", "start_ms", "device_id",
-                 "playback_session_id")
+                 "playback_session_id", "user_agent")
 
 _SELECT = "SELECT %s FROM resolver_%s WHERE ts >= %%s AND ts < %%s"
 _QUALITY_SQL = (_SELECT % (", ".join(QUALITY_COLUMNS), "playback_quality_events")

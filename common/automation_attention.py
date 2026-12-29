@@ -64,6 +64,11 @@ RULE_CLASS: dict[str, str] = {
     # Nothing is written and nobody is asked: these wait for the world to change.
     "defer.name_unknown_in_catalog": WAITING,
     "defer.source_unavailable": WAITING,
+    # A source error that stopped being a retry. Filed by common.external_metadata on the
+    # register's behalf, with no proposal behind it, and a horizon that ends by itself.
+    "defer.source_quarantine": WAITING,
+    "defer.source_exhausted": WAITING,
+    "defer.source_unsupported": WAITING,
     "defer.stale_audit": WAITING,
     "defer.rules_disabled": WAITING,
     "auto_apply.already_satisfied": WAITING,

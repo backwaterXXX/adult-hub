@@ -12,12 +12,80 @@ import logging
 import os
 import re
 import time
-from typing import List, Optional
+from typing import Callable, List, Optional
 
 from common import db
+from common.external_metadata import record_attempt
 from common.performer_catalog import normalize_name
 
 from common.performers import is_safe_alias
+
+
+class HttpStatusError(RuntimeError):
+    """A provider answered with a status nobody asked for.
+
+    The number rides along as an attribute so `common.external_metadata` can classify the
+    failure from it instead of from this sentence: the text is ours to read, the status is
+    ours to decide on.
+    """
+
+    def __init__(self, provider: str, status):
+        super().__init__(f"{provider} HTTP error {status}")
+        self.status_code = status
+
+
+_OK_STATUSES = frozenset({200, 201, 204})
+
+
+def raise_for_status(payload, provider: str) -> None:
+    """Refuse to read an unsuccessful answer as an empty one.
+
+    A provider that answered 503 said nothing about this performer, and decoding that as
+    an empty catalogue is how a lookup gets cached as "no match" for a month. A payload
+    that carries no status - a dict, bytes, text, a bare object - is not an HTTP answer
+    this helper may judge.
+    """
+    if payload is None or isinstance(payload, (dict, str, bytes, bytearray)):
+        return
+    status = getattr(payload, "status_code", None)
+    if status is None:
+        status = getattr(payload, "status", None)
+    try:
+        number = int(str(status).strip())
+    except (TypeError, ValueError):
+        return
+    if number not in _OK_STATUSES:
+        raise HttpStatusError(provider, number)
+
+
+def record_failure(logger, *, conn, entity_type: str, key: str, source: str,
+                   error: BaseException, message: str, args: tuple = (),
+                   record: Optional[Callable] = None) -> dict:
+    """Record one failed attempt and say it at the volume its fate deserves.
+
+    One provider outage fails every candidate of a pass, so a record joining the films
+    already held is debug noise: the warning belongs to the attempt that opened the
+    episode or ran a record out of retries, which is exactly what `episode` reports.
+    A state write that fails is a debug line and never stops the pass.
+
+    `record` is the caller's own `record_attempt` binding, so a module that patches its
+    recorder still sees the call.
+    """
+    recorder = record or record_attempt
+    verdict: dict = {}
+    try:
+        verdict = recorder(conn, entity_type, key, source, "error", error=error)
+        if not isinstance(verdict, dict):
+            verdict = {}
+    except Exception:
+        logger.debug("Could not save %s retry state for %r", source, key)
+    # No verdict at all means the state write failed or is disabled, and then silence
+    # would hide the outage: say it the way the code before this did.
+    loud = bool(verdict.get("episode")) or not verdict.get("fate")
+    log = logger.warning if loud else logger.debug
+    log(message + " [fate=%s cause=%s]",
+        *(tuple(args) + (verdict.get("fate") or "retry", verdict.get("cause") or "none")))
+    return verdict
 
 
 def decode_bytes_payload(payload, log: logging.Logger) -> Optional[dict]:

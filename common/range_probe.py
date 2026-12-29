@@ -7,7 +7,11 @@ JSONL file per process under the range-cache (or ``RANGE_PROBE_DIR``); an
 offline report compares half-open ``[start, end)`` intervals per material,
 variant and window, and separates the four cost layers (budget reservations,
 local cache reads, inter-service HTTP bytes, provider bytes) without ever
-summing the same bytes across layers.
+summing the same bytes across layers. Repeated bytes also split by request
+attempt: what a retry (``a>1``) re-paid, and what overlapping first attempts
+(``a=1``) fetched twice - only the second part is what de-duplication removes.
+Each record stamps the writing process's ``pid`` and a short ``service`` role
+tag, so concatenating or copying event files never loses that attribution.
 
 Measurement is disabled unless ``RANGE_PROBE_ENABLED`` is set, is size-capped
 on disk, and every entry point swallows its own failures: a broken probe must
@@ -25,14 +29,22 @@ import glob
 import hashlib
 import json
 import os
+import re
 import threading
 import time
 import uuid
-from typing import Iterable, Iterator, Optional
+from typing import Callable, Iterable, Iterator, Optional
 
-EVENT_VERSION = 1
+# v1 records are still readable (no ``pid``/``service``); v2 stamps them, so a
+# report can attribute bytes to a container without trusting the file name,
+# which ``cat events-*.jsonl > events.jsonl`` destroys (probe72 §5a).
+EVENT_VERSION = 2
+SUPPORTED_EVENT_VERSIONS = frozenset({1, EVENT_VERSION})
 IDENTITY_SALT = "range-probe-v1"
 UNKNOWN_SIZE = -1
+UNLABELLED = "?"
+MAX_SERVICE_CHARS = 32
+_SERVICE_CHARS = re.compile(r"[^A-Za-z0-9._-]")
 
 ENV_ENABLED = "RANGE_PROBE_ENABLED"
 ENV_DIR = "RANGE_PROBE_DIR"
@@ -49,7 +61,8 @@ MAX_TTL_SECONDS = 30 * 24 * 60 * 60
 _TRUE_VALUES = {"1", "true", "yes", "on"}
 
 _SINKS_LOCK = threading.Lock()
-_SINKS: dict[str, "_Sink"] = {}
+# Key is ``(directory, service_label)``, not the bare path (see ``_get_sink``).
+_SINKS: dict[tuple[str, str], "_Sink"] = {}
 
 
 def _truthy(raw: Optional[str]) -> bool:
@@ -99,23 +112,46 @@ def job_ref(cache_id: Optional[str]) -> str:
     return hashlib.sha256(seed.encode("utf-8")).hexdigest()[:12]
 
 
+def service_label(service: Optional[str]) -> str:
+    """Short role tag for aggregation: never a path, host name or free text."""
+    text = str(service or "").strip()[:MAX_SERVICE_CHARS]
+    text = _SERVICE_CHARS.sub("", text)
+    return text or UNLABELLED
+
+
+def process_pid() -> int:
+    try:
+        return int(os.getpid())
+    except (TypeError, ValueError):
+        return 0
+
+
 class _Sink:
     """One append-only event file per process and probe directory, size-capped."""
 
-    def __init__(self, directory: str, environ: Optional[dict] = None):
+    def __init__(self, directory: str, environ: Optional[dict] = None,
+                 service: Optional[str] = None):
         source = os.environ if environ is None else environ
         self.max_lines = _bounded_int(source.get(ENV_MAX_LINES), DEFAULT_MAX_LINES, 100, 2_000_000)
         self.max_bytes = _bounded_int(source.get(ENV_MAX_BYTES), DEFAULT_MAX_BYTES, 4096, 256 * 1024 * 1024)
         ttl = _bounded_int(source.get(ENV_TTL_SECONDS), DEFAULT_TTL_SECONDS, MIN_TTL_SECONDS, MAX_TTL_SECONDS)
+        # One role per process: the tag is fixed when the sink opens so every
+        # line of this file carries the same aggregation key.
+        self.pid = process_pid()
+        self.service = service_label(service)
         self._lock = threading.Lock()
         self._lines = 0
         self._bytes = 0
         self._pending = 0
         self._saturated = False
         self._broken = False
+        # The saturation marker is written outside the event budget, so its
+        # size is reserved here: the cap then bounds the whole file, not just
+        # the events. The timestamp is fixed-width, so the reservation is exact.
+        self._marker_bytes = len(self._saturation_marker().encode("utf-8"))
         os.makedirs(directory, mode=0o700, exist_ok=True)
         self._prune_stale(directory, ttl)
-        name = f"events-{os.getpid()}-{uuid.uuid4().hex[:8]}.jsonl"
+        name = f"events-{self.pid}-{uuid.uuid4().hex[:8]}.jsonl"
         # "a" with O_APPEND keeps interleaved threads whole-line; the file is
         # only ever created here, so a second instance in this process shares it.
         self._handle = open(os.path.join(directory, name), "a", encoding="utf-8")
@@ -138,8 +174,14 @@ class _Sink:
             except OSError:
                 continue
 
+    def _saturation_marker(self) -> str:
+        return (f'{{"v":{EVENT_VERSION},"k":"sat","ts":{time.time():.3f},'
+                f'"pid":{self.pid},"service":{json.dumps(self.service)}}}\n')
+
     def write(self, record: dict, flush: bool = True) -> bool:
         try:
+            record.setdefault("pid", self.pid)
+            record.setdefault("service", self.service)
             line = json.dumps(record, separators=(",", ":")) + "\n"
             payload = line.encode("utf-8")
             with self._lock:
@@ -147,10 +189,10 @@ class _Sink:
                     return False
                 if self._saturated:
                     return False
-                if self._lines + 1 > self.max_lines or self._bytes + len(payload) > self.max_bytes:
+                if (self._lines + 1 > self.max_lines
+                        or self._bytes + len(payload) + self._marker_bytes > self.max_bytes):
                     self._saturated = True
-                    marker = json.dumps({"v": EVENT_VERSION, "k": "sat", "ts": time.time()},
-                                        separators=(",", ":")) + "\n"
+                    marker = self._saturation_marker()
                     try:
                         self._handle.write(marker)
                         self._handle.flush()
@@ -172,15 +214,18 @@ class _Sink:
             return False
 
 
-def _get_sink(directory: str, environ: Optional[dict]) -> Optional[_Sink]:
+def _get_sink(directory: str, environ: Optional[dict],
+              service: Optional[str] = None) -> Optional[_Sink]:
+    label = service_label(service)
+    key = (directory, label)
     with _SINKS_LOCK:
-        sink = _SINKS.get(directory)
+        sink = _SINKS.get(key)
         if sink is None:
             try:
-                sink = _Sink(directory, environ)
+                sink = _Sink(directory, environ, label)
             except Exception:
                 return None
-            _SINKS[directory] = sink
+            _SINKS[key] = sink
         return sink
 
 
@@ -251,8 +296,14 @@ class RangeProbe:
 
 def new_probe(cache_root: Optional[str] = None, video_id: Optional[str] = None,
               variant: Optional[str] = None, cache_id: Optional[str] = None,
-              environ: Optional[dict] = None) -> Optional[RangeProbe]:
-    """Build a probe, or None when disabled or the sink cannot be created."""
+              environ: Optional[dict] = None,
+              service: Optional[str] = None) -> Optional[RangeProbe]:
+    """Build a probe, or None when disabled or the sink cannot be created.
+
+    ``service`` is a short role tag (``sync``, ``resolver``) written into every
+    event so an offline report can aggregate per container; it is sanitised to
+    ``[A-Za-z0-9._-]`` and carries no path, host name or user data.
+    """
     try:
         source = os.environ if environ is None else environ
         if not probe_enabled(source):
@@ -260,7 +311,7 @@ def new_probe(cache_root: Optional[str] = None, video_id: Optional[str] = None,
         directory = probe_directory(cache_root, source)
         if not directory or not video_id:
             return None
-        sink = _get_sink(directory, source)
+        sink = _get_sink(directory, source, service)
         if sink is None:
             return None
         return RangeProbe(sink, video_id, variant, cache_id)
@@ -346,12 +397,23 @@ def _parse_event_line(raw: str, stats: dict) -> Optional[dict]:
     except ValueError:
         stats["bad_lines"] += 1
         return None
-    if not isinstance(record, dict) or record.get("v") != EVENT_VERSION:
+    if not isinstance(record, dict):
+        stats["bad_lines"] += 1
+        return None
+    version = record.get("v")
+    if isinstance(version, bool) or version not in SUPPORTED_EVENT_VERSIONS:
+        # v1 has no pid/service; it is still measured, only less precisely.
         stats["bad_lines"] += 1
         return None
     kind = record.get("k")
     if kind == "sat":
         stats["saturated_files"] += 1
+        # The marker exists to say "this sink is incomplete"; keep its pid/service
+        # so the gap is attributed to the container that hit it, not thrown away.
+        label, pid = _process_key(record)
+        bucket = stats.setdefault("saturated_by_process", {})
+        marker = f"{label}|{pid}"
+        bucket[marker] = bucket.get(marker, 0) + 1
         return None
     if kind not in _EVENT_NUMBER_FIELDS:
         return None  # a kind this version does not measure is skipped, not an error
@@ -361,39 +423,199 @@ def _parse_event_line(raw: str, stats: dict) -> Optional[dict]:
     return event
 
 
-def _read_event_file(path: str, stats: dict, events: list[dict]) -> None:
+def new_stats() -> dict:
+    """Fresh coverage counters for one ingestion pass; safe to JSON-dump."""
+    return {"files": 0, "lines": 0, "bad_lines": 0, "saturated_files": 0,
+            "unreadable_files": 0, "duplicate_paths": 0, "duplicate_files": 0,
+            "overlapping_prefix_files": 0, "shared_window_files": 0,
+            "multi_file_sinks": 0, "saturated_by_process": {}}
+
+
+def _file_signature(path: str) -> Optional[tuple]:
+    """Cheap identity for one event file, without holding its events in RAM.
+
+    ``(dev, ino)`` collapses hard links and a symlink to the same file; a
+    sampled content digest (whole file if small, else head/middle/tail)
+    collapses a byte-for-byte copy or a rotation that was renamed but not
+    truncated. Two distinct probe files disagree on size or on some sampled
+    line, so a real second measurement is never mistaken for a copy - and if a
+    file is unreadable here the caller still counts it, never trusts it.
+    """
+    try:
+        st = os.stat(path)
+    except OSError:
+        return None
+    size = st.st_size
+    try:
+        with open(path, "rb") as handle:
+            if size <= 3 * 4096:
+                digest = hashlib.sha256(handle.read()).hexdigest()
+            else:
+                hasher = hashlib.sha256()
+                handle.seek(0)
+                hasher.update(handle.read(4096))
+                handle.seek(size // 2)
+                hasher.update(handle.read(4096))
+                handle.seek(size - 4096)
+                hasher.update(handle.read(4096))
+                digest = hasher.hexdigest()
+    except OSError:
+        return None
+    return (st.st_dev, st.st_ino, size, digest)
+
+
+def _event_ts(event: dict) -> Optional[float]:
+    """Timestamp one event states, or ``None`` when it states no usable one."""
+    stamp = event.get("ts")
+    if isinstance(stamp, bool):
+        return None
+    try:
+        return float(stamp)
+    except (TypeError, ValueError):
+        return None
+
+
+def _iter_event_file(path: str, stats: dict, on_span: Optional[Callable] = None) -> Iterator[dict]:
+    """Stream one file's events; an unreadable file is counted, never fatal.
+
+    ``on_span`` is called once per file with ``(sink, first_line, first_ts, last_ts)`` after the
+    file is exhausted. That is all the caller needs to notice two files of one sink that begin at
+    the same event or cover the same window - the partial overlap a whole-file content digest
+    cannot see, because a rotation that kept writing and a truncated collection of one directory
+    are both different bytes (revfinal §4). One hash per file, no event kept: the pass stays
+    linear and the genuine repeats a retry produces are never touched.
+    """
+    sink: Optional[str] = None
+    first_line: Optional[str] = None
+    first_ts: Optional[float] = None
+    last_ts: Optional[float] = None
     try:
         with open(path, "r", encoding="utf-8") as handle:
             for raw in handle:
                 event = _parse_event_line(raw, stats)
                 if event is not None:
-                    events.append(event)
+                    if sink is None:
+                        label, pid = _process_key(event)
+                        sink, first_line = f"{label}|{pid}", raw.strip()
+                    moment = _event_ts(event)
+                    if moment is not None:
+                        # File order, not min/max: a mixed-scale log (a stamped header line) would
+                        # otherwise collapse every window onto that one stamp.
+                        if first_ts is None:
+                            first_ts = moment
+                        last_ts = moment
+                    yield event
     except OSError:
         stats["unreadable_files"] += 1
+    if on_span is not None and sink is not None:
+        on_span(sink, first_line, first_ts, last_ts)
+
+
+def _note_file_span(stats: dict, sink_files: dict[str, int], sink_prefixes: set,
+                    sink_windows: set, sink: str, first_line: str,
+                    first_ts: Optional[float], last_ts: Optional[float]) -> None:
+    """One file's span into the three overlap counters; no event is kept, no file is revisited.
+
+    A sink that starts where another file of the same sink starts, or that states the same
+    ``(first, last)`` window, overlaps it by more than a legal repeat, so the caller has to say
+    so instead of printing a number (revfinal §4).
+    """
+    sink_files[sink] = sink_files.get(sink, 0) + 1
+    if sink_files[sink] == 2:
+        stats["multi_file_sinks"] += 1
+    prefix = (sink, hashlib.sha256(first_line.encode("utf-8", "replace")).hexdigest())
+    if prefix in sink_prefixes:
+        stats["overlapping_prefix_files"] += 1
+    sink_prefixes.add(prefix)
+    if first_ts is not None:
+        window = (sink, first_ts, last_ts)
+        if window in sink_windows:
+            stats["shared_window_files"] += 1
+        sink_windows.add(window)
+
+
+def iter_events(paths: Iterable[str],
+                stats: Optional[dict] = None) -> Iterator[dict]:
+    """Parse event files lazily, one event at a time, into a shared stats dict.
+
+    Nothing here keeps a list of events: the caller (``summarize``) folds each
+    event into per-material aggregates and lets it go, so peak memory tracks
+    the responses that must be unioned, not the total line count (verify836
+    §3: the old list pinned ~1.1 KiB/line, ~2.1-2.5 GiB at 2 million lines).
+    ``stats`` fills as the generator is consumed and is complete only once
+    exhausted.
+
+    Three independent guards stop the denominator double-counting, and every
+    skip is reported rather than silent: a path given twice (a directory and
+    one of its own files, or the same file listed again) is read once
+    (``duplicate_paths``); a hard link or symlink to an already-read file
+    (``duplicate_files``) and a byte-identical copy/rotation (``duplicate_files``)
+    are skipped via ``_file_signature``. Genuine repeats - a retry at a later
+    timestamp, or the same block fetched by a second task - are DIFFERENT
+    events and are deliberately kept, because they are the signal, not a
+    copy artifact.
+
+    A *partial* overlap is the case no whole-file digest can catch: file B
+    continuing where file A stopped, or one directory collected twice under
+    different bytes. Nothing is merged or dropped there (event-level de-dup
+    across files would need unbounded memory, and merging would erase legal
+    repeats), so it is only measured and named: ``overlapping_prefix_files``
+    counts files starting at an event a file of the same ``service|pid``
+    already started at, and ``shared_window_files`` counts files restating one
+    sink's whole (first, last) window. A report reading either number above
+    zero must not present its totals as a measurement (revfinal §4).
+    """
+    if stats is None:
+        stats = new_stats()
+    seen_paths: set[str] = set()
+    seen_inodes: set[tuple] = set()
+    seen_sigs: set[tuple] = set()
+    # Two small per-file fingerprints, never a pairwise scan: a sink that starts where another
+    # file of the same sink starts, or that states the same window, overlaps it by more than a
+    # legal repeat, and the caller has to say so instead of printing a number (revfinal §4).
+    sink_prefixes: set[tuple[str, str]] = set()
+    sink_windows: set[tuple] = set()
+    sink_files: dict[str, int] = {}
+
+    def note_span(sink: str, first_line: str, first_ts: Optional[float],
+                  last_ts: Optional[float]) -> None:
+        _note_file_span(stats, sink_files, sink_prefixes, sink_windows,
+                        sink, first_line, first_ts, last_ts)
+
+    for path in iter_event_files(paths):
+        try:
+            real = os.path.realpath(path)
+        except OSError:
+            real = path
+        if real in seen_paths:
+            stats["duplicate_paths"] += 1
+            continue
+        seen_paths.add(real)
+        signature = _file_signature(path)
+        if signature is None:
+            stats["files"] += 1  # present but unreadable: counted, then reported
+            stats["unreadable_files"] += 1
+            continue
+        dev_ino = (signature[0], signature[1])
+        content = signature[2:]
+        if dev_ino in seen_inodes or content in seen_sigs:
+            stats["duplicate_files"] += 1
+            continue
+        seen_inodes.add(dev_ino)
+        seen_sigs.add(content)
+        stats["files"] += 1
+        yield from _iter_event_file(path, stats, note_span)
 
 
 def read_events(paths: Iterable[str]) -> tuple[list[dict], dict]:
-    """Parse event files; unreadable lines are counted, never fatal.
+    """Eager variant of ``iter_events``: a list of every event plus stats.
 
-    A path given twice (for example a directory and one of its own files) is
-    read once, so the reported bytes never double.
+    Kept for callers and tests that want random access to a small window; the
+    report and any 2-million-line run should use ``iter_events`` directly so
+    the events are never all resident at once.
     """
-    events: list[dict] = []
-    stats = {"files": 0, "lines": 0, "bad_lines": 0, "saturated_files": 0,
-             "unreadable_files": 0, "duplicate_paths": 0}
-    seen: set[str] = set()
-    for path in iter_event_files(paths):
-        try:
-            key = os.path.realpath(path)
-        except OSError:
-            key = path
-        if key in seen:
-            stats["duplicate_paths"] += 1
-            continue
-        seen.add(key)
-        stats["files"] += 1
-        _read_event_file(path, stats, events)
-    return events, stats
+    stats = new_stats()
+    return list(iter_events(paths, stats)), stats
 
 
 def union_length(ranges: Iterable[tuple[int, int]]) -> int:
@@ -414,6 +636,105 @@ def union_length(ranges: Iterable[tuple[int, int]]) -> int:
     return total
 
 
+def _claim_span(claimed: list[list[int]], start: int, end: int) -> int:
+    """Bytes of ``[start, end)`` already claimed, then mark the span claimed.
+
+    ``claimed`` stays sorted and disjoint, so summing what this returns over a
+    material reproduces ``received - union`` exactly: every repeated byte is
+    charged once, to the response that re-fetched it.
+    """
+    lo, hi = 0, len(claimed)
+    while lo < hi:
+        mid = (lo + hi) // 2
+        if claimed[mid][1] <= start:
+            lo = mid + 1
+        else:
+            hi = mid
+    first = lo
+    while hi < len(claimed) and claimed[hi][0] < end:
+        hi += 1
+    overlap = 0
+    for index in range(first, hi):
+        span_start, span_end = claimed[index]
+        overlap += min(end, span_end) - max(start, span_start)
+    if hi > first:
+        start = min(start, claimed[first][0])
+        end = max(end, claimed[hi - 1][1])
+        claimed[first:hi] = [[start, end]]
+    else:
+        claimed.insert(first, [start, end])
+    return max(0, overlap)
+
+
+def _process_key(event: dict) -> tuple[str, int]:
+    """Aggregation key for one sink; v1 records have no pid/service yet."""
+    pid = event.get("pid")
+    try:
+        pid = -1 if pid is None or isinstance(pid, bool) else int(pid)
+    except (TypeError, ValueError):
+        pid = -1
+    service = event.get("service")
+    label = service if isinstance(service, str) and service else UNLABELLED
+    return (label, pid)
+
+
+def _new_process(label: str, pid: int) -> dict:
+    """Additive-only per-process row; unions live at the material level."""
+    return {"service": label, "pid": pid, "events": 0, "http_responses": 0,
+            "received_http_bytes": 0, "responses_with_attempt_gt1": 0,
+            "repeated_bytes_total": 0, "repeated_bytes_retry_attempts": 0,
+            "repeated_bytes_overlapping_fetches": 0,
+            "cache_hit_bytes": 0, "cache_hit_reads": 0,
+            "reserved_bytes": 0, "refunded_bytes": 0,
+            "labelled": pid >= 0 and label != UNLABELLED}
+
+
+# Every per-process column is additive over events, so summing process rows
+# reproduces the material totals; no union or unique figure is stored here.
+_PROCESS_FIELDS = ("events", "http_responses", "received_http_bytes",
+                   "responses_with_attempt_gt1", "repeated_bytes_total",
+                   "repeated_bytes_retry_attempts",
+                   "repeated_bytes_overlapping_fetches",
+                   "cache_hit_bytes", "cache_hit_reads",
+                   "reserved_bytes", "refunded_bytes")
+
+
+def _attribute_attempts(spans: list[tuple], process_rows: dict) -> int:
+    """Bytes a retry (``a>1``) re-paid; every other repeat is an ``a=1`` overlap.
+
+    Spans are claimed in arrival order, so the total charged here equals
+    ``received - union`` while each byte is attributed to exactly one response,
+    and through it to one sink.
+    """
+    claimed: list[list[int]] = []
+    retry_repeats = 0
+    for _stamp, start, end, attempt, pkey in sorted(spans):
+        overlap = _claim_span(claimed, start, end)
+        if not overlap:
+            continue
+        row = process_rows.get(pkey)
+        if row is not None:
+            row["repeated_bytes_total"] += overlap
+            if attempt > 1:
+                row["repeated_bytes_retry_attempts"] += overlap
+            else:
+                row["repeated_bytes_overlapping_fetches"] += overlap
+        if attempt > 1:
+            retry_repeats += overlap
+    return retry_repeats
+
+
+def _merge_processes(processes: dict, process_rows: dict) -> None:
+    for pkey, row in process_rows.items():
+        merged = processes.setdefault(pkey, _new_process(pkey[0], pkey[1]))
+        for field in _PROCESS_FIELDS:
+            merged[field] += row[field]
+
+
+def _ratio(bytes_part: int, denominator: int, places: int = 2) -> float:
+    return round(bytes_part * 100.0 / denominator, places) if denominator > 0 else 0.0
+
+
 def _in_window(event: dict, since: Optional[float], until: Optional[float]) -> bool:
     try:
         stamp = float(event.get("ts", 0.0))
@@ -431,7 +752,9 @@ def _new_material() -> dict:
         "received_http_bytes": 0, "http_responses": 0, "http_attempts_failed": 0,
         "reserved_bytes": 0, "refunded_bytes": 0,
         "cache_hit_bytes": 0, "cache_hit_reads": 0, "local_disk_read_bytes": 0,
-        "jobs": {}, "confirmed": False,
+        "jobs": {}, "confirmed": False, "net_spans": [], "process_rows": {},
+        "responses_with_attempt_gt1": 0, "repeated_bytes_retry_attempts": 0,
+        "repeated_bytes_overlapping_fetches": 0,
     }
 
 
@@ -448,16 +771,31 @@ def _count_unconfirmed(unconfirmed: dict, kind: str, event: dict) -> None:
         unconfirmed["cache_hit"] += max(0, int(event.get("h", 0) or 0))
 
 
+def _attempt_of(event: dict) -> int:
+    """Request attempt number of a response; a missing tag is a first attempt."""
+    attempt = _coerce_int(event.get("a"))
+    return attempt if attempt is not None and attempt > 0 else 1
+
+
 def _count_layer(entry: dict, job: dict, kind: str, event: dict) -> None:
     if kind == "net":
         received = max(0, int(event.get("b", 0) or 0))
         start = int(event.get("s", 0) or 0)
+        attempt = _attempt_of(event)
         entry["received_http_bytes"] += received
         entry["http_responses"] += 1
+        if attempt > 1:
+            entry["responses_with_attempt_gt1"] += 1
         if received <= 0:
             entry["http_attempts_failed"] += 1
         else:
             entry.setdefault("net_ranges", []).append((start, start + received))
+            try:
+                stamp = float(event.get("ts", 0.0) or 0.0)
+            except (TypeError, ValueError):
+                stamp = 0.0
+            entry["net_spans"].append((stamp, start, start + received, attempt,
+                                       _process_key(event)))
             job["received"] += received
             job["ranges"].append((start, start + received))
     elif kind == "hit":
@@ -471,6 +809,31 @@ def _count_layer(entry: dict, job: dict, kind: str, event: dict) -> None:
         entry["refunded_bytes"] += max(0, int(event.get("b", 0) or 0))
     elif kind == "fin":
         job["finished"] = True
+
+
+def _count_process(entry: dict, kind: str, event: dict) -> None:
+    """Add one event to its sink's row, kept under the material it belongs to.
+
+    Per-process rows stay nested under the material so an unconfirmed material
+    can never leak its bytes into the process table that mirrors the totals.
+    """
+    key = _process_key(event)
+    row = entry["process_rows"].get(key)
+    if row is None:
+        row = entry["process_rows"][key] = _new_process(key[0], key[1])
+    row["events"] += 1
+    if kind == "net":
+        row["http_responses"] += 1
+        row["received_http_bytes"] += max(0, int(event.get("b", 0) or 0))
+        if _attempt_of(event) > 1:
+            row["responses_with_attempt_gt1"] += 1
+    elif kind == "hit":
+        row["cache_hit_bytes"] += max(0, int(event.get("h", 0) or 0))
+        row["cache_hit_reads"] += 1
+    elif kind == "resv":
+        row["reserved_bytes"] += max(0, int(event.get("b", 0) or 0))
+    elif kind == "refund":
+        row["refunded_bytes"] += max(0, int(event.get("b", 0) or 0))
 
 
 def _accumulate(materials: dict, unconfirmed: dict, event: dict) -> None:
@@ -492,11 +855,17 @@ def _accumulate(materials: dict, unconfirmed: dict, event: dict) -> None:
         _count_unconfirmed(unconfirmed, kind, event)
         return
     _count_layer(entry, job, kind, event)
+    _count_process(entry, kind, event)
 
 
-def summarize(events: list[dict], since: Optional[float] = None,
+def summarize(events: Iterable[dict], since: Optional[float] = None,
               until: Optional[float] = None) -> dict:
     """Group measured events per material; the four cost layers stay separate.
+
+    ``events`` may be a list or a lazy generator (``iter_events``): it is folded
+    in a single pass and never re-walked or materialised here, so a
+    2-million-line window costs its per-material response spans, not a second
+    full copy of every event.
 
     Repeated bytes are the sum of received response lengths minus the length
     of their union, split into within-task and across-task repeats so they add
@@ -505,8 +874,10 @@ def summarize(events: list[dict], since: Optional[float] = None,
     """
     materials: dict[str, dict] = {}
     skipped_window = 0
+    events_total = 0
     unconfirmed = {"jobs": set(), "received": 0, "requests": 0, "reserved": 0, "cache_hit": 0}
     for event in events:
+        events_total += 1
         if not _in_window(event, since, until):
             skipped_window += 1
             continue
@@ -514,16 +885,21 @@ def summarize(events: list[dict], since: Optional[float] = None,
                 and isinstance(event.get("mat"), str):
             _accumulate(materials, unconfirmed, event)
 
+    processes: dict[tuple[str, int], dict] = {}
     out_materials = {}
     totals = {"materials": 0, "jobs": 0, "received_http_bytes": 0, "http_responses": 0,
-              "http_attempts_failed": 0,
+              "http_attempts_failed": 0, "responses_with_attempt_gt1": 0,
               "unique_http_bytes": 0, "repeated_bytes_in_task": 0, "repeated_bytes_across_tasks": 0,
-              "repeated_bytes_total": 0, "cache_hit_bytes": 0, "cache_hit_reads": 0,
+              "repeated_bytes_total": 0, "repeated_bytes_retry_attempts": 0,
+              "repeated_bytes_overlapping_fetches": 0,
+              "cache_hit_bytes": 0, "cache_hit_reads": 0,
               "local_disk_read_bytes": 0, "reserved_bytes": 0, "refunded_bytes": 0}
     for mat, entry in materials.items():
         if not entry["confirmed"]:
             continue  # unconfirmed material only counts in the coverage bucket
         all_ranges = entry.pop("net_ranges", [])
+        spans = entry.pop("net_spans", [])
+        process_rows = entry.pop("process_rows", {})
         per_job_union = 0
         in_task = 0
         for job in entry["jobs"].values():
@@ -534,14 +910,21 @@ def summarize(events: list[dict], since: Optional[float] = None,
             job.pop("ranges")
         union_all = union_length(all_ranges)
         repeated_total = entry["received_http_bytes"] - union_all
+        retry_repeats = _attribute_attempts(spans, process_rows)
+        _merge_processes(processes, process_rows)
+        received = entry["received_http_bytes"]
         entry.update({
             "unique_http_bytes": union_all,
             "repeated_bytes_in_task": in_task,
             "repeated_bytes_across_tasks": per_job_union - union_all,
             "repeated_bytes_total": repeated_total,
-            "repeat_pct_of_received_http": (
-                round(repeated_total * 100.0 / entry["received_http_bytes"], 2)
-                if entry["received_http_bytes"] > 0 else 0.0),
+            "repeated_bytes_retry_attempts": retry_repeats,
+            "repeated_bytes_overlapping_fetches": repeated_total - retry_repeats,
+            "repeat_pct_of_received_http": _ratio(repeated_total, received),
+            "retry_repeat_pct_of_received_http": _ratio(retry_repeats, received, 4),
+            "avoidable_pct_of_received_http": _ratio(repeated_total - retry_repeats, received, 4),
+            "attempt_gt1_response_pct": _ratio(entry["responses_with_attempt_gt1"],
+                                               entry["http_responses"], 4),
             "jobs": dict(sorted(entry["jobs"].items())),
             "job_count": len(entry["jobs"]),
             "jobs_unfinished": sum(1 for data in entry["jobs"].values() if not data["finished"]),
@@ -550,22 +933,78 @@ def summarize(events: list[dict], since: Optional[float] = None,
         totals["materials"] += 1
         totals["jobs"] += entry["job_count"]
         for key in ("received_http_bytes", "http_responses", "http_attempts_failed",
+                    "responses_with_attempt_gt1",
                     "unique_http_bytes", "repeated_bytes_in_task",
                     "repeated_bytes_across_tasks",
-                    "repeated_bytes_total", "cache_hit_bytes", "cache_hit_reads",
+                    "repeated_bytes_total", "repeated_bytes_retry_attempts",
+                    "repeated_bytes_overlapping_fetches",
+                    "cache_hit_bytes", "cache_hit_reads",
                     "local_disk_read_bytes", "reserved_bytes", "refunded_bytes"):
             totals[key] += entry[key]
-    totals["repeat_pct_of_received_http"] = (
-        round(totals["repeated_bytes_total"] * 100.0 / totals["received_http_bytes"], 2)
-        if totals["received_http_bytes"] > 0 else 0.0)
+    received_all = totals["received_http_bytes"]
+    repeated_all = totals["repeated_bytes_total"]
+    totals["repeat_pct_of_received_http"] = _ratio(repeated_all, received_all)
+    totals["in_task_pct_of_received_http"] = _ratio(
+        totals["repeated_bytes_in_task"], received_all)
+    totals["retry_repeat_pct_of_received_http"] = _ratio(
+        totals["repeated_bytes_retry_attempts"], received_all, 4)
+    totals["avoidable_pct_of_received_http"] = _ratio(
+        totals["repeated_bytes_overlapping_fetches"], received_all, 4)
+    totals["retry_pct_of_repeated_bytes"] = _ratio(
+        totals["repeated_bytes_retry_attempts"], repeated_all, 4)
+    totals["avoidable_pct_of_repeated_bytes"] = _ratio(
+        totals["repeated_bytes_overlapping_fetches"], repeated_all, 4)
+    totals["attempt_gt1_response_pct"] = _ratio(
+        totals["responses_with_attempt_gt1"], totals["http_responses"], 4)
+    measured = totals["received_http_bytes"] > 0
+    savings = {
+        "avoidable_http_bytes": totals["repeated_bytes_overlapping_fetches"],
+        "pct_of_denominator": totals["avoidable_pct_of_received_http"],
+        "retry_floor_bytes": totals["repeated_bytes_retry_attempts"],
+        "retry_floor_pct_of_denominator": totals["retry_repeat_pct_of_received_http"],
+        "retry_pct_of_repeated_bytes": totals["retry_pct_of_repeated_bytes"],
+        # The ROADMAP "Teraz 3" target row ("within-block duplicate share of the
+        # HTTP layer, ~6.0% -> ~0.1%") is a BYTES measure. Report it in bytes,
+        # never under a count: this is the target's own unit and denominator.
+        "target_row_bytes_pct": totals["in_task_pct_of_received_http"],
+        "target_row_bytes_unit": "% of HTTP bytes received (within-block repeats)",
+        # The 53/47,651 figure is a COUNT of responses (a>1 responses over all
+        # responses). It is an order-of-magnitude proxy for "~0.1%", NOT the byte
+        # target, and it does not confirm a byte number (verify836 §1).
+        "target_row_response_count_pct": totals["attempt_gt1_response_pct"],
+        "target_row_response_count_unit": "% of HTTP responses (a count, not bytes)",
+        "target_row_pct": totals["attempt_gt1_response_pct"],
+        "denominator_bytes": totals["received_http_bytes"],
+        "denominator": "HTTP bytes received by the background gateway in this window",
+        "measured": measured,
+        "status": "measured" if measured else "no data",
+        "not_a_saving_yet": (
+            "Repeated bytes are potentially avoidable traffic, not a measured saving; "
+            "provider (Telegram) bytes are not attributable from this layer."),
+    }
+    unlabelled = [row for row in processes.values() if not row["labelled"]]
     return {
         "version": EVENT_VERSION,
         "window": {"since": since, "until": until},
         "materials": out_materials,
         "totals": totals,
+        "savings": savings,
+        "processes": [dict(row, pid=row["pid"] if row["pid"] >= 0 else None)
+                      for row in sorted(processes.values(),
+                                        key=lambda row: (-row["received_http_bytes"],
+                                                         row["service"], row["pid"]))],
         "coverage": {
-            "events_total": len(events),
+            "events_total": events_total,
             "events_outside_window": skipped_window,
+            "process_attribution": {
+                "processes": len(processes),
+                "labelled_processes": len(processes) - len(unlabelled),
+                "unlabelled_events": sum(row["events"] for row in unlabelled),
+                "status": "measured" if processes and not unlabelled else (
+                    "no data" if not processes else "partial"),
+                "note": ("v1 event files carry no pid/service, so their bytes cannot "
+                         "be tied to a container; nothing is estimated in their place."),
+            },
             "unconfirmed_identity": {
                 "jobs": sorted(unconfirmed["jobs"]),
                 "received_http_bytes": unconfirmed["received"],
@@ -573,6 +1012,18 @@ def summarize(events: list[dict], since: Optional[float] = None,
                 "reserved_bytes": unconfirmed["reserved"],
                 "cache_hit_bytes": unconfirmed["cache_hit"],
             },
+        },
+        "invariants": {
+            "in_task_plus_across_equals_total": (
+                totals["repeated_bytes_in_task"] + totals["repeated_bytes_across_tasks"]
+                == totals["repeated_bytes_total"]),
+            "retry_plus_overlap_equals_total": (
+                totals["repeated_bytes_retry_attempts"]
+                + totals["repeated_bytes_overlapping_fetches"]
+                == totals["repeated_bytes_total"]),
+            "process_rows_add_up_to_total": (
+                sum(row["repeated_bytes_total"] for row in processes.values())
+                == totals["repeated_bytes_total"]),
         },
         "disclaimer": ("Repeated bytes are potentially avoidable upstream traffic, "
                        "not a measured saving; provider (Telegram) bytes are not "
