@@ -32,6 +32,20 @@ _DETAIL_COLUMN_LIMIT = 240
 _PRUNE_EVERY_EVENTS = 512
 PLAYBACK_QUALITY_RETENTION_DAYS = 14
 
+#: Columns that hold a total since the session started.  Two reports of one session
+#: repeat the same seconds, so a merge keeps the larger number and never adds them.
+_QUALITY_TOTAL_COLUMNS = (
+    "rebuffer_count", "rebuffer_duration_ms", "seek_resume_count", "seek_instant_count",
+    "dropped_frames", "retry_count", "playback_duration_ms", "post_cancel_bytes",
+)
+#: Columns that state one measurement or one identity.  A later report may fill a value
+#: nobody had stated, never replace a value that was: an unmeasured latency stays NULL
+#: instead of being invented, and a measured one stays put.
+_QUALITY_FACT_COLUMNS = (
+    "first_frame_ms", "seek_resume_avg_ms", "bitrate_bps", "video_id", "client_platform",
+    "error_category", "buffer_profile",
+)
+
 _events_since_prune = 0
 _quality_events_since_prune = 0
 
@@ -44,23 +58,66 @@ def record_playback_quality_event(conn, *, session_id, device_id, client_ip, use
                                   video_id=None, client_platform=None,
                                   playback_duration_ms=None, post_cancel_bytes=None,
                                   error_category=None, buffer_profile=None,
-                                  bitrate_bps=None) -> None:
-    """Store one bounded client quality summary; duplicate reports are idempotent."""
+                                  bitrate_bps=None) -> bool:
+    """Store one bounded client quality summary, enriching a row a re-delivery meets.
+
+    Returns ``True`` when the stored row now carries the report and ``False`` when the
+    report was refused because it contradicts the row it collides with.
+
+    ``(device_id, session_id)`` is one row, and that key is also the whole isolation
+    rule: another device, another tab or another film never lands in this row.  What the
+    released ``ON CONFLICT DO NOTHING`` did with a second report of the *same* session was
+    to drop it, which is the defect a restart walks into: the report that arrives first
+    is the one that survived, even when it was the poor one (a client that had measured
+    nothing yet, or a queued request the browser replayed before the real summary), and
+    every number the fuller report carried was lost while the route answered
+    ``{"ok": true}``.  ``GREATEST``/``COALESCE`` keep the merge monotone instead:
+
+    * a total since the session started is the larger of the two, never the sum, because
+      both reports repeat the same seconds (``GREATEST`` skips ``NULL``, so an unmeasured
+      column cannot erase a measured one);
+    * a latency, a platform, a film or a profile is filled in only where none was stated,
+      so no report can revert a measurement another one took;
+    * ``started`` is the union of what was observed - a session that played once played.
+
+    The row keeps the delivery stamp, the client IP and the user agent of the report that
+    opened it, so a late re-delivery cannot re-date the session into another window.
+
+    A report that names a *different* film or comes from a *different* platform than the
+    row it collides with is not merged at all: that is another session wearing this one's
+    identifier, and adding its buffered seconds here would invent a session that never
+    happened.  Such a report is refused exactly as ``DO NOTHING`` refused it, and the
+    client that sent a truthful, matching report is unaffected.
+    """
     global _quality_events_since_prune
-    conn.execute(
+    stored = conn.execute(
         "INSERT INTO resolver_playback_quality_events "
         "(session_id, device_id, client_ip, user_agent, started, first_frame_ms, "
         "rebuffer_count, rebuffer_duration_ms, seek_resume_count, seek_resume_avg_ms, "
         "seek_instant_count, dropped_frames, retry_count, video_id, client_platform, "
         "playback_duration_ms, post_cancel_bytes, error_category, buffer_profile, bitrate_bps) "
         "VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s) "
-        "ON CONFLICT (device_id, session_id) DO NOTHING",
+        "ON CONFLICT (device_id, session_id) DO UPDATE SET "
+        "started = resolver_playback_quality_events.started OR EXCLUDED.started, "
+        + ", ".join(
+            f"{name} = GREATEST(resolver_playback_quality_events.{name}, EXCLUDED.{name})"
+            for name in _QUALITY_TOTAL_COLUMNS)
+        + ", "
+        + ", ".join(
+            f"{name} = COALESCE(resolver_playback_quality_events.{name}, EXCLUDED.{name})"
+            for name in _QUALITY_FACT_COLUMNS)
+        + " WHERE (resolver_playback_quality_events.video_id IS NULL OR "
+        "EXCLUDED.video_id IS NULL OR resolver_playback_quality_events.video_id = "
+        "EXCLUDED.video_id) AND (resolver_playback_quality_events.client_platform IS NULL "
+        "OR EXCLUDED.client_platform IS NULL OR "
+        "resolver_playback_quality_events.client_platform = EXCLUDED.client_platform) "
+        "RETURNING session_id",
         (session_id, device_id or "", client_ip, user_agent, bool(started),
          first_frame_ms, rebuffer_count, rebuffer_duration_ms, seek_resume_count,
          seek_resume_avg_ms, seek_instant_count, dropped_frames, retry_count,
          video_id, client_platform, playback_duration_ms, post_cancel_bytes,
          error_category, buffer_profile, bitrate_bps),
-    )
+    ).fetchone()
     _quality_events_since_prune += 1
     if _quality_events_since_prune >= _PRUNE_EVERY_EVENTS:
         _quality_events_since_prune = 0
@@ -69,6 +126,7 @@ def record_playback_quality_event(conn, *, session_id, device_id, client_ip, use
             "WHERE ts < NOW() - (%s || ' days')::interval",
             (str(PLAYBACK_QUALITY_RETENTION_DAYS),),
         )
+    return stored is not None
 
 
 # ---------------------------------------------------------------------------
@@ -135,9 +193,21 @@ def read_playback_progress_summary(conn, *, minutes: int = 60) -> dict:
     One row per ``(device_id, session_id)`` is what every number here counts, and the
     query is written so that this is structural rather than a convention:
 
-    * ``newest`` is ``DISTINCT ON (device_id, session_id) ORDER BY report_seq DESC`` -
-      a session contributes exactly one sample no matter how many landed, and it is
-      the newest one whatever order they arrived in;
+    * ``newest`` collapses the session's samples column by column, taking from each
+      column the value of the highest ``report_seq`` that actually *stated* it.  A
+      session therefore contributes exactly one set of numbers whatever the order the
+      samples arrived in, and a sample that measured nothing erases nothing: the
+      released query took the whole newest row instead, so the first sparse sample of a
+      restarted player - a wall clock and no observations yet - zeroed the watched,
+      hidden and stall axes a fuller sample had already measured.  A total that a newer
+      sample did state still overrules an older one, because ``report_seq`` orders what
+      the client asserts, not what the network delivered last.  Nothing is summed, and
+      no column is raised to a maximum either: a quantity is reported as the client
+      last measured it;
+    * the same ``newest`` row answers what is open *now* (``stall_open_ms``), taken from
+      the highest ``report_seq`` NULL and all.  A viewer who seeked back on purpose
+      closed that wait: the newest sample says so, and an older, larger stall must not
+      be resurrected over it - which is why this one column has no ``FILTER``;
     * ``merged`` joins that sample to the released per-session report on the same key,
       so a finished session is counted once with the final numbers, and a session that
       never got to send its final report is counted once from its last sample;
@@ -157,15 +227,44 @@ def read_playback_progress_summary(conn, *, minutes: int = 60) -> dict:
     """
     window = str(max(1, min(int(minutes), 24 * 60)))
     row = conn.execute(
+        # One row per session, built column by column out of that session's samples.
+        # `array_agg(x ORDER BY report_seq DESC) FILTER (WHERE x IS NOT NULL))[1]` is the
+        # newest sample that actually *stated* x, so a sparse sample - the first one after
+        # a restart, which has a wall clock and no observations yet - cannot erase what an
+        # earlier sample measured, while a total a newer sample did state still overrules
+        # an older one and nothing is ever added up.  `stall_open_ms` is the exception: it
+        # answers what the viewer is waiting for *now*, so it comes from the newest sample
+        # NULL and all, and a seek that closed a wait stays closed.
         "WITH newest AS ("
-        "  SELECT DISTINCT ON (device_id, session_id) device_id, session_id, ts,"
-        "         report_seq, playback_duration_ms, watched_duration_ms,"
-        "         hidden_duration_ms, rebuffer_count, rebuffer_duration_ms,"
-        "         stall_open_ms, stall_seek_ms, stall_hidden_ms, seek_resume_count,"
-        "         seek_instant_count, dropped_frames"
+        "  SELECT device_id, session_id, MAX(ts) AS ts,"
+        "         (array_agg(playback_duration_ms ORDER BY report_seq DESC)"
+        "          FILTER (WHERE playback_duration_ms IS NOT NULL))[1]"
+        "             AS playback_duration_ms,"
+        "         (array_agg(watched_duration_ms ORDER BY report_seq DESC)"
+        "          FILTER (WHERE watched_duration_ms IS NOT NULL))[1]"
+        "             AS watched_duration_ms,"
+        "         (array_agg(hidden_duration_ms ORDER BY report_seq DESC)"
+        "          FILTER (WHERE hidden_duration_ms IS NOT NULL))[1]"
+        "             AS hidden_duration_ms,"
+        "         (array_agg(rebuffer_count ORDER BY report_seq DESC)"
+        "          FILTER (WHERE rebuffer_count IS NOT NULL))[1] AS rebuffer_count,"
+        "         (array_agg(rebuffer_duration_ms ORDER BY report_seq DESC)"
+        "          FILTER (WHERE rebuffer_duration_ms IS NOT NULL))[1]"
+        "             AS rebuffer_duration_ms,"
+        "         (array_agg(stall_seek_ms ORDER BY report_seq DESC)"
+        "          FILTER (WHERE stall_seek_ms IS NOT NULL))[1] AS stall_seek_ms,"
+        "         (array_agg(stall_hidden_ms ORDER BY report_seq DESC)"
+        "          FILTER (WHERE stall_hidden_ms IS NOT NULL))[1] AS stall_hidden_ms,"
+        "         (array_agg(seek_resume_count ORDER BY report_seq DESC)"
+        "          FILTER (WHERE seek_resume_count IS NOT NULL))[1] AS seek_resume_count,"
+        "         (array_agg(seek_instant_count ORDER BY report_seq DESC)"
+        "          FILTER (WHERE seek_instant_count IS NOT NULL))[1] AS seek_instant_count,"
+        "         (array_agg(dropped_frames ORDER BY report_seq DESC)"
+        "          FILTER (WHERE dropped_frames IS NOT NULL))[1] AS dropped_frames,"
+        "         (array_agg(stall_open_ms ORDER BY report_seq DESC))[1] AS stall_open_ms"
         "  FROM resolver_playback_progress_events"
         "  WHERE ts >= NOW() - (%s || ' minutes')::interval"
-        "  ORDER BY device_id, session_id, report_seq DESC"
+        "  GROUP BY device_id, session_id"
         "), completed AS ("
         "  SELECT device_id, session_id, playback_duration_ms, rebuffer_count,"
         "         rebuffer_duration_ms, seek_resume_count, seek_instant_count,"
