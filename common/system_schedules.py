@@ -96,6 +96,12 @@ _JOB_SYSTEM_SCHEDULES = {
     ),
 }
 
+# The schedules whose work only *adds* bytes to the data filesystem, so the floor can
+# hold them: a dump into BACKUP_DIR and the archive it restores for verification.
+# Space recovery is deliberately absent - history pruning and orphan cleanup are what
+# lifts a floor, so stopping them would keep the volume stuck below it.
+_DISK_WRITING_SCHEDULED_ACTIONS = frozenset({"backup_create", "backup_restore_test"})
+
 
 def _cron_for_interval(minutes: int) -> str | None:
     if type(minutes) is not int or minutes < 15:
@@ -685,6 +691,15 @@ def _dispatch_system_schedule(conn, schedule_id: str, action: str, extra_payload
         # anyway would run it at the standing batch, which is the size the floor just
         # refused; leaving the slot owed starts it again on its own once space returns.
         return False
+    if not is_manual and action in _DISK_WRITING_SCHEDULED_ACTIONS:
+        from common import adaptive_throttle
+        if adaptive_throttle.background_blocked_by_disk():
+            # Same reasoning as the refused batch above, for the two schedules whose
+            # work writes gigabytes instead of database rows: queueing the job would
+            # add a claim-and-requeue cycle every worker pass for work that cannot run
+            # (the handler holds it too, for space lost after queueing).  An operator's
+            # own run is never held here.
+            return False
     job_id = uuid.uuid4().hex
     payload = {
         **resolved,

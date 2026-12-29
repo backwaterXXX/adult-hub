@@ -355,6 +355,23 @@ def _dispatch_artwork_batch() -> tuple[bool, int]:
             result.get("repeated_artwork_hashes", 0), result.get("repeated_artwork_clusters", 0),
         )
         try:
+            from common import adaptive_throttle
+
+            reason = adaptive_throttle.disk_floor_reason()
+            if reason:
+                # The prewarm is the one part of this pass that writes gigabytes of new
+                # files here and now: it encodes variants for up to
+                # ARTWORK_DERIVATIVE_PREWARM_LIMIT artwork files inside the daemon, with
+                # no job claim to gate it. Held, not failed - every candidate is picked
+                # up again by the next pass, a client that asks for a variant before then
+                # gets it generated on the request path, and the artwork jobs queued
+                # above stay queued until their own claim gate opens.
+                LOGGER.warning(
+                    "[sync-daemon] Artwork derivative prewarm held while the disk floor "
+                    "holds (%s); the queued artwork jobs and the next pass are unaffected.",
+                    reason,
+                )
+                return True, queued
             from resolver.artwork_derivatives import prewarm_directory
 
             limit = int(os.getenv("ARTWORK_DERIVATIVE_PREWARM_LIMIT", "200") or "200")

@@ -617,6 +617,19 @@ def background_blocked_by_disk() -> bool:
     return get_default_governor().new_background_blocked()
 
 
+def disk_floor_reason() -> Optional[str]:
+    """Why the floor holds, or ``None`` when it does not.
+
+    A held pass has to name its gate: a caller that only says "skipped" leaves an
+    operator reading a silent schedule as a broken one, and ``should_defer``'s group
+    wait is a different decision with a different fix.
+    """
+    governor = get_default_governor()
+    if not governor.new_background_blocked():
+        return None
+    return str(governor.disk_headroom().get("reason") or "disk_floor")
+
+
 _DEFAULT_GOVERNOR: Optional[AdaptiveResourceGovernor] = None
 _DEFAULT_LOCK = threading.Lock()
 

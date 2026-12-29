@@ -51,6 +51,19 @@ class SourceUnavailableDeferred(RuntimeError):
         super().__init__(message)
 
 
+class DiskFloorDeferred(RuntimeError):
+    """Automatic work held by the disk floor: neither a failure nor a finished run.
+
+    Not a ``PlaybackDeferred``: no viewer is involved, and the wait ends when the
+    filesystem has room again, so the two causes must not share one log line.
+    """
+
+    code = "disk_floor"
+
+    def __init__(self, message: str = "disk floor holds"):
+        super().__init__(message)
+
+
 def priority_enabled() -> bool:
     raw = (os.getenv("PLAYBACK_PRIORITY_ENABLED") or "true").strip().lower()
     return raw not in {"0", "false", "no", "off"}
