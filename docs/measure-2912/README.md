@@ -1,9 +1,12 @@
 # `measure` — pomiar playbacku per klient (sprawozdanie `playback-measurement/2`)
 
 Moduł: `resolver/playback_measurement.py`, odczyt: `tools/report_playback_measurement.py`
-(offline, tylko `SELECT`), testy: `tests/test_playback_measurement.py` (65 przypadków) oraz
-`tests/test_metricfix_contract_2912.py` (26 przypadków na rzeczywistych ciałach DTO Web/Desktop/TV),
-oba bez bazy danych.
+(offline, tylko `SELECT`), testy: `tests/test_playback_measurement.py` (65 przypadków),
+`tests/test_metricfix_contract_2912.py` (26 przypadków na rzeczywistych ciałach DTO Web/Desktop/TV)
+i `tests/test_final41_gates_2912.py` (11 przypadków obiegu: walidacja → zapis → raport → rejestr
+cancel), wszystkie trzy bez bazy danych. Połowa schematowa leży w `tests/test_final41_pg_gates_2912.py`
+(8 przypadków) i wymaga jednorazowej bazy:
+`pg-test-guard.sh run --owner … --purpose … --persist -- … -m unittest tests.test_final41_pg_gates_2912`.
 
 ## Dlaczego to istnieje
 
