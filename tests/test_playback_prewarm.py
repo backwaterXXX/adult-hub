@@ -24,6 +24,7 @@ from common.telegram_access_guard import TelegramAccessDeferred
 from resolver.desktop_api import create_desktop_integration_app
 from resolver.playback_prewarm import (
     PREWARM_PROBE_BYTES,
+    _prewarm_tasks,
     _read_range,
     prewarm_stream_chain,
     reset_prewarm_state,
@@ -31,6 +32,20 @@ from resolver.playback_prewarm import (
 )
 
 desktop_test_app = create_desktop_integration_app()
+
+
+async def drain_prewarms(timeout: float = 10.0) -> None:
+    """Let the fire-and-forget tasks reach their end instead of guessing a yield count.
+
+    Dedup flips from ``inflight`` to ``recent`` in the task's ``finally``, and the
+    parallel branch of the chain hands the loop over to a thread on the way there, so a
+    fixed number of ``sleep(0)`` is not a bound on when that bookkeeping lands.  The wait
+    is bounded on purpose: a task that never finishes is a fault to report, not a suite to
+    hang.
+    """
+    pending = list(_prewarm_tasks)
+    if pending:
+        await asyncio.wait(pending, timeout=timeout)
 
 
 class FakeRangeProvider:
@@ -214,8 +229,7 @@ class TestPrewarmDedup(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(start_prewarm("-100:5:6"), "started")
             self.assertEqual(start_prewarm("-100:5:6"), "inflight")
             release.set()
-            await asyncio.sleep(0)
-            await asyncio.sleep(0)
+            await drain_prewarms()
             self.assertEqual(start_prewarm("-100:5:6"), "recent")
 
     async def test_failure_is_recorded_not_retried(self):
@@ -228,8 +242,7 @@ class TestPrewarmDedup(unittest.IsolatedAsyncioTestCase):
 
         with patch("resolver.providers.get_provider", return_value=Broken()):
             self.assertEqual(start_prewarm("-100:9:9"), "started")
-            for _ in range(4):
-                await asyncio.sleep(0)
+            await drain_prewarms()
         self.assertEqual(start_prewarm("-100:9:9"), "recent")
 
 
