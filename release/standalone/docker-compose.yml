@@ -166,6 +166,16 @@ services:
       - RANGE_PROBE_MAX_LINES=${RANGE_PROBE_MAX_LINES:-50000}
       - RANGE_PROBE_MAX_BYTES=${RANGE_PROBE_MAX_BYTES:-8388608}
       - RANGE_PROBE_TTL_SECONDS=${RANGE_PROBE_TTL_SECONDS:-86400}
+      # Disk floor for background work (0.8.36). Unset or empty means no disk gate, so
+      # the operator decides: set it in .env, never here. While a watched filesystem
+      # reports less free space (or fewer inodes) than the floor, no NEW background unit
+      # starts and no batch is granted - started work finishes, viewer streams keep their
+      # slots, and manual admin operations, critical backups and space recovery run on.
+      - BACKGROUND_DISK_MIN_FREE_BYTES=${BACKGROUND_DISK_MIN_FREE_BYTES:-}
+      - BACKGROUND_DISK_MIN_FREE_INODES=${BACKGROUND_DISK_MIN_FREE_INODES:-}
+      - BACKGROUND_DISK_RESUME_MARGIN_BYTES=${BACKGROUND_DISK_RESUME_MARGIN_BYTES:-2147483648}
+      - BACKGROUND_DISK_PATHS=${BACKGROUND_DISK_PATHS:-}
+      - BACKGROUND_DISK_SAMPLE_SECONDS=${BACKGROUND_DISK_SAMPLE_SECONDS:-60}
       # 0.8.17 opt-in flags. Both default off; legacy paths stay bit-identical
       # and neither touches the range-repeat probe above.
       # SHADOW all-faces pass: aggregate counters only - no cast, no identity rows,
@@ -286,6 +296,23 @@ services:
       - RANGE_PROBE_MAX_LINES=${RANGE_PROBE_MAX_LINES:-50000}
       - RANGE_PROBE_MAX_BYTES=${RANGE_PROBE_MAX_BYTES:-8388608}
       - RANGE_PROBE_TTL_SECONDS=${RANGE_PROBE_TTL_SECONDS:-86400}
+      # Disk floor for background work (0.8.36). Unset or empty means no disk gate, so
+      # the operator decides: set it in .env, never here. While a watched filesystem
+      # reports less free space (or fewer inodes) than the floor, no NEW background unit
+      # starts and no batch is granted - started work finishes, viewer streams keep their
+      # slots, and manual admin operations, critical backups and space recovery run on.
+      - BACKGROUND_DISK_MIN_FREE_BYTES=${BACKGROUND_DISK_MIN_FREE_BYTES:-}
+      - BACKGROUND_DISK_MIN_FREE_INODES=${BACKGROUND_DISK_MIN_FREE_INODES:-}
+      - BACKGROUND_DISK_RESUME_MARGIN_BYTES=${BACKGROUND_DISK_RESUME_MARGIN_BYTES:-2147483648}
+      - BACKGROUND_DISK_PATHS=${BACKGROUND_DISK_PATHS:-}
+      - BACKGROUND_DISK_SAMPLE_SECONDS=${BACKGROUND_DISK_SAMPLE_SECONDS:-60}
+      # The pace profile is off unless the operator says otherwise: an empty value leaves
+      # the decision to sync.face_pace_enabled in config.yaml, so this line widens nothing.
+      # The disk floor above is honoured with the profile off too, so no batch grows past
+      # it whichever way this switch reads.
+      - FACE_PACE_ENABLED=${FACE_PACE_ENABLED:-}
+      - FACE_PACE_BASE_BATCH=${FACE_PACE_BASE_BATCH:-}
+      - FACE_PACE_MAX_BATCH=${FACE_PACE_MAX_BATCH:-}
       # 0.8.17 opt-in flags. Both default off; legacy paths stay bit-identical
       # and neither touches the range-repeat probe above.
       # SHADOW all-faces pass: aggregate counters only - no cast, no identity rows,
