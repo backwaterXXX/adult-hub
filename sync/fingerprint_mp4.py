@@ -57,6 +57,16 @@ class MediaAllowanceExhausted(RuntimeError):
     """
 
 
+class MediaLayoutUnreadable(ValueError):
+    """The top-level MP4 boxes never led to an ``mdat``.
+
+    This says something about the container, not about the wire: the walk is a
+    function of the bytes in the file, so a second attempt with the same allowance
+    reads the same boxes and stops at the same place. A ``ValueError`` subclass keeps
+    every caller that already treats a bad container as an invalid film.
+    """
+
+
 def structure_read_error(budget: Optional[FingerprintBudget], purpose: str,
                          promised: int, received: int) -> RuntimeError:
     """The error for a structure read that came back short, named by its real cause."""
@@ -310,7 +320,7 @@ def _top_level_layout(header: bytes, budget: Optional[FingerprintBudget] = None)
         if size < header_size or offset + size > total_size:
             break
         offset += size
-    raise ValueError("Could not find MP4 media data header")
+    raise MediaLayoutUnreadable("Could not find MP4 media data header")
 
 
 _RELOCATION_CONTAINER_BOXES = frozenset({b"moov", b"trak", b"mdia", b"minf", b"stbl", b"edts", b"dinf", b"mvex"})

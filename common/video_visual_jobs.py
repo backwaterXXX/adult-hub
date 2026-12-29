@@ -6,7 +6,7 @@ import hashlib
 import time
 import uuid
 
-from common import db
+from common import db, extraction_causes
 from psycopg.types.json import Jsonb
 
 ALGORITHM_VERSION = "visual-sequence-v1"
@@ -16,6 +16,19 @@ LEASE_SECONDS = 1800
 # The worker renews its lease every 15 seconds, so a processing job whose row has
 # not been touched for this long belongs to a process that is gone.
 LEASE_STALE_SECONDS = 90
+# The first retry waits a multiple of this and the last waits at most the cap, so a
+# retried job is never claimable the moment it was filed.
+RETRY_BASE_SECONDS = 30
+RETRY_CAP_SECONDS = 3600
+# A source that is withdrawn, disabled or cooling down outlives the retry ladder: the
+# availability pass and the schedule that revive it run on the hour or the day, so a
+# sighting of it must be waited out rather than spent, and a long wait on a short
+# ladder is what keeps three attempts from all landing inside two minutes.
+SOURCE_DEFER_SECONDS = 900
+# A viewer can end at any second, so yielding to one waits less than a cooldown and
+# more than the worker's own idle poll: the floor is what stops a flickering
+# playback flag from re-claiming the same job every couple of seconds.
+PLAYBACK_DEFER_SECONDS = 15
 
 
 def _identity(kind: str, values: tuple[str, ...], algorithm_version: str) -> str:
@@ -262,31 +275,60 @@ def finish_comparison(db_url: str | None, job: dict, *, state: str, evidence: di
         conn.close()
 
 
-def finish_failure(db_url: str | None, job: dict, error_code: str, *, retryable: bool) -> None:
+def finish_failure(db_url: str | None, job: dict, error_code: str, *, retryable: bool,
+                   error_detail: str = "", retry_seconds: int | None = None) -> bool:
+    """File why a run stopped, and either wait it out or close the row.
+
+    ``error_detail`` is the sentence the code cannot carry: the byte range that
+    refused, the decoder's own complaint, the status the resolver answered with. It
+    arrives from an exception, so it goes through the same redaction the extraction
+    reports use before it is stored, and a report reader never has to trust a raw
+    message from a film.
+
+    ``retry_seconds`` overrides the ladder for a cause whose own clock is longer than
+    the ladder is; the cap still applies, so no reason is ever waited out forever.
+    """
+    detail = extraction_causes.sanitize_detail(error_detail)
     conn = db.connect(db_url)
     try:
         now = int(time.time())
         attempts = int(job.get("attempts") or 1)
         state = "queued" if retryable and attempts < MAX_ATTEMPTS else "failed"
-        conn.execute(
+        if retry_seconds is None:
+            wait = min(RETRY_CAP_SECONDS, RETRY_BASE_SECONDS * (2 ** max(0, attempts - 1)))
+        else:
+            wait = min(RETRY_CAP_SECONDS, max(0, int(retry_seconds)))
+        changed = conn.execute(
             """UPDATE video_visual_jobs SET state=%s,available_at=%s,lease_token=NULL,lease_until=NULL,
-               error_code=%s,updated_at=%s,finished_at=CASE WHEN %s='failed' THEN %s ELSE NULL END
+               error_code=%s,error_detail=%s,updated_at=%s,
+               finished_at=CASE WHEN %s='failed' THEN %s ELSE NULL END
                WHERE id=%s AND state='processing' AND lease_token=%s""",
-            (state, now + min(3600, 30 * (2 ** max(0, attempts - 1))), error_code[:80], now,
+            (state, now + wait, error_code[:80], detail, now,
              state, now, job["id"], job["lease_token"]),
-        )
+        ).rowcount
         if job.get("kind") == "verify_pair" and state == "failed":
             conn.execute(
                 "UPDATE video_visual_comparisons SET state='failed',updated_at=%s WHERE id=%s",
                 (now, job["id"]),
             )
         conn.commit()
+        return changed == 1
+    except Exception:
+        conn.rollback()
+        raise
     finally:
         conn.close()
 
 
 def defer_for_playback(db_url: str | None, job: dict) -> bool:
-    """Requeue a claimed visual job when a viewer interrupted its transfer."""
+    """Requeue a claimed visual job when a viewer interrupted its transfer.
+
+    The run is given back whole: the attempt it cost is taken off again and the
+    byte-range cache keeps what it already holds, so resuming pays only for the blocks
+    that are still missing. ``available_at`` is a floor rather than the present moment
+    because the worker polls every couple of seconds, and a playback flag that flickers
+    would otherwise hand the same film back to the same 425 all evening.
+    """
     conn = db.connect(db_url)
     try:
         now = int(time.time())
@@ -294,7 +336,7 @@ def defer_for_playback(db_url: str | None, job: dict) -> bool:
             """UPDATE video_visual_jobs SET state='queued',attempts=GREATEST(attempts-1,0),
                available_at=%s,lease_token=NULL,lease_until=NULL,error_code=NULL,error_detail='',
                updated_at=%s WHERE id=%s AND state='processing' AND lease_token=%s""",
-            (now, now, job["id"], job["lease_token"]),
+            (now + PLAYBACK_DEFER_SECONDS, now, job["id"], job["lease_token"]),
         ).rowcount
         if job.get("kind") == "verify_pair":
             conn.execute(

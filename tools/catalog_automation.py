@@ -23,6 +23,9 @@ Usage:
     python3 tools/catalog_automation.py --stop --actor alice --reason "emergency"
     python3 tools/catalog_automation.py --resume --actor alice
     python3 tools/catalog_automation.py --status
+    python3 tools/catalog_automation.py --scheduler-scope
+    python3 tools/catalog_automation.py --set-scheduler-scope auto_apply.confirmed_scene_credit --apply --actor alice
+    python3 tools/catalog_automation.py --clear-scheduler-scope --apply --actor alice
 
 The run is the same function the sync pass calls, so a manual run and a scheduled
 one behave identically. ``--apply`` is required for anything that writes: the
@@ -36,6 +39,13 @@ same command can preview, resume by cursor, and revert an old-suggestion batch.
 and every other stage reports ``skipped: outside_rule_scope`` in the same output, so a
 bounded batch of one rule cannot move another automation's rows or cursors. Without
 ``--rule`` the pass is exactly the scheduled one.
+
+``--set-scheduler-scope`` is the same isolation, but stored: it is what the sync daemon's
+schedule slot and the library-sync stage read back on every cycle, so a restart keeps the
+scope instead of returning to the general policy. A stored scope that cannot be honoured
+(unknown rule, empty list, unreadable row) stops the scheduled pass and says so; it never
+widens the pass as a fallback. A scoped pass also carries a queue position, so a page full
+of rows it must not decide is stepped over rather than re-read on every cycle.
 """
 
 from __future__ import annotations
@@ -96,6 +106,49 @@ def _cmd_resume(conn, args) -> int:
     _emit({"ok": ok, "mode": "resume", "stopped": bool(status.get("effective_stopped")),
            "state": state, "status": status})
     return 0 if ok else (3 if status.get("error") else 2)
+
+
+def _cmd_scheduler_scope(conn, args) -> int:
+    """Report, bind, or release the scope the scheduled catalog pass must keep.
+
+    The scope is a stored row, not a flag on one command: it is what the sync daemon and
+    the library-sync stage read back on every cycle, so a restart cannot quietly return
+    them to the general policy. Writing it needs ``--apply``; reading it never writes.
+    """
+    from common import catalog_automation_control as control
+
+    declaring = bool(args.set_scheduler_scope)
+    clearing = bool(args.clear_scheduler_scope)
+    if declaring and clearing:
+        _emit({"ok": False, "mode": "scheduler_scope",
+               "error": "--set-scheduler-scope and --clear-scheduler-scope are opposites"})
+        return 2
+    if not declaring and not clearing:
+        with conn:
+            summary = control.scope_summary(conn)
+        _emit({"ok": not summary.get("error"), "mode": "scheduler_scope", "scope": summary,
+               "applied": False})
+        return 0 if not summary.get("error") else 3
+    if not args.apply:
+        _emit({"ok": False, "mode": "scheduler_scope", "applied": False,
+               "error": "changing the scheduler scope needs --apply",
+               "would_write": (sorted({str(rule_id).strip()
+                                       for rule_id in args.set_scheduler_scope})
+                               if declaring else "cleared")})
+        return 2
+    try:
+        with conn:
+            state = (control.set_scheduler_scope(conn, args.set_scheduler_scope,
+                                                 actor=args.actor)
+                     if declaring else control.clear_scheduler_scope(conn, actor=args.actor))
+            summary = control.scope_summary(conn)
+    except Exception as exc:
+        _emit({"ok": False, "mode": "scheduler_scope", "applied": bool(args.apply),
+               "error": type(exc).__name__, "detail": str(exc)[:200]})
+        return 2
+    _emit({"ok": not summary.get("error"), "mode": "scheduler_scope", "applied": True,
+           "declared": bool(state.get("declared")), "state": state, "scope": summary})
+    return 0 if not summary.get("error") else 3
 
 
 def _cmd_status(conn, args) -> int:
@@ -226,6 +279,8 @@ def _dispatch(conn, args) -> int:
         ("--stop", bool(args.stop), _cmd_stop),
         ("--resume", bool(args.resume), _cmd_resume),
         ("--status", bool(args.status), _cmd_status),
+        ("--scheduler-scope", bool(args.scheduler_scope or args.set_scheduler_scope
+                                   or args.clear_scheduler_scope), _cmd_scheduler_scope),
         ("--stats", bool(args.stats), _cmd_stats),
         ("--rules", bool(args.rules), _cmd_rules),
         ("--enable/--disable", bool(args.disable or args.enable), _cmd_switch),
@@ -295,6 +350,15 @@ def main(argv: list[str] | None = None) -> int:
                         help="Show the emergency stop state and in-flight automation work")
     parser.add_argument("--reason", default=None,
                         help="Audit reason recorded with --stop or --resume")
+    parser.add_argument("--scheduler-scope", action="store_true",
+                        help="Show the rule scope the scheduled pass must keep (read-only)")
+    parser.add_argument("--set-scheduler-scope", action="append", default=[],
+                        metavar="RULE_ID",
+                        help="Bind the scheduled pass to RULE_ID until --clear-scheduler-scope"
+                             " (needs --apply); a broken scope stops the pass instead of"
+                             " falling back to the general policy")
+    parser.add_argument("--clear-scheduler-scope", action="store_true",
+                        help="Release the stored scheduler scope (needs --apply)")
     parser.add_argument("--actor", default="cli")
     args = parser.parse_args(argv)
     conn = _connect()

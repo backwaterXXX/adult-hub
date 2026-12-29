@@ -867,12 +867,14 @@ def run_catalog_automation(conn: db.Connection, limit: int = 200,
     The rules and the history live in ``common.automation``; this wrapper exists so
     the sync pass calls the facade like every other stage, and so the pass tests
     can stub the whole thing without a database. ``rule_ids`` narrows the pass to one
-    rule and the stages it owns; left unset it is the scheduled full pass.
+    rule and the stages it owns; left unset the durable scheduler scope answers, so a
+    scope an operator stored keeps the scheduled pass narrow across a restart, and only
+    an undeclared scope leaves it the full pass.
     """
-    from common.automation import run_with_advisory_lock as _run_automation
+    from common.automation import scheduled_pass as _scheduled_pass
 
     with conn:
-        return _run_automation(conn, limit=limit, rule_ids=rule_ids)
+        return _scheduled_pass(conn, limit=limit, explicit_rule_ids=rule_ids)
 
 
 def backfill_performers_from_titles(conn: db.Connection, media_dir: Path) -> int:
