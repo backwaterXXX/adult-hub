@@ -199,6 +199,14 @@ def _purge_range_caches(now: float | None = None) -> int:
     )
 
 
+def _enforce_range_cache_byte_cap(now: float | None = None) -> int:
+    """Drop least recently used range blocks past PHASH_RANGE_CACHE_MAX_BYTES."""
+    return phash_range_cache.purge_over_byte_budget(
+        os.getenv("PHASH_RANGE_CACHE_DIR", "/data/cache/phash-ranges"),
+        phash_range_cache.configured_byte_cap(), now=now,
+    ).removed
+
+
 def _purge_range_caches_due(clock=None) -> None:
     """Run the range-cache expiry at most once an hour."""
     global _last_range_purge
@@ -212,6 +220,12 @@ def _purge_range_caches_due(clock=None) -> None:
             LOG.info("Removed %d expired pHash range caches", removed)
     except Exception as exc:
         LOG.warning("Could not purge expired pHash range caches (%s)", type(exc).__name__)
+    try:
+        evicted = _enforce_range_cache_byte_cap()
+        if evicted:
+            LOG.info("Evicted %d pHash range blocks past the byte cap", evicted)
+    except Exception as exc:
+        LOG.warning("Could not cap the pHash range cache by bytes (%s)", type(exc).__name__)
 
 
 def main() -> int:

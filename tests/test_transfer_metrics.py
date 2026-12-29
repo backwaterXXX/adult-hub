@@ -628,22 +628,44 @@ def _import_sequential_metered():
 
     Loads telegram.py with telethon stubbed out, since the function itself
     only depends on _download_sequential + transfer_metrics (no telethon).
+    Already-installed telethon is used directly; the stub is only for hosts
+    without it and is always undone on the way out. Leaving a MagicMock as
+    ``telethon.errors`` in sys.modules would poison every later module that
+    imports those classes per call: the login flow re-imports them inside each
+    method, so ``except FloodWaitError`` would raise TypeError instead of
+    matching, and the authorization probe would silently lose its
+    ``telethon.sessions`` import and fall back to the shared session file.
     """
     import sys
     from unittest.mock import MagicMock
 
-    # Stub telethon and its submodules before importing telegram.py
-    for name in list(sys.modules):
-        if name.startswith("telethon"):
-            del sys.modules[name]
-    telethon_mock = MagicMock()
-    sys.modules["telethon"] = telethon_mock
-    sys.modules["telethon.tl"] = telethon_mock.tl
-    sys.modules["telethon.tl.functions"] = telethon_mock.tl.functions
-    sys.modules["telethon.tl.types"] = telethon_mock.tl.types
-    sys.modules["telethon.errors"] = telethon_mock.errors
+    try:
+        import telethon  # noqa: F401
+    except ImportError:
+        pass
+    else:
+        from resolver.providers.telegram import _stream_sequential_metered
+        return _stream_sequential_metered
 
-    from resolver.providers.telegram import _stream_sequential_metered
+    def _telethon_keys():
+        return [n for n in list(sys.modules) if n == "telethon" or n.startswith("telethon.")]
+
+    real = {n: sys.modules[n] for n in _telethon_keys()}
+    telethon_mock = MagicMock()
+    try:
+        for name in _telethon_keys():
+            del sys.modules[name]
+        sys.modules["telethon"] = telethon_mock
+        sys.modules["telethon.tl"] = telethon_mock.tl
+        sys.modules["telethon.tl.functions"] = telethon_mock.tl.functions
+        sys.modules["telethon.tl.types"] = telethon_mock.tl.types
+        sys.modules["telethon.errors"] = telethon_mock.errors
+
+        from resolver.providers.telegram import _stream_sequential_metered
+    finally:
+        for name in _telethon_keys():
+            del sys.modules[name]
+        sys.modules.update(real)
     return _stream_sequential_metered
 
 

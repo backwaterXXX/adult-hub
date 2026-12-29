@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import os
 import time
+from collections import OrderedDict
 from dataclasses import dataclass
 from typing import Callable, Dict, Optional
 
@@ -93,7 +94,7 @@ class ReserveHysteresis:
     ) -> None:
         self._clock = clock
         self._enabled = hysteresis_enabled() if enabled is None else bool(enabled)
-        self._by_key: Dict[str, _KeyState] = {}
+        self._by_key: "OrderedDict[str, _KeyState]" = OrderedDict()
         self._max_keys = max(1, int(max_keys))
         self.retire_dwell_seconds = _non_negative(retire_dwell_seconds, DEFAULT_RETIRE_DWELL_SECONDS)
         self.dead_band_seconds = _non_negative(dead_band_seconds, DEFAULT_DEAD_BAND_SECONDS)
@@ -145,6 +146,11 @@ class ReserveHysteresis:
         state = self._by_key.get(key)
         if state is None:
             return self._prime(key, wanted, reason, stamp)
+        # Recency, not insertion order: the bounded registry below gives up the hold the
+        # transfer path stopped asking about, so a film can lose its dwell protection to the
+        # finished clips that followed it. Every other per-key registry here is LRU for the
+        # same reason.
+        self._by_key.move_to_end(key)
         if not self._enabled or (clamped and wanted.blocks < state.blocks):
             # Switched off replays the sample; a ceiling that bit shrinks at once in both
             # directions, because waiting for the dwell would keep blocks the budget wants back.

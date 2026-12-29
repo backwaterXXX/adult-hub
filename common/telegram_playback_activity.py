@@ -7,7 +7,8 @@ without relying on optional playback diagnostics.
 Only trusted server routes may create a playback lease.  A finished lease is
 kept for a short grace period so a seek or the next HTTP Range of the same
 player does not open an unprotected gap; after that it expires like any other
-stale entry.
+stale entry.  A handle that was ended on purpose never comes back: heartbeats
+run in worker threads that cancellation cannot stop, so the stop has to win.
 """
 
 from __future__ import annotations
@@ -17,8 +18,10 @@ import json
 import logging
 import os
 import tempfile
+import threading
 import time
 import uuid
+from collections import OrderedDict
 from pathlib import Path
 
 logger = logging.getLogger(__name__)
@@ -28,7 +31,11 @@ LEASE_SECONDS = 90
 GRACE_SECONDS = 5.0
 ERROR_GRACE_SECONDS = 30.0
 LOCK_TIMEOUT_SECONDS = 0.5
+RETIRED_LIMIT = 2048
 _READ_ERROR_SINCE: dict[str, float] = {}
+_RETIRED: OrderedDict[str, float] = OrderedDict()
+_RETIRED_LOCK = threading.Lock()
+
 
 
 def _env_seconds(name: str, default: float, minimum: float, maximum: float) -> float:
@@ -122,6 +129,26 @@ def _update(mutator):
             fcntl.flock(lock.fileno(), fcntl.LOCK_UN)
 
 
+def _mark_retired(handle: str, now: float) -> None:
+    """Remember an explicit stop long enough to outlive its in-flight heartbeat."""
+    with _RETIRED_LOCK:
+        _RETIRED[handle] = now + lease_seconds()
+        _RETIRED.move_to_end(handle)
+        while len(_RETIRED) > RETIRED_LIMIT:
+            _RETIRED.popitem(last=False)
+
+
+def _is_retired(handle: str, now: float) -> bool:
+    with _RETIRED_LOCK:
+        deadline = _RETIRED.get(handle)
+        if deadline is None:
+            return False
+        if deadline <= now:
+            _RETIRED.pop(handle, None)
+            return False
+        return True
+
+
 def begin_playback() -> str:
     """Register an active playback lease and return its opaque handle."""
     handle = uuid.uuid4().hex
@@ -130,9 +157,14 @@ def begin_playback() -> str:
 
 
 def refresh_playback(handle: str) -> None:
-    """Renew an active playback lease."""
-    if handle:
-        _update(lambda entries, now: entries.__setitem__(handle, now + lease_seconds()))
+    """Renew an active playback lease.
+
+    An overdue heartbeat of a stream that never said stop still restores
+    protection; a handle that was ended on purpose stays ended.
+    """
+    if not handle or _is_retired(handle, _now()):
+        return
+    _update(lambda entries, now: entries.__setitem__(handle, now + lease_seconds()))
 
 
 def end_playback(handle: str) -> None:
@@ -144,6 +176,7 @@ def end_playback(handle: str) -> None:
     if not handle:
         return
     grace = grace_seconds()
+    _mark_retired(handle, _now())
 
     def _retire(entries: dict[str, float], now: float):
         if handle not in entries:
