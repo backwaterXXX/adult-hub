@@ -543,7 +543,13 @@ def _with_base(settings: PaceSettings, base_batch: int | None) -> PaceSettings:
 
 
 def _scale(governor: Any, batch: int) -> int:
-    """Let the governor apply its own ladder to whatever the ramp settled on."""
+    """Let the governor apply its own ladder to whatever the ramp settled on.
+
+    Zero is an answer, not a missing one: the disk floor stops new units by saying
+    "no films this pass", and ``tools/face_only_analysis`` and the schedule both run
+    with ``max_films=0`` as an immediate stop.  Clamping it back to ``MIN_BATCH``
+    would let the floor be crossed a film at a time.
+    """
     if governor is None:
         return batch
     try:
@@ -552,6 +558,8 @@ def _scale(governor: Any, batch: int) -> int:
         LOGGER.warning("Face pace governor scaling unavailable (%s); using the decided batch",
                        type(exc).__name__)
         return batch
+    if scaled <= 0:
+        return 0
     return max(MIN_BATCH, min(scaled, MAX_BATCH_CEILING))
 
 

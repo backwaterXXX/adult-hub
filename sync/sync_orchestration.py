@@ -11,7 +11,7 @@ from types import SimpleNamespace
 
 from sync import sync as _core
 
-from common import automation_schedule, schedule_stages
+from common import adaptive_throttle, automation_schedule, schedule_stages
 
 _SYNC_SCHEDULE = "library-sync"
 _ACTIVE_RESOURCE_GOVERNOR = None
@@ -35,6 +35,11 @@ def _skip_stage(name: str) -> bool:
     """
     if _core.stop_requested():
         _core.logger.warning("Shutdown requested; skipping the %s stage until the next pass.", name)
+        return True
+    # The floor is a reading of the filesystem, not a policy of one governor, so it
+    # is asked once process-wide and it covers the stages no resource group maps.
+    if adaptive_throttle.background_blocked_by_disk():
+        _core.logger.warning("Disk floor holds; skipping the %s stage until the next pass.", name)
         return True
     governor = _ACTIVE_RESOURCE_GOVERNOR
     group = _RESOURCE_STAGE_GROUPS.get(name)

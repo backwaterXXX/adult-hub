@@ -53,6 +53,69 @@ class ResourceSnapshot:
         }
 
 
+GIB = 1024 ** 3
+
+
+@dataclass(frozen=True)
+class FilesystemUsage:
+    """Aggregated headroom of one filesystem: writable bytes and inodes left."""
+
+    path: str
+    available_bytes: Optional[int] = None
+    total_bytes: Optional[int] = None
+    free_inodes: Optional[int] = None
+    total_inodes: Optional[int] = None
+    fs_id: Optional[int] = None
+    reason: str = "measured"
+
+    @property
+    def usable(self) -> bool:
+        return self.available_bytes is not None
+
+    def to_dict(self) -> dict:
+        return {
+            "path": self.path,
+            "available_bytes": self.available_bytes,
+            "total_bytes": self.total_bytes,
+            "free_inodes": self.free_inodes,
+            "total_inodes": self.total_inodes,
+            "available_gib": (round(self.available_bytes / GIB, 2)
+                             if self.available_bytes is not None else None),
+            "reason": self.reason,
+        }
+
+
+def filesystem_usage(path: str | Path) -> FilesystemUsage:
+    """Read one filesystem's headroom the way ``df`` reports it, writing nothing.
+
+    ``f_bavail``/``f_favail`` are what an unprivileged process may still claim;
+    ``f_bfree`` adds the super-user reserve, which on the data volume measured
+    here is 23 GiB more than the writable headroom, so a floor compared against
+    it would trip long after the cache had already filled.  A platform that
+    reports no separate inode reserve falls back to ``f_ffree``.
+    """
+    try:
+        stat = os.statvfs(os.fspath(path))
+    except FileNotFoundError:
+        return FilesystemUsage(str(path), reason="path_missing")
+    except OSError as exc:
+        return FilesystemUsage(str(path), reason=f"statvfs_failed:{getattr(exc, 'errno', type(exc).__name__)}")
+    fragment = stat.f_frsize or stat.f_bsize
+    if fragment <= 0 or stat.f_bavail < 0:
+        return FilesystemUsage(str(path), reason="statvfs_implausible")
+    available = int(stat.f_bavail) * int(fragment)
+    total = int(stat.f_blocks) * int(fragment) if stat.f_blocks > 0 else None
+    inodes = stat.f_favail if stat.f_favail and stat.f_favail <= stat.f_ffree else stat.f_ffree
+    return FilesystemUsage(
+        str(path),
+        available_bytes=available,
+        total_bytes=total or None,
+        free_inodes=int(inodes),
+        total_inodes=int(stat.f_files) if stat.f_files > 0 else None,
+        fs_id=stat.f_fsid or None,
+    )
+
+
 def _values(path: Path) -> dict[str, str]:
     result: dict[str, str] = {}
     for line in path.read_text(encoding="ascii").splitlines():

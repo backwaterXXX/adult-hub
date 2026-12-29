@@ -445,7 +445,8 @@ class ParallelTelegramStreamManager:
         base = max(1, self.global_workers - reserve)
         if self.resource_governor is not None:
             return self.resource_governor.background_limit(base)
-        return base
+        from common.adaptive_throttle import background_blocked_by_disk
+        return 0 if background_blocked_by_disk() else base
 
     def _background_running_locked(self) -> int:
         return sum(1 for j in self._jobs.values() if j.started and j.background)

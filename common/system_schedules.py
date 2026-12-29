@@ -678,9 +678,16 @@ def _dispatch_system_schedule(conn, schedule_id: str, action: str, extra_payload
     if not is_manual:
         if not slot_due or _is_retry_delayed(last_result, last_finished, instant):
             return False
+    resolved = _resolve_payload(conn, extra_payload)
+    paced_limit = resolved.get("limit")
+    if isinstance(paced_limit, int) and not isinstance(paced_limit, bool) and paced_limit < 1:
+        # The pace profile answers zero while the disk floor holds.  Queueing a pass
+        # anyway would run it at the standing batch, which is the size the floor just
+        # refused; leaving the slot owed starts it again on its own once space returns.
+        return False
     job_id = uuid.uuid4().hex
     payload = {
-        **_resolve_payload(conn, extra_payload),
+        **resolved,
         "_system_schedule_id": schedule_id,
         "_system_schedule_revision": int(revision),
         "_manual": is_manual,
