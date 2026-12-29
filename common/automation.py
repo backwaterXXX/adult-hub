@@ -1413,6 +1413,163 @@ def _scope_marker(stage: str, *, dry_run: bool) -> dict[str, Any]:
             "dry_run": bool(dry_run), "changed": 0}
 
 
+#: Where a scoped pass left the decision queue between passes, keyed by the rule scope
+#: that put it there. The queue is ordered ``(created_at, proposal_id)`` and a row the
+#: pass must not decide is deliberately left with no state row, so it is unsettled for
+#: the next pass as well: without a position of its own, a scoped pass re-read the same
+#: page forever and a claim filed behind a backlog longer than one batch was unreachable
+#: at any limit. A scope cannot be widened by a bad cursor, only by a bad scope row, so
+#: an unreadable position here means the head of the queue rather than a refusal.
+DECISION_CURSOR_KEY = "catalog_automation_decision_after"
+#: Distinct scopes remembered; the rule registry is small and bounded, and the oldest
+#: entry is dropped so the row cannot grow without limit.
+DECISION_CURSOR_SCOPES = 16
+
+
+def scope_signature(rule_ids: Iterable[str] | None) -> str:
+    """The scope a queue position belongs to, so two scopes cannot move each other."""
+    return ",".join(sorted({str(rule_id).strip() for rule_id in (rule_ids or ())
+                            if str(rule_id or "").strip()}))
+
+
+def _cursor_us(value: Any) -> int | None:
+    """A stored position time in microseconds; ``extract`` answers with an exact number."""
+    if isinstance(value, bool):
+        return None
+    try:
+        rounded = round(float(value))
+    except (OverflowError, TypeError, ValueError):
+        return None
+    return int(rounded) if rounded > 0 else None
+
+
+def _queue_time_us(conn, proposal_id: str) -> int | None:
+    """Where a queue row really sits in ``(created_at, proposal_id)``, to the microsecond.
+
+    The epoch this module reads for ``created_at`` is whole seconds, while the column
+    carries microseconds, so a position taken from a record would compare as *earlier*
+    than the row it came from and the page behind it would be read again. The row is
+    locked by the pass that read it, so this is the same value the ordering used.
+    """
+    try:
+        row = conn.execute(
+            "SELECT extract(epoch FROM created_at) * 1000000 FROM video_proposals"
+            " WHERE proposal_id = %s", (str(proposal_id),)).fetchone()
+    except Exception:
+        return None
+    return _cursor_us(row[0]) if row else None
+
+
+def _decode_decision_cursors(value: Any) -> dict[str, Any]:
+    if isinstance(value, (bytes, bytearray)):
+        try:
+            value = value.decode("utf-8")
+        except UnicodeDecodeError:
+            return {}
+    if not isinstance(value, str):
+        return {}
+    try:
+        body = json.loads(value)
+    except ValueError:
+        return {}
+    if not isinstance(body, dict):
+        return {}
+    cursors: dict[str, Any] = {}
+    for signature, entry in body.items():
+        if not isinstance(signature, str) or not isinstance(entry, dict):
+            continue
+        at_us = _cursor_us(entry.get("at_us"))
+        proposal_id = entry.get("proposal_id")
+        if at_us is None or not isinstance(proposal_id, str) or not proposal_id:
+            continue
+        cursors[signature] = {"at_us": at_us, "proposal_id": proposal_id}
+    return cursors
+
+
+def stored_decision_cursors(conn) -> dict[str, Any]:
+    """Every stored queue position; absent or unreadable is an empty map."""
+    try:
+        row = conn.execute("SELECT value FROM meta WHERE key = %s",
+                           (DECISION_CURSOR_KEY,)).fetchone()
+    except Exception:
+        return {}
+    return _decode_decision_cursors(row[0] if row is not None else None)
+
+
+def decision_cursor(conn, signature: str) -> tuple[int | None, str]:
+    """``(at_us, proposal_id)`` a scoped pass resumes after; ``None`` is the head."""
+    if not signature:
+        return (None, "")
+    entry = stored_decision_cursors(conn).get(signature) or {}
+    return (entry.get("at_us"), str(entry.get("proposal_id") or ""))
+
+
+def _write_decision_cursors(conn, cursors: dict[str, Any]) -> None:
+    keep = list(cursors.items())[-DECISION_CURSOR_SCOPES:]
+    conn.execute("INSERT INTO meta (key, value) VALUES (%s, %s)"
+                 " ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value",
+                 (DECISION_CURSOR_KEY, json.dumps(dict(keep), ensure_ascii=False)))
+
+
+def _store_decision_cursor(conn, signature: str, proposal_id: str) -> None:
+    position = _queue_time_us(conn, proposal_id)
+    if position is None or not str(proposal_id or ""):
+        # A position that cannot be compared is no position: the next pass reads the head
+        # of the queue again, which is the release behavior rather than a skipped row.
+        return
+    cursors = stored_decision_cursors(conn)
+    cursors.pop(signature, None)
+    cursors[signature] = {"at_us": position, "proposal_id": str(proposal_id)}
+    _write_decision_cursors(conn, cursors)
+
+
+def _forget_decision_cursor(conn, signature: str) -> None:
+    cursors = stored_decision_cursors(conn)
+    if signature not in cursors:
+        return
+    cursors.pop(signature, None)
+    _write_decision_cursors(conn, cursors)
+
+
+def _page_holds_no_work(report: dict[str, Any], records: list[dict[str, Any]],
+                        batch: int) -> bool:
+    """A full page whose every row belonged to another rule, so nothing here settled.
+
+    ``considered`` can be shorter than the page when the emergency switch ended the pass
+    part-way; that page is not stepped over, because its unseen rows stay ahead.
+    """
+    if len(records) < batch:
+        return False
+    if report["considered"] != len(records):
+        return False
+    return report["out_of_scope"] == report["considered"]
+
+
+def _record_queue_position(conn, report: dict[str, Any], *, signature: str,
+                           records: list[dict[str, Any]], batch: int, dry_run: bool,
+                           before_cursor: tuple[int | None, str],
+                           cursor_rewound: bool) -> None:
+    """Leave the queue where the next scoped pass should pick it up, and say so.
+
+    A page that was full and held nothing this scope may decide is stepped over, so the
+    next pass starts behind it instead of reading the same page forever. A page that held
+    work for this scope needs no position: the rows it settled drop out of the selection
+    by themselves, and a short page means the tail was reached.
+    """
+    if not dry_run:
+        if _page_holds_no_work(report, records, batch):
+            _store_decision_cursor(conn, signature, records[-1]["proposal_id"])
+        elif records or cursor_rewound:
+            _forget_decision_cursor(conn, signature)
+    after_cursor = before_cursor if dry_run else decision_cursor(conn, signature)
+    report["decision_cursor"] = {
+        "scope": signature,
+        "before": before_cursor[0], "before_proposal_id": before_cursor[1],
+        "after": after_cursor[0], "after_proposal_id": after_cursor[1],
+        "rewound": cursor_rewound,
+    }
+
+
 def run_with_advisory_lock(
     conn,
     *,
@@ -1480,6 +1637,39 @@ def run_with_advisory_lock(
                        "skipped_stages": [stage for stage in STAGE_OWNERS
                                           if stage not in ran]}
     return report
+
+
+def scheduled_pass(
+    conn,
+    *,
+    dry_run: bool = False,
+    limit: int = DEFAULT_BATCH,
+    actor: str = "automation",
+    explicit_rule_ids: Iterable[str] | None = None,
+    now: float | None = None,
+) -> dict[str, Any]:
+    """What the sync daemon and the library-sync stage run, with the stored scope applied.
+
+    :func:`run_with_advisory_lock` is the engine and takes the scope as given; this is
+    the scheduled shape of it. The scope an operator stored in ``meta`` is read on every
+    pass, so a restart cannot quietly return the slot to the general policy, and a stored
+    scope that cannot be honoured stops the pass instead of falling back to it.
+    """
+    from common import catalog_automation_control
+
+    scope = catalog_automation_control.resolve_scheduler_scope(
+        conn, explicit_rule_ids=explicit_rule_ids)
+    if scope.get("error"):
+        report = _idle_report(dry_run=dry_run)
+        report["busy"] = False
+        report["scope_refused"] = True
+        report["scope_error"] = scope["error"]
+        report["scope_source"] = scope.get("source")
+        report["scope"] = {"requested": None, "unknown": [], "stages": [], "ran": [],
+                           "skipped_stages": []}
+        return report
+    return run_with_advisory_lock(conn, dry_run=dry_run, limit=limit, actor=actor,
+                                  rule_ids=scope.get("rule_ids"), now=now)
 
 
 def _stop_mid_run(conn, report: dict[str, Any]) -> bool:
@@ -1591,6 +1781,33 @@ def _process_claim_record(conn, record: dict[str, Any], report: dict[str, Any], 
                          "decision": evaluation.decision, "details": evaluation.details})
 
 
+def _queue_rows(conn, *, columns_sql: str, settled: str, dry_run: bool, batch: int,
+                after: tuple[int | None, str] | None, current: float,
+                woken_defer_ids: list[str], names_now: str):
+    """One page of the unsettled queue, optionally resuming after a stored position.
+
+    The position is a keyset on the same ``(created_at, proposal_id)`` the ordering uses,
+    so resuming cannot skip or repeat a row that is still unsettled when the page is read.
+    """
+    from common.proposals import POLICY_ACTOR_PREFIX
+
+    arguments: list[Any] = [POLICY_ACTOR_PREFIX + "%", current, woken_defer_ids, names_now]
+    keyset = ""
+    if after and after[0] is not None and after[1]:
+        # ``at_us`` is a microsecond count, because the epoch this module reads for
+        # ``created_at`` is truncated to whole seconds and would compare as earlier than
+        # the row the position came from, leaving that whole second inside the next page.
+        keyset = " AND (p.created_at, p.proposal_id) > (to_timestamp(%s / 1000000.0), %s)"
+        arguments.extend([after[0], after[1]])
+    arguments.append(batch)
+    return conn.execute(
+        columns_sql + settled + keyset
+        + " ORDER BY p.created_at, p.proposal_id LIMIT %s"
+        + ("" if dry_run else " FOR UPDATE OF p SKIP LOCKED"),
+        tuple(arguments),
+    ).fetchall()
+
+
 def run(conn, *, dry_run: bool = False, limit: int = DEFAULT_BATCH,
         actor: str = "automation", rule_ids: Iterable[str] | None = None,
         now: float | None = None) -> dict[str, Any]:
@@ -1604,7 +1821,10 @@ def run(conn, *, dry_run: bool = False, limit: int = DEFAULT_BATCH,
 
     ``rule_ids`` narrows the pass to the rules named: a row another rule answers
     for is counted in ``out_of_scope`` and left exactly as it was, with no state
-    row, no deferral and no failure journal.
+    row, no deferral and no failure journal. Because such a row is left unsettled it
+    would otherwise fill the window on every pass, so a narrowed pass also carries a
+    queue position (:data:`DECISION_CURSOR_KEY`) and steps over the rows it may not
+    decide instead of re-reading them.
     """
     current = float(now) if now is not None else time.time()
     batch = max(1, min(int(limit), MAX_BATCH))
@@ -1618,8 +1838,6 @@ def run(conn, *, dry_run: bool = False, limit: int = DEFAULT_BATCH,
     # the pass always read the oldest ``batch`` pending rows, so a queue holding more
     # than one batch of review rows never reached the rows behind them: the same 200
     # were re-read on every pass while the rest of the queue waited forever.
-    from common.proposals import POLICY_ACTOR_PREFIX
-
     names_now = names_marker(conn)
     woken_defer_ids = _woken_defer_proposal_ids(conn, current)
     settled = (
@@ -1647,16 +1865,25 @@ def run(conn, *, dry_run: bool = False, limit: int = DEFAULT_BATCH,
         f"   AND (s.payload_hash IS DISTINCT FROM {payload_fingerprint('p')}"
         f"        OR s.rules_epoch IS DISTINCT FROM {RULES_EPOCH_SQL})))"
     )
-    rows = conn.execute(
-        "SELECT " + ", ".join("p." + column for column in PROPOSAL_COLUMNS)
-        + ", v.performers FROM video_proposals p"
-        " LEFT JOIN videos v ON v.id = p.video_id"
-        " LEFT JOIN automation_proposal_state s ON s.proposal_id = p.proposal_id"
-        + policy_status + settled +
-        " ORDER BY p.created_at, p.proposal_id LIMIT %s"
-        + ("" if dry_run else " FOR UPDATE OF p SKIP LOCKED"),
-        (POLICY_ACTOR_PREFIX + "%", current, woken_defer_ids, names_now, batch),
-    ).fetchall()
+    # A scoped pass resumes where the last one stopped; an unscoped pass judges every
+    # row it reads, so it has no reason to hold a position and reads from the head.
+    signature = scope_signature(wanted)
+    before_cursor = decision_cursor(conn, signature)
+    queue_sql = ("SELECT " + ", ".join("p." + column for column in PROPOSAL_COLUMNS)
+                 + ", v.performers FROM video_proposals p"
+                 " LEFT JOIN videos v ON v.id = p.video_id"
+                 " LEFT JOIN automation_proposal_state s ON s.proposal_id = p.proposal_id"
+                 + policy_status)
+    queue = {"columns_sql": queue_sql, "settled": settled, "dry_run": dry_run,
+             "batch": batch, "current": current, "woken_defer_ids": woken_defer_ids,
+             "names_now": names_now}
+    rows = _queue_rows(conn, after=before_cursor, **queue)
+    cursor_rewound = False
+    if not rows and signature and any(before_cursor):
+        # Nothing is left ahead of the position, so the ring wraps and the oldest
+        # unsettled claim is read on this pass rather than the next one.
+        rows = _queue_rows(conn, after=None, **queue)
+        cursor_rewound = True
     pending_total = int(conn.execute(
         "SELECT count(*) FROM video_proposals WHERE status = 'pending'").fetchone()[0])
 
@@ -1690,6 +1917,11 @@ def run(conn, *, dry_run: bool = False, limit: int = DEFAULT_BATCH,
         _process_claim_record(
             conn, record, report, dry_run=dry_run, rules=rules, current=current,
             wanted=wanted, batch_lookup=_batch_lookup, actor=actor, names_now=names_now)
+    if signature:
+        _record_queue_position(conn, report, signature=signature, records=records,
+                               batch=batch, dry_run=dry_run,
+                               before_cursor=before_cursor,
+                               cursor_rewound=cursor_rewound)
     return report
 
 

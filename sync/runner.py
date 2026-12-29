@@ -444,13 +444,54 @@ _automation_last_mode = None
 AUTOMATION_OVERLAP_RETRY_SECONDS = 120
 
 
+def _automation_scope_refused(report: dict) -> tuple[bool, bool, int | None]:
+    """A scheduler scope this pass could not honour runs nothing, and says why.
+
+    Answering a broken or unusable scope with the general policy would be the wider
+    answer to a narrower request, which is the one failure this stored row exists to
+    prevent. The slot records a failure instead, so both the schedule row and the log
+    show that the pass did not run.
+    """
+    global _automation_empty_streak, _automation_fail_streak
+    _automation_fail_streak += 1
+    _automation_empty_streak = 0
+    LOGGER.warning(
+        "[sync-daemon] Catalog automation refused: the %s scope is unusable (%s);"
+        " the general policy did not run in its place.",
+        report.get("scope_source") or "scheduler", report.get("scope_error"),
+    )
+    return False, False, _next_automation_delay_seconds(
+        report, success=False, consecutive_empty=0,
+        consecutive_failures=_automation_fail_streak,
+    )
+
+
+def _log_kept_scheduler_scope(report: dict, explicit: list) -> None:
+    """Name the scope that came from the stored row rather than from the call."""
+    scope = report.get("scope")
+    requested = scope.get("requested") if scope else None
+    if requested and not explicit:
+        LOGGER.info("[sync-daemon] Catalog automation keeps the stored scope %s",
+                    ",".join(str(rule_id) for rule_id in requested))
+
+
+def _explicit_automation_scope(rule_ids) -> list[str]:
+    """The scope of this call, cleaned. Nothing passed means the stored row answers."""
+    scope = [str(rule_id) for rule_id in (rule_ids or ()) if str(rule_id or "").strip()]
+    if scope:
+        LOGGER.info("[sync-daemon] Catalog automation scoped to %s", ",".join(scope))
+    return scope
+
+
 def _run_independent_catalog_automation(
         rule_ids: tuple[str, ...] | list[str] | None = None) -> tuple[bool, bool, int | None]:
     """Run DB-only catalog automation without media, sources, or artwork.
 
     Returns ``(success, skipped_overlap, delay_seconds)``. ``rule_ids`` narrows the
-    slot to one rule and the stages it owns; with nothing passed the slot runs the
-    whole pass, as it always did.
+    slot to one rule and the stages it owns. With nothing passed the slot asks the
+    durable scheduler scope what it may run: a scope an operator stored is still in
+    force after a restart, and a stored scope that cannot be honoured runs nothing
+    rather than the whole pass. Nothing stored is the released shape - the whole pass.
     """
     global _automation_empty_streak, _automation_fail_streak
     from common import automation, db
@@ -459,9 +500,7 @@ def _run_independent_catalog_automation(
     if not getattr(sync_settings, "CATALOG_AUTOMATION_ENABLED", True):
         return True, False, None
     limit = int(getattr(sync_settings, "CATALOG_AUTOMATION_PER_RUN", 200))
-    scope = [str(rule_id) for rule_id in (rule_ids or ()) if str(rule_id or "").strip()]
-    if scope:
-        LOGGER.info("[sync-daemon] Catalog automation scoped to %s", ",".join(scope))
+    scope = _explicit_automation_scope(rule_ids)
     conn = None
     try:
         from common import catalog_automation_control
@@ -481,8 +520,8 @@ def _run_independent_catalog_automation(
             LOGGER.info("[sync-daemon] Catalog automation writes are stopped by the emergency switch.")
             return True, False, None
         with conn:
-            report = automation.run_with_advisory_lock(conn, limit=limit,
-                                                       rule_ids=scope or None)
+            report = automation.scheduled_pass(conn, limit=limit,
+                                               explicit_rule_ids=scope or None)
     except Exception as e:
         _automation_fail_streak += 1
         LOGGER.warning("[sync-daemon] Independent catalog automation failed: %s", e)
@@ -493,6 +532,10 @@ def _run_independent_catalog_automation(
     finally:
         if conn is not None:
             conn.close()
+
+    if report.get("scope_refused"):
+        return _automation_scope_refused(report)
+    _log_kept_scheduler_scope(report, scope)
 
     if report.get("busy"):
         LOGGER.info("[sync-daemon] Independent catalog automation skipped: lock held.")

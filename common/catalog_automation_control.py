@@ -120,6 +120,185 @@ def set_stop_state(conn, stopped: bool, *, actor: str, reason: str | None = None
     return next_state
 
 
+#: Where the *scheduled* pass keeps its rule scope. The scope used to be a call
+#: argument only, so the slot returned to the general policy on the next restart and
+#: nobody had decided that; a stored row is read back on every cycle, like the stop
+#: flag, and a row that cannot be honoured stops the pass instead of widening it.
+SCHEDULER_SCOPE_KEY = "catalog_automation_scheduler_scope"
+SCOPE_HISTORY_LIMIT = 20
+
+
+def _default_scope() -> dict[str, Any]:
+    return {"declared": False, "rule_ids": [], "actor": None, "changed_at": None,
+            "history": []}
+
+
+def _known_rule_ids() -> set[str]:
+    """Rules the engine implements, read lazily so this module imports on its own."""
+    from common import automation
+
+    return {str(entry.rule_id) for entry in automation.RULES}
+
+
+def _clean_rule_ids(value: Any) -> tuple[list[str] | None, str | None]:
+    """Validate a scope: an unusable one answers with the reason, never with a guess.
+
+    An empty scope is refused rather than read as "all rules", because the caller of
+    this module asked for a subset and the general policy is the wider answer.
+    """
+    if isinstance(value, (str, bytes)) or not isinstance(value, (list, tuple)):
+        # A scalar is not a scope: splitting a rule id into characters would turn a
+        # misconfiguration into a list of ids nobody wrote.
+        return None, "invalid_rule_ids"
+    rule_ids = sorted({str(rule_id).strip() for rule_id in value if str(rule_id or "").strip()})
+    if not rule_ids:
+        return None, "empty_scope"
+    unknown = [rule_id for rule_id in rule_ids if rule_id not in _known_rule_ids()]
+    if unknown:
+        return None, "unknown_rule:" + ",".join(unknown)
+    return rule_ids, None
+
+
+def _decode_scope(value: Any) -> tuple[dict[str, Any] | None, str | None]:
+    if value is None:
+        return _default_scope(), None
+    if isinstance(value, (bytes, bytearray)):
+        try:
+            value = value.decode("utf-8")
+        except UnicodeDecodeError:
+            return None, "invalid_scope"
+    if not isinstance(value, str):
+        # A minimal test double that ignores the WHERE clause is an absent row here too.
+        return _default_scope(), None
+    try:
+        body = json.loads(value)
+    except ValueError:
+        return None, "invalid_scope"
+    if not isinstance(body, dict) or not isinstance(body.get("declared"), bool):
+        return None, "invalid_scope"
+    state = {
+        "declared": bool(body["declared"]),
+        "rule_ids": [],
+        "actor": body.get("actor") if isinstance(body.get("actor"), str) else None,
+        "changed_at": (body.get("changed_at") if isinstance(body.get("changed_at"), str)
+                       else None),
+        "history": [item for item in (body.get("history") or [])
+                    if isinstance(item, dict)][-SCOPE_HISTORY_LIMIT:],
+    }
+    if not state["declared"]:
+        return state, None
+    rule_ids, error = _clean_rule_ids(body.get("rule_ids"))
+    if error is not None:
+        return None, error
+    state["rule_ids"] = rule_ids
+    return state, None
+
+
+def load_scheduler_scope(conn: Any) -> tuple[dict[str, Any] | None, str | None]:
+    """Read the stored scope; return ``(state, error)`` without hiding failures."""
+    if conn is None or not hasattr(conn, "execute"):
+        return _default_scope(), None
+    try:
+        row = conn.execute("SELECT value FROM meta WHERE key = %s",
+                           (SCHEDULER_SCOPE_KEY,)).fetchone()
+    except Exception as exc:  # an unreadable scope must not widen the pass
+        return None, f"read_failed:{type(exc).__name__}"
+    if row is None:
+        return _default_scope(), None
+    return _decode_scope(row[0])
+
+
+def resolve_scheduler_scope(conn: Any, *,
+                            explicit_rule_ids: Any = None) -> dict[str, Any]:
+    """What the next scheduled pass may run: the caller's scope, else the stored scope.
+
+    ``{"rule_ids": ..., "declared": ..., "source": ..., "error": ...}``. An error means
+    the caller must run nothing at all: the stored scope was narrower than the general
+    policy by request, so answering a broken scope with the general policy would be the
+    one failure mode this row exists to prevent. No row and no argument is the released
+    shape - the full pass - so the default stays exactly where it was.
+    """
+    requested = [str(rule_id).strip() for rule_id in (explicit_rule_ids or ())
+                 if str(rule_id or "").strip()]
+    if requested:
+        rule_ids, error = _clean_rule_ids(requested)
+        return {"rule_ids": rule_ids if error is None else None, "declared": True,
+                "source": "argument", "error": error}
+    state, error = load_scheduler_scope(conn)
+    if error is not None:
+        return {"rule_ids": None, "declared": True, "source": "stored", "error": error}
+    if state is None:
+        return {"rule_ids": None, "declared": True, "source": "stored",
+                "error": "invalid_scope"}
+    if not state["declared"]:
+        return {"rule_ids": None, "declared": False, "source": "stored", "error": None}
+    return {"rule_ids": list(state["rule_ids"]), "declared": True, "source": "stored",
+            "error": None}
+
+
+def _write_scope(conn, state: dict[str, Any]) -> None:
+    conn.execute(
+        "INSERT INTO meta (key, value) VALUES (%s, %s)"
+        " ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value",
+        (SCHEDULER_SCOPE_KEY, json.dumps(state, ensure_ascii=False, sort_keys=True)))
+
+
+def _scope_transition(conn, *, declared: bool, rule_ids: list[str], actor: str,
+                      action: str) -> dict[str, Any]:
+    """Append one audited history entry and store the scope, refusing an unusable one."""
+    clean_actor = str(actor or "cli").strip()
+    if not clean_actor:
+        raise ValueError("actor is required for a scheduler scope change")
+    conn.execute("SELECT pg_advisory_xact_lock(hashtext(%s))", (SCHEDULER_SCOPE_KEY,))
+    state, error = load_scheduler_scope(conn)
+    if error is not None:
+        raise RuntimeError(f"scheduler scope is unreadable: {error}")
+    current = state or _default_scope()
+    if bool(current.get("declared")) == bool(declared) and list(current.get("rule_ids") or []) == list(rule_ids):
+        return current
+    history = list(current.get("history") or [])
+    history.append({"at": _now_iso(), "actor": clean_actor[:120], "action": action,
+                    "rule_ids": list(rule_ids)})
+    next_state = {"declared": bool(declared), "rule_ids": list(rule_ids),
+                  "actor": clean_actor[:120], "changed_at": _now_iso(),
+                  "history": history[-SCOPE_HISTORY_LIMIT:]}
+    _write_scope(conn, next_state)
+    return next_state
+
+
+def set_scheduler_scope(conn, rule_ids: Any, *, actor: str) -> dict[str, Any]:
+    """Bind the scheduled pass to these rules until an operator says otherwise."""
+    clean_ids, error = _clean_rule_ids(rule_ids)
+    if error is not None:
+        raise ValueError(f"scheduler scope is unusable: {error}")
+    return _scope_transition(conn, declared=True, rule_ids=clean_ids or [], actor=actor,
+                             action="declare")
+
+
+def clear_scheduler_scope(conn, *, actor: str) -> dict[str, Any]:
+    """Say out loud that the scheduled pass is the full pass again.
+
+    The row stays as a tombstone: an absent row and a deliberate clear are different
+    facts, and the history has to survive the one that changes the pass.
+    """
+    return _scope_transition(conn, declared=False, rule_ids=[], actor=actor, action="clear")
+
+
+def scope_summary(conn: Any) -> dict[str, Any]:
+    """Stored scope, the effective scope of the next pass, and why it was refused."""
+    state, error = load_scheduler_scope(conn)
+    resolved = resolve_scheduler_scope(conn)
+    return {
+        "stored": state,
+        "declared": bool(state and state.get("declared")),
+        "rule_ids": list((state or {}).get("rule_ids") or []),
+        "next_pass_rule_ids": list(resolved.get("rule_ids") or []),
+        "next_pass_is_scoped": bool(resolved.get("rule_ids")),
+        "source": resolved.get("source"),
+        "error": error or resolved.get("error"),
+    }
+
+
 def in_flight(conn: Any) -> dict[str, Any]:
     """Report catalog-automation schedule/stage work that is queued or running."""
     result: dict[str, Any] = {"schedule_state": None, "stage_state": None,
@@ -149,14 +328,17 @@ def in_flight(conn: Any) -> dict[str, Any]:
 
 
 def status_summary(conn: Any) -> dict[str, Any]:
-    """Stored state, effective block and in-flight work for CLI diagnostics."""
+    """Stored state, effective block, scheduler scope and in-flight work for the CLI."""
     state, error = load_stop_state(conn)
     blocked, block_error = stop_blocks(conn)
+    scope = scope_summary(conn)
     return {
         "stored": state,
         "effective_stopped": bool(blocked),
         "stop_state": "stopped" if blocked else "running",
         "error": error or block_error,
+        "scheduler_scope": scope,
+        "scope_error": scope.get("error"),
         "in_flight": in_flight(conn),
     }
 
