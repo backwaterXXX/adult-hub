@@ -34,6 +34,9 @@ OPERATOR_TOOLS = (
     # The trial reconciler has to answer the same question the batch spent its
     # budget on, from the container that owns the transfer register.
     "tools/verify_shadow_trial.py",
+    # The measurement baseline is the ROADMAP "Teraz 1" read, and a cut is frozen by its
+    # own instant, so the operator has to be able to re-read it from the resolver host.
+    "tools/report_playback_measurement.py",
 )
 
 

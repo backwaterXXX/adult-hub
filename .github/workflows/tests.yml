@@ -83,7 +83,7 @@ jobs:
                         scene_credit_claims \
                         face_only_analysis plan_phash_backfill cover_priority_exec \
                         cover_useful_hint report_face_moment_gain \
-                        verify_shadow_trial; do
+                        verify_shadow_trial report_playback_measurement; do
               echo "checking ${tool} inside ${image}"
               docker run --rm --network host -e DATABASE_URL="${OPERATOR_DB_URL}" \
                 "${image}" python3 "tools/${tool}.py" --help > /dev/null

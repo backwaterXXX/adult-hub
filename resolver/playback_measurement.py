@@ -1,0 +1,999 @@
+"""Per-client playback measurement baseline from the released telemetry tables.
+
+The two released read paths answer other questions than the one ROADMAP "Teraz 1" asks.
+``read_playback_sessions`` lists finished sessions out of
+``resolver_playback_quality_events`` only, so a session the player never sealed has no row
+and no denominator; ``read_playback_progress_summary`` folds the in-playback samples into
+one window total with no client axis at all, and nothing in production calls it. The
+baseline therefore had to be hand-built from raw ``psql`` exports, which is how
+``base-result.md`` ended up with blockers instead of denominators.
+
+This module is that consumer. It is deliberately a pure function over rows:
+``fetch_measurement_inputs`` reads the released tables for one named window and
+``build_report`` does every calculation in Python, so the whole measurement contract is
+testable without a database and reproducible from an export alone.
+
+The rules it exists to enforce, each one a gap named in ``webqa-result.md`` or
+``base-result.md``:
+
+* in-playback samples are folded per session, never summed - every sample repeats the
+  totals since the session started, so adding the series adds the same minutes again;
+* a session is one row of the report whether it came from the sealed report, from samples
+  only, or from both, so the final report is never counted twice;
+* a quantity nobody measured stays ``None``: an empty cohort says "no data", never a zero
+  a later reader would take for a measurement;
+* media, background scans, prewarms and cancellations are counted apart - scans are the
+  bulk of the retained bytes and belong in no session denominator;
+* cohorts are split by client application version, by report format and by an optional
+  release instant, because ``playback_duration_ms`` narrowed at Android 0.1.126 and
+  ROADMAP forbids a stalls-per-hour comparison across that line without a version note;
+* synthetic traffic is kept out of the viewer baseline instead of averaged into it;
+* the payload carries no device id, session id, IP, user agent, film id or title.
+
+Correlation, platform inference and the stalls-per-hour definition are delegated to the
+released ``resolver.playback_session_diagnostics`` helpers rather than restated here, so a
+stricter correlation rule landing there tightens this report without a second change.
+"""
+
+from __future__ import annotations
+
+from datetime import datetime, timezone
+import hashlib
+import json
+import re
+from typing import Any, Iterable, Optional, Sequence
+
+from resolver.playback_session_diagnostics import (
+    _SERVER_OVERLOAD_STATUSES,
+    _correlate_usage_rows,
+    _percentile,
+    compute_stalls_per_hour,
+    infer_client_platform,
+)
+
+#: Pinned so a re-run of an old export is still recognisable; bump on a shape change.
+REPORT_SHAPE = "playback-measurement/1"
+
+#: ROADMAP "Teraz 1": >=30 sessions with a non-NULL denominator per client, and the stop
+#: rule that follows from it ("jeśli w oknie nie uzbiera się >=30 sesji TV, nie kalibrować
+#: bufora").
+MIN_DENOMINATED_SESSIONS = 30
+#: ROADMAP "Następnie 2": >=90 % of playback events carry a session identifier.
+MIN_SESSION_ID_COVERAGE = 0.90
+#: One device holding half a cohort measures that device, not that client.
+MAX_DEVICE_SHARE = 0.50
+
+KIND_PLAYBACK = "playback"
+KIND_PREWARM = "prewarm"
+KIND_SCAN = "scan"
+STATUS_CANCELLED = 499
+
+#: Client rows handed to the builder. Two weeks of viewer telemetry is hundreds of rows,
+#: so this is far above any honest production volume, and a window that reaches it is
+#: published as truncated instead of quietly under-counted.
+FETCH_LIMIT = 20000
+
+#: Columns a progress sample reports as a total since the session started.
+SAMPLE_TOTAL_COLUMNS = (
+    "first_frame_ms", "playback_duration_ms", "watched_duration_ms", "hidden_duration_ms",
+    "rebuffer_count", "rebuffer_duration_ms", "stall_seek_ms", "stall_hidden_ms",
+    "seek_resume_count", "seek_instant_count", "dropped_frames",
+)
+#: A claim about *this instant* rather than about the session, so it comes from the highest
+#: sequence number NULL and all: a viewer who finished a seek closed that wait, and an
+#: older, larger open stall must not be resurrected over it.
+SAMPLE_INSTANT_COLUMNS = ("stall_open_ms", "stall_cause")
+SAMPLE_TEXT_COLUMNS = ("client_platform", "error_category")
+
+#: Only ``_playback_quality_diagnostics`` writes these, and it runs on the
+#: ``metrics_version`` 2 path alone. A row stating any of them was validated as v2, where
+#: every counter is mandatory, so a 0 there is a measurement. A row stating none of them
+#: may be a v1 report, whose omitted counters were stored as the column default 0 and
+#: cannot be told apart from a measured zero after the fact.
+V2_MARKER_COLUMNS = (
+    "client_platform", "video_id", "playback_duration_ms", "post_cancel_bytes",
+    "error_category", "buffer_profile", "bitrate_bps",
+)
+#: ``ALTER COLUMN ... DROP NOT NULL`` never ran on these (migration 0034), so their zero is
+#: a measurement only when the report that wrote them is certified.
+CERTIFIED_COUNTER_COLUMNS = (
+    "rebuffer_count", "rebuffer_duration_ms", "seek_resume_count", "seek_instant_count",
+    "dropped_frames", "retry_count",
+)
+
+#: The number after these tokens is the *application* version. A transport engine (okhttp,
+#: Chrome, mpv) is not one, and inventing a version would split cohorts that never differed.
+APP_VERSION_TOKENS = ("adulthubtv", "adult-hub-tv", "adulthub-desktop", "adult-hub-desktop",
+                      "adulthub")
+ENGINE_TOKENS = ("okhttp", "chrome", "firefox", "safari", "mpv", "curl", "python-requests",
+                 "tauri", "reqwest")
+#: The same vocabulary the offline tool and the ``B7.2`` provenance query used, so harness
+#: traffic cannot reach the viewer baseline through either path.
+SYNTHETIC_TOKENS = ("test", "pytest", "curl", "python", "synthetic", "fixture", "probe",
+                    "bot", "automated", "soak", "ffprobe")
+
+#: ROADMAP "Teraz 1", regression column: for ``android_tv`` ``playback_duration_ms`` was
+#: the wall clock up to 0.1.125 and a narrower watched total from 0.1.126, so a
+#: seconds-per-hour figure is a different quantity on either side of that release.
+WALL_CLOCK_DURATION_BEFORE = {"android_tv": (0, 1, 126)}
+
+_VERSION_PARTS = re.compile(r"(\d+)(?:\.(\d+))?(?:\.(\d+))?")
+
+
+# ----------------------------------------------------------------- scalar helpers
+
+def _num(value: Any) -> Optional[int]:
+    """NULL-safe non-negative integer; a bool or a negative is not a measurement."""
+    if value is None or isinstance(value, bool):
+        return None
+    if isinstance(value, int):
+        return value if value >= 0 else None
+    if isinstance(value, float):
+        return int(value) if value.is_integer() and value >= 0 else None
+    return None
+
+
+def _text(value: Any) -> str:
+    return "" if value is None else str(value).strip()
+
+
+def _lower(value: Any) -> str:
+    return _text(value).lower()
+
+
+def _epoch(value: Any) -> Optional[float]:
+    """Epoch seconds out of a datetime, an epoch, or an ISO-8601 instant."""
+    if value is None or isinstance(value, bool):
+        return None
+    if isinstance(value, datetime):
+        when = value if value.tzinfo else value.replace(tzinfo=timezone.utc)
+        return round(when.timestamp(), 3)
+    if isinstance(value, (int, float)):
+        return round(float(value), 3)
+    text = _text(value)
+    if not text:
+        return None
+    try:
+        parsed = datetime.fromisoformat(text.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    when = parsed if parsed.tzinfo else parsed.replace(tzinfo=timezone.utc)
+    return round(when.timestamp(), 3)
+
+
+def iso_utc(epoch: Optional[float]) -> Optional[str]:
+    if epoch is None:
+        return None
+    return datetime.fromtimestamp(float(epoch), tz=timezone.utc).isoformat(
+        timespec="seconds").replace("+00:00", "Z")
+
+
+def _sum_stated(values: Iterable[Optional[int]]) -> Optional[int]:
+    """Add only what was measured: an all-``None`` input is no data, not zero."""
+    present = [value for value in values if value is not None]
+    return sum(present) if present else None
+
+
+def _coverage(part: int, whole: int) -> Optional[float]:
+    return round(part / whole, 4) if whole > 0 else None
+
+
+def _ratio(numerator: Optional[float], denominator: Optional[float]) -> Optional[float]:
+    if numerator is None or denominator is None or float(denominator) <= 0.0:
+        return None
+    return round(float(numerator) / float(denominator), 4)
+
+
+# ------------------------------------------------------------------ attribution
+
+def client_version_of(user_agent: Any) -> tuple[str, str]:
+    """``(version, source)``: the released tables carry no version column.
+
+    ``unknown`` with a named source is the honest answer, and it is what keeps a
+    before/after split honest - a cohort whose sessions cannot be attributed to a release
+    is reported apart rather than pooled into one side of it.
+    """
+    ua = _lower(user_agent)
+    if not ua:
+        return "unknown", "absent"
+    for token in APP_VERSION_TOKENS:
+        index = ua.find(token)
+        if index < 0 or not ua[index + len(token):].startswith("/"):
+            continue
+        candidate = ua[index + len(token) + 1:].split()[0].strip("(),;")
+        if candidate and any(ch.isdigit() for ch in candidate) and len(candidate) <= 24:
+            return candidate, "user_agent"
+    return "unknown", "engine_only" if any(t in ua for t in ENGINE_TOKENS) else "absent"
+
+
+def _version_tuple(version: str) -> Optional[tuple[int, int, int]]:
+    match = _VERSION_PARTS.match(version.strip())
+    if not match:
+        return None
+    major, minor, patch = match.groups()
+    return int(major), int(minor or 0), int(patch or 0)
+
+
+def duration_definition(platform: Any, version: Any) -> str:
+    """Which quantity ``playback_duration_ms`` is for this cohort, or ``unknown``."""
+    floor = WALL_CLOCK_DURATION_BEFORE.get(_lower(platform))
+    if floor is None:
+        return "unspecified"
+    parsed = _version_tuple(_text(version))
+    if parsed is None:
+        return "unknown"
+    return "wall_clock" if parsed < floor else "watched_only"
+
+
+def origin_of(user_agent: Any) -> str:
+    """``synthetic`` for harness traffic, ``viewer`` for a released client, else ``unknown``.
+
+    The user agent is the one provenance signal the released schema keeps, so it is the
+    only basis for the split; anything that is neither a known client family nor a known
+    harness stays ``unknown`` rather than being assumed real.
+    """
+    ua = _lower(user_agent)
+    if not ua:
+        return "unknown"
+    if any(token in ua for token in SYNTHETIC_TOKENS):
+        return "synthetic"
+    clients = APP_VERSION_TOKENS + ENGINE_TOKENS + ("mozilla",)
+    return "viewer" if any(token in ua for token in clients) else "unknown"
+
+
+def platform_of(explicit: Any, user_agent: Any, sample_platform: Any = None) -> tuple[str, str]:
+    """Delegate to the released inference, and say which evidence answered."""
+    if _lower(explicit):
+        return infer_client_platform(explicit, None), "report"
+    if _lower(sample_platform):
+        return infer_client_platform(sample_platform, None), "sample"
+    inferred = infer_client_platform(None, user_agent)
+    return inferred, "user_agent" if inferred != "unknown" else "absent"
+
+
+# -------------------------------------------------- in-playback sample folding
+
+def _latest_stated(ordered: Sequence[dict[str, Any]], column: str,
+                   *, nulls_ok: bool = False) -> Any:
+    """Value of the highest ``report_seq`` that stated ``column`` (or of the last row)."""
+    for row in reversed(ordered):
+        value = row.get(column)
+        if nulls_ok or value is not None:
+            return value
+    return None
+
+
+def collapse_progress_samples(
+    rows: Iterable[dict[str, Any]],
+) -> dict[tuple[str, str], dict[str, Any]]:
+    """Fold each session's cumulative samples into one set of numbers.
+
+    Keyed on ``(device_id, session_id)`` - the released primary key without the sequence
+    number - so a session contributes exactly one entry however many rows landed, in
+    whatever order, and however often a client retransmitted one. Nothing is added up and
+    nothing is raised to a maximum: a quantity is what the client last stated it to be,
+    and a quantity no sample ever stated stays ``None``. A sparse first sample after a
+    player restart therefore erases nothing an earlier sample had measured.
+    """
+    grouped: dict[tuple[str, str], list[dict[str, Any]]] = {}
+    for row in rows:
+        session_id = _text(row.get("session_id"))
+        if not session_id:
+            continue
+        grouped.setdefault((_text(row.get("device_id")), session_id), []).append(row)
+
+    folded: dict[tuple[str, str], dict[str, Any]] = {}
+    for key, samples in grouped.items():
+        ordered = sorted(samples, key=lambda row: _num(row.get("report_seq")) or 0)
+        stamps = [value for value in (_epoch(row.get("ts")) for row in ordered)
+                  if value is not None]
+        entry: dict[str, Any] = {
+            "samples": len(ordered),
+            "report_seq": _num(ordered[-1].get("report_seq")),
+            "started": any(bool(row.get("started")) for row in ordered),
+            "first_ts_epoch": min(stamps) if stamps else None,
+            "ts_epoch": max(stamps) if stamps else None,
+        }
+        for column in SAMPLE_TOTAL_COLUMNS:
+            entry[column] = _num(_latest_stated(ordered, column))
+        for column in SAMPLE_TEXT_COLUMNS:
+            entry[column] = _lower(_latest_stated(ordered, column)) or None
+        for column in SAMPLE_INSTANT_COLUMNS:
+            entry[column] = _latest_stated(ordered, column, nulls_ok=True)
+        folded[key] = entry
+    return folded
+
+
+# ------------------------------------------------------------ session assembly
+
+def _denominator(sample: Optional[dict[str, Any]],
+                 report: Optional[dict[str, Any]]) -> tuple[Optional[int], str]:
+    """The honest clock for one session, plus the name of what that clock is.
+
+    A watched total (samples only) beats the wall clock: the wall clock contains pauses
+    and hidden-tab time, so seconds of stall measured against it are understated - and the
+    report has to say which of the two a reader is looking at.
+    """
+    watched = _num((sample or {}).get("watched_duration_ms"))
+    if watched is not None and watched >= 1000:
+        return watched, "watched_only"
+    wall = _num((sample or {}).get("playback_duration_ms"))
+    if wall is None:
+        wall = _num((report or {}).get("playback_duration_ms"))
+    if wall is not None and wall >= 1000:
+        return wall, "wall_clock"
+    return None, "no_data"
+
+
+def _merge_total(report_value: Any, sample_value: Any) -> Optional[int]:
+    """One total since the session started, out of the two places that may state it.
+
+    The larger, never the sum: the sealed report and the last sample repeat the same
+    seconds, and the released first-write rule can have left either of them the poorer
+    claim about the session.
+    """
+    values = [value for value in (_num(report_value), _num(sample_value)) if value is not None]
+    return max(values) if values else None
+
+
+def _server_slice(session: dict[str, Any], events: Sequence[dict[str, Any]]) -> dict[str, Any]:
+    """Server-side bytes for one session, with cancellations and prewarms kept apart."""
+    media = [row for row in events if row.get("kind") == KIND_PLAYBACK]
+    cancelled = [row for row in media if _num(row.get("status")) == STATUS_CANCELLED]
+    served = [row for row in media if (_num(row.get("status")) or 0) < 400]
+    all_media_bytes = _sum_stated([row.get("bytes_sent") for row in media]) or 0
+    return {
+        "server_events": len(events),
+        "media_requests": len(media),
+        "media_bytes": _sum_stated([row.get("bytes_sent") for row in served]) or 0,
+        "media_bytes_with_errors": all_media_bytes,
+        "cancelled_requests": len(cancelled),
+        "cancelled_bytes": _sum_stated([row.get("bytes_sent") for row in cancelled]) or 0,
+        "overload_events": sum(1 for row in media if _num(row.get("status"))
+                               in _SERVER_OVERLOAD_STATUSES),
+        "prewarm_bytes": _sum_stated([row.get("bytes_sent") for row in events
+                                      if row.get("kind") == KIND_PREWARM]) or 0,
+        "ttfb_max_ms": max((_num(row.get("start_ms")) for row in events
+                            if _num(row.get("start_ms")) is not None), default=None),
+        "correlated_by": session["correlated_by"],
+    }
+
+
+def _correlated_events(session: dict[str, Any], usage_rows: Sequence[dict[str, Any]],
+                       ) -> tuple[list[dict[str, Any]], str]:
+    """Server rows of one session, and whether the identifier or only the window matched.
+
+    The released ``_correlate_usage_rows`` is the single rule for this: a session
+    identifier wins outright, and only a row that confirms the session on device or film
+    may be attached by proximity. An attachment made that way is still not an
+    identifier-confirmed one, so the report names the difference.
+    """
+    events = _correlate_usage_rows(
+        usage_rows,
+        session_id=session["session_id"],
+        device_id=session["device_id"],
+        video_id=session.get("video_id"),
+        ended_epoch=session.get("ts_epoch") or 0.0,
+        duration_ms=session.get("denominator_ms"),
+    )
+    identified = [row for row in events if _text(row.get("playback_session_id"))
+                  == session["session_id"]]
+    if identified and len(identified) == len(events):
+        return events, "session_id"
+    if identified:
+        return events, "session_id_plus_window"
+    return events, "window_only" if events else "none"
+
+
+def measurement_sessions(
+    quality_rows: Sequence[dict[str, Any]],
+    samples: dict[tuple[str, str], dict[str, Any]],
+    usage_rows: Sequence[dict[str, Any]],
+) -> list[dict[str, Any]]:
+    """One measurement row per playback session, from the report, the samples, or both."""
+    playback_usage = []
+    for row in usage_rows:
+        # Scans are background traffic and are never attached to a session denominator.
+        # The released correlator reads ``ts_epoch``, which the raw table column is not, so
+        # a row arriving in table shape is normalised here rather than silently missing its
+        # window match.
+        if row.get("kind") == KIND_SCAN:
+            continue
+        if row.get("ts_epoch") is None and row.get("ts") is not None:
+            row = {**row, "ts_epoch": _epoch(row["ts"])}
+        playback_usage.append(row)
+    rows: list[dict[str, Any]] = []
+    sealed = set()
+    for row in quality_rows:
+        session_id = _text(row.get("session_id"))
+        if not session_id:
+            continue
+        key = (_text(row.get("device_id")), session_id)
+        sealed.add(key)
+        rows.append(_one_session(key, row, samples.get(key), playback_usage))
+    for key in sorted(set(samples) - sealed):
+        # A session the player never got to seal still has a denominator and still
+        # belongs in the baseline - leaving it out is how the 27.12 incident went unseen.
+        rows.append(_one_session(key, None, samples[key], playback_usage))
+    return rows
+
+
+def _one_session(key: tuple[str, str], report: Optional[dict[str, Any]],
+                 sample: Optional[dict[str, Any]],
+                 usage_rows: Sequence[dict[str, Any]]) -> dict[str, Any]:
+    device_id, session_id = key
+    report = report or {}
+    sample = sample or {}
+    user_agent = report.get("user_agent")
+    platform, platform_source = platform_of(
+        report.get("client_platform"), user_agent, sample.get("client_platform"))
+    version, version_source = client_version_of(user_agent)
+    report_epoch = _epoch(report.get("ts")) if report else None
+    ts_epoch = report_epoch if report_epoch is not None else sample.get("ts_epoch")
+    sealed = bool(report)
+    certified = sealed and any(report.get(name) is not None for name in V2_MARKER_COLUMNS)
+    denominator_ms, denominator_basis = _denominator(sample or None, report or None)
+
+    session: dict[str, Any] = {
+        "device_id": device_id,
+        "session_id": session_id,
+        "video_id": report.get("video_id"),
+        "ts_epoch": ts_epoch,
+        "has_report": sealed,
+        "has_samples": bool(sample),
+        "samples": int(sample.get("samples") or 0),
+        "report_seq": sample.get("report_seq"),
+        "started": bool(report.get("started")) or bool(sample.get("started")),
+        "platform": platform,
+        "platform_source": platform_source,
+        "client_version": version,
+        "version_source": version_source,
+        "origin": origin_of(user_agent),
+        "report_format": "v2" if certified else ("v1" if sealed else "samples_only"),
+        # A v2 report cannot omit a counter and a progress sample cannot state one as a
+        # column default, so a session with either has measurements; a session from a v1
+        # report alone does not, because its stored zeros are unreadable after the fact.
+        "counters_certified": certified or bool(sample),
+        "denominator_ms": denominator_ms,
+        "denominator_basis": denominator_basis,
+        "duration_definition": duration_definition(platform, version),
+        "video_stated": report.get("video_id") is not None,
+        "buffer_profile": _lower(report.get("buffer_profile")) or None,
+        "bitrate_bps": _num(report.get("bitrate_bps")),
+        "post_cancel_bytes": _num(report.get("post_cancel_bytes")),
+        "error_category": (_lower(report.get("error_category"))
+                           or _lower(sample.get("error_category")) or None),
+        "stall_open_ms": _num(sample.get("stall_open_ms")),
+        "stall_cause": sample.get("stall_cause"),
+    }
+    for column in SAMPLE_TEXT_COLUMNS:
+        session.setdefault(column, sample.get(column))
+    for column in SAMPLE_TOTAL_COLUMNS:
+        if column in ("first_frame_ms", "playback_duration_ms"):
+            continue
+        session[column] = _num(sample.get(column))
+    session["first_frame_ms"] = _merge_total(report.get("first_frame_ms"),
+                                             sample.get("first_frame_ms"))
+    session["seek_resume_avg_ms"] = _num(report.get("seek_resume_avg_ms"))
+    for column in CERTIFIED_COUNTER_COLUMNS:
+        # A progress sample can only arrive on the metrics_version 2 contract, so a counter
+        # it states is a measurement even when the sealed report of the same session was a
+        # v1 row. Only a report-only value needs the report to be certified.
+        stated = ([report.get(column)] if certified else []) + ([sample.get(column)] if sample else [])
+        present = [value for value in (_num(item) for item in stated) if value is not None]
+        session[column] = max(present) if present else None
+    rebuffer_ms = session["rebuffer_duration_ms"]
+    hidden_stall_ms = session["stall_hidden_ms"]
+    session["stall_delivery_ms"] = (
+        max(0, rebuffer_ms - (hidden_stall_ms or 0)) if rebuffer_ms is not None else None)
+    events, correlated_by = _correlated_events(session, usage_rows)
+    session["correlated_by"] = correlated_by
+    session.update(_server_slice(session, events))
+    return session
+
+
+# ------------------------------------------------------------------ aggregation
+
+def _values(sessions: Sequence[dict[str, Any]], column: str) -> list[int]:
+    return [value for value in (_num(row.get(column)) for row in sessions)
+            if value is not None]
+
+
+def _latency(sessions: Sequence[dict[str, Any]], column: str) -> dict[str, Any]:
+    """p50/p95 with the count behind them, and ``None`` (never 0) when nothing was measured.
+
+    ``stated_zero`` is published because a v1 row's zero may be the column default rather
+    than a measurement: a reader of ``p50 = 0`` has to be able to see that.
+    """
+    values = _values(sessions, column)
+    certified = _values([row for row in sessions if row["counters_certified"]], column)
+    return {
+        "p50": _percentile(values, 0.5),
+        "p95": _percentile(values, 0.95),
+        "samples": len(values),
+        "samples_certified": len(certified),
+        "stated_zero": sum(1 for value in values if value == 0),
+        "sessions": len(sessions),
+    }
+
+
+def _stalls(sessions: Sequence[dict[str, Any]]) -> dict[str, Any]:
+    """Stall seconds on three axes that are never added together, plus their causes.
+
+    ``seek``, ``hidden`` and ``delivery`` answer different questions: waiting for a seek
+    the viewer asked for, waiting in a tab nobody was watching, and waiting for bytes on a
+    film that was on screen. Summing them reports one number for three causes.
+    """
+    open_sessions = [row for row in sessions if _num(row.get("stall_open_ms")) is not None]
+    causes: dict[str, int] = {}
+    for row in open_sessions:
+        cause = _text(row.get("stall_cause")) or "unstated"
+        causes[cause] = causes.get(cause, 0) + 1
+    categories: dict[str, int] = {}
+    for row in sessions:
+        if row.get("error_category"):
+            categories[row["error_category"]] = categories.get(row["error_category"], 0) + 1
+    return {
+        "seek_ms": _sum_stated(_values(sessions, "stall_seek_ms")),
+        "hidden_ms": _sum_stated(_values(sessions, "stall_hidden_ms")),
+        "delivery_ms": _sum_stated(_values(sessions, "stall_delivery_ms")),
+        "open_sessions": len(open_sessions),
+        "open_causes": dict(sorted(causes.items())),
+        "error_categories": dict(sorted(categories.items())),
+        "rebuffer_sessions": sum(1 for row in sessions if (_num(row.get("rebuffer_count")) or 0) > 0),
+    }
+
+
+def _media(sessions: Sequence[dict[str, Any]]) -> dict[str, Any]:
+    """Served media against what the reported bitrate and the denominator imply."""
+    served = sum(int(row.get("media_bytes") or 0) for row in sessions)
+    error_bytes = (sum(int(row.get("media_bytes_with_errors") or 0) for row in sessions)
+                   - served)
+    correlated = [row for row in sessions if row.get("bitrate_bps") and row.get("denominator_ms")]
+    expected = sum(row["bitrate_bps"] * row["denominator_ms"] / 8000.0 for row in correlated)
+    excess = served - expected
+    return {
+        "bytes": served,
+        "requests": sum(int(row.get("media_requests") or 0) for row in sessions),
+        "bytes_on_error_status": error_bytes,
+        "prewarm_bytes": sum(int(row.get("prewarm_bytes") or 0) for row in sessions),
+        "overload_requests": sum(int(row.get("overload_events") or 0) for row in sessions),
+        "expected_bytes_proxima": round(expected) if correlated else None,
+        # A proxima, not a measurement: the provider-side byte counter is only available
+        # with the range probe, which is off. ROADMAP names it as such.
+        "excess_bytes": round(excess) if correlated else None,
+        "excess_ratio": _ratio(excess, expected) if correlated else None,
+        "basis": "bitrate_x_denominator_proxima",
+        "sessions_with_bitrate": len(correlated),
+        "sessions_correlated": sum(1 for row in sessions if row.get("server_events")),
+    }
+
+
+def _cancellation(sessions: Sequence[dict[str, Any]]) -> dict[str, Any]:
+    """Transfer after cancellation, as the client reported it and as the server saw it."""
+    stated = [row for row in sessions if _num(row.get("post_cancel_bytes")) is not None]
+    return {
+        "sessions_reporting_post_cancel": len(stated),
+        "post_cancel_bytes": _sum_stated([row.get("post_cancel_bytes") for row in stated]),
+        "cancelled_requests": sum(int(row.get("cancelled_requests") or 0) for row in sessions),
+        "cancelled_bytes": sum(int(row.get("cancelled_bytes") or 0) for row in sessions),
+        "sessions_with_cancelled_request": sum(1 for row in sessions
+                                               if int(row.get("cancelled_requests") or 0)),
+    }
+
+
+def _shape(sessions: Sequence[dict[str, Any]], denominated: int) -> dict[str, Any]:
+    counts: dict[str, int] = {}
+    for row in sessions:
+        counts[row["device_id"]] = counts.get(row["device_id"], 0) + 1
+    largest = max(counts.values()) if counts else 0
+    share = _ratio(largest, len(sessions))
+    return {
+        "devices": len(counts),
+        "largest_device_share": share,
+        # A cohort with no denominated session measured nothing, which fails the criterion
+        # rather than leaving it unanswered.
+        "denominated_sessions_at_least_min": denominated >= MIN_DENOMINATED_SESSIONS,
+        "single_device_risk": None if share is None else share > MAX_DEVICE_SHARE,
+    }
+
+
+def _dominant(values: Sequence[str]) -> str:
+    """The one label a cohort shares, or ``mixed`` - a mixed cohort is not comparable."""
+    unique = set(values) or {"no_data"}
+    return next(iter(unique)) if len(unique) == 1 else "mixed"
+
+
+def _cohort_block(sessions: list[dict[str, Any]], label: dict[str, Any]) -> dict[str, Any]:
+    denominated = [row for row in sessions if row.get("denominator_ms")]
+    denominator_ms = _sum_stated([row["denominator_ms"] for row in denominated])
+    hours = denominator_ms / 3_600_000.0 if denominator_ms else None
+    certified = [row for row in sessions if row["counters_certified"]]
+    rebuffer_count = _sum_stated(_values(certified, "rebuffer_count"))
+    seek_resume = _sum_stated(_values(certified, "seek_resume_count"))
+    seek_instant = _sum_stated(_values(certified, "seek_instant_count"))
+    return {
+        **label,
+        "sessions": len(sessions),
+        "sessions_with_denominator": len(denominated),
+        "denominator_basis": _dominant([row["denominator_basis"] for row in sessions]),
+        "duration_definition": _dominant([row["duration_definition"] for row in sessions]),
+        "denominator_hours": round(hours, 4) if hours else None,
+        "sealed_sessions": sum(1 for row in sessions if row["has_report"]),
+        "open_sessions": sum(1 for row in sessions if not row["has_report"]),
+        "sampled_sessions": sum(1 for row in sessions if row["has_samples"]),
+        "progress_samples": sum(int(row.get("samples") or 0) for row in sessions),
+        "started_sessions": sum(1 for row in sessions if row["started"]),
+        "counters_certified_sessions": len(certified),
+        "first_frame": _latency(sessions, "first_frame_ms"),
+        "seek_resume_avg": _latency(sessions, "seek_resume_avg_ms"),
+        "seek": {"seek_resume_count": seek_resume, "seek_instant_count": seek_instant,
+                 "instant_share": _ratio(seek_instant, (seek_instant or 0) + (seek_resume or 0))},
+        "rebuffer": {
+            "count": rebuffer_count,
+            "duration_ms": _sum_stated(_values(certified, "rebuffer_duration_ms")),
+            "stalls_per_hour": compute_stalls_per_hour(rebuffer_count or 0, denominator_ms),
+        },
+        "dropped_frames": _sum_stated(_values(certified, "dropped_frames")),
+        "retry_count": _sum_stated(_values(certified, "retry_count")),
+        "hidden_duration_ms": _sum_stated(_values(sessions, "hidden_duration_ms")),
+        "watched_duration_ms": _sum_stated(_values(sessions, "watched_duration_ms")),
+        "stalls": _stalls(sessions),
+        "media": _media(sessions),
+        "cancellation": _cancellation(sessions),
+        "correlation": {
+            "by": _dominant([row["correlated_by"] for row in sessions
+                             if row.get("server_events")]),
+            "sessions_with_server_events": sum(1 for row in sessions if row.get("server_events")),
+        },
+        "coverage": {
+            "denominator": _coverage(len(denominated), len(sessions)),
+            "video_id": _coverage(sum(1 for row in sessions if row["video_stated"]), len(sessions)),
+            "buffer_profile": _coverage(sum(1 for row in sessions if row["buffer_profile"]),
+                                        len(sessions)),
+            "counters": _coverage(len(certified), len(sessions)),
+        },
+        "excluded_counters": {
+            "sessions": len(sessions) - len(certified),
+            "reason": ("a v1 report stores an omitted counter as the column default 0, so "
+                       "its zeros are not measurements"),
+        },
+        **_shape(sessions, len(denominated)),
+    }
+
+
+def _cohort_label(session: dict[str, Any], cutover_epoch: Optional[float]) -> dict[str, Any]:
+    label = {
+        "client_platform": session["platform"],
+        "client_version": session["client_version"],
+        "version_source": session["version_source"],
+        "origin": session["origin"],
+        "report_format": session["report_format"],
+        "release_side": None,
+    }
+    if cutover_epoch is not None and session.get("ts_epoch") is not None:
+        label["release_side"] = "after" if session["ts_epoch"] >= cutover_epoch else "before"
+    return label
+
+
+def _cohort_ref(cohort: dict[str, Any]) -> str:
+    return "/".join(str(cohort.get(key) or "-") for key in (
+        "client_platform", "client_version", "release_side", "origin", "report_format"))
+
+
+# --------------------------------------------------------------------- background
+
+def background_context(usage_rows: Sequence[dict[str, Any]]) -> dict[str, Any]:
+    """Window traffic that is not a viewer session, kept out of every denominator.
+
+    Scans are the majority of the retained bytes; a single bulk download in the same window
+    is what made an earlier web cohort read 746 seconds of stall per hour. Counting them
+    apart is the difference between a measurement and an artefact.
+    """
+    buckets: dict[str, dict[str, Any]] = {}
+    for row in usage_rows:
+        kind = _text(row.get("kind")) or "unknown"
+        bucket = buckets.setdefault(kind, {"events": 0, "bytes": 0, "devices": set(),
+                                          "cancelled_requests": 0, "cancelled_bytes": 0,
+                                          "overload_requests": 0, "error_requests": 0,
+                                          "session_id_stated": 0})
+        status = _num(row.get("status"))
+        sent = _num(row.get("bytes_sent")) or 0
+        bucket["events"] += 1
+        bucket["bytes"] += sent
+        if _text(row.get("device_id")):
+            bucket["devices"].add(_text(row.get("device_id")))
+        if status == STATUS_CANCELLED:
+            bucket["cancelled_requests"] += 1
+            bucket["cancelled_bytes"] += sent
+        elif status is not None and status >= 400:
+            bucket["error_requests"] += 1
+        if status in _SERVER_OVERLOAD_STATUSES:
+            bucket["overload_requests"] += 1
+        if _text(row.get("playback_session_id")):
+            bucket["session_id_stated"] += 1
+    return _background_view({kind: {**bucket, "devices": len(bucket["devices"])}
+                             for kind, bucket in buckets.items()})
+
+
+def _background_view(buckets: dict[str, dict[str, Any]]) -> dict[str, Any]:
+    """Shares and coverage over the per-kind totals; a missing kind stays absent."""
+    total_bytes = sum(int(bucket["bytes"]) for bucket in buckets.values())
+    kinds = {}
+    for kind, bucket in sorted(buckets.items()):
+        events = int(bucket["events"])
+        kinds[kind] = {
+            "events": events,
+            "bytes": int(bucket["bytes"]),
+            "bytes_share": _ratio(bucket["bytes"], total_bytes),
+            "devices": int(bucket["devices"]),
+            "cancelled_requests": int(bucket["cancelled_requests"]),
+            "cancelled_bytes": int(bucket["cancelled_bytes"]),
+            "overload_requests": int(bucket["overload_requests"]),
+            "error_requests": int(bucket["error_requests"]),
+            "session_id_stated": int(bucket["session_id_stated"]),
+            "session_id_coverage": _coverage(bucket["session_id_stated"], events),
+        }
+    playback = kinds.get(KIND_PLAYBACK, {})
+    scan = kinds.get(KIND_SCAN, {})
+    coverage = playback.get("session_id_coverage")
+    return {
+        "kinds": kinds,
+        "bytes_total": total_bytes,
+        # ROADMAP "Teraz 4" is satisfied by zero overload events on playback *while* the
+        # background runs, so both halves have to be published together.
+        "playback_overload_events": playback.get("overload_requests"),
+        "playback_cancelled_requests": playback.get("cancelled_requests"),
+        "scan_background_bytes": scan.get("bytes"),
+        "scan_share_of_window_bytes": scan.get("bytes_share"),
+        "session_id_coverage": coverage,
+        "session_id_coverage_at_least_min": (None if coverage is None
+                                             else coverage >= MIN_SESSION_ID_COVERAGE),
+    }
+
+
+def _merge_aggregated_background(context: dict[str, Any],
+                                 aggregated: Sequence[dict[str, Any]]) -> dict[str, Any]:
+    """Fold exact per-kind SQL totals over kinds a bounded row read could not cover.
+
+    Only a kind that arrived as an aggregate replaces its row-counted twin, so a scan
+    volume of hundreds of thousands of rows is reported exactly and never copied into
+    Python at all.
+    """
+    merged = {kind: {key: value for key, value in entry.items()
+                     if key not in ("bytes_share", "session_id_coverage")}
+              for kind, entry in context["kinds"].items()}
+    for row in aggregated:
+        kind = _text(row.get("kind")) or "unknown"
+        merged[kind] = {
+            "events": int(row.get("events") or 0),
+            "bytes": int(row.get("bytes") or 0),
+            "devices": int(row.get("devices") or 0),
+            "cancelled_requests": int(row.get("cancelled_requests") or 0),
+            "cancelled_bytes": int(row.get("cancelled_bytes") or 0),
+            "overload_requests": int(row.get("overload_requests") or 0),
+            "error_requests": int(row.get("error_requests") or 0),
+            "session_id_stated": int(row.get("session_id_stated") or 0),
+        }
+    return _background_view(merged)
+
+
+# ------------------------------------------------------------------------ report
+
+def build_report(
+    quality_rows: Sequence[dict[str, Any]],
+    sample_rows: Sequence[dict[str, Any]],
+    usage_rows: Sequence[dict[str, Any]],
+    *,
+    window_start: Any,
+    window_end: Any,
+    cutover: Any = None,
+    aggregated_background: Optional[Sequence[dict[str, Any]]] = None,
+) -> dict[str, Any]:
+    """Fold the three released tables into the per-client baseline for one window."""
+    start = _epoch(window_start)
+    end = _epoch(window_end)
+    cutover_epoch = _epoch(cutover)
+    sessions = measurement_sessions(quality_rows, collapse_progress_samples(sample_rows),
+                                    usage_rows)
+    inside = [row for row in sessions
+              if (start is None or (row.get("ts_epoch") or 0) >= start)
+              and (end is None or (row.get("ts_epoch") or 0) < end)]
+
+    grouped: dict[tuple, list[dict[str, Any]]] = {}
+    for session in inside:
+        label = _cohort_label(session, cutover_epoch)
+        key = tuple(label[name] for name in ("client_platform", "client_version", "origin",
+                                             "release_side", "report_format"))
+        grouped.setdefault(key, []).append(session)
+    cohorts = [_cohort_block(rows, _cohort_label(rows[0], cutover_epoch))
+               for _, rows in sorted(grouped.items(),
+                                     key=lambda item: tuple(str(part) for part in item[0]))]
+
+    context = background_context(usage_rows)
+    if aggregated_background:
+        context = _merge_aggregated_background(context, aggregated_background)
+    return {
+        "ok": True,
+        "shape": REPORT_SHAPE,
+        "window": {"start": iso_utc(start), "end": iso_utc(end),
+                   "hours": _ratio(end - start, 3600.0)
+                   if start is not None and end is not None else None},
+        "cutover": iso_utc(cutover_epoch),
+        "criteria": {
+            "min_denominated_sessions": MIN_DENOMINATED_SESSIONS,
+            "min_session_id_coverage": MIN_SESSION_ID_COVERAGE,
+            "max_single_device_share": MAX_DEVICE_SHARE,
+            "stop_rule": (f"a client cohort under {MIN_DENOMINATED_SESSIONS} sessions with a "
+                          "denominator may not calibrate the buffer or be compared to "
+                          "another cohort"),
+        },
+        "totals": _window_totals(inside, cohorts, quality_rows, sample_rows),
+        "background": context,
+        "cohorts": cohorts,
+        "comparability": _comparability(cohorts),
+        "privacy": {
+            "omitted": ["client_ip", "user_agent", "device_id", "session_id", "video_id",
+                        "video_title"],
+            "note": ("counts, sums and percentiles only; no ip, user agent or identifier, and no "
+                     "client text beyond the vocabularies the ingest API enforces"),
+        },
+    }
+
+
+def _window_totals(sessions: Sequence[dict[str, Any]], cohorts: Sequence[dict[str, Any]],
+                   quality_rows: Sequence[dict[str, Any]],
+                   sample_rows: Sequence[dict[str, Any]]) -> dict[str, Any]:
+    viewer = [row for row in sessions if row["origin"] != "synthetic"]
+    denominator_ms = _sum_stated([row["denominator_ms"] for row in sessions
+                                  if row.get("denominator_ms")])
+    return {
+        "quality_rows": len(quality_rows),
+        "sample_rows": len(sample_rows),
+        "sessions": len(sessions),
+        "sessions_from_samples_only": sum(1 for row in sessions if not row["has_report"]),
+        "sessions_with_both": sum(1 for row in sessions
+                                  if row["has_report"] and row["has_samples"]),
+        "viewer_sessions": len(viewer),
+        "synthetic_sessions": len(sessions) - len(viewer),
+        "unknown_origin_sessions": sum(1 for row in sessions if row["origin"] == "unknown"),
+        "denominated_sessions": sum(1 for row in sessions if row.get("denominator_ms")),
+        "denominator_hours": round(denominator_ms / 3_600_000.0, 4) if denominator_ms else None,
+        "cohorts": len(cohorts),
+        "clients_at_min": sorted({cohort["client_platform"] for cohort in cohorts
+                                  if cohort["denominated_sessions_at_least_min"]}),
+    }
+
+
+def _comparability(cohorts: Sequence[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Which cohort pairs may be compared, and the named barrier when they may not.
+
+    ROADMAP bars a seconds-per-hour comparison across a definition change without a
+    version annotation, so the report states the barrier rather than leaving a reader to
+    notice it after the fact.
+    """
+    out = []
+    for index, left in enumerate(cohorts):
+        for right in cohorts[index + 1:]:
+            barriers = []
+            if left["client_platform"] != right["client_platform"]:
+                barriers.append("client_platform")
+            if left["duration_definition"] != right["duration_definition"]:
+                barriers.append("duration_definition")
+            if left["denominator_basis"] != right["denominator_basis"]:
+                barriers.append("denominator_basis")
+            if "unknown" in (left["client_version"], right["client_version"]):
+                barriers.append("client_version_unknown")
+            if "synthetic" in (left["origin"], right["origin"]):
+                barriers.append("synthetic")
+            out.append({"a": _cohort_ref(left), "b": _cohort_ref(right),
+                        "comparable": not barriers, "barriers": barriers})
+    return out
+
+
+def content_sha256(payload: dict[str, Any]) -> str:
+    """Hash of the report body, so a re-read can be proven identical or named as changed."""
+    canonical = json.dumps(payload, sort_keys=True, separators=(",", ":"), ensure_ascii=True)
+    return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+
+
+# --------------------------------------------------------------- released reads
+
+QUALITY_COLUMNS = (
+    "ts", "session_id", "device_id", "user_agent", "started", "first_frame_ms",
+    "rebuffer_count", "rebuffer_duration_ms", "seek_resume_count", "seek_resume_avg_ms",
+    "seek_instant_count", "dropped_frames", "retry_count", "video_id", "client_platform",
+    "playback_duration_ms", "post_cancel_bytes", "error_category", "buffer_profile",
+    "bitrate_bps",
+)
+PROGRESS_COLUMNS = (
+    "ts", "session_id", "device_id", "report_seq", "client_platform", "started",
+    "first_frame_ms", "playback_duration_ms", "watched_duration_ms", "hidden_duration_ms",
+    "rebuffer_count", "rebuffer_duration_ms", "stall_open_ms", "stall_cause",
+    "stall_seek_ms", "stall_hidden_ms", "seek_resume_count", "seek_instant_count",
+    "dropped_frames", "error_category",
+)
+USAGE_COLUMNS = ("ts", "kind", "video_id", "status", "bytes_sent", "start_ms", "device_id",
+                 "playback_session_id")
+
+_SELECT = "SELECT %s FROM resolver_%s WHERE ts >= %%s AND ts < %%s"
+_QUALITY_SQL = (_SELECT % (", ".join(QUALITY_COLUMNS), "playback_quality_events")
+                + " ORDER BY ts DESC, session_id LIMIT %s")
+# Newest first, so a read that hits the limit keeps the samples an aggregate actually
+# reads: folding takes the newest stated value per column, so dropping the oldest rows is
+# lossless for every number the report publishes, while the reverse order would not be.
+_PROGRESS_SQL = (_SELECT % (", ".join(PROGRESS_COLUMNS), "playback_progress_events")
+                 + " ORDER BY ts DESC, session_id, report_seq DESC LIMIT %s")
+_PLAYBACK_USAGE_SQL = (_SELECT % (", ".join(USAGE_COLUMNS), "usage_events")
+                       + " AND kind IN (%s, %s) ORDER BY ts DESC LIMIT %s")
+_BACKGROUND_SQL = (
+    "SELECT kind, COUNT(*) AS events, COALESCE(SUM(bytes_sent), 0) AS bytes, "
+    "COUNT(DISTINCT device_id) AS devices, "
+    "COUNT(*) FILTER (WHERE status = %s) AS cancelled_requests, "
+    "COALESCE(SUM(bytes_sent) FILTER (WHERE status = %s), 0) AS cancelled_bytes, "
+    "COUNT(*) FILTER (WHERE status IN (425, 503)) AS overload_requests, "
+    "COUNT(*) FILTER (WHERE status >= 400) AS error_requests, "
+    "COUNT(*) FILTER (WHERE COALESCE(playback_session_id, '') <> '') AS session_id_stated "
+    "FROM resolver_usage_events WHERE ts >= %s AND ts < %s AND kind = %s GROUP BY kind")
+_BACKGROUND_COLUMNS = ("kind", "events", "bytes", "devices", "cancelled_requests",
+                      "cancelled_bytes", "overload_requests", "error_requests",
+                      "session_id_stated")
+
+
+def _rows(cursor, columns: Sequence[str]) -> list[dict[str, Any]]:
+    return [dict(zip(columns, row)) for row in cursor.fetchall()]
+
+
+def fetch_measurement_inputs(conn, *, window_start: Any, window_end: Any,
+                             limit: int = FETCH_LIMIT) -> dict[str, Any]:
+    """Read the released tables for one window; every number in the report comes from here.
+
+    Client rows are read in full and scans only ever as one exact ``GROUP BY`` row: the
+    background is two orders of magnitude larger than the viewing, so a row read of it
+    would be a bounded tail masquerading as a total.
+    """
+    bounds = (_epoch(window_start), _epoch(window_end))
+    quality = _rows(conn.execute(_QUALITY_SQL, (*bounds, limit)), QUALITY_COLUMNS)
+    samples = _rows(conn.execute(_PROGRESS_SQL, (*bounds, limit)), PROGRESS_COLUMNS)
+    playback = _rows(conn.execute(_PLAYBACK_USAGE_SQL, (*bounds, KIND_PLAYBACK, KIND_PREWARM,
+                                                        limit)), USAGE_COLUMNS)
+    background = _rows(conn.execute(_BACKGROUND_SQL,
+                                    (STATUS_CANCELLED, STATUS_CANCELLED, *bounds, KIND_SCAN)),
+                       _BACKGROUND_COLUMNS)
+    return {
+        "quality_rows": quality,
+        "sample_rows": samples,
+        "usage_rows": playback,
+        "aggregated_background": background,
+        "truncated": limit in (len(quality), len(samples), len(playback)),
+    }
+
+
+def read_measurement_report(conn, *, window_start: Any = None, window_end: Any = None,
+                            cutover: Any = None, hours: int = 168,
+                            limit: int = FETCH_LIMIT) -> dict[str, Any]:
+    """The per-client baseline of one named window, or of the last ``hours`` of telemetry."""
+    end = _epoch(window_end)
+    if end is None:
+        row = conn.execute(
+            "SELECT GREATEST((SELECT MAX(ts) FROM resolver_playback_quality_events), "
+            "(SELECT MAX(ts) FROM resolver_playback_progress_events))").fetchone()
+        end = _epoch(row[0]) if row and row[0] is not None else datetime.now(timezone.utc).timestamp()
+    start = _epoch(window_start)
+    if start is None:
+        start = end - max(1, min(int(hours), 24 * 365)) * 3600.0
+    inputs = fetch_measurement_inputs(conn, window_start=start, window_end=end, limit=limit)
+    report = build_report(
+        inputs["quality_rows"], inputs["sample_rows"], inputs["usage_rows"],
+        window_start=start, window_end=end, cutover=cutover,
+        aggregated_background=inputs["aggregated_background"])
+    report["row_counts"] = {
+        "quality": len(inputs["quality_rows"]),
+        "samples": len(inputs["sample_rows"]),
+        "usage": len(inputs["usage_rows"]),
+        # A bounded read is a floor and not a total; publishing that is what stops a
+        # missing number from being read as a zero.
+        "truncated": inputs["truncated"],
+    }
+    report["content_sha256"] = content_sha256(report)
+    return report
