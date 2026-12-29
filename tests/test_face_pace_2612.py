@@ -83,11 +83,15 @@ class FakeGovernor:
     the mirror against the real object rather than trusting it.
     """
 
-    def __init__(self, snapshot: dict | None = None, *, raises: bool = False):
+    def __init__(self, snapshot: dict | None = None, *, raises: bool = False,
+                 blocked: bool = False, floor_answers: bool = True):
         self.snapshot_value = snapshot
         self.raises = raises
+        self.blocked = blocked
+        self.floor_answers = floor_answers
         self.batch_calls: list[int] = []
         self.defer_calls: list[str] = []
+        self.floor_calls = 0
 
     def snapshot(self) -> dict | None:
         if self.raises:
@@ -99,8 +103,19 @@ class FakeGovernor:
         self.defer_calls.append(str(group))
         return False
 
+    def new_background_blocked(self) -> bool:
+        """``AdaptiveResourceGovernor.new_background_blocked``, i.e. the disk floor."""
+        self.floor_calls += 1
+        if self.raises or not self.floor_answers:
+            raise RuntimeError("floor unreadable")
+        return self.blocked
+
     def batch_size(self, requested: int) -> int:
         self.batch_calls.append(int(requested))
+        if self.blocked:
+            # The real ladder answers zero only for the disk floor; everything above it
+            # is >= 1. Mirrored here so a stub cannot invent a second reason to stop.
+            return 0
         level = int((self.snapshot_value or {}).get("level") or 0)
         divisor = {1: 2, 2: 4, 3: max(1, int(requested))}.get(level, 1)
         return max(1, int(requested) // divisor)
@@ -694,13 +709,54 @@ class DecideBatchTests(PaceTestCase):
         self.assertEqual(decision.reasons, ("profile_off",))
         self.assertFalse(Path(self.state_path).exists())   # no side effects at all
 
-    def test_the_profile_off_path_never_consults_the_governor(self):
+    def test_the_profile_off_path_never_asks_the_ladder(self):
         governor = FakeGovernor(None, raises=True)
         decision = self.run_batch(settings=self.settings(enabled=False), governor=governor,
                                   conn=FakeConn(pending=None, avg_bytes=None))
         self.assertEqual(decision.batch, 20)
         self.assertEqual(governor.batch_calls, [])
         self.assertEqual(decision.telemetry, "not-consulted")
+
+    def test_the_disk_floor_refuses_the_batch_with_the_profile_off(self) -> None:
+        # The deployed stack runs the profile off, so this is the shape the gate is for:
+        # a caller that scales on batch_for must not cross the floor one film at a time.
+        governor = FakeGovernor(known_snapshot(), blocked=True)
+        decision = self.run_batch(settings=self.settings(enabled=False), governor=governor,
+                                  base_batch=20, conn=FakeConn(pending=None, avg_bytes=None))
+        self.assertEqual(decision.batch, 0)
+        self.assertEqual(decision.offered, 0)
+        self.assertEqual(decision.reasons, ("profile_off", pace.DISK_FLOOR_REASON))
+        self.assertEqual(governor.batch_calls, [],
+                         "the CPU/memory ladder stays the profile's own business")
+        self.assertFalse(Path(self.state_path).exists(),
+                         "a refused pass must not move the ramp or leave state behind")
+
+    def test_a_clear_floor_leaves_the_operator_number_alone(self) -> None:
+        governor = FakeGovernor(known_snapshot(), blocked=False)
+        decision = self.run_batch(settings=self.settings(enabled=False), governor=governor,
+                                  base_batch=5000, conn=FakeConn(pending=None, avg_bytes=None))
+        self.assertEqual((decision.batch, decision.offered), (5000, 5000))
+        self.assertEqual(decision.reasons, ("profile_off",))
+
+    def test_a_floor_that_cannot_be_answered_never_stops_the_run(self) -> None:
+        # Fail-open, like the governor itself: a missing measurement is not a full disk,
+        # and a gate nobody can read must not become a nightly batch that silently dies.
+        silent = FakeGovernor(known_snapshot(), floor_answers=False)
+        with patch("common.face_pace.LOGGER") as logger:
+            decision = self.run_batch(settings=self.settings(enabled=False), governor=silent,
+                                      base_batch=20, conn=FakeConn(pending=None, avg_bytes=None))
+        self.assertEqual(decision.batch, 20)
+        logger.warning.assert_called()
+
+        class NoFloor:
+            """An older or narrower governor: the method simply is not there."""
+
+            def batch_size(self, requested: int) -> int:
+                return int(requested)
+
+        decision = self.run_batch(settings=self.settings(enabled=False), governor=NoFloor(),
+                                  base_batch=20, conn=FakeConn(pending=None, avg_bytes=None))
+        self.assertEqual(decision.batch, 20)
 
     def test_the_base_of_the_schedule_is_a_floor_not_a_cap(self):
         decision = self.run_batch(base_batch=40)
@@ -712,6 +768,17 @@ class DecideBatchTests(PaceTestCase):
             decision = self.run_batch(snapshot=known_snapshot(level=level), state=None)
             self.assertEqual(decision.offered, 20 if level else 40, f"level {level}")
             self.assertEqual(decision.batch, expected, f"level {level}")
+
+    def test_a_ladder_zero_says_which_gate_refused_the_pass(self):
+        # An enabled profile scales through batch_size, so the floor arrives as a zero and
+        # nothing else. Without a reason it reads as a ramp that had nothing to offer.
+        governor = FakeGovernor(known_snapshot(), blocked=True)
+        decision = self.run_batch(governor=governor, state={"ramp_index": 4,
+                                                            "last_raise_at": None})
+        self.assertEqual(decision.batch, 0)
+        self.assertIn(pace.DISK_FLOOR_REASON, decision.reasons)
+        self.assertGreaterEqual(decision.offered, 1,
+                                "the ramp's own offer is reported, the floor only refuses it")
 
     def test_a_cocked_ramp_at_a_loaded_host_offers_no_more_than_the_ladder_allows(self):
         decision = self.run_batch(snapshot=known_snapshot(level=1),
@@ -828,6 +895,110 @@ class GovernorCouplingTests(PaceTestCase):
         idle = [batch for level, batch in seen if level == 0]
         self.assertTrue(idle)
         self.assertEqual(idle[0], 40)                   # the first idle look takes the step
+
+
+class DiskFloorCouplingTests(PaceTestCase):
+    """The real governor under a real floor, with the profile off: the deployed shape.
+
+    rollguard 6.1: with FACE_PACE_ENABLED absent the batch came from ``standing_decision``
+    untouched, so the headline of the disk fix never reached the pHash scan or the nightly
+    face pass. These run the actual ``AdaptiveResourceGovernor`` and only replace statvfs.
+    """
+
+    GIB = 1024 ** 3
+
+    def setUp(self) -> None:
+        super().setUp()
+        from common.adaptive_throttle import AdaptiveResourceGovernor, GovernorSettings
+        from common.resource_metrics import FilesystemUsage
+        self.filesystem_usage = FilesystemUsage
+        self.governor_class = AdaptiveResourceGovernor
+        self.settings_class = GovernorSettings
+        self.clock = Clock()
+        self.space = 117 * self.GIB
+        for name in ("BACKGROUND_DISK_MIN_FREE_BYTES", "BACKGROUND_DISK_MIN_FREE_INODES",
+                     "BACKGROUND_DISK_RESUME_MARGIN_BYTES", "BACKGROUND_DISK_PATHS",
+                     "BACKGROUND_DISK_SAMPLE_SECONDS"):
+            os.environ.pop(name, None)
+        os.environ["BACKGROUND_DISK_MIN_FREE_BYTES"] = str(40 * self.GIB)
+        os.environ["BACKGROUND_DISK_PATHS"] = "/data"
+        cpu = patch("common.adaptive_throttle.cpu_utilization",
+                    side_effect=lambda _before, _after, cpu_count: (0.05, "fake-shared"))
+        memory = patch("common.adaptive_throttle.memory_utilization",
+                       side_effect=lambda _snapshot: 0.2)
+        cpu.start()
+        memory.start()
+        self.addCleanup(cpu.stop)
+        self.addCleanup(memory.stop)
+
+    def governor(self):
+        sampler = SimpleNamespace(cpu_count=1, sample=lambda: SimpleNamespace(
+            cpu=0.05, memory=0.10, cgroup_source="fake-shared"))
+        readings = []
+
+        def probe(path):
+            reading = self.filesystem_usage(
+                path, available_bytes=self.space, total_bytes=486 * self.GIB,
+                free_inodes=15_000_000, total_inodes=30_000_000, fs_id=7)
+            readings.append(reading)
+            return reading
+
+        governor = self.governor_class(
+            playback_active=lambda: False, sampler=sampler,
+            settings=self.settings_class(cpu_high=0.80, cpu_low=0.50, memory_high=0.80,
+                                         memory_low=0.50, high_dwell_seconds=10.0,
+                                         resume_stable_seconds=5.0, max_defer_seconds=100.0,
+                                         sample_seconds=1.0),
+            clock=self.clock, logger=SimpleNamespace(warning=lambda *a: None,
+                                                     info=lambda *a: None),
+            disk_probe=probe)
+        governor.readings = readings
+        return governor
+
+    def test_the_floor_stops_the_supply_with_the_profile_off(self):
+        self.space = 30 * self.GIB
+        governor = self.governor()
+        self.assertTrue(governor.new_background_blocked(),
+                        "the scenario must really be under the floor")
+        decision = pace.decide_batch(FakeConn(pending=None, avg_bytes=None),
+                                     base_batch=20, settings=self.settings(enabled=False),
+                                     governor=governor, clock=self.clock, persist=False)
+        self.assertEqual(decision.batch, 0)
+        self.assertEqual(decision.reasons, ("profile_off", pace.DISK_FLOOR_REASON))
+        self.assertGreaterEqual(len(governor.readings), 1, "the floor was actually measured")
+
+    def test_a_roomy_volume_leaves_the_standing_batch_exactly_as_configured(self):
+        for base in (20, 5000):
+            with self.subTest(base_batch=base):
+                governor = self.governor()
+                # Not a fail-open: the reading is measured and the answer is "clear", so a
+                # batch that survives here survives because the floor said so.
+                self.assertEqual(governor.disk_headroom()["reason"], "ok")
+                self.assertFalse(governor.new_background_blocked())
+                decision = pace.decide_batch(FakeConn(pending=None, avg_bytes=None),
+                                             base_batch=base,
+                                             settings=self.settings(enabled=False),
+                                             governor=governor, clock=self.clock,
+                                             persist=False)
+                self.assertEqual(decision.batch, base)
+                self.assertEqual(decision.reasons, ("profile_off",))
+
+    def test_the_refusal_lifts_on_its_own_once_the_space_returns(self):
+        # Automatic resumption, no operator step and no restart: the next cadence sample
+        # is the whole recovery, and the same number comes back.
+        self.space = 30 * self.GIB
+        governor = self.governor()
+        held = pace.decide_batch(FakeConn(pending=None, avg_bytes=None), base_batch=20,
+                                 settings=self.settings(enabled=False), governor=governor,
+                                 clock=self.clock, persist=False)
+        self.assertEqual(held.batch, 0)
+        self.space = 60 * self.GIB                     # above floor + resume margin
+        self.clock.advance(61.0)                       # one disk cadence later
+        lifted = pace.decide_batch(FakeConn(pending=None, avg_bytes=None), base_batch=20,
+                                   settings=self.settings(enabled=False), governor=governor,
+                                   clock=self.clock, persist=False)
+        self.assertEqual((lifted.batch, lifted.reasons), (20, ("profile_off",)))
+        self.assertEqual(lifted.reasons.count(pace.DISK_FLOOR_REASON), 0)
 
 
 class Supply:
@@ -1101,9 +1272,25 @@ class ScheduleWiringTests(PaceTestCase):
     def test_a_disabled_profile_hands_the_operator_number_back_untouched(self):
         # "Easy revert to 20" means the profile must not quietly re-interpret the
         # standing configuration while it is off: 5000 stays 5000, as it was before.
+        # The one thing that can still refuse the pass is the disk floor, tested next.
         from common import system_schedules
         with patch.dict(os.environ, {"TELEGRAM_PHASH_BATCH_SIZE": "5000"}):
             self.assertEqual(system_schedules._paced_phash_limit(None), 5000)
+
+    def test_the_phash_scan_stops_at_the_floor_with_the_profile_off(self):
+        # rollguard 6.1, end to end: the scheduled pHash batch is written with a limit
+        # resolved at dispatch time, so the floor has to reach it even though the profile
+        # is off in the deployed stack. A zero leaves the slot owed instead of queueing a
+        # job the worker would only refuse to claim.
+        from common import system_schedules
+        ambient = patch("common.face_pace._default_governor",
+                        return_value=FakeGovernor(known_snapshot(), blocked=True))
+        ambient.start()
+        self.addCleanup(ambient.stop)
+        self.assertFalse(pace.load_settings().enabled)   # the production shape
+        self.assertEqual(system_schedules._paced_phash_limit(None), 0)
+        entry = system_schedules._JOB_SYSTEM_SCHEDULES["phash-generation"]
+        self.assertEqual(system_schedules._resolve_payload(None, entry[1]), {"limit": 0})
 
     def test_an_enabled_profile_cannot_be_asked_above_the_ceiling(self):
         from common import system_schedules
@@ -1120,6 +1307,18 @@ class ToolWiringTests(PaceTestCase):
         self.assertEqual(tool.STANDING_MAX_FILMS, 20)
         self.assertEqual(tool._paced_max_films(FakeConn(pending=100, avg_bytes=float(AVG_BYTES))),
                          20)
+
+    def test_the_nightly_face_batch_stops_at_the_floor_with_the_profile_off(self):
+        # The tool asks for its batch the same way the schedule does, so the same floor
+        # reaches it; max_films=0 is an immediate stop, and the report still prints the
+        # number it was allowed, so a refused pass is never mistaken for an empty one.
+        import tools.face_only_analysis as tool
+        ambient = patch("common.face_pace._default_governor",
+                        return_value=FakeGovernor(known_snapshot(), blocked=True))
+        ambient.start()
+        self.addCleanup(ambient.stop)
+        self.assertEqual(tool._paced_max_films(FakeConn(pending=100,
+                                                        avg_bytes=float(AVG_BYTES))), 0)
 
     def test_the_tool_follows_the_profile_only_when_it_is_switched_on(self):
         import tools.face_only_analysis as tool

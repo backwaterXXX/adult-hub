@@ -20,7 +20,11 @@ It deliberately keeps its hands off every limit that protects anything:
   here; nothing in this module re-implements a threshold;
 * a group the governor has deferred holds the base batch too, read from the snapshot's
   ``deferred_groups`` - ``should_defer`` is never called here, because spending its one
-  "try anyway" claim belongs to the worker, not to a supply decision.
+  "try anyway" claim belongs to the worker, not to a supply decision;
+* the disk floor applies on both branches. With the profile off the caller still gets
+  exactly its own configured batch - *unless* the floor holds, which refuses the whole
+  pass: the floor is a limit that protects the filesystem, not part of a profile an
+  operator can switch off by accident.
 
 Every unknown is treated as hostile: an unavailable governor, an unreadable state file,
 a queue that cannot be counted, or a per-film cost never measured all return the batch to
@@ -55,6 +59,10 @@ MAX_RAMP_INDEX = MAX_BATCH_CEILING
 STATE_VERSION = 1
 UNKNOWN_CGROUP_SOURCE = "unavailable"
 KNOWN_TELEMETRY = "lease-approximate"
+# A batch refused by the disk floor rather than by the profile. Named on both branches:
+# the floor holds with the profile off as well, and a zero with no reason reads as a
+# ramp that simply had nothing to offer.
+DISK_FLOOR_REASON = "disk_floor"
 
 
 @dataclass(frozen=True)
@@ -569,6 +577,10 @@ def standing_decision(settings: PaceSettings, base_batch: int | None) -> PaceDec
     Not even the ceiling is applied here. An operator who configured 5000 gets 5000 with
     the profile off, because that is what the system did before it existed; the ceiling
     only ever binds what the profile itself proposes.
+
+    The disk floor is the one exception, and it is applied by ``refuse_under_floor`` on
+    the way out of ``decide_batch`` - it is not part of this profile, so switching the
+    profile off must not switch the floor off with it.
     """
     try:
         batch = settings.base_batch if base_batch is None else int(base_batch)
@@ -577,6 +589,42 @@ def standing_decision(settings: PaceSettings, base_batch: int | None) -> PaceDec
     return PaceDecision(batch=batch, offered=batch, ramp_index=0, reasons=("profile_off",),
                         raised=False, governed=False, telemetry="not-consulted",
                         level=IDLE_GOVERNOR_LEVEL)
+
+
+def disk_floor_holds(governor: Any = None) -> bool:
+    """Whether the data filesystem is under its floor. A floor that cannot be read is no floor.
+
+    ``new_background_blocked`` is asked instead of ``batch_size`` because the answer is a
+    yes or a no, not a scaled number: the caller's batch stays its own contract, and only
+    the disk decision may stop it. The sample is the governor's own - one ``statvfs``
+    flight per cadence, outside its lock - so this stays cheap on a nightly schedule.
+    """
+    if governor is None:
+        governor = _default_governor()
+    if governor is None:
+        return False
+    try:
+        return bool(governor.new_background_blocked())
+    except Exception as exc:
+        LOGGER.warning("Disk floor unavailable (%s); keeping the decided batch",
+                       type(exc).__name__)
+        return False
+
+
+def refuse_under_floor(decision: PaceDecision, governor: Any = None) -> PaceDecision:
+    """Zero the batch the caller was handed, while the disk floor holds.
+
+    The floor is not part of the pace profile, so the branch that keeps the profile from
+    changing anything must still respect it: with the profile off - the shape the deployed
+    stack runs - a caller that scales on ``batch_for`` would otherwise cross the floor a
+    film at a time, and neither the pHash scan nor the nightly face batch would stop.
+    Only the disk answer changes the number here; the CPU/memory ladder stays the
+    profile's business, and ``reasons`` records why the run was refused.
+    """
+    if decision.batch < 1 or not disk_floor_holds(governor):
+        return decision
+    return replace(decision, batch=0, offered=0,
+                   reasons=decision.reasons + (DISK_FLOOR_REASON,))
 
 
 def decide_batch(
@@ -592,7 +640,7 @@ def decide_batch(
     """The single entry point: how many films this run should be offered."""
     loaded = settings if settings is not None else load_settings()
     if not loaded.enabled:
-        return standing_decision(loaded, base_batch)
+        return refuse_under_floor(standing_decision(loaded, base_batch), governor)
     resolved = _with_base(loaded, base_batch)
 
     now = clock()
@@ -612,7 +660,12 @@ def decide_batch(
         write_state(resolved.state_path, decision.ramp_index,
                     now if decision.raised else current.get("last_raise_at"))
     governor = governor if governor is not None else _default_governor()
-    return replace(decision, batch=_scale(governor, decision.batch))
+    scaled = _scale(governor, decision.batch)
+    if decision.batch >= 1 and scaled < 1:
+        # ``batch_size`` answers zero for exactly one reason - the disk floor holds - and
+        # a silent zero would read as an empty ramp to whoever logs the decision.
+        return replace(decision, batch=0, reasons=decision.reasons + (DISK_FLOOR_REASON,))
+    return replace(decision, batch=scaled)
 
 
 def _default_governor() -> Any:
