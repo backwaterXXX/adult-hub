@@ -168,6 +168,17 @@ def iso_utc(epoch: Optional[float]) -> Optional[str]:
         timespec="seconds").replace("+00:00", "Z")
 
 
+def sql_bound(value: Any) -> Optional[datetime]:
+    """A window bound shaped the way the released tables can compare against it.
+
+    ``ts`` is ``timestamptz``: an epoch number arrives as ``double precision`` and
+    ``ts >= $1`` has no operator, so a bound only becomes usable at the driver boundary. The
+    aggregation core keeps its epoch arithmetic.
+    """
+    epoch = _epoch(value)
+    return None if epoch is None else datetime.fromtimestamp(epoch, tz=timezone.utc)
+
+
 def _sum_stated(values: Iterable[Optional[int]]) -> Optional[int]:
     """Add only what was measured: an all-``None`` input is no data, not zero."""
     present = [value for value in values if value is not None]
@@ -951,8 +962,11 @@ def fetch_measurement_inputs(conn, *, window_start: Any, window_end: Any,
     Client rows are read in full and scans only ever as one exact ``GROUP BY`` row: the
     background is two orders of magnitude larger than the viewing, so a row read of it
     would be a bounded tail masquerading as a total.
+
+    The window goes to the driver as timestamps, never as the epoch numbers the rest of this
+    module counts in, because ``ts`` is ``timestamptz``.
     """
-    bounds = (_epoch(window_start), _epoch(window_end))
+    bounds = (sql_bound(window_start), sql_bound(window_end))
     quality = _rows(conn.execute(_QUALITY_SQL, (*bounds, limit)), QUALITY_COLUMNS)
     samples = _rows(conn.execute(_PROGRESS_SQL, (*bounds, limit)), PROGRESS_COLUMNS)
     playback = _rows(conn.execute(_PLAYBACK_USAGE_SQL, (*bounds, KIND_PLAYBACK, KIND_PREWARM,

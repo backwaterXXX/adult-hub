@@ -74,6 +74,11 @@ instancji.
 Odczyt nie jest drukowany bez zabezpieczeń: każda transakcja zaczyna się od
 `BEGIN READ ONLY`, a narzędzie odczytuje `transaction_read_only` od serwera i odmawia, jeśli nie
 jest `on`; każde zdanie przechodzi przez strażnika odrzucającego cokolwiek innego niż odczyt.
+Okno trafia do sterownika jako `timestamptz`, bo kolumna `ts` taka jest: liczba epoch w
+`ts >= $1` nie ma operatora i cały odczyt pada na prawdziwej bazie, choć na atrapie połączenia
+wychodzi zielono. Progi czasu (`statement_timeout`, `lock_timeout`) są w `SET` literałami, bo
+`SET` nie przyjmuje parametru.
+
 Jest jeden limit wierszy na tabelę (`--limit`, sufit `FETCH_LIMIT`), a odczyt docięty do limitu
 jest publikowany jako `row_counts.truncated`, nigdy jako suma. Kod wyjścia: 0 raport, 2 odmowa
 (źle nazwane okno, brak URL-a bazy, sesja nie jest tylko do odczytu), 3 bazy nie da się przeczytać.

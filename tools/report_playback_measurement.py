@@ -67,6 +67,24 @@ class UsageError(Exception):
     """A request this tool will not attempt, reported as one short line."""
 
 
+#: A waiting read is worse for the resolver host than a missing report.
+_LOCK_TIMEOUT_MS = 250
+
+
+def _ms(value: Any) -> int:
+    """A timeout in whole milliseconds, or a refusal.
+
+    ``SET`` is not parameterised, so the number is interpolated into the statement and must
+    therefore be a number first; a string with anything else in it never reaches the server.
+    """
+    if isinstance(value, bool) or not isinstance(value, (int, str)):
+        raise UsageError("statement_timeout_ms must be a whole number of milliseconds")
+    try:
+        return int(str(value))
+    except ValueError:
+        raise UsageError("statement_timeout_ms must be a whole number of milliseconds") from None
+
+
 class ReadOnlyConn:
     """Forwards reads and refuses to carry a write, whatever module calls it."""
 
@@ -153,12 +171,15 @@ def build(db_url: str, *, window_start: str | None, window_end: str | None,
           cutover: str | None, hours: int, limit: int,
           statement_timeout_ms: int) -> dict[str, Any]:
     """One verified read-only transaction, one report."""
+    # `SET` accepts no bind parameter, so each ceiling is proven an integer and interpolated as a
+    # literal; a value that is not a number is refused before a socket opens.
+    ceiling = _ms(statement_timeout_ms)
     raw = db.connect(db_url, connect_timeout=5)
     conn = ReadOnlyConn(raw)
     try:
         conn.execute("BEGIN READ ONLY")
-        conn.execute("SET LOCAL statement_timeout = %s", (int(statement_timeout_ms),))
-        conn.execute("SET LOCAL lock_timeout = %s", (250,))
+        conn.execute(f"SET LOCAL statement_timeout = {ceiling}")
+        conn.execute(f"SET LOCAL lock_timeout = {_LOCK_TIMEOUT_MS}")
         verified = conn.execute("SHOW transaction_read_only").fetchone()
         if str(verified[0]).lower() != "on":
             raise UsageError("the session is not read-only; nothing was reported")
@@ -168,7 +189,7 @@ def build(db_url: str, *, window_start: str | None, window_end: str | None,
         report["read_only"] = {
             "transaction": "BEGIN READ ONLY",
             "verified": True,
-            "statement_timeout_ms": int(statement_timeout_ms),
+            "statement_timeout_ms": ceiling,
             "statements": len(conn.statements),
         }
         conn.rollback()

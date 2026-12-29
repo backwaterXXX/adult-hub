@@ -563,9 +563,11 @@ class ReadPathTests(unittest.TestCase):
         def __init__(self, resolver):
             self.resolver = resolver
             self.queries = []
+            self.bound = []
 
         def execute(self, sql, params=None):
             self.queries.append(sql)
+            self.bound.append((sql, list(params or ())))
             self._rows = self.resolver(sql)
             return self
 
@@ -648,6 +650,38 @@ class ReadPathTests(unittest.TestCase):
         self.assertIsNone(payload["background"]["session_id_coverage"])
         self.assertIsNone(payload["totals"]["denominator_hours"])
         self.assertFalse(payload["row_counts"]["truncated"])
+
+    def test_a_window_bound_reaches_the_driver_as_a_timestamp_not_an_epoch(self):
+        """`ts` is timestamptz, so a bound number is an undefined operator on a real server.
+
+        The pure core counts in epoch seconds and that is correct there; only the parameter
+        has to be a timestamp, and an epoch reaching the driver would fail every read in
+        production while a stub connection stays green.
+        """
+        conn = self._Conn(self._tables)
+        measure.read_measurement_report(conn, window_start=BASE, window_end=BASE + 3600)
+
+        windowed = [params for sql, params in conn.bound if "ts >=" in sql]
+        self.assertEqual(len(windowed), 4, "a windowed read was not attempted")
+        for params in windowed:
+            self.assertEqual([value for value in params if isinstance(value, float)], [],
+                             f"an epoch bound timestamptz: {params}")
+            self.assertEqual(sum(isinstance(value, datetime) for value in params), 2, params)
+
+    def test_a_row_the_server_hands_back_as_a_timestamp_is_counted_like_an_epoch(self):
+        stamp = datetime.fromtimestamp(BASE, timezone.utc)
+
+        def tables(sql):
+            if "GROUP BY kind" in sql:
+                return self._tables(sql)  # that read's first column is a kind, not an instant
+            return [(stamp,) + tuple(row[1:]) for row in self._tables(sql)]
+
+        payload = measure.read_measurement_report(self._Conn(tables), window_start=BASE,
+                                                 window_end=BASE + 3600)
+        self.assertEqual(payload["totals"]["sessions"], 1)
+        self.assertEqual(cohort(payload, "android_tv")["watched_duration_ms"], 60_000)
+        self.assertEqual(payload["window"], {"start": "2025-12-29T09:20:00Z",
+                                            "end": "2025-12-29T10:20:00Z", "hours": 1.0})
 
 
 def _project_row(row, columns):
@@ -797,6 +831,28 @@ class ReadOnlyReportToolTests(unittest.TestCase):
         self.assertIn("RESOLVER_PLAYBACK_PROGRESS_EVENTS", joined)
         self.assertNotIn("INSERT", joined)
         self.assertNotIn("UPDATE", joined)
+
+    def test_the_timeouts_reach_the_server_as_literals_because_set_takes_no_parameter(self):
+        """A bind parameter in `SET` is a syntax error on a real server, so the ceiling is text."""
+        _code, _out, _err, conn = self._run(["--statement-timeout-ms", "7500"])
+
+        ceilings = [sql for sql in conn.sql if sql.lower().startswith("set local")]
+        self.assertEqual(ceilings, ["SET LOCAL statement_timeout = 7500",
+                                    "SET LOCAL lock_timeout = 250"])
+
+    def test_a_ceiling_that_is_not_a_number_is_refused_and_never_reaches_the_statement(self):
+        for junk in ("7500; DROP TABLE resolver_usage_events", "1s", None, [], True):
+            with self.subTest(ceiling=junk):
+                with self.assertRaises(self.tool.UsageError):
+                    self.tool._ms(junk)
+
+        db = self._Db(self._Conn())
+        with patch.object(self.tool, "db", db):
+            with contextlib.redirect_stderr(io.StringIO()):
+                code = self.tool.main(["--db-url", "dbname=synthetic", "--statement-timeout-ms",
+                                       "0"])
+        self.assertEqual(code, 2)
+        self.assertEqual(db.connects, 0)
 
     def test_a_session_the_server_does_not_declare_read_only_is_closed_and_refused(self):
         code, out, err, conn = self._run([], conn=self._Conn(read_only="off"))
