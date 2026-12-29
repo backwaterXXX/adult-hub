@@ -608,23 +608,42 @@ class FingerprintBudget:
             return None
         return length
 
+    def _reserve_retry_attempt(self, fetch_start: int, length: int) -> None:
+        """Charge a retry before its I/O, the way ``_budgeted_length`` charged the first attempt.
+
+        The first attempt spent its reservation on the bytes it sent (or lost), so
+        it cannot also cover a second block on the wire. Without this the attempt
+        loop turned ``PHASH_BLOCK_ATTEMPTS`` into a multiplier the daily cap, the
+        rate limit and the playback gate never saw. The gate is checked before the
+        charge so a yield books nothing it did not send, and the cache cap is not
+        re-queried: a retry refills the same range the first attempt was sized for.
+        """
+        self._check_playback_gate()
+        if not self._reserve(length):
+            raise FingerprintBudgetExceeded("Video fingerprint byte budget exhausted")
+        if self._probe is not None:
+            self._probe.note_reserve(fetch_start, length)
+
     def _download_block(self, fetch_start: int, length: int) -> bytes:
         """Fetch one range block, retrying a stalled or dropped connection.
 
         A deep seek can queue behind the fingerprint limiter or a playback read,
         and a single stalled block used to fail the whole job - which then retried
-        the entire film. Retry the block instead; the bytes were already reserved
-        and a retry only costs the block it replaces.
+        the entire film. Retry the block instead, paying for each attempt before
+        it opens its socket: a retry costs the block it sends, not the block it
+        replaces.
         """
         end = fetch_start + length - 1
         attempts = block_attempts()
         last_error: Optional[BaseException] = None
         for attempt in range(1, attempts + 1):
+            if attempt > 1:
+                self._reserve_retry_attempt(fetch_start, length)
             try:
                 return self._stream_block(fetch_start, end, length, attempt)
             except (PlaybackDeferred, SourceUnavailableDeferred):
-                # The deferred 425 carried no bytes: release the pre-charge
-                # before yielding so resuming does not pay for this block twice.
+                # The deferred 425 carried no bytes: release this attempt's
+                # pre-charge before yielding, so resuming does not pay for it.
                 self._refund_reservation(length)
                 raise
             except (httpx.TimeoutException, httpx.TransportError, TimeoutError,

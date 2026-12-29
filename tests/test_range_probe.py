@@ -448,8 +448,12 @@ class TestBudgetHooks(FingerprintHarness):
         fetched = [event for event in events if event["k"] == "net"]
         self.assertEqual([(e["b"], e["a"]) for e in fetched],
                          [(PREFETCH - 16, 1), (PREFETCH - 16, 2)])
+        self.assertEqual([event["k"] for event in events if event["k"] in ("resv", "net")],
+                         ["resv", "net", "resv", "net"],
+                         "the retry booked the bytes it repeated")
         totals = range_probe.summarize(events)["totals"]
         self.assertEqual(totals["received_http_bytes"], 2 * (PREFETCH - 16))
+        self.assertEqual(totals["reserved_bytes"], 2 * PREFETCH)
         self.assertEqual(totals["repeated_bytes_total"], PREFETCH - 16)
         self.assertEqual(totals["repeated_bytes_in_task"], PREFETCH - 16)
         self.assertEqual(totals["repeated_bytes_across_tasks"], 0)

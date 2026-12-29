@@ -466,8 +466,8 @@ class TestRangeGateway(FingerprintHarness):
             self.budget().fetch(0, 31)
 
     def test_a_truncated_response_is_retried_before_the_block_is_given_up(self):
-        # A short read is the one failure a second attempt can survive: the bytes
-        # were already reserved, so a retry costs only the block it replaces.
+        # A short read is the one failure a second attempt can survive, and the
+        # retry is charged for its own bytes before it sends them.
         self.resolver.drop_bytes = 16
 
         with patch.dict(os.environ, {"PHASH_BLOCK_ATTEMPTS": "2"}):
@@ -475,6 +475,8 @@ class TestRangeGateway(FingerprintHarness):
                 self.budget().fetch(0, 31)
 
         self.assertEqual(len(self.resolver.requested_ranges()), 2, "the block is retried once")
+        self.assertEqual([charge[0] for charge in self.ledger.charges], [PREFETCH, PREFETCH],
+                         "each attempt is charged before it sends")
         self.assertEqual(self.time.sleeps, [1.0], "the retry waits a second, not the whole job")
 
     def test_a_response_split_into_pieces_is_still_one_block(self):
