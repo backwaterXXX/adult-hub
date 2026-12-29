@@ -13,6 +13,14 @@ ERROR_RETRY_MAX_SECONDS = 7 * 86400
 UNDECODABLE_RETRY_SECONDS = 7 * 86400
 ERROR_DETAIL_MAX_LENGTH = 800
 
+# Share of one pass' candidate limit that is reserved for films whose error backoff has already
+# expired. Candidate pools are ordered `a.last_attempt_at ASC NULLS FIRST`, so every film that
+# was never attempted sorts ahead of a matured retry: with a large unattempted pool a retry whose
+# wait is over still spends weeks behind fresh films, and a fix applied upstream is not noticed
+# until they drain. A bounded share keeps both classes moving; it adds no upstream calls and
+# forgets no record, because an unserved row keeps its expired horizon and stays a candidate.
+RETRY_SLOT_SHARE = 4
+
 
 _SECRET_VALUE_RE = re.compile(
     r"(?i)\b(?:authorization|api[_-]?key|token|password|secret)\b"

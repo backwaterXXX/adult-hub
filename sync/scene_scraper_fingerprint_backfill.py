@@ -4,6 +4,7 @@ from __future__ import annotations
 from pathlib import Path
 from typing import Any, Callable, List, Optional, Tuple
 from common import transfer_priority
+from common.external_metadata import RETRY_SLOT_SHARE
 from common.telegram_transfer_budget import (
     DailyTelegramTransferBudgetExceeded,
     DailyTelegramTransferBudgetUnavailable,
@@ -650,17 +651,39 @@ def _fetch_phash_candidate_rows(conn: Any, video_ids: Optional[List[str]], batch
             (PHASH_ALGORITHM_VERSION, PHASH_DECODER_PROFILE,
              list(ACTIVE_PHASH_STATES), SCHEDULED_PHASH_OWNER, batch_limit),
         ).fetchall()
+    # The pool is drained newest-first among films that were never attempted, so a retry whose
+    # backoff expired years ago still sorts behind all of them. Ranking inside each class keeps
+    # that order and lets a bounded share of the batch go to the matured retries - and all of it,
+    # when there are not enough unattempted films to spend the batch on.
+    retry_slots = max(1, int(batch_limit) // RETRY_SLOT_SHARE)
     return conn.execute(
-        """SELECT v.id, v.duration
-           FROM videos v
-           LEFT JOIN video_fingerprints f ON f.video_id=v.id AND f.algorithm='PHASH'
-           LEFT JOIN external_metadata_attempts a
-             ON a.entity_type='video' AND a.entity_key=v.id AND a.source='telegram_phash_gen'
-           WHERE v.provider='telegram' AND v.duration > 0 AND f.video_id IS NULL
-             AND (a.entity_key IS NULL OR a.outcome <> 'error' OR a.next_attempt_at <= CURRENT_TIMESTAMP)
-           ORDER BY a.last_attempt_at ASC NULLS FIRST, v.first_seen DESC NULLS LAST, v.id DESC
+        """WITH candidates AS (
+               SELECT v.id, v.duration,
+                      COALESCE(a.outcome = 'error'
+                               AND a.next_attempt_at <= CURRENT_TIMESTAMP, false) AS matured,
+                      ROW_NUMBER() OVER (
+                          PARTITION BY COALESCE(a.outcome = 'error'
+                                                AND a.next_attempt_at <= CURRENT_TIMESTAMP, false)
+                          ORDER BY a.last_attempt_at ASC NULLS FIRST,
+                                   v.first_seen DESC NULLS LAST, v.id DESC
+                      ) AS slot
+               FROM videos v
+               LEFT JOIN video_fingerprints f ON f.video_id=v.id AND f.algorithm='PHASH'
+               LEFT JOIN external_metadata_attempts a
+                 ON a.entity_type='video' AND a.entity_key=v.id AND a.source='telegram_phash_gen'
+               WHERE v.provider='telegram' AND v.duration > 0 AND f.video_id IS NULL
+                 AND (a.entity_key IS NULL OR a.outcome <> 'error'
+                      OR a.next_attempt_at <= CURRENT_TIMESTAMP)
+           ), pool AS (
+               SELECT count(*) FILTER (WHERE NOT matured) AS unattempted FROM candidates
+           )
+           SELECT c.id, c.duration
+           FROM candidates c CROSS JOIN pool p
+           WHERE (c.matured AND c.slot <= GREATEST(%s, %s - p.unattempted))
+              OR (NOT c.matured AND c.slot <= %s)
+           ORDER BY c.matured DESC, c.slot, c.id DESC
            LIMIT %s""",
-        (batch_limit,),
+        (retry_slots, batch_limit, batch_limit, batch_limit),
     ).fetchall()
 
 
