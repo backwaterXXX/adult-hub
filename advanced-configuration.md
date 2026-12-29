@@ -80,7 +80,7 @@ Configure these settings in `.env` or Compose only when tuning specific performa
 | `PHASH_BLOCK_ATTEMPTS` | `3` | Attempts per range block before the job fails (clamped to 1–5). Only stalled or dropped connections are retried; a wrong range still fails at once. |
 | `PHASH_RANGE_WINDOW_BYTES` | unset | Optional fixed cap on the bytes one `206` response may carry when FFmpeg seeks for a pHash frame (clamped to 1–64 MiB). Leave it unset: each response is then sized to the media around its start (four seconds of the film's average bitrate, 2–24 MiB), and a frame FFmpeg cannot finish inside that window is read again with a wider one, up to a response that runs to EOF. Set it only to diagnose a misbehaving client, since a cap that is too small makes FFmpeg report "Stream ends prematurely" and never ask for the rest. |
 | `PHASH_RANGE_CACHE_MAX_BYTES` | unset | Aggregate cap on the bytes the range cache under `PHASH_RANGE_CACHE_DIR` holds in total. Unset, `0` or a broken value leaves the old behaviour: entries only expire with age. Above the cap the least recently used range blocks are dropped down to 90% of it; the blocks a running transfer holds are never chosen, so an active stream keeps its bytes and only new fetches stop when the surplus is entirely pinned. |
-| `BACKGROUND_DISK_MIN_FREE_BYTES` | unset | Hard floor on **free space**: while any watched filesystem reports less than this, no *new* background unit starts and no batch is granted (pHash, face, thumbnails, artwork, metadata backfills, sync stages, the visual duplicate queue, resolver background slots, `batch_size`). Unset, `0` or a broken value means no disk gate, and neither does a floor at or above the volume itself (`floor_implausible`, reported rather than latched). `42949672960` is 40 GiB, the roadmap floor, since `df` counts in powers of 1024. Space already written is never reclaimed, deleted, or moved; started units and viewer streams are untouched. |
+| `BACKGROUND_DISK_MIN_FREE_BYTES` | unset | Hard floor on **free space**: while any watched filesystem reports less than this, no *new* background unit starts and no batch is granted (pHash, face, thumbnails, artwork, metadata backfills, sync stages, the visual duplicate queue, resolver background slots, `batch_size`). From 0.8.36 the same reading also holds the three places that wrote without ever asking for a batch: the artwork derivative prewarm sweep inside the sync daemon, the scheduled `backup_create` dump and the scheduled `backup_restore_test` that restores it. Unset, `0` or a broken value means no disk gate, and neither does a floor at or above the volume itself (`floor_implausible`, reported rather than latched). `42949672960` is 40 GiB, the roadmap floor, since `df` counts in powers of 1024. Space already written is never reclaimed, deleted, or moved; started units and viewer streams are untouched. |
 | `BACKGROUND_DISK_MIN_FREE_INODES` | unset | The same gate on **free inodes**, for a volume that runs out of file slots long before it runs out of bytes. Measured as `df -i` reports it (`f_favail`). |
 | `BACKGROUND_DISK_RESUME_MARGIN_BYTES` | `2147483648` | Extra headroom required to *release* a floor that is already holding, so a purge that lands exactly on the boundary does not restart the whole fleet into the same wall. The stop stays at the configured floor; `0` removes the band. |
 | `BACKGROUND_DISK_PATHS` | cache, media and data directories | `PATH`-style (`:`-separated) list of paths whose filesystems are watched. The tightest readable one decides, so a second mount filling first cannot hide behind a roomy root. Set it when the data lives on a mount none of the configured directories sits on. |
@@ -88,6 +88,30 @@ Configure these settings in `.env` or Compose only when tuning specific performa
 | `TELEGRAM_FINGERPRINT_DAILY_BYTE_BUDGET` | `30000000000` | Daily bandwidth quota allocated to background fingerprinting (30 GB). |
 | `TELEGRAM_FINGERPRINT_MAX_BYTES_PER_SECOND`| `2097152` | Maximum download bandwidth for fingerprinting jobs (2 MB/s). |
 | `TELEGRAM_FINGERPRINT_USAGE_PATH` | `/data/cache/telegram-fingerprint-daily-usage.json` | Path to persistent daily bandwidth counter. |
+
+**Reaching the process (0.8.36).** These compose files hand every `BACKGROUND_DISK_*` name to
+**both** `resolver:` and `sync:`, with an empty default (`${KEY:-}`) so an untouched install
+still has no gate: `docker-compose.yml`, `compose.standalone.yml`,
+`release/standalone/docker-compose.yml`. Setting the value in `.env` is therefore enough from
+0.8.36 on, with no compose edit. A stack whose compose predates 0.8.36 does not gain the gate
+from `.env` alone — an unlisted variable never arrives in the container, and the floor then
+reads as unset in a running process that looks healthy. On such a host, add the five lines to
+both service blocks (or take them from the shipped file) and confirm the count before trusting
+the number: `docker compose config | grep -c BACKGROUND_DISK` is at least 6.
+
+What the floor holds is new background work, and each holder says so in its own words: a refused
+batch records `disk_floor` in the pace decision's reasons, a held schedule is left unqueued with
+its slot still owed, and a queued backup or restore verification is handed back to the queue by a
+`DiskFloorDeferred` whose message names the reason the governor reported (`low_space`,
+`low_inodes`, `low_space_and_inodes`). In every case the pass resumes on the next sample once the space is back
+past the floor by `BACKGROUND_DISK_RESUME_MARGIN_BYTES`; no operator step, no second job
+behind the first, no result that claims the work happened.
+
+What it never holds: playback and playing a copy, an admin operation someone asked for (including
+a backup from the Admin panel or a schedule's run-now, which is what makes a full volume
+recoverable), a variant a client requested (the request path still encodes it), and the cleanup
+that frees space — history pruning and orphan removal stay open, because stopping them would keep
+the reading below the floor forever.
 
 #### Supply and throughput of the pHash queue
 
