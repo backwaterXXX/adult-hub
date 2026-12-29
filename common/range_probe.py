@@ -33,7 +33,7 @@ import re
 import threading
 import time
 import uuid
-from typing import Iterable, Iterator, Optional
+from typing import Callable, Iterable, Iterator, Optional
 
 # v1 records are still readable (no ``pid``/``service``); v2 stamps them, so a
 # report can attribute bytes to a container without trusting the file name,
@@ -427,7 +427,8 @@ def new_stats() -> dict:
     """Fresh coverage counters for one ingestion pass; safe to JSON-dump."""
     return {"files": 0, "lines": 0, "bad_lines": 0, "saturated_files": 0,
             "unreadable_files": 0, "duplicate_paths": 0, "duplicate_files": 0,
-            "saturated_by_process": {}}
+            "overlapping_prefix_files": 0, "shared_window_files": 0,
+            "multi_file_sinks": 0, "saturated_by_process": {}}
 
 
 def _file_signature(path: str) -> Optional[tuple]:
@@ -463,16 +464,74 @@ def _file_signature(path: str) -> Optional[tuple]:
     return (st.st_dev, st.st_ino, size, digest)
 
 
-def _iter_event_file(path: str, stats: dict) -> Iterator[dict]:
-    """Stream one file's events; an unreadable file is counted, never fatal."""
+def _event_ts(event: dict) -> Optional[float]:
+    """Timestamp one event states, or ``None`` when it states no usable one."""
+    stamp = event.get("ts")
+    if isinstance(stamp, bool):
+        return None
+    try:
+        return float(stamp)
+    except (TypeError, ValueError):
+        return None
+
+
+def _iter_event_file(path: str, stats: dict, on_span: Optional[Callable] = None) -> Iterator[dict]:
+    """Stream one file's events; an unreadable file is counted, never fatal.
+
+    ``on_span`` is called once per file with ``(sink, first_line, first_ts, last_ts)`` after the
+    file is exhausted. That is all the caller needs to notice two files of one sink that begin at
+    the same event or cover the same window - the partial overlap a whole-file content digest
+    cannot see, because a rotation that kept writing and a truncated collection of one directory
+    are both different bytes (revfinal §4). One hash per file, no event kept: the pass stays
+    linear and the genuine repeats a retry produces are never touched.
+    """
+    sink: Optional[str] = None
+    first_line: Optional[str] = None
+    first_ts: Optional[float] = None
+    last_ts: Optional[float] = None
     try:
         with open(path, "r", encoding="utf-8") as handle:
             for raw in handle:
                 event = _parse_event_line(raw, stats)
                 if event is not None:
+                    if sink is None:
+                        label, pid = _process_key(event)
+                        sink, first_line = f"{label}|{pid}", raw.strip()
+                    moment = _event_ts(event)
+                    if moment is not None:
+                        # File order, not min/max: a mixed-scale log (a stamped header line) would
+                        # otherwise collapse every window onto that one stamp.
+                        if first_ts is None:
+                            first_ts = moment
+                        last_ts = moment
                     yield event
     except OSError:
         stats["unreadable_files"] += 1
+    if on_span is not None and sink is not None:
+        on_span(sink, first_line, first_ts, last_ts)
+
+
+def _note_file_span(stats: dict, sink_files: dict[str, int], sink_prefixes: set,
+                    sink_windows: set, sink: str, first_line: str,
+                    first_ts: Optional[float], last_ts: Optional[float]) -> None:
+    """One file's span into the three overlap counters; no event is kept, no file is revisited.
+
+    A sink that starts where another file of the same sink starts, or that states the same
+    ``(first, last)`` window, overlaps it by more than a legal repeat, so the caller has to say
+    so instead of printing a number (revfinal §4).
+    """
+    sink_files[sink] = sink_files.get(sink, 0) + 1
+    if sink_files[sink] == 2:
+        stats["multi_file_sinks"] += 1
+    prefix = (sink, hashlib.sha256(first_line.encode("utf-8", "replace")).hexdigest())
+    if prefix in sink_prefixes:
+        stats["overlapping_prefix_files"] += 1
+    sink_prefixes.add(prefix)
+    if first_ts is not None:
+        window = (sink, first_ts, last_ts)
+        if window in sink_windows:
+            stats["shared_window_files"] += 1
+        sink_windows.add(window)
 
 
 def iter_events(paths: Iterable[str],
@@ -495,12 +554,34 @@ def iter_events(paths: Iterable[str],
     timestamp, or the same block fetched by a second task - are DIFFERENT
     events and are deliberately kept, because they are the signal, not a
     copy artifact.
+
+    A *partial* overlap is the case no whole-file digest can catch: file B
+    continuing where file A stopped, or one directory collected twice under
+    different bytes. Nothing is merged or dropped there (event-level de-dup
+    across files would need unbounded memory, and merging would erase legal
+    repeats), so it is only measured and named: ``overlapping_prefix_files``
+    counts files starting at an event a file of the same ``service|pid``
+    already started at, and ``shared_window_files`` counts files restating one
+    sink's whole (first, last) window. A report reading either number above
+    zero must not present its totals as a measurement (revfinal §4).
     """
     if stats is None:
         stats = new_stats()
     seen_paths: set[str] = set()
     seen_inodes: set[tuple] = set()
     seen_sigs: set[tuple] = set()
+    # Two small per-file fingerprints, never a pairwise scan: a sink that starts where another
+    # file of the same sink starts, or that states the same window, overlaps it by more than a
+    # legal repeat, and the caller has to say so instead of printing a number (revfinal §4).
+    sink_prefixes: set[tuple[str, str]] = set()
+    sink_windows: set[tuple] = set()
+    sink_files: dict[str, int] = {}
+
+    def note_span(sink: str, first_line: str, first_ts: Optional[float],
+                  last_ts: Optional[float]) -> None:
+        _note_file_span(stats, sink_files, sink_prefixes, sink_windows,
+                        sink, first_line, first_ts, last_ts)
+
     for path in iter_event_files(paths):
         try:
             real = os.path.realpath(path)
@@ -523,7 +604,7 @@ def iter_events(paths: Iterable[str],
         seen_inodes.add(dev_ino)
         seen_sigs.add(content)
         stats["files"] += 1
-        yield from _iter_event_file(path, stats)
+        yield from _iter_event_file(path, stats, note_span)
 
 
 def read_events(paths: Iterable[str]) -> tuple[list[dict], dict]:

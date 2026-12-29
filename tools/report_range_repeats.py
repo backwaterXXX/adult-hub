@@ -185,6 +185,34 @@ def _print_processes(summary: dict, top: int) -> None:
               "with the material totals.")
 
 
+def _print_disjointness_notes(stats: dict) -> None:
+    """Say what reading several event files cannot exclude, and when it rules nothing out.
+
+    Only byte-identical files are dropped, so a partial overlap - a rotation that kept writing, or
+    one window collected twice under different bytes - inflates the received denominator by itself
+    and no whole-file digest can see it. Nothing is merged or deleted here: event-level de-dup
+    across files needs unbounded memory and would erase legal repeats, so the tool states the
+    assumption, and refuses the label "measurement" once the overlap is visible (revfinal §4).
+    """
+    if stats.get("multi_file_sinks"):
+        print(f"  caveat: {stats['multi_file_sinks']} sink(s) contributed more than one event "
+              "file, and everything above ASSUMES the files of one sink are disjoint. Reading "
+              "them does not exclude the opposite: only byte-identical files are dropped, so a "
+              "rotation that kept writing or a second collection of part of one window inflates "
+              "the received denominator by itself.")
+    overlap = stats.get("overlapping_prefix_files") or 0
+    shared = stats.get("shared_window_files") or 0
+    if overlap or shared:
+        print(f"  NOT AUTHORITATIVE: {overlap} file(s) begin at an event another file of the same "
+              f"sink (service|pid) begins at, and {shared} file(s) restate a whole "
+              "(service|pid, first, last) window already seen. Their events are kept rather than "
+              "merged, so the received, unique and repeated figures above are upper bounds on a "
+              "denominator that may be partly the same traffic - quote them as an indication, "
+              "never as the measurement (revfinal §4).")
+        print("  recovery: point the tool at one fresh probe directory only, and re-measure; do "
+              "not copy, rename or re-collect events alongside the originals.")
+
+
 def print_report(summary: dict, stats: dict, top: int, metrics: Optional[dict]) -> None:
     totals = summary["totals"]
     coverage = summary["coverage"]
@@ -210,6 +238,7 @@ def print_report(summary: dict, stats: dict, top: int, metrics: Optional[dict]) 
               "of individual events between DIFFERENT files is not silently merged - exact "
               "event-level dedup there needs unbounded memory, so inspect the file list if "
               "you suspect a truncated rotation rather than trust a guess.")
+    _print_disjointness_notes(stats)
     print(f"Confirmed materials:   {totals['materials']}   tasks: {totals['jobs']}")
     print()
     print(f"HTTP layer (gateway <-> resolver, actually received): "
