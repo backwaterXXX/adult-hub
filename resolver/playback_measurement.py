@@ -22,6 +22,9 @@ The rules it exists to enforce, each one a gap named in ``webqa-result.md`` or
   only, or from both, so the final report is never counted twice;
 * a quantity nobody measured stays ``None``: an empty cohort says "no data", never a zero
   a later reader would take for a measurement;
+* a stored zero is a measurement only where the released report body of that client states the
+  counter it zeroes, and a session identifier two devices, films or clients carry is never read
+  back as one session - the collision is named, and the bytes no row confirms belong to nobody;
 * media, background scans, prewarms and cancellations are counted apart - scans are the
   bulk of the retained bytes and belong in no session denominator;
 * cohorts are split by client application version, by report format and by an optional
@@ -49,10 +52,16 @@ from resolver.playback_session_diagnostics import (
     _percentile,
     compute_stalls_per_hour,
     infer_client_platform,
+    usage_row_ownership,
 )
 
 #: Pinned so a re-run of an old export is still recognisable; bump on a shape change.
-REPORT_SHAPE = "playback-measurement/1"
+#: ``/2`` because cohort counters are now summed over every honestly-stated value rather than
+#: over a "certified" subset, because a sealed report whose version cannot be recovered is its own
+#: ``report_format`` instead of a claimed v2, because ``counters_evidence`` and
+#: ``shared_identifier_sessions`` were added and because ``stalls_per_hour`` is ``None`` for a
+#: cohort nobody measured.
+REPORT_SHAPE = "playback-measurement/2"
 
 #: ROADMAP "Teraz 1": >=30 sessions with a non-NULL denominator per client, and the stop
 #: rule that follows from it ("jeśli w oknie nie uzbiera się >=30 sesji TV, nie kalibrować
@@ -85,21 +94,51 @@ SAMPLE_TOTAL_COLUMNS = (
 SAMPLE_INSTANT_COLUMNS = ("stall_open_ms", "stall_cause")
 SAMPLE_TEXT_COLUMNS = ("client_platform", "error_category")
 
-#: Only ``_playback_quality_diagnostics`` writes these, and it runs on the
-#: ``metrics_version`` 2 path alone. A row stating any of them was validated as v2, where
-#: every counter is mandatory, so a 0 there is a measurement. A row stating none of them
-#: may be a v1 report, whose omitted counters were stored as the column default 0 and
-#: cannot be told apart from a measured zero after the fact.
-V2_MARKER_COLUMNS = (
-    "client_platform", "video_id", "playback_duration_ms", "post_cancel_bytes",
-    "error_category", "buffer_profile", "bitrate_bps",
-)
-#: ``ALTER COLUMN ... DROP NOT NULL`` never ran on these (migration 0034), so their zero is
-#: a measurement only when the report that wrote them is certified.
+#: ``counter_evidence`` labels, from strongest claim to weakest.
+CONTRACT_STATED_BUILD = "counters_stated"
+CONTRACT_PARTLY_STATED = "counters_partly_stated"
+CONTRACT_DEFAULT_POSSIBLE = "default_possible"
+CONTRACT_SAMPLES_ONLY = "samples_only"
+#: ``report_format`` cohort axis. Storage cannot tell v1 from v2 for a sealed report, so the axis
+#: says so instead of splitting a fleet on a distinction nobody recorded.
+FORMAT_UNRECORDED = "contract_unrecorded"
+#: ``ALTER COLUMN ... DROP NOT NULL`` never ran on these (migration 0034), so a zero in one of
+#: them is a measurement only where a released body states that column, or a sample reports it.
 CERTIFIED_COUNTER_COLUMNS = (
     "rebuffer_count", "rebuffer_duration_ms", "seek_resume_count", "seek_instant_count",
     "dropped_frames", "retry_count",
 )
+#: Which counter columns a released client's own report body puts on the wire, family by family.
+#: This is the only recoverable evidence that a stored 0 was counted rather than defaulted:
+#: ``metrics_version`` was never stored (migration 0034 has no such column) and no counter can be
+#: NULL there either - the v1 route fills the column default for an omitted counter while the v2
+#: route refuses the whole report (``resolver/desktop_api.py``, ``_playback_quality_metrics``) -
+#: so a stored row cannot prove which route wrote it, and guessing from the diagnostic fields a
+#: row happens to fill is exactly the mistake that certified a desktop v1 row as v2. The shipped
+#: sources do say what each body sends:
+#:
+#: * web 0.2.13 ``static/player.js``: both its bodies build every counter through
+#:   ``boundedCount`` (never null; only null latencies are deleted) and the report is suppressed
+#:   outright when the dropped-frame sample is missing, so a web 0 was counted;
+#: * Android 0.1.121 and TV 0.1.125/0.1.127 ``AdultHubDto.PlaybackQualityReportDto``: the counters
+#:   are non-nullable with the Retrofit ``Json { encodeDefaults = true }`` of
+#:   ``AdultHubClientManager``, so a 0 is on the wire even when it equals the property default;
+#: * Desktop 0.2.104/0.2.105 ``crates/client/src/adult_hub/quality.rs``: ``rebuffer_count``,
+#:   ``rebuffer_duration_ms`` and ``seek_resume_count`` are plain integers, but
+#:   ``seek_instant_count``, ``dropped_frames`` and ``retry_count`` are ``Option`` with
+#:   ``skip_serializing_if = "Option::is_none"``, so an unmeasured one is absent from the body and
+#:   arrives as the column default - that 0 is not a measurement, while the first three still are.
+#:
+#: A family that is not listed (``unknown``, or a row naming no platform at all) proves nothing
+#: about its zeros, and none of them is summed. The partial entry is desktop's, and it is the
+#: reason the rule is per column: refusing a whole desktop row would also discard the rebuffer
+#: zeros that client did count.
+RELEASED_V1_STATED_COUNTERS = {
+    "web": frozenset(CERTIFIED_COUNTER_COLUMNS),
+    "android": frozenset(CERTIFIED_COUNTER_COLUMNS),
+    "android_tv": frozenset(CERTIFIED_COUNTER_COLUMNS),
+    "desktop": frozenset({"rebuffer_count", "rebuffer_duration_ms", "seek_resume_count"}),
+}
 
 #: The number after these tokens is the *application* version. A transport engine (okhttp,
 #: Chrome, mpv) is not one, and inventing a version would split cohorts that never differed.
@@ -371,7 +410,7 @@ def _server_slice(session: dict[str, Any], events: Sequence[dict[str, Any]]) -> 
 
 
 def _correlated_events(session: dict[str, Any], usage_rows: Sequence[dict[str, Any]],
-                       ) -> tuple[list[dict[str, Any]], str]:
+                       *, shared_identifier: bool) -> tuple[list[dict[str, Any]], str]:
     """Server rows of one session, and whether the identifier or only the window matched.
 
     The released ``_correlate_usage_rows`` is the single rule for this: a session
@@ -387,13 +426,86 @@ def _correlated_events(session: dict[str, Any], usage_rows: Sequence[dict[str, A
         ended_epoch=session.get("ts_epoch") or 0.0,
         duration_ms=session.get("denominator_ms"),
     )
+    if shared_identifier:
+        # More than one session carries this identifier, so a row that names no device and no
+        # film cannot be placed after the fact however honestly it was labelled at the time.
+        # Only what confirms this session stays; the rest belongs to no session here.
+        events = [row for row in events
+                  if usage_row_ownership(row, device_id=session["device_id"],
+                                         video_id=session.get("video_id")) == "own"]
     identified = [row for row in events if _text(row.get("playback_session_id"))
                   == session["session_id"]]
+    label = "_shared" if shared_identifier else ""
     if identified and len(identified) == len(events):
-        return events, "session_id"
+        return events, f"session_id{label}"
     if identified:
-        return events, "session_id_plus_window"
+        return events, f"session_id_plus_window{label}"
     return events, "window_only" if events else "none"
+
+
+#: Which owner each table names beside a session identifier. No released column ties the
+#: identifier to any of them - the player invents the string - so the same value carried by two
+#: devices, two films or two clients is a collision, not one session, and cannot be read back as
+#: one. ``user_agent`` separates two people using one film on one identifier; usage rows do not
+#: carry it, and an unstated owner claims nothing.
+_OWNER_COLUMNS = ("device_id", "video_id", "user_agent")
+
+
+def _shared_session_identifiers(*row_sets: Sequence[dict[str, Any]]) -> set[str]:
+    """Identifiers that more than one device, film or client carries in this window."""
+    claimed: dict[tuple[str, str], set[str]] = {}
+    for rows in row_sets:
+        for row in rows:
+            identifier = _text(row.get("session_id") or row.get("playback_session_id"))
+            if not identifier:
+                continue
+            for column in _OWNER_COLUMNS:
+                owner = _text(row.get(column))
+                if owner:
+                    claimed.setdefault((identifier, column), set()).add(owner)
+    return {identifier for (identifier, _), owners in claimed.items() if len(owners) > 1}
+
+
+#: Totals since the session started, so a second report of one session repeats them and the
+#: merge must take the larger number, never the sum.
+_QUALITY_TOTAL_COLUMNS = (
+    "first_frame_ms", "rebuffer_count", "rebuffer_duration_ms", "seek_resume_count",
+    "seek_resume_avg_ms", "seek_instant_count", "dropped_frames", "retry_count",
+    "playback_duration_ms", "post_cancel_bytes", "bitrate_bps",
+)
+
+
+def _fold_repeated_reports(rows: Sequence[dict[str, Any]]) -> dict[tuple[str, str], dict[str, Any]]:
+    """One report per ``(device_id, session_id)``, merged the way the released row merges.
+
+    The table keys on that pair, so an export holding two reports of one session is a replay
+    or a re-delivery rather than two sessions. They are folded with the same monotone rules
+    ``record_playback_quality_event`` uses - the larger total, the first value that filled a
+    gap, ``started`` as the union - so a replayed read can neither double a session nor
+    depend on the order the rows arrived in.
+    """
+    folded: dict[tuple[str, str], dict[str, Any]] = {}
+    for row in sorted(rows, key=lambda item: (_epoch(item.get("ts")) or 0.0,
+                                              _text(item.get("session_id")))):
+        session_id = _text(row.get("session_id"))
+        if not session_id:
+            continue
+        key = (_text(row.get("device_id")), session_id)
+        earlier = folded.get(key)
+        if earlier is None:
+            folded[key] = dict(row)
+            continue
+        merged = dict(earlier)
+        for name, value in row.items():
+            if name in _QUALITY_TOTAL_COLUMNS:
+                high, low = (_num(value), _num(merged.get(name)))
+                merged[name] = max([v for v in (high, low) if v is not None], default=None)
+            elif name == "started":
+                merged[name] = bool(value) or bool(merged.get(name))
+            elif merged.get(name) is None:
+                merged[name] = value
+        folded[key] = merged
+    return folded
 
 
 def measurement_sessions(
@@ -413,25 +525,43 @@ def measurement_sessions(
         if row.get("ts_epoch") is None and row.get("ts") is not None:
             row = {**row, "ts_epoch": _epoch(row["ts"])}
         playback_usage.append(row)
+    sampled = [{"session_id": session_id, "device_id": device_id}
+               for device_id, session_id in samples]
+    shared = _shared_session_identifiers(quality_rows, playback_usage, sampled)
+    reports = _fold_repeated_reports(quality_rows)
     rows: list[dict[str, Any]] = []
     sealed = set()
-    for row in quality_rows:
-        session_id = _text(row.get("session_id"))
-        if not session_id:
-            continue
-        key = (_text(row.get("device_id")), session_id)
+    for key in sorted(reports):
+        session_id = key[1]
+        rows.append(_one_session(key, reports[key], samples.get(key), playback_usage,
+                                 shared_identifier=session_id in shared))
         sealed.add(key)
-        rows.append(_one_session(key, row, samples.get(key), playback_usage))
     for key in sorted(set(samples) - sealed):
         # A session the player never got to seal still has a denominator and still
         # belongs in the baseline - leaving it out is how the 27.12 incident went unseen.
-        rows.append(_one_session(key, None, samples[key], playback_usage))
+        rows.append(_one_session(key, None, samples[key], playback_usage,
+                                 shared_identifier=key[1] in shared))
     return rows
+
+
+def _report_contract(platform: Any) -> tuple[str, frozenset[str]]:
+    """``(evidence label, counter columns whose stored zero this family's v1 body states)``.
+
+    No version claim is made, because storage cannot support one: see
+    ``RELEASED_V1_STATED_COUNTERS``. An unknown family states nothing.
+    """
+    stated = RELEASED_V1_STATED_COUNTERS.get(_lower(platform))
+    if stated is None:
+        return CONTRACT_DEFAULT_POSSIBLE, frozenset()
+    if stated == frozenset(CERTIFIED_COUNTER_COLUMNS):
+        return CONTRACT_STATED_BUILD, stated
+    return CONTRACT_PARTLY_STATED, stated
 
 
 def _one_session(key: tuple[str, str], report: Optional[dict[str, Any]],
                  sample: Optional[dict[str, Any]],
-                 usage_rows: Sequence[dict[str, Any]]) -> dict[str, Any]:
+                 usage_rows: Sequence[dict[str, Any]], *,
+                 shared_identifier: bool = False) -> dict[str, Any]:
     device_id, session_id = key
     report = report or {}
     sample = sample or {}
@@ -442,7 +572,13 @@ def _one_session(key: tuple[str, str], report: Optional[dict[str, Any]],
     report_epoch = _epoch(report.get("ts")) if report else None
     ts_epoch = report_epoch if report_epoch is not None else sample.get("ts_epoch")
     sealed = bool(report)
-    certified = sealed and any(report.get(name) is not None for name in V2_MARKER_COLUMNS)
+    contract, stated_columns = _report_contract(platform) if sealed else ("", frozenset())
+    # Whether a 0 stored against this session's report was counted by the client or invented by
+    # the column default - column by column, because desktop ships one body that states three of
+    # these counters and skips the other three.
+    untrusted_zeroes = [column for column in CERTIFIED_COUNTER_COLUMNS
+                        if sealed and column not in stated_columns
+                        and _num(report.get(column)) == 0]
     denominator_ms, denominator_basis = _denominator(sample or None, report or None)
 
     session: dict[str, Any] = {
@@ -460,18 +596,30 @@ def _one_session(key: tuple[str, str], report: Optional[dict[str, Any]],
         "client_version": version,
         "version_source": version_source,
         "origin": origin_of(user_agent),
-        "report_format": "v2" if certified else ("v1" if sealed else "samples_only"),
-        # A v2 report cannot omit a counter and a progress sample cannot state one as a
-        # column default, so a session with either has measurements; a session from a v1
-        # report alone does not, because its stored zeros are unreadable after the fact.
-        "counters_certified": certified or bool(sample),
+        # A sealed report is labelled by what storage can say about it, which is that the route
+        # was never recorded; a session that only ever sampled has no report to attribute.
+        "report_format": (FORMAT_UNRECORDED if sealed else "samples_only"),
+        "counter_evidence": contract or CONTRACT_SAMPLES_ONLY,
+        "identifier_shared": shared_identifier,
+        # Which zeros the report refused to treat as measurements, published rather than dropped
+        # so a reader can see what a cohort's sums are missing and why.
+        "untrusted_zero_columns": untrusted_zeroes,
+        # A progress sample states each of its own numbers (the sample route keeps an absent
+        # quantity NULL, never a 0), whatever the sealed report of the same session was; a
+        # report-only session is certified only where its family's body states every counter.
+        "counters_certified": bool(sample) or (sealed and not untrusted_zeroes),
         "denominator_ms": denominator_ms,
         "denominator_basis": denominator_basis,
         "duration_definition": duration_definition(platform, version),
         "video_stated": report.get("video_id") is not None,
         "buffer_profile": _lower(report.get("buffer_profile")) or None,
         "bitrate_bps": _num(report.get("bitrate_bps")),
-        "post_cancel_bytes": _num(report.get("post_cancel_bytes")),
+        # No released player reports this field: the number in the column is the transfer the
+        # server booked against the identifier. An identifier two sessions carry therefore
+        # cannot say whose transfer it was, and a shared booking must not be read as one
+        # session's. A session that owns its identifier keeps the value, a real 0 included.
+        "post_cancel_bytes": (None if shared_identifier
+                              else _num(report.get("post_cancel_bytes"))),
         "error_category": (_lower(report.get("error_category"))
                            or _lower(sample.get("error_category")) or None),
         "stall_open_ms": _num(sample.get("stall_open_ms")),
@@ -487,17 +635,23 @@ def _one_session(key: tuple[str, str], report: Optional[dict[str, Any]],
                                              sample.get("first_frame_ms"))
     session["seek_resume_avg_ms"] = _num(report.get("seek_resume_avg_ms"))
     for column in CERTIFIED_COUNTER_COLUMNS:
-        # A progress sample can only arrive on the metrics_version 2 contract, so a counter
-        # it states is a measurement even when the sealed report of the same session was a
-        # v1 row. Only a report-only value needs the report to be certified.
-        stated = ([report.get(column)] if certified else []) + ([sample.get(column)] if sample else [])
-        present = [value for value in (_num(item) for item in stated) if value is not None]
+        # A value above zero needs no contract evidence at all: the column default is 0, so only
+        # a client that counted something can have written a larger number. Dropping it would
+        # throw away a measurement. A zero needs the evidence of its own column, and a
+        # sample-stated value always carries it because the sample route stores "not observed" as
+        # NULL rather than as 0.
+        values = [sample.get(column)] if sample else []
+        report_value = _num(report.get(column)) if sealed else None
+        if report_value is not None and (report_value > 0 or column in stated_columns):
+            values.append(report_value)
+        present = [value for value in (_num(item) for item in values) if value is not None]
         session[column] = max(present) if present else None
     rebuffer_ms = session["rebuffer_duration_ms"]
     hidden_stall_ms = session["stall_hidden_ms"]
     session["stall_delivery_ms"] = (
         max(0, rebuffer_ms - (hidden_stall_ms or 0)) if rebuffer_ms is not None else None)
-    events, correlated_by = _correlated_events(session, usage_rows)
+    events, correlated_by = _correlated_events(session, usage_rows,
+                                               shared_identifier=shared_identifier)
     session["correlated_by"] = correlated_by
     session.update(_server_slice(session, events))
     return session
@@ -609,6 +763,15 @@ def _shape(sessions: Sequence[dict[str, Any]], denominated: int) -> dict[str, An
     }
 
 
+def _distribution(values: Iterable[Any]) -> dict[str, int]:
+    """How many rows carried each label, smallest label first - a count, never a sample."""
+    counts: dict[str, int] = {}
+    for value in values:
+        label = str(value) if value not in (None, "") else "no_data"
+        counts[label] = counts.get(label, 0) + 1
+    return dict(sorted(counts.items()))
+
+
 def _dominant(values: Sequence[str]) -> str:
     """The one label a cohort shares, or ``mixed`` - a mixed cohort is not comparable."""
     unique = set(values) or {"no_data"}
@@ -620,9 +783,12 @@ def _cohort_block(sessions: list[dict[str, Any]], label: dict[str, Any]) -> dict
     denominator_ms = _sum_stated([row["denominator_ms"] for row in denominated])
     hours = denominator_ms / 3_600_000.0 if denominator_ms else None
     certified = [row for row in sessions if row["counters_certified"]]
-    rebuffer_count = _sum_stated(_values(certified, "rebuffer_count"))
-    seek_resume = _sum_stated(_values(certified, "seek_resume_count"))
-    seek_instant = _sum_stated(_values(certified, "seek_instant_count"))
+    # Every session value is already the honest one: a counter nobody stated is ``None`` on the
+    # row, so the sums must not filter by certification a second time - that would discard the
+    # non-zero counters of a row whose contract cannot be recovered, which are measurements.
+    rebuffer_count = _sum_stated(_values(sessions, "rebuffer_count"))
+    seek_resume = _sum_stated(_values(sessions, "seek_resume_count"))
+    seek_instant = _sum_stated(_values(sessions, "seek_instant_count"))
     return {
         **label,
         "sessions": len(sessions),
@@ -636,17 +802,23 @@ def _cohort_block(sessions: list[dict[str, Any]], label: dict[str, Any]) -> dict
         "progress_samples": sum(int(row.get("samples") or 0) for row in sessions),
         "started_sessions": sum(1 for row in sessions if row["started"]),
         "counters_certified_sessions": len(certified),
+        # Which evidence certified each row, so a reader can see what the cohort's zeros rest
+        # on instead of having to trust that the ingest recorded a version it never recorded.
+        "counters_evidence": _distribution(row["counter_evidence"] for row in sessions),
         "first_frame": _latency(sessions, "first_frame_ms"),
         "seek_resume_avg": _latency(sessions, "seek_resume_avg_ms"),
         "seek": {"seek_resume_count": seek_resume, "seek_instant_count": seek_instant,
                  "instant_share": _ratio(seek_instant, (seek_instant or 0) + (seek_resume or 0))},
         "rebuffer": {
             "count": rebuffer_count,
-            "duration_ms": _sum_stated(_values(certified, "rebuffer_duration_ms")),
-            "stalls_per_hour": compute_stalls_per_hour(rebuffer_count or 0, denominator_ms),
+            "duration_ms": _sum_stated(_values(sessions, "rebuffer_duration_ms")),
+            # A cohort nobody measured has no stalls-per-hour figure; 0.0 would claim a healthy
+            # fleet out of columns that were never read.
+            "stalls_per_hour": (None if rebuffer_count is None
+                                else compute_stalls_per_hour(rebuffer_count, denominator_ms)),
         },
-        "dropped_frames": _sum_stated(_values(certified, "dropped_frames")),
-        "retry_count": _sum_stated(_values(certified, "retry_count")),
+        "dropped_frames": _sum_stated(_values(sessions, "dropped_frames")),
+        "retry_count": _sum_stated(_values(sessions, "retry_count")),
         "hidden_duration_ms": _sum_stated(_values(sessions, "hidden_duration_ms")),
         "watched_duration_ms": _sum_stated(_values(sessions, "watched_duration_ms")),
         "stalls": _stalls(sessions),
@@ -656,6 +828,9 @@ def _cohort_block(sessions: list[dict[str, Any]], label: dict[str, Any]) -> dict
             "by": _dominant([row["correlated_by"] for row in sessions
                              if row.get("server_events")]),
             "sessions_with_server_events": sum(1 for row in sessions if row.get("server_events")),
+            # Rows whose session identifier was carried by more than one device or film, so the
+            # reader can see how much of the cohort the report could not attribute.
+            "shared_identifier_sessions": sum(1 for row in sessions if row["identifier_shared"]),
         },
         "coverage": {
             "denominator": _coverage(len(denominated), len(sessions)),
@@ -666,8 +841,11 @@ def _cohort_block(sessions: list[dict[str, Any]], label: dict[str, Any]) -> dict
         },
         "excluded_counters": {
             "sessions": len(sessions) - len(certified),
-            "reason": ("a v1 report stores an omitted counter as the column default 0, so "
-                       "its zeros are not measurements"),
+            "columns": _distribution(
+                name for row in sessions for name in row["untrusted_zero_columns"]),
+            "reason": ("ingest never stored metrics_version and a counter cannot be NULL in "
+                       "storage, so a stored 0 is only a measurement where the released body of "
+                       "that family states that column; a counter above zero is always kept"),
         },
         **_shape(sessions, len(denominated)),
     }

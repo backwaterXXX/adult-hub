@@ -353,7 +353,12 @@ class CohortSplitTests(unittest.TestCase):
         self.assertFalse(tv["single_device_risk"])
         self.assertEqual(tv["devices"], 31)
 
-    def test_a_v1_row_keeps_its_defaulted_counters_out_of_the_certified_totals(self):
+    def test_a_sealed_row_states_its_evidence_instead_of_a_version_storage_never_recorded(self):
+        # ``metrics_version`` is not a column and a counter can never be NULL there, so no
+        # sealed row can prove which route wrote it - it publishes its evidence instead. For
+        # this family that evidence is strong: the released Kotlin body declares every counter
+        # non-nullable and the client's Retrofit mapper runs with ``encodeDefaults = true``, so
+        # the zeros below were counted and the reader keeps them as zeros.
         payload = report(quality_rows=[
             quality("s1", "tv1", TV_OLD, v2=False, rebuffer_count=0, dropped_frames=0,
                     seek_resume_count=0),
@@ -361,15 +366,16 @@ class CohortSplitTests(unittest.TestCase):
                     seek_resume_count=1),
         ])
         legacy = cohort(payload, "android_tv", client_version="0.1.125")
-        self.assertEqual(legacy["report_format"], "v1")
-        self.assertEqual(legacy["excluded_counters"]["sessions"], 1)
-        self.assertEqual(legacy["coverage"]["counters"], 0.0)
-        self.assertIsNone(legacy["dropped_frames"])
-        self.assertIsNone(legacy["rebuffer"]["count"])
+        self.assertEqual(legacy["report_format"], "contract_unrecorded")
+        self.assertEqual(legacy["counters_evidence"], {"counters_stated": 1})
+        self.assertEqual(legacy["excluded_counters"]["sessions"], 0)
+        self.assertEqual(legacy["coverage"]["counters"], 1.0)
+        self.assertEqual(legacy["dropped_frames"], 0)
+        self.assertEqual(legacy["rebuffer"]["count"], 0)
         self.assertEqual(legacy["first_frame"]["samples"], 1)
-        self.assertEqual(legacy["first_frame"]["samples_certified"], 0)
+        self.assertEqual(legacy["first_frame"]["samples_certified"], 1)
         modern = cohort(payload, "android_tv", client_version="0.1.127")
-        self.assertEqual(modern["report_format"], "v2")
+        self.assertEqual(modern["report_format"], "contract_unrecorded")
         self.assertEqual(modern["coverage"]["counters"], 1.0)
         self.assertEqual(modern["dropped_frames"], 40)
         self.assertEqual(modern["seek"]["seek_resume_count"], 1)

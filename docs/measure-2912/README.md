@@ -1,7 +1,9 @@
-# `measure` — pomiar playbacku per klient (sprawozdanie `playback-measurement/1`)
+# `measure` — pomiar playbacku per klient (sprawozdanie `playback-measurement/2`)
 
 Moduł: `resolver/playback_measurement.py`, odczyt: `tools/report_playback_measurement.py`
-(offline, tylko `SELECT`), testy: `tests/test_playback_measurement.py` (65 przypadków, bez bazy danych).
+(offline, tylko `SELECT`), testy: `tests/test_playback_measurement.py` (65 przypadków) oraz
+`tests/test_metricfix_contract_2912.py` (26 przypadków na rzeczywistych ciałach DTO Web/Desktop/TV),
+oba bez bazy danych.
 
 ## Dlaczego to istnieje
 
@@ -29,9 +31,26 @@ mianownikami (`base-result.md`). Ten moduł jest tym konsumentem próbek.
   obu. Łączenie raportu z próbką bierze większą wartość, nigdy sumę, więc raport końcowy nie
   dubluje się z próbkami.
 * **Brak danych ≠ 0.** Kolumna bez wartości zostaje `None`; `0` pojawia się tylko tam, gdzie
-  ktoś ją zmierzył. Warunek: wiersz `metrics_version` 2 (nie da się pominąć licznika) albo
-  wartość z próbki. Wiersz v1 ma liczniki wyłączone i opisane w `excluded_counters`, bo jego
-  zero to domyślna wartość kolumny, a nie pomiar.
+  ktoś ją zmierzył. `metrics_version` nie jest kolumną (migracja 0034 jej nie ma), a licznik nie
+  może być `NULL` — ścieżka v1 dopisuje domyślną wartość kolumny, ścieżka v2 odrzuca cały raport
+  — więc żaden zapisany wiersz nie udowadnia swojej wersji. Dowodem jest ciało wysłane przez dany
+  build (`RELEASED_V1_STATED_COUNTERS`): web 0.2.13 i Android/TV (`PlaybackQualityReportDto`,
+  liczniki bez nullowalności przy `encodeDefaults = true`) podają wszystkie liczniki, więc ich
+  zera są pomiarami; desktop 0.2.104/0.2.105 podaje `rebuffer_count`, `rebuffer_duration_ms` i
+  `seek_resume_count`, a `seek_instant_count`, `dropped_frames` i `retry_count` pomija przez
+  `skip_serializing_if` — te trzy zera trafiają do `excluded_counters.columns` per kolumna.
+  Wartość większa od zera jest zawsze pomiarem (domyślna kolumny to 0), więc nigdy nie jest
+  odrzucana, a `counter_evidence` kohorty mówi, na czym stoją jej zera.
+* **Kolizja identyfikatora nie jest jedną sesją.** `playback_session_id` wymyśla player i żadna
+  kolumna nie wiąże go z urządzeniem, filmem ani osobą. Ten sam identyfikator pod dwoma
+  urządzeniami, filmami lub klientami jest oznaczony: `correlation.shared_identifier_sessions`,
+  `correlated_by = session_id_shared`, a serwerowe `post_cancel_bytes` takiego wiersza zostaje
+  `None` zamiast być zaksięgowane dwukrotnie. Wiersze `usage` z tym identyfikatorem są dzielone
+  tylko po potwierdzeniu urządzenia lub filmu — wiersz przeczący (inne urządzenie albo inny film)
+  i wiersz nic niepotwierdzający nie trafiają do żadnej sesji, ale nadal liczą się w tle okna,
+  więc nic nie znika z raportu bez śladu. Przyczyny nie da się cofnąć historycznie: zapisany
+  wiersz nie ma kolumny urządzenia dla `post_cancel_bytes`, a rejestr anulowań
+  (`resolver/telegram_stream.py`) kluczuje po `(session_id, film)` bez urządzenia.
 * **Mianownik nazwany.** `watched_duration_ms` (min. 1 s) wygrywa ze ścianą zegara;
   `denominator_basis` mówi, którą linią mierzony jest `stalls_per_hour`. Kohorty o
   różnych mianownikach nie są porównywalne i raport to zapisuje (`comparability`).
@@ -46,8 +65,11 @@ mianownikami (`base-result.md`). Ten moduł jest tym konsumentem próbek.
   wchodzą do baseline’u widza, a kokohorta `unknown` nie jest udowadniana jako prawdziwa.
 * **Prywatność.** W raporcie nie ma `client_ip`, `user_agent`, `device_id`, `session_id`,
   `video_id` ani tytułów — tylko liczby i słowa z list wymuszanych przez API.
-* **Powtarzalność.** Kształt `playback-measurement/1` oraz `content_sha256` kanonicznego
-  ciała raportu; ten sam eksport daje ten sam skrót niezależnie od kolejności wierszy.
+* **Powtarzalność.** Kształt `playback-measurement/2` oraz `content_sha256` kanonicznego
+  ciała raportu; ten sam eksport daje ten sam skrót niezależnie od kolejności wierszy, a
+  powtórzony lub opóźniony raport tej samej sesji `(device_id, session_id)` jest składany
+  monotonicznie (większa suma, `started` jako alternatywa, pierwsze niezerowe uzupełnienie),
+  więc replay nie dubluje sesji i niczego nie nadpisuje.
 
 ## Progi kryteriów
 
