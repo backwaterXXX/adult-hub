@@ -58,6 +58,9 @@ DEFAULT_TIMEOUT_SECONDS = 1200
 PREFETCH_BYTES = 1024 * 1024
 MIN_PREFETCH_BYTES = 64 * 1024
 MAX_PREFETCH_BYTES = 16 * 1024 * 1024
+# Role tag written into every range-probe event: this gateway only runs in the
+# sync worker, so the label is a constant rather than a new environment flag.
+PROBE_SERVICE_ROLE = "sync"
 # A range response ends where the adaptive window ends, and FFmpeg reports
 # "Stream ends prematurely" instead of asking for the rest. One frame may
 # therefore be read again with a wider window before the film fails: the blocks
@@ -223,7 +226,8 @@ class FingerprintBudget:
                 self._write_usage()
         # Opt-in, fail-silent repeat-fetch measurement (Etap 3A); None when disabled.
         self._probe = range_probe.new_probe(
-            cache_root=cache_dir, video_id=video_id, variant=self.variant, cache_id=cache_id)
+            cache_root=cache_dir, video_id=video_id, variant=self.variant,
+            cache_id=cache_id, service=PROBE_SERVICE_ROLE)
         if self._probe is not None and self.total_size is not None:
             self._probe.note_size(self.total_size)
 

@@ -113,17 +113,103 @@ def demo_events() -> list[dict]:
     return events
 
 
+def demo_retry_events() -> list[dict]:
+    """A retry re-paying a block a first attempt already fetched: 700/1000/300 -> 200/100."""
+    base = {"v": range_probe.EVENT_VERSION, "ts": 1_767_000_000.0,
+            "mat": "demo-retry", "job": "job-1", "conf": 1,
+            "pid": os.getpid(), "service": "sync"}
+    events = [dict(base, k="meta", size=1_000, conf=1)]
+    for start, end, attempt, stamp in ((0, 600, 1, 1.0), (0, 600, 2, 2.0), (500, 1_000, 1, 3.0)):
+        events.append(dict(base, k="net", s=start, e=end, b=end - start, a=attempt, ts=stamp))
+    return events
+
+
+def _print_savings(summary: dict) -> None:
+    print("ROADMAP 'Teraz 3' target row - axes separated, units named (verify836 §1)")
+    savings = summary.get("savings") or {}
+    totals = summary["totals"]
+    if not savings.get("measured"):
+        print("  status: NO DATA - no confirmed HTTP bytes in this window (the probe is off "
+              "by default). No saving is estimated in its place.")
+        return
+    print(f"  denominator (bytes): {savings['denominator']}: {savings['denominator_bytes']} B")
+    print("  BYTES axes (the target row's own unit: % of HTTP bytes received):")
+    print(f"    within-block (in-task): {fmt_gb(totals['repeated_bytes_in_task'])} "
+          f"= {totals['in_task_pct_of_received_http']}%  <- the ~6.0% start of 'Teraz 3'")
+    print(f"    across-task:            {fmt_gb(totals['repeated_bytes_across_tasks'])}")
+    print(f"    repeated total:         {fmt_gb(totals['repeated_bytes_total'])} "
+          f"= {totals['repeat_pct_of_received_http']}%")
+    print(f"    avoidable (a=1 overlap):{fmt_gb(savings['avoidable_http_bytes'])} "
+          f"= {savings['pct_of_denominator']}% of bytes = "
+          f"{totals['avoidable_pct_of_repeated_bytes']}% of repeated bytes")
+    print(f"    retry floor (a>1):      {fmt_gb(savings['retry_floor_bytes'])} "
+          f"= {savings['retry_floor_pct_of_denominator']}% of bytes = "
+          f"{savings['retry_pct_of_repeated_bytes']}% of repeated bytes (irreducible by de-dup)")
+    print("  COUNT axis (unit: number of responses - a proxy for the '~0.1%' order, "
+          "NOT the byte target):")
+    print(f"    a>1 responses:          {totals['responses_with_attempt_gt1']} of "
+          f"{totals['http_responses']} = {savings['target_row_response_count_pct']}%")
+    print("  caveat: the byte target row and the a>1 response count are different measures "
+          "with different denominators; the ~0.1% is quoted in counts and the ~6.0% target in "
+          "bytes, so a count never 'confirms' the byte figure (verify836 §1).")
+    print("  provider (Telegram) bytes are NOT in any denominator above: transfer_metrics "
+          "has no material key.")
+
+
+def _print_processes(summary: dict, top: int) -> None:
+    processes = summary.get("processes") or []
+    attribution = (summary.get("coverage") or {}).get("process_attribution") or {}
+    print(f"Per process (pid/service): {attribution.get('processes', 0)} sinks, "
+          f"{attribution.get('labelled_processes', 0)} labelled")
+    if not processes:
+        print("  status: NO DATA - no events were read.")
+        return
+    if not attribution.get("labelled_processes"):
+        print("  status: NO DATA for the per-process table (v1 logs carry no pid/service) - "
+              "note the HTTP BYTES above ARE still measured; only per-container attribution "
+              "is absent, and nothing is guessed from file names.")
+        return
+    for row in processes[:top]:
+        pid = row["pid"] if row["pid"] is not None else "unknown"
+        print(f"  {row['service']} pid={pid}: received {fmt_gb(row['received_http_bytes'])} "
+              f"in {row['http_responses']} responses, repeated "
+              f"{fmt_gb(row['repeated_bytes_total'])} "
+              f"(a>1 {row['repeated_bytes_retry_attempts']} B, a=1 "
+              f"{row['repeated_bytes_overlapping_fetches']} B), cache hits "
+              f"{fmt_gb(row['cache_hit_bytes'])}")
+    if len(processes) > top:
+        print(f"  ... {len(processes) - top} more sinks not shown (--top)")
+    if attribution.get("unlabelled_events"):
+        print(f"  caveat: {attribution['unlabelled_events']} events have no pid/service and "
+              "sit in the unlabelled row; the process rows are additive and never summed "
+              "with the material totals.")
+
+
 def print_report(summary: dict, stats: dict, top: int, metrics: Optional[dict]) -> None:
     totals = summary["totals"]
     coverage = summary["coverage"]
     received = totals["received_http_bytes"]
     duplicates = stats.get("duplicate_paths") or 0
+    duplicate_files = stats.get("duplicate_files") or 0
     print("Range-repeat measurement report (Etap 3A, T1)")
     print("=============================================")
     print(f"Event files read:      {stats['files']} "
           f"(unreadable: {stats['unreadable_files']}, saturated: {stats['saturated_files']},"
           f" bad lines: {stats['bad_lines']}"
-          + (f", duplicate paths skipped: {duplicates}" if duplicates else "") + ")")
+          + (f", duplicate paths skipped: {duplicates}" if duplicates else "")
+          + (f", duplicate files skipped: {duplicate_files}" if duplicate_files else "") + ")")
+    saturated_by = stats.get("saturated_by_process") or {}
+    if saturated_by:
+        ranked = sorted(saturated_by.items(), key=lambda kv: (-kv[1], kv[0]))
+        shown = ", ".join(f"{proc} x{count}" for proc, count in ranked)
+        print(f"Saturation by sink:    {stats['saturated_files']} marker(s) attributed to "
+              f"(service|pid): {shown}")
+    if duplicate_files:
+        print("  note: byte-identical or aliased event files (copies, hard/symlinks, renamed "
+              "rotations) were read once so the denominator does not double. Partial overlap "
+              "of individual events between DIFFERENT files is not silently merged - exact "
+              "event-level dedup there needs unbounded memory, so inspect the file list if "
+              "you suspect a truncated rotation rather than trust a guess.")
     print(f"Confirmed materials:   {totals['materials']}   tasks: {totals['jobs']}")
     print()
     print(f"HTTP layer (gateway <-> resolver, actually received): "
@@ -137,6 +223,13 @@ def print_report(summary: dict, stats: dict, top: int, metrics: Optional[dict]) 
           f"(retries/overlapping requests of one task)")
     print(f"    across-tasks:      {fmt_gb(totals['repeated_bytes_across_tasks'])} "
           f"(same range fetched by different tasks)")
+    print("  repeated bytes by request attempt (adds up to the total above):")
+    print(f"    retry attempts a>1:  {fmt_gb(totals['repeated_bytes_retry_attempts'])} "
+          f"= {totals['retry_repeat_pct_of_received_http']}% of received HTTP bytes "
+          f"(re-paid by a retry)")
+    print(f"    first attempts a=1:  {fmt_gb(totals['repeated_bytes_overlapping_fetches'])} "
+          f"= {totals['avoidable_pct_of_received_http']}% of received HTTP bytes "
+          f"(overlapping fetches of the same block)")
     print(f"Budget layer:          reserved {fmt_gb(totals['reserved_bytes'])}, "
           f"refunded {fmt_gb(totals['refunded_bytes'])} (pre-charge, not a transfer)")
     print(f"Local cache reads:     {fmt_gb(totals['cache_hit_bytes'])} served without network "
@@ -153,6 +246,9 @@ def print_report(summary: dict, stats: dict, top: int, metrics: Optional[dict]) 
         print(f"Identity coverage:     unconfirmed share "
               f"{unconfirmed['received_http_bytes'] / received * 100:.2f}% of received HTTP bytes"
               + ("" if conf_ok else " (exceeds confirmed total: window split)"))
+    print()
+    _print_savings(summary)
+    _print_processes(summary, top)
     if metrics is not None:
         print()
         print("Provider (Telegram) context from resolver transfer_metrics lines:")
@@ -202,8 +298,8 @@ def main(argv: Optional[list] = None) -> int:
 
     if args.demo:
         events = demo_events()
-        stats = {"files": 0, "lines": len(events), "bad_lines": 0,
-                 "saturated_files": 0, "unreadable_files": 0, "duplicate_paths": 0}
+        stats = range_probe.new_stats()
+        stats["lines"] = len(events)
         expected = (300, 150, 150)
         summary = range_probe.summarize(events)
         totals = summary["totals"]
@@ -212,13 +308,31 @@ def main(argv: Optional[list] = None) -> int:
         print_report(summary, stats, args.top, None)
         print(f"demo check: expected received/unique/repeated = {expected}, got {got} "
               f"-> {'OK' if got == expected else 'MISMATCH'}")
-        return 0 if got == expected else 1
+        if got != expected:
+            return 1
+        retry = range_probe.summarize(demo_retry_events())
+        retry_totals = retry["totals"]
+        retry_expected = (1700, 1000, 700, 600, 100)
+        retry_got = (retry_totals["received_http_bytes"], retry_totals["unique_http_bytes"],
+                     retry_totals["repeated_bytes_total"],
+                     retry_totals["repeated_bytes_retry_attempts"],
+                     retry_totals["repeated_bytes_overlapping_fetches"])
+        print(f"demo check (attempt split): expected received/unique/repeated/retry(a>1)"
+              f"/overlap(a=1) = {retry_expected}, got {retry_got} "
+              f"-> {'OK' if retry_got == retry_expected else 'MISMATCH'}")
+        invariants = retry["invariants"]
+        labelled = [row for row in retry["processes"] if row["labelled"]]
+        print(f"demo check (invariants): {invariants}; labelled sinks: {len(labelled)}")
+        return 0 if retry_got == retry_expected and all(invariants.values()) and labelled else 1
 
     if not args.paths:
         parser.error("give at least one probe directory or event file (or --demo)")
-    events, stats = range_probe.read_events(args.paths)
-    summary = range_probe.summarize(events, since=parse_time(args.since),
-                                     until=parse_time(args.until))
+    # Stream: iter_events folds the window straight into summarize so the full
+    # event list is never resident (verify836 §3 RAM finding).
+    stats = range_probe.new_stats()
+    summary = range_probe.summarize(
+        range_probe.iter_events(args.paths, stats),
+        since=parse_time(args.since), until=parse_time(args.until))
     metrics = parse_metrics_log(args.metrics_log) if args.metrics_log else None
     print_report(summary, stats, args.top, metrics)
     if args.json_out:

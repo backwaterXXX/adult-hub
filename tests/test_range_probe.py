@@ -353,8 +353,9 @@ class TestSummarizeMath(unittest.TestCase):
     def test_unparsable_lines_and_saturated_files_are_coverage_stats_not_errors(self):
         with TemporaryDirectory() as root:
             victim = Path(root) / "events-1-aaaa.jsonl"
+            # v1 is still readable; only an unsupported version is a bad line.
             victim.write_text('{"v":1,"k":"net","mat":"m","job":"j","ts":1,"s":0,"e":5,'
-                              '"b":5,"conf":1}\nnot-json\n{"v":2,"x":1}\n{"v":1,"k":"sat"}\n')
+                              '"b":5,"conf":1}\nnot-json\n{"v":3,"x":1}\n{"v":1,"k":"sat"}\n')
             events, stats = range_probe.read_events([root])
             self.assertEqual(len(events), 1)
             self.assertEqual(stats["bad_lines"], 2)
