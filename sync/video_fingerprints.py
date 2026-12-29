@@ -21,6 +21,7 @@ import logging
 
 import httpx
 from common import transfer_priority
+from common import phash_range_cache
 from common import range_probe
 from common.transfer_priority import PlaybackDeferred, SourceUnavailableDeferred
 from common.telegram_transfer_budget import (
@@ -44,6 +45,10 @@ _relocated_moov = _fingerprint_mp4._relocated_moov
 _top_level_layout = _fingerprint_mp4._top_level_layout
 
 DEFAULT_BYTE_BUDGET = 256 * 1024 * 1024
+# How often one running transfer re-measures the aggregate range cache against
+# PHASH_RANGE_CACHE_MAX_BYTES. Scanning is a directory walk, so it is throttled;
+# between checks the cache can overshoot by at most the block being fetched.
+CACHE_CAP_CHECK_SECONDS = 60.0
 DEFAULT_TIMEOUT_SECONDS = 1200
 # Telegram charges a full round trip per range request, so a film read end to end
 # costs one request per block: 128 KiB meant ~160 requests and a minute for a
@@ -189,7 +194,16 @@ class FingerprintBudget:
         self.max_bytes_per_second = max_bytes_per_second
         self.allow_rate_above_configured = bool(allow_rate_above_configured)
         self.cache_dir = None
+        self.cache_root = None
         self.usage_path = None
+        self._cache_pin: Optional[int] = None
+        self._next_cap_check = 0.0
+        self._cache_over_cap = False
+        # A block the disk left unusable is forgotten for this transfer, and a write
+        # that never landed keeps its bytes in RAM: a full cache directory may cost a
+        # cached copy, never a paid-for read, and never a hit on half a block.
+        self._rejected_blocks: set[int] = set()
+        self._cache_write_failures = 0
         if cache_dir and cache_id:
             cache_identity = (
                 f"{cache_id}\0{video_id}\0{self.variant}"
@@ -199,6 +213,10 @@ class FingerprintBudget:
             identity = hashlib.sha256(cache_identity.encode("utf-8")).hexdigest()
             self.cache_dir = os.path.join(cache_dir, identity)
             os.makedirs(self.cache_dir, mode=0o700, exist_ok=True)
+            self.cache_root = cache_dir
+            # Pin the entry before reading its ledger: a byte-budget pass running
+            # now must not take the blocks this transfer is about to serve.
+            self._cache_pin = phash_range_cache.acquire_pin(self.cache_dir)
             self.usage_path = os.path.join(self.cache_dir, "usage.json")
             self.bytes_read = self._read_reserved_bytes()
             if not os.path.exists(self.usage_path):
@@ -246,24 +264,43 @@ class FingerprintBudget:
             )
             self.bytes_read += byte_count
             if self.usage_path is not None:
-                self._write_usage()
+                try:
+                    self._write_usage()
+                except OSError as exc:
+                    # The cap only holds across attempts while the charge is on disk.
+                    # A ledger the full disk refused is a reservation that never was:
+                    # keeping it would let a resumed attempt pay for these bytes twice.
+                    logger.warning("pHash transfer ledger could not record %d bytes (%s), "
+                                   "releasing the reservation", byte_count, type(exc).__name__)
+                    self.bytes_read -= byte_count
+                    self._release_reservation(byte_count, configured_rate)
+                    return False
             return True
+
+    def _release_reservation(self, byte_count: int, configured_rate: Optional[int]) -> None:
+        """Hand bytes back to the shared daily cap; never raises."""
+        try:
+            refund_telegram_fingerprint_bytes(
+                byte_count, max_bytes_per_second=configured_rate,
+                allow_rate_above_configured=self.allow_rate_above_configured,
+            )
+        except Exception:
+            logger.debug("Could not release an unrecorded fingerprint reservation", exc_info=True)
 
     def _refund_reservation(self, byte_count: int) -> None:
         """Undo a reservation for an explicit deferred 425 (no media bytes sent)."""
         with self.lock:
             self.bytes_read = max(0, self.bytes_read - int(byte_count))
             if self.usage_path is not None:
-                self._write_usage()
+                # A ledger the disk cannot take keeps the older, larger charge, so a
+                # resumed attempt spends less rather than paying for bytes twice.
+                try:
+                    self._write_usage()
+                except OSError:
+                    logger.debug("Could not persist the refunded pHash ledger", exc_info=True)
             if self._probe is not None:
                 self._probe.note_refund(int(byte_count))
-            try:
-                refund_telegram_fingerprint_bytes(
-                    int(byte_count), max_bytes_per_second=self._configured_rate(),
-                    allow_rate_above_configured=self.allow_rate_above_configured,
-                )
-            except Exception:
-                logger.debug("Could not refund deferred fingerprint reservation", exc_info=True)
+            self._release_reservation(int(byte_count), self._configured_rate())
 
     def _write_usage(self) -> None:
         payload = json.dumps({
@@ -291,8 +328,11 @@ class FingerprintBudget:
         """Read one window of a persisted block: at most `size` bytes from `offset`.
 
         Returns the window together with the stored block size, or None when the block
-        was never persisted. The size comes back because the caller still has to reject
-        a block that outgrew its slot, which a bounded read can no longer see.
+        was never persisted.  The size comes back because the caller still has to reject
+        a block that outgrew its slot, which a bounded read can no longer see.  A block
+        that cannot be read at all, or that stops short of the bytes it claims, is
+        dropped from the cache here rather than served: only a missing block is None
+        without a trace.
         """
         if self.cache_dir is None:
             return None
@@ -301,38 +341,82 @@ class FingerprintBudget:
             fd = os.open(path, os.O_RDONLY)
         except FileNotFoundError:
             return None
+        except OSError as exc:
+            self._reject_block(start, f"cannot be opened ({type(exc).__name__})")
+            return None
         try:
             stored = os.fstat(fd).st_size
             wanted = min(size, stored - offset)
             window = bytearray()
             while len(window) < wanted:
                 # A short read is allowed on a regular file; only an empty one is the end.
-                chunk = os.pread(fd, wanted - len(window), offset + len(window))
+                try:
+                    chunk = os.pread(fd, wanted - len(window), offset + len(window))
+                except OSError as exc:
+                    self._reject_block(start, f"read failed at {offset + len(window)} "
+                                              f"({type(exc).__name__})")
+                    return None
                 if not chunk:
                     break
                 window.extend(chunk)
+            if 0 < wanted != len(window):
+                self._reject_block(start, f"gave {len(window)} of {wanted} requested bytes")
+                return None
             return bytes(window), stored
         finally:
             os.close(fd)
 
+    def _reject_block(self, start: int, detail: str) -> None:
+        """Rule a persisted block unusable, so neither this read nor a racing one trusts it."""
+        self._rejected_blocks.add(start)
+        if self.cache_dir is not None:
+            try:
+                os.unlink(os.path.join(self.cache_dir, f"{start}.range"))
+            except OSError:
+                pass
+        logger.warning("Ignoring unusable pHash range block %s: %s", start, detail)
+
+    def _remember_block(self, start: int, data: bytes) -> None:
+        """Hold a paid-for block in memory so a failing disk cannot lose its bytes."""
+        with self.lock:
+            self.cache_segments = [segment for segment in self.cache_segments
+                                   if segment[0] != start]
+            self.cache_segments.append((start, data))
+
     def _store_block(self, start: int, data: bytes) -> None:
         if self.cache_dir is None:
-            with self.lock:
-                self.cache_segments.append((start, data))
+            self._remember_block(start, data)
             return
+        try:
+            self._persist_block(start, data)
+        except OSError as exc:
+            self._cache_write_failures += 1
+            self._remember_block(start, data)
+            log = logger.warning if self._cache_write_failures == 1 else logger.debug
+            log("pHash range block %s could not be cached (%s), serving it from memory",
+                start, type(exc).__name__)
+
+    def _persist_block(self, start: int, data: bytes) -> None:
         fd, temporary = tempfile.mkstemp(prefix="range-", dir=self.cache_dir)
         try:
             with os.fdopen(fd, "wb") as handle:
-                handle.write(data)
+                written = handle.write(data)
                 handle.flush()
                 os.fsync(handle.fileno())
+                # A write that reported success it did not deliver must not be the
+                # next reader's cache hit: publish only a verified, complete block.
+                if written != len(data) or os.fstat(handle.fileno()).st_size != len(data):
+                    raise OSError("pHash range block was written short")
             os.replace(temporary, os.path.join(self.cache_dir, f"{start}.range"))
+            self._rejected_blocks.discard(start)
         finally:
             if os.path.exists(temporary):
                 os.unlink(temporary)
 
     def _published_block(self, fetch_start: int, cursor: int) -> bool:
         """Whether a finished fetch already covers `cursor`, checked without reading it."""
+        if fetch_start in self._rejected_blocks:
+            return False
         with self.lock:
             for cached_start, cached_data in self.cache_segments:
                 if cached_start == fetch_start and cursor < cached_start + len(cached_data):
@@ -452,6 +536,11 @@ class FingerprintBudget:
         cached_block, stored = window
         if stored > length:
             raise ValueError("Cached pHash range has an unexpected size")
+        if stored < length:
+            # A block the disk left short is not an answer to this read: drop it and
+            # fetch the whole slot, instead of serving a prefix and calling it a hit.
+            self._reject_block(fetch_start, f"holds {stored} of {length} bytes")
+            return 0
         if not (fetch_start <= cursor < fetch_start + stored):
             return 0
         take = min(len(cached_block), target_length - len(data), fetch_start + stored - cursor)
@@ -460,12 +549,51 @@ class FingerprintBudget:
             self._probe.note_local_read("disk", cursor, cursor + take, take, stored)
         return take
 
+    def release_cache_pin(self) -> None:
+        """Hand this entry back to the byte budget once the transfer is over."""
+        phash_range_cache.release_pin(self._cache_pin)
+        self._cache_pin = None
+
+    def __del__(self) -> None:
+        # A transfer that died between its constructor and its ``finally`` must not
+        # leave the entry pinned for the whole life of a long-running worker.
+        self.release_cache_pin()
+
+    def _cache_cap_blocks_fetch(self) -> bool:
+        """Whether the aggregate range-cache cap is reached and no new block may be reserved.
+
+        Blocks already on disk still serve: the cap bounds what the background adds,
+        it never interrupts a transfer that can continue from its own cache.
+        """
+        if self.cache_root is None:
+            return False
+        cap = phash_range_cache.configured_byte_cap()
+        if cap <= 0:
+            self._cache_over_cap = False
+            return False
+        now = time.monotonic()
+        if self._next_cap_check > now:
+            return self._cache_over_cap
+        self._next_cap_check = now + CACHE_CAP_CHECK_SECONDS
+        outcome = phash_range_cache.purge_over_byte_budget(self.cache_root, cap)
+        if outcome.removed:
+            logger.info("Evicted %d range blocks over the %d byte pHash cache cap",
+                        outcome.removed, cap)
+        elif outcome.over_cap:
+            logger.warning("pHash range cache is %d bytes over its %d byte cap, %d bytes of it "
+                           "pinned by live transfers; stopping new fetches",
+                           outcome.bytes_used - cap, cap, outcome.pinned_bytes)
+        self._cache_over_cap = outcome.over_cap
+        return self._cache_over_cap
+
     def _budgeted_length(self, length: int) -> Optional[int]:
         """Clamp a fetch to the remaining budget and reserve it. Returns None when the fetch loop must stop."""
         # Cached local blocks were already served above; only a new network
         # reservation/debit waits for the viewer.  Nothing is charged when we
         # defer, so retry/resume never pays twice.
         self._check_playback_gate()
+        if self._cache_cap_blocks_fetch():
+            raise FingerprintBudgetExceeded("pHash range cache byte cap exhausted")
         remaining = self.budget - self.bytes_read
         if remaining <= 0:
             if self.cache_dir is None:
@@ -1344,6 +1472,7 @@ def telegram_phash(video_id: str, duration: int, *, byte_budget: int = DEFAULT_B
         server.server_close()
         thread.join(timeout=2)
         budget.close_probe("ended")
+        budget.release_cache_pin()
 
 
 def _extract_verification_frame(ffmpeg: str, video_url: str, timestamp: float,
@@ -1405,3 +1534,4 @@ def telegram_frame_samples(video_id: str, timestamps: list[float], *,
         server.server_close()
         thread.join(timeout=2)
         budget.close_probe("ended")
+        budget.release_cache_pin()

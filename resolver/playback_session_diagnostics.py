@@ -266,7 +266,17 @@ def _correlate_usage_rows(
             continue
         if video_id and row.get("video_id") and row.get("video_id") != video_id:
             continue
-        if device_id or video_id:
+        # The window is anchored on the report's own timestamp, which is the instant
+        # it *arrived*: a set-top that replayed its film days earlier, or a box that
+        # queued the report offline, would otherwise borrow whatever another viewer
+        # did at that moment.  So proximity alone never matches - the row has to
+        # confirm the session it is being attached to, on device or on film.
+        confirmed = (
+            bool(device_id) and row.get("device_id") == device_id
+        ) or (
+            bool(video_id) and row.get("video_id") == video_id
+        )
+        if confirmed:
             out.append(row)
     return out
 
@@ -418,10 +428,13 @@ def read_playback_sessions(
 
     ff_vals = [s["first_frame_ms"] for s in filtered if s["first_frame_ms"] is not None]
     seek_vals = [s["seek_resume_avg_ms"] for s in filtered if s["seek_resume_avg_ms"] is not None]
+    # No released client reports post_cancel_bytes at all, so an all-NULL window is the
+    # normal state, not an empty one. Summing NULL as 0 here would print "0 B" on the
+    # admin card for a fleet that never measured the number.
+    post_cancel_vals = [s["post_cancel_bytes"] for s in filtered if s["post_cancel_bytes"] is not None]
     total_dur_ms = sum(s["playback_duration_ms"] or 0 for s in filtered)
     total_rebuffers = sum(s["rebuffer_count"] for s in filtered)
     total_rebuffer_ms = sum(s["rebuffer_duration_ms"] for s in filtered)
-    total_post_cancel = sum(s["post_cancel_bytes"] or 0 for s in filtered)
 
     return {
         "ok": True,
@@ -436,7 +449,7 @@ def read_playback_sessions(
             "stalls_per_hour": compute_stalls_per_hour(total_rebuffers, total_dur_ms),
             "rebuffer_count": total_rebuffers,
             "rebuffer_duration_ms": total_rebuffer_ms,
-            "post_cancel_bytes": total_post_cancel,
+            "post_cancel_bytes": sum(post_cancel_vals) if post_cancel_vals else None,
             "cause_counts": cause_counts,
         },
         "server_buffer_advice": live_snap.get("stream_advice"),

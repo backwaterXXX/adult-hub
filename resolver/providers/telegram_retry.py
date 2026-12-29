@@ -35,6 +35,9 @@ _RETRYABLE_TYPE_NAMES = frozenset({
     "InternalServerError",
     "ConnectionResetError",
     "BrokenPipeError",
+    # The source stopped mid-range inside a size it just declared. Re-asking can
+    # work (link-level), unlike a stale reference, so this stays retryable.
+    "TelegramSourceTruncated",
 })
 
 

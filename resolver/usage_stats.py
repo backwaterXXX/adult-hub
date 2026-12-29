@@ -147,6 +147,13 @@ def read_playback_progress_summary(conn, *, minutes: int = 60) -> dict:
     So ``sessions`` does not grow when a client retransmits, when samples arrive out
     of order, or when a session is present in both tables, and ``wall_duration_ms``
     is the watched wall clock of each session counted once.
+
+    ``stalling_sessions`` and ``max_stall_open_ms`` are the exception, because an open
+    stall is a claim about this second rather than about the session: a session the
+    released report already sealed cannot still be waiting for a frame, and the wait it
+    was stalling through is in ``rebuffer_duration_ms`` by the time that report lands.
+    Every other number here reads the newest sample; these two read only sessions that
+    have no final report, so the payload cannot call a session both closed and stalling.
     """
     window = str(max(1, min(int(minutes), 24 * 60)))
     row = conn.execute(
@@ -184,7 +191,10 @@ def read_playback_progress_summary(conn, *, minutes: int = 60) -> dict:
         "    SELECT 1 FROM newest n WHERE n.device_id = c.device_id"
         "      AND n.session_id = c.session_id)"
         ") SELECT COUNT(*), COUNT(*) FILTER (WHERE completed),"
-        "       COUNT(*) FILTER (WHERE stall_open_ms IS NOT NULL),"
+        # A sealed session's open stall is not a stall of the delivery: the final report
+        # closed the window and charged it to rebuffer_duration_ms, so counting it here
+        # would say "stalling now" about a film that already ended.
+        "       COUNT(*) FILTER (WHERE stall_open_ms IS NOT NULL AND NOT completed),"
         "       COALESCE(SUM(wall_ms), 0), COALESCE(SUM(watched_ms), 0),"
         "       COALESCE(SUM(hidden_ms), 0), COALESCE(SUM(rebuffer_count), 0),"
         "       COALESCE(SUM(rebuffer_ms), 0), COALESCE(SUM(seek_ms), 0),"
@@ -197,7 +207,7 @@ def read_playback_progress_summary(conn, *, minutes: int = 60) -> dict:
         "       COALESCE(SUM(GREATEST(0, COALESCE(rebuffer_ms, 0)"
         "                             - COALESCE(hidden_stall_ms, 0))), 0),"
         "       COALESCE(SUM(seek_resume_count), 0), COALESCE(SUM(dropped_frames), 0),"
-        "       MAX(stall_open_ms),"
+        "       MAX(stall_open_ms) FILTER (WHERE NOT completed),"
         "       (SELECT COUNT(*) FROM resolver_playback_progress_events"
         "        WHERE ts >= NOW() - (%s || ' minutes')::interval),"
         "       (SELECT EXTRACT(EPOCH FROM NOW() - MAX(ts)) FROM newest)"
