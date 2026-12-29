@@ -1,7 +1,7 @@
 # `measure` — pomiar playbacku per klient (sprawozdanie `playback-measurement/1`)
 
 Moduł: `resolver/playback_measurement.py`, odczyt: `tools/report_playback_measurement.py`
-(offline, tylko `SELECT`), testy: `tests/test_playback_measurement.py` (61 przypadków, bez bazy danych).
+(offline, tylko `SELECT`), testy: `tests/test_playback_measurement.py` (65 przypadków, bez bazy danych).
 
 ## Dlaczego to istnieje
 
