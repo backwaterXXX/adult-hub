@@ -24,7 +24,8 @@ def _print_details(entry: dict) -> None:
             print(f"    {row['name']}: {ids}")
         elif entry["key"] == "studio_prefixed_names":
             print(f"    {row['name']} -> {row['suggested']}")
-        elif entry["key"] in {"missing_photos", "unresolved_credits"}:
+        elif entry["key"] in {"missing_photos", "unresolved_credits",
+                              "unresolved_credits_inactive"}:
             print(f"    {row['name']} ({row['videos']} videos)")
         else:
             print(f"    {row}")

@@ -7,7 +7,7 @@ from unittest import mock
 
 from pg_helper import PgTestCase
 
-from common.catalog_audit import build_report
+from common.catalog_audit import build_report, summary_line
 
 
 def _checks(report):
@@ -100,6 +100,107 @@ class TestUnresolvedCredits(CatalogAuditCase):
         self._credit("v1", "KeptSecret")
         check = _checks(build_report(self.conn))["unresolved_credits"]
         self.assertEqual(check["count"], 0)
+
+
+class TestUnresolvedCreditsPublishing(CatalogAuditCase):
+    """A credit is only lost when the film it belongs to could show it."""
+
+    INACTIVE = "unresolved_credits_inactive"
+
+    def _report(self):
+        checks = _checks(build_report(self.conn))
+        return checks["unresolved_credits"], checks[self.INACTIVE]
+
+    def test_unplayable_film_hides_no_credit(self):
+        self._performer("fansdb:aaa", "Known Guy")
+        self._credit("v1", "Ghost Performer")
+        with self.conn:
+            self.conn.execute("UPDATE videos SET playable = 0 WHERE id = 'v1'")
+        check, inactive = self._report()
+        self.assertEqual(check["count"], 0)
+        self.assertEqual(check["details"], [])
+        self.assertEqual(inactive["count"], 1)
+        self.assertEqual(inactive["details"], [{"name": "Ghost Performer", "videos": 1}])
+        self.assertIn(self.INACTIVE, check["note"])
+
+    def test_retired_duplicate_hides_no_credit(self):
+        self._performer("fansdb:aaa", "Known Guy")
+        self._credit("v1", "Ghost Performer")
+        with self.conn:
+            self.conn.execute("INSERT INTO videos (id) VALUES ('v2') ON CONFLICT DO NOTHING")
+            self.conn.execute(
+                "INSERT INTO video_duplicate_decisions (loser_id, keeper_id, operation_id,"
+                " state, created_at) VALUES ('v1','v2','op-1','active', now())")
+        self.assertEqual(self._report()[0]["count"], 0)
+        self.assertEqual(self._report()[1]["count"], 1)
+
+    def test_dead_stream_hides_no_credit(self):
+        self._performer("fansdb:aaa", "Known Guy")
+        self._credit("v1", "Ghost Performer")
+        with self.conn:
+            self.conn.execute("INSERT INTO dead_streams (video_id, reason) VALUES ('v1','gone')")
+        self.assertEqual(self._report()[0]["count"], 0)
+        self.assertEqual(self._report()[1]["count"], 1)
+
+    def test_empty_duration_hides_no_credit(self):
+        self._performer("fansdb:aaa", "Known Guy")
+        self._credit("v1", "Ghost Performer")
+        with self.conn:
+            # The guard trigger refuses to write such a row, so the fixture bypasses
+            # it: a recorded duration of zero is exactly what the clause exists for.
+            self.conn.execute("ALTER TABLE videos DISABLE TRIGGER videos_minimum_duration_update")
+            self.conn.execute("UPDATE videos SET duration = 0 WHERE id = 'v1'")
+            self.conn.execute("ALTER TABLE videos ENABLE TRIGGER videos_minimum_duration_update")
+        self.assertEqual(self._report()[0]["count"], 0)
+        self.assertEqual(self._report()[1]["count"], 1)
+
+    def test_published_credit_is_still_counted_beside_the_excluded_one(self):
+        self._performer("fansdb:aaa", "Known Guy")
+        self._credit("v1", "Ghost Performer")
+        self._credit("v2", "Ghost Performer")
+        with self.conn:
+            self.conn.execute("INSERT INTO dead_streams (video_id, reason) VALUES ('v2','gone')")
+        check, inactive = self._report()
+        self.assertEqual(check["count"], 1)
+        self.assertEqual(check["details"], [{"name": "Ghost Performer", "videos": 1}])
+        self.assertEqual(inactive["count"], 1)
+        self.assertEqual(inactive["details"], [{"name": "Ghost Performer", "videos": 1}])
+        self.assertIn("1 credit(s) on 1 name(s)", check["note"])
+        self.assertIn("0 name(s) have no published film at all", inactive["note"])
+
+    def test_fully_hidden_name_is_counted_by_its_own_counter(self):
+        self._performer("fansdb:aaa", "Known Guy")
+        self._credit("v1", "Ghost Performer")
+        with self.conn:
+            self.conn.execute("UPDATE videos SET playable = 0 WHERE id = 'v1'")
+        inactive = self._report()[1]
+        self.assertIn("1 name(s) have no published film at all", inactive["note"])
+
+    def test_note_agrees_with_the_inactive_counter(self):
+        self._performer("fansdb:aaa", "Known Guy")
+        for video_id in ("v1", "v2"):
+            self._credit(video_id, "Ghost Performer")
+        self._credit("v3", "Other Ghost")
+        with self.conn:
+            self.conn.execute("UPDATE videos SET playable = 0")
+        check, inactive = self._report()
+        credits = sum(one["videos"] for one in inactive["details"])
+        self.assertEqual(credits, 3)
+        self.assertEqual(inactive["count"], 2)
+        self.assertEqual(check["count"], 0)
+        self.assertIn(f"{credits} credit(s) on {inactive['count']} name(s)", check["note"])
+
+    def test_inactive_credits_survive_a_clean_gate(self):
+        self._performer("fansdb:aaa", "Known Guy")
+        self._meta(hours_old=0, row_count=1)
+        self._credit("v1", "Ghost Performer")
+        with self.conn:
+            self.conn.execute("INSERT INTO dead_streams (video_id, reason) VALUES ('v1','gone')")
+        report = build_report(self.conn)
+        check = _checks(report)[self.INACTIVE]
+        self.assertEqual(check["severity"], "info")
+        self.assertEqual(report["failing"], 0)
+        self.assertIn(f"{self.INACTIVE}=1", summary_line(report))
 
 
 class TestMissingPhotos(CatalogAuditCase):
