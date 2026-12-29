@@ -62,9 +62,10 @@ def sample(session_id, device_id, seq, *, ts=BASE + 300, platform="android_tv", 
 
 
 def usage(session_id, device_id, *, kind="playback", status=206, sent=500_000,
-          ts=BASE + 120, start_ms=140, video_id="telegram:-100:x:s"):
+          ts=BASE + 120, start_ms=140, video_id="telegram:-100:x:s", user_agent=TV_NEW):
     return {"ts": ts, "kind": kind, "video_id": video_id, "status": status, "bytes_sent": sent,
-            "start_ms": start_ms, "device_id": device_id, "playback_session_id": session_id}
+            "start_ms": start_ms, "device_id": device_id, "playback_session_id": session_id,
+            "user_agent": user_agent}
 
 
 def scan(**over):

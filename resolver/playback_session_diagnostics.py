@@ -160,6 +160,12 @@ def infer_client_platform(explicit: Optional[str], user_agent: Optional[str]) ->
         return "unknown"
     if "androidtv" in ua or "google tv" in ua or "exoplayer" in ua or "adulthub-tv" in ua or "okhttp" in ua:
         return "android_tv"
+    # The released Android players name themselves with spaces in the media UA
+    # ("Adult Hub TV/…" / "Adult Hub Mobile/…"), which hyphen-only matching missed.
+    if "adult hub tv" in ua or "adult-hub-tv" in ua:
+        return "android_tv"
+    if "adult hub mobile" in ua:
+        return "android"
     if "android" in ua:
         return "android"
     if "adulthub-desktop" in ua or "mpv" in ua or "rust" in ua or "tauri" in ua or "reqwest" in ua:
