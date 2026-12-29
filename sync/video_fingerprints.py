@@ -140,6 +140,16 @@ class FingerprintBudgetExceeded(RuntimeError):
     """The cumulative upstream transfer allowance for this job is exhausted."""
 
 
+class FrameDecodeFailed(RuntimeError):
+    """ffmpeg was served the film and still could not decode a frame from it.
+
+    The name separates a container that cannot be decoded from a transfer that was
+    cut short: ``_raise_frame_failure`` has already ruled out every deferral and every
+    budget it recognises, so what is left says something about these bytes. Re-running
+    it samples the same positions in the same file and gets the same refusal.
+    """
+
+
 def _stash_sample_times(duration: float) -> list[float]:
     """Keep Stash's float operation order for its 25 center-90% samples."""
     offset = 0.05 * duration
@@ -694,7 +704,7 @@ def _raise_frame_failure(server, budget: FingerprintBudget, result) -> None:
             f"after reserving {budget.bytes_read} bytes"
         )
     transfer_detail = f", transfer_error={str(raw_transfer_error)[:200]}" if raw_transfer_error else ""
-    raise RuntimeError(
+    raise FrameDecodeFailed(
         f"ffmpeg could not extract pHash frame ({result.returncode}): "
         f"{result.stderr.decode('utf-8', errors='replace')[:400]} "
         f"(range bytes={budget.bytes_read}, requests={server.request_ranges[-8:]}{transfer_detail})"
@@ -1386,7 +1396,7 @@ def telegram_frame_samples(video_id: str, timestamps: list[float], *,
                 detail = str(getattr(server, "transfer_error", "") or "")
                 if "budget exhausted" in detail.lower():
                     raise FingerprintBudgetExceeded("Visual verification byte budget exhausted")
-                raise RuntimeError(f"Could not extract visual verification frame at {timestamp:.3f}s")
+                raise FrameDecodeFailed(f"Could not extract visual verification frame at {timestamp:.3f}s")
             output.append(result.stdout)
         budget.close_probe("done")
         return output

@@ -11,18 +11,55 @@ import urllib.error
 import urllib.request
 
 from common import db, phash_range_cache, transfer_priority
+from common.extraction_causes import sanitize_detail
 from common.phash_endpoint import EndpointError
-from common.transfer_priority import PlaybackDeferred
-from common.video_visual_jobs import (claim_next, defer_for_playback, finish_comparison,
-                                     finish_failure, finish_signature, heartbeat, recover_expired)
+from common.telegram_transfer_budget import (DailyTelegramTransferBudgetExceeded,
+                                            DailyTelegramTransferBudgetUnavailable)
+from common.transfer_priority import PlaybackDeferred, SourceUnavailableDeferred
+from common.video_visual_jobs import (SOURCE_DEFER_SECONDS, claim_next, defer_for_playback,
+                                     finish_comparison, finish_failure, finish_signature,
+                                     heartbeat, recover_expired)
 from sync.video_visual import compare_pair
-from sync.fingerprint_mp4 import IncompleteMediaRead, MediaAllowanceExhausted
-from sync.video_fingerprints import telegram_phash
+from sync.fingerprint_mp4 import (IncompleteMediaRead, MediaAllowanceExhausted,
+                                 MediaLayoutUnreadable)
+from sync.video_fingerprints import (FingerprintBudgetExceeded, FrameDecodeFailed,
+                                    RangeBlockError, telegram_phash)
 
 LOG = logging.getLogger("resolver.video_visual_worker")
 DB_URL = (os.getenv("DATABASE_URL") or "").strip() or None
 STOP = False
 IDLE_SECONDS = 2
+
+# What a stopped run means, in the same shape the extraction child already answers with
+# (``resolver.phash_subprocess_entry._FAILURES``): a reason, whether another attempt can
+# change it, and the wait before that attempt. Order matters, because the deferred and
+# budgeted classes are all ``RuntimeError`` subclasses and ``RetryableRangeBlockError``
+# is a ``RangeBlockError`` whose parent already files it.
+#
+# A reason the queue recognises as fixed gets one attempt, not three: re-running it reads
+# the same window of the same film, spends the transfer allowance again and ends on the
+# same line. Anything unrecognised keeps its type and its retry, so an unseen failure is
+# never condemned by a table that has not met it.
+_FAILURES = (
+    (DailyTelegramTransferBudgetExceeded, "daily_transfer_budget_exhausted", False, None),
+    (DailyTelegramTransferBudgetUnavailable, "transfer_budget_unavailable", False, None),
+    (SourceUnavailableDeferred, "source_unavailable", True, SOURCE_DEFER_SECONDS),
+    (FingerprintBudgetExceeded, "byte_budget_exhausted", False, None),
+    (MediaAllowanceExhausted, "byte_budget_exhausted", False, None),
+    (IncompleteMediaRead, "incomplete_media_read", True, None),
+    (MediaLayoutUnreadable, "invalid_video", False, None),
+    (FrameDecodeFailed, "decode_failed", False, None),
+    (RangeBlockError, "range_rejected", False, None),
+    (TimeoutError, "timeout", True, None),
+)
+
+
+def _filed_as(exc: BaseException) -> tuple[str, bool, int | None, bool]:
+    """(code, retryable, retry_seconds, recognised) for one stopped run."""
+    for error_type, code, retryable, retry_seconds in _FAILURES:
+        if isinstance(exc, error_type):
+            return code, retryable, retry_seconds, True
+    return type(exc).__name__, True, None, False
 
 
 def _stop(_signum, _frame):
@@ -141,19 +178,21 @@ def _process_claimed_job(job) -> bool:
         # extraction route refuses it with the reason token and no second attempt, so the
         # visual queue has to say the same thing (raport-recheck-2612 R3).
         LOG.warning("Visual job %s refused: %s", job["id"], exc.reason)
-        finish_failure(DB_URL, job, exc.reason, retryable=False)
-    except MediaAllowanceExhausted as exc:
-        # Too little allowance for this film's structure: an identical retry reads the
-        # same window, so the row names the allowance instead of an exception class.
-        LOG.warning("Visual job %s stopped at the byte allowance: %s", job["id"], exc)
-        finish_failure(DB_URL, job, "byte_budget_exhausted", retryable=False)
-    except IncompleteMediaRead as exc:
-        # The film is not on trial here: the missing bytes are re-read on the retry.
-        LOG.warning("Visual job %s read an incomplete MP4 structure: %s", job["id"], exc)
-        finish_failure(DB_URL, job, "incomplete_media_read", retryable=True)
+        finish_failure(DB_URL, job, exc.reason, retryable=False,
+                       error_detail=f"{type(exc).__name__}: {exc}")
     except Exception as exc:
-        LOG.exception("Visual job %s failed", job["id"])
-        finish_failure(DB_URL, job, type(exc).__name__[:80], retryable=True)
+        code, retryable, retry_seconds, recognised = _filed_as(exc)
+        detail = f"{type(exc).__name__}: {exc}"
+        if recognised:
+            # The reason is known, so the traceback would say nothing the row does not:
+            # 74 traceback blocks in one hour is noise that hides the one failure that
+            # needs a stack. The redacted sentence is logged instead and kept on the row.
+            LOG.warning("Visual job %s filed as %s: %s", job["id"], code,
+                        sanitize_detail(detail)[:300])
+        else:
+            LOG.exception("Visual job %s failed", job["id"])
+        finish_failure(DB_URL, job, code, retryable=retryable, error_detail=detail,
+                       retry_seconds=retry_seconds)
     finally:
         heartbeat_stop.set()
         heartbeat_thread.join(timeout=2)

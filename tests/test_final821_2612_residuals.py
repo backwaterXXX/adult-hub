@@ -19,7 +19,7 @@ from __future__ import annotations
 
 import os
 import unittest
-from unittest.mock import patch
+from unittest.mock import ANY, patch
 
 import common.face_only_analysis as face_only
 from common import extraction_causes as causes
@@ -144,7 +144,8 @@ class R3VisualRefusalTest(unittest.TestCase):
     def test_an_unusable_address_is_filed_as_its_reason_and_never_retried(self):
         finish = self._run(EndpointError("resolver_url_invalid"))
         finish.assert_called_once_with("synthetic://db", self._claimed(),
-                                       "resolver_url_invalid", retryable=False)
+                                       "resolver_url_invalid", retryable=False,
+                                       error_detail=ANY)
 
     def test_the_refusal_token_is_explained_in_the_vocabulary(self):
         for reason in ("resolver_url_invalid", "resolver_url_unsupported"):
@@ -153,8 +154,11 @@ class R3VisualRefusalTest(unittest.TestCase):
 
     def test_any_other_failure_keeps_its_type_and_its_retry(self):
         finish = self._run(RuntimeError("the sheet could not be built"))
-        finish.assert_called_once_with("synthetic://db", self._claimed(),
-                                       "RuntimeError", retryable=True)
+        # An unrecognised reason is filed under its type and retried, but the sentence
+        # that came with it is kept: the code says what kind failed, the detail says which.
+        finish.assert_called_once_with(
+            "synthetic://db", self._claimed(), "RuntimeError", retryable=True,
+            error_detail="RuntimeError: the sheet could not be built", retry_seconds=None)
 
 
 class R4VocabularyBoundaryTest(unittest.TestCase):
