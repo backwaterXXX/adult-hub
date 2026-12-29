@@ -161,13 +161,17 @@ def tv_report_for(
 
 def write_quality_report(conn, payload, *, device=TV_DEVICE, session_id=None,
                          user_agent=TV_USER_AGENT, client_ip="203.0.113.77"):
-    """Write the way the route does: validate the payload, then hand the dict over."""
+    """Write the way the route does: validate the payload, then hand the dict over.
+
+    Returns whether the stored row carries this report - a re-delivery that contradicts
+    the session it collides with is refused, and the route still answers ``{"ok": true}``.
+    """
     sid, metrics = _validate_playback_quality_payload(payload)
-    usage_stats.record_playback_quality_event(
+    stored = usage_stats.record_playback_quality_event(
         conn, session_id=session_id or sid, device_id=device,
         client_ip=client_ip, user_agent=user_agent, **metrics)
     conn.commit()
-    return sid
+    return stored
 
 
 # ---------------------------------------------------------------------------
@@ -453,24 +457,45 @@ class TvEventStorageTests(pg_helper.PgTestCase):
         ).fetchone()[0]
         self.assertIn("now()", str(default).lower())
 
-    def test_a_restarted_client_reporting_the_same_session_keeps_the_first_numbers(self):
-        """A restart replays the end-of-session path; the later, fuller report loses."""
-        self._write(dict(OLD_TV_V1, started=False, retry_count=2))
-        self._write(dict(NEW_TV_V1, rebuffer_count=5, rebuffer_duration_ms=9_000,
-                         dropped_frames=300, first_frame_ms=1_200))
+    def test_a_restarted_client_reporting_the_same_session_folds_in_the_fuller_numbers(self):
+        """A restart replays the end-of-session path; the later report must reach the panel.
+
+        The first report a restarting TV sends is the poor one - it states the session and
+        the retries it already made, and nothing it had time to measure.  The released
+        writer dropped every report after it, so the real numbers of the finished playback
+        were lost while both requests answered ``{"ok": true}``.  The merge is monotone
+        instead: a total takes the larger value and never the sum, a fact is filled in only
+        where none was stated, and ``started`` is the union of what was observed.
+        """
+        self.assertTrue(self._write(dict(OLD_TV_V1, started=False, retry_count=2)))
+        self.assertTrue(self._write(dict(NEW_TV_V1, rebuffer_count=5, rebuffer_duration_ms=9_000,
+                                         dropped_frames=300, first_frame_ms=1_200)))
         rows = self.conn.execute(
             "SELECT COUNT(*) FROM resolver_playback_quality_events "
             "WHERE device_id = %s AND session_id = %s", (TV_DEVICE, SESSION_A)).fetchone()[0]
         self.assertEqual(rows, 1, "one session must stay one row")
-        first = self._row(SESSION_A)
-        self.assertFalse(first["started"])
-        self.assertEqual(first["rebuffer_count"], 0)
-        self.assertEqual(first["dropped_frames"], 0)
-        self.assertIsNone(first["first_frame_ms"])
-        # The complete numbers of the second write are gone, and the route still
-        # answered ok to both, so a client cannot tell the two cases apart.
-        self.assertIsNone(first["client_platform"])
-        self.assertIsNone(first["playback_duration_ms"])
+        merged = self._row(SESSION_A)
+        self.assertTrue(merged["started"], "a session that played once played")
+        self.assertEqual(merged["rebuffer_count"], 5)
+        self.assertEqual(merged["rebuffer_duration_ms"], 9_000)
+        self.assertEqual(merged["dropped_frames"], 300)
+        self.assertEqual(merged["first_frame_ms"], 1_200,
+                         "a latency nobody had measured is filled in, not skipped")
+        self.assertEqual(merged["client_platform"], "android_tv")
+        self.assertEqual(merged["playback_duration_ms"], 2_640_000)
+        # The earlier report is not overwritten either: its two retries were the only ones
+        # ever stated, and a later zero must not revert them.
+        self.assertEqual(merged["retry_count"], 2)
+        # A third delivery of the same session adds nothing up and reverts nothing.
+        self.assertTrue(self._write(dict(NEW_TV_V1, rebuffer_count=1, dropped_frames=50,
+                                         retry_count=0)))
+        again = self._row(SESSION_A)
+        self.assertEqual((again["rebuffer_count"], again["dropped_frames"]), (5, 300),
+                         "repeated totals are the largest claim, never the sum")
+        self.assertEqual(again["retry_count"], 2)
+        summary, _devices = usage_stats._playback_quality(self.conn)
+        self.assertEqual(summary["sessions"], 1, "the replay is still one viewing")
+        self.assertEqual(summary["rebuffer_count"], 5, "the recovered numbers reach the panel")
 
     def test_a_new_session_after_a_restart_is_counted_as_its_own_attempt(self):
         self._write(OLD_TV_V1)
