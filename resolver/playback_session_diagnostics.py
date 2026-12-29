@@ -158,18 +158,24 @@ def infer_client_platform(explicit: Optional[str], user_agent: Optional[str]) ->
     ua = str(user_agent or "").lower()
     if not ua:
         return "unknown"
-    if "androidtv" in ua or "google tv" in ua or "exoplayer" in ua or "adulthub-tv" in ua or "okhttp" in ua:
-        return "android_tv"
-    # The released Android players name themselves with spaces in the media UA
-    # ("Adult Hub TV/…" / "Adult Hub Mobile/…"), which hyphen-only matching missed.
-    if "adult hub tv" in ua or "adult-hub-tv" in ua:
+    # The released players name themselves with spaces in the media UA
+    # ("Adult Hub TV/…" / "Adult Hub Mobile/…"), which hyphen-only matching missed. The name
+    # answers before any transport token: a mobile build posting through okhttp is still mobile,
+    # and letting "okhttp" decide first would merge the two products into one cohort.
+    if "adult hub tv" in ua or "adult-hub-tv" in ua or "adulthubtv" in ua:
         return "android_tv"
     if "adult hub mobile" in ua:
         return "android"
+    if "androidtv" in ua or "google tv" in ua or "exoplayer" in ua or "okhttp" in ua:
+        return "android_tv"
     if "android" in ua:
         return "android"
     if "adulthub-desktop" in ua or "mpv" in ua or "rust" in ua or "tauri" in ua or "reqwest" in ua:
         return "desktop"
+    if "adulthub/" in ua:
+        # The web client signs its quality report "AdultHub/<version>" (no hyphen, no suffix),
+        # which is a product name, not a browser token, and must not fall through to unknown.
+        return "web"
     if "mozilla/" in ua or "chrome/" in ua or "firefox/" in ua or "safari/" in ua:
         return "web"
     return "unknown"

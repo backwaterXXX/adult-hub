@@ -45,6 +45,15 @@ TV_MEDIA_UA_125 = "Adult Hub TV/0.1.125 (Android TV)"
 MOBILE_MEDIA_UA = "Adult Hub Mobile/0.1.128 (Android Mobile)"
 # The quality report of the same box carries the engine only (no UA is set on that call).
 TV_REPORT_UA = "okhttp/5.5.1"
+# What the Web (PR #14) and Desktop (PR #58) clients actually put on the quality report:
+# ``QUALITY_USER_AGENT = f"AdultHub/{RELEASE_VERSION}"`` assigned after the header copy loop,
+# and ``format!("AdultHub-Desktop/{}", env!("CARGO_PKG_VERSION"))`` on that POST only.
+WEB_REPORT_UA = "AdultHub/0.2.14"
+DESKTOP_REPORT_UA = "AdultHub-Desktop/0.2.106"
+# ``usage_stats.client_from_request`` stores ``"{device_name} · {UA}"`` in the same column, and
+# ``device_name`` is free login text - so a label may neither donate nor hide a release.
+FRAMED_WEB_REPORT_UA = "Living room shield · " + WEB_REPORT_UA
+SPOOFED_LABEL = "Adult Hub TV/0.1.128 (Android TV)"
 # The web gateway of v0.2.13 copies Range/If-Range/Content-Type only, so media rows arrive
 # with no UA at all; desktop .105 uses reqwest defaults, mpv adds none.
 BROWSER_UA = ("Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) "
@@ -92,6 +101,27 @@ class ReleasedApplicationSyntaxParses(unittest.TestCase):
         self.assertEqual(measure.client_version_of("reqwest/0.12"),
                          ("unknown", "engine_only"))
 
+    def test_a_stated_build_keeps_the_released_three_part_shape(self):
+        # Every version a released client ever announced is major.minor.patch: 0.1.61…0.1.128
+        # (Android), 0.2.3…0.2.13 (Web), 0.2.5…0.2.105 (Desktop). Older announcements survive.
+        for ua, version in ((TV_MEDIA_UA, "0.1.128"), ("AdultHubTV/0.1.61", "0.1.61"),
+                            (WEB_REPORT_UA, "0.2.14"), (DESKTOP_REPORT_UA, "0.2.106")):
+            self.assertEqual(measure.client_version_of(ua), (version, "user_agent"))
+        # cross-result §5 B3: a two-part or non-numeric string used to be published as a
+        # release, and a two-part one even flipped the duration definition.
+        self.assertEqual(measure.client_version_of("AdultHub/1.0"), ("unknown", "absent"))
+        self.assertEqual(measure.client_version_of("Adult Hub TV/0.1.abc (Android TV)"),
+                         ("unknown", "absent"))
+        self.assertEqual(measure.client_version_of("Adult Hub TV/not-a-version (Android TV)"),
+                         ("unknown", "absent"))
+        self.assertEqual(measure.client_version_of(
+            "AdultHub/99999999999999999999.1.1"), ("unknown", "absent"))
+        self.assertEqual(measure.client_version_of("AdultHubTV/0.1.128.4"),
+                         ("unknown", "absent"))
+        self.assertEqual(measure.duration_definition("android_tv",
+                                                    measure.client_version_of("AdultHub/1.0")[0]),
+                         "unknown")
+
 
 class EnginesAreNeverApplications(unittest.TestCase):
     def test_browser_engine_and_server_versions_stay_unknown(self):
@@ -123,9 +153,47 @@ class EnginesAreNeverApplications(unittest.TestCase):
 
 class RecoveryNeedsTheSessionsOwnRows(unittest.TestCase):
     def test_a_report_that_states_a_version_needs_no_recovery(self):
-        session = {"client_version": "0.1.127", "session_id": SID_TV}
+        session = {"client_version": "0.1.128", "session_id": SID_TV, "platform": "android_tv"}
         self.assertEqual(measure.version_from_linked_usage(
             session, [usage(session_id=SID_TV, ua=TV_MEDIA_UA)]), ("", "report_states"))
+
+    def test_a_report_and_media_rows_never_split_the_same_build(self):
+        # The released fleet: a TV report names only okhttp, so the rows answer alone.
+        session = {"client_version": "unknown", "session_id": SID_TV, "platform": "android_tv"}
+        self.assertEqual(measure.version_from_linked_usage(
+            session, [usage(session_id=SID_TV, ua=TV_MEDIA_UA)]), ("0.1.128", "linked_usage"))
+
+    def test_a_report_disagreeing_with_the_media_rows_is_not_resolved_by_precedence(self):
+        # cross-result §5 B2: the report used to win silently, so a session whose two carriers
+        # name different builds published a version nobody could defend.
+        session = {"client_version": "0.1.127", "session_id": SID_TV, "platform": "android_tv"}
+        self.assertEqual(measure.version_from_linked_usage(
+            session, [usage(session_id=SID_TV, ua=TV_MEDIA_UA)]), ("unknown", "conflict"))
+
+    def test_a_row_naming_another_product_does_not_answer_for_the_session(self):
+        # cross-result §5 B1: an android_tv session whose media rows name the mobile build used
+        # to inherit 0.1.128 and move to the watched-only definition.
+        session = {"client_version": "unknown", "session_id": SID_TV, "platform": "android_tv"}
+        self.assertEqual(measure.version_from_linked_usage(
+            session, [usage(session_id=SID_TV, ua=MOBILE_MEDIA_UA)]), ("unknown", "conflict"))
+        # Even one agreeing row cannot outvote the contradiction.
+        self.assertEqual(measure.version_from_linked_usage(
+            session, [usage(session_id=SID_TV, ua=MOBILE_MEDIA_UA),
+                      usage(session_id=SID_TV, ua=TV_MEDIA_UA)]), ("unknown", "conflict"))
+
+    def test_a_row_naming_another_product_leaves_a_platformless_session_alone(self):
+        # Nothing contradicts an unknown platform; the row is then the only evidence there is.
+        session = {"client_version": "unknown", "session_id": SID_TV, "platform": "unknown"}
+        self.assertEqual(measure.version_from_linked_usage(
+            session, [usage(session_id=SID_TV, ua=MOBILE_MEDIA_UA)]), ("0.1.128", "linked_usage"))
+
+    def test_an_engine_row_never_clashes_with_the_sessions_platform(self):
+        # The released desktop/web media rows carry no application token at all; they state
+        # nothing, so they must not turn into a contradiction.
+        session = {"client_version": "unknown", "session_id": SID_TV, "platform": "android_tv"}
+        self.assertEqual(measure.version_from_linked_usage(
+            session, [usage(session_id=SID_TV, ua="reqwest/0.12.28"),
+                      usage(session_id=SID_TV, ua=BROWSER_UA)]), ("", "no_stated_app_ua"))
 
     def test_a_row_reached_by_device_or_film_or_time_alone_is_not_evidence(self):
         session = {"client_version": "unknown", "session_id": SID_TV,
@@ -160,6 +228,95 @@ class RecoveryNeedsTheSessionsOwnRows(unittest.TestCase):
             ("0.1.128", "linked_usage"))
 
 
+class TheDeviceLabelIsNotTheClient(unittest.TestCase):
+    """cross-result §5 B4: ``usage_stats`` stores ``"{device_name} · {UA}"`` in this column.
+
+    ``device_name`` is login text (128 free characters), so it is the one channel through which a
+    client can name a build it never ran. The label is cut away, and a build that only the label
+    states still has to agree with what the session says about its own product.
+    """
+
+    def test_a_label_in_front_of_the_header_does_not_change_the_answer(self):
+        self.assertEqual(measure.client_version_of(FRAMED_WEB_REPORT_UA),
+                         ("0.2.14", "user_agent"))
+        self.assertEqual(measure.client_version_of(FRAMED_WEB_REPORT_UA),
+                         measure.client_version_of(WEB_REPORT_UA))
+
+    def test_a_label_naming_another_build_donates_nothing(self):
+        self.assertEqual(measure.client_version_of(SPOOFED_LABEL + " · okhttp/5.5.1"),
+                         ("unknown", "engine_only"))
+        self.assertEqual(measure.client_version_of("My box · EvilAdultHub-Desktop/0.2.106"),
+                         ("unknown", "absent"))
+
+    def test_a_label_alone_is_cross_checked_against_the_declared_product(self):
+        # A client that sends no User-Agent at all leaves the bare label in the column, with no
+        # separator to cut. The declared platform is the second statement that answers for it.
+        payload = measure.build_report(
+            [quality("dev-web", session_id=SID_TV2, report_ua=SPOOFED_LABEL, platform="web")],
+            [], [], **WINDOW)
+        web = [cohort for cohort in payload["cohorts"] if cohort["client_platform"] == "web"]
+        self.assertEqual(1, len(web))
+        self.assertEqual("unknown", web[0]["client_version"])
+        self.assertEqual("conflict", web[0]["version_provenance"],
+                         "a web session cannot be renamed an Android build by its device label")
+        assert_no_identifiers(payload)
+
+    def test_the_web_and_desktop_report_headers_answer_on_the_report_path(self):
+        # The released PRs sign the quality report themselves; media rows stay engine-only, so
+        # the report is the carrier and no media recovery is needed.
+        for device, platform, ua, version in (
+                ("dev-web", "web", WEB_REPORT_UA, "0.2.14"),
+                # The same web header behind a free-text device label is still the web header.
+                ("dev-framed", "web", FRAMED_WEB_REPORT_UA, "0.2.14"),
+                ("dev-desk", "desktop", DESKTOP_REPORT_UA, "0.2.106")):
+            with self.subTest(platform=platform, ua=ua):
+                payload = measure.build_report(
+                    [quality(device, session_id=SID_TV, report_ua=ua, platform=platform)],
+                    [], [], **WINDOW)
+                cohort = payload["cohorts"][0]
+                self.assertEqual(version, cohort["client_version"])
+                self.assertEqual("report_states", cohort["version_provenance"])
+                assert_no_identifiers(payload)
+
+
+    def test_a_header_of_another_product_is_not_borrowed_by_a_session(self):
+        # The desktop client states its own name; a plain web header filed under a desktop
+        # session is one session described by two clients, so neither side is counted as known.
+        payload = measure.build_report(
+            [quality("dev-desk", session_id=SID_TV, report_ua=WEB_REPORT_UA, platform="desktop")],
+            [], [], **WINDOW)
+        cohort = payload["cohorts"][0]
+        self.assertEqual("unknown", cohort["client_version"])
+        self.assertEqual("conflict", cohort["version_provenance"])
+        assert_no_identifiers(payload)
+
+
+    def test_a_label_does_not_file_the_session_under_another_product(self):
+        # The same column, seen by the platform reader: the header part answers, the label does not.
+        self.assertEqual(measure.platform_of(None, SPOOFED_LABEL + " · " + BROWSER_UA),
+                         ("web", "user_agent"))
+        self.assertEqual(measure.platform_of(None, "My box · okhttp/5.5.1"),
+                         ("android_tv", "user_agent"))
+        # A real released quality header names its own product when the row states no platform.
+        self.assertEqual(measure.platform_of(None, WEB_REPORT_UA), ("web", "user_agent"))
+        self.assertEqual(measure.platform_of(None, DESKTOP_REPORT_UA), ("desktop", "user_agent"))
+        self.assertEqual(measure.platform_of(None, FRAMED_WEB_REPORT_UA), ("web", "user_agent"))
+        assert_no_identifiers(measure.build_report(
+            [quality("dev-web", session_id=SID_TV2, report_ua=WEB_REPORT_UA, platform=None)],
+            [], [], **WINDOW))
+
+    def test_a_labeled_browser_row_stays_in_the_web_cohort(self):
+        payload = measure.build_report(
+            [quality("dev-web", session_id=SID_TV2,
+                     report_ua=SPOOFED_LABEL + " · " + BROWSER_UA, platform=None)],
+            [], [], **WINDOW)
+        cohort = payload["cohorts"][0]
+        self.assertEqual("web", cohort["client_platform"],
+                         "a login label may not move a browser session into the TV cohort")
+        self.assertEqual("unknown", cohort["client_version"])
+        assert_no_identifiers(payload)
+
+
 class TheReportNamesWhatItKnows(unittest.TestCase):
     def test_tv_cohort_gets_its_version_from_its_own_media_rows(self):
         payload = measure.build_report(
@@ -174,6 +331,20 @@ class TheReportNamesWhatItKnows(unittest.TestCase):
         self.assertEqual("linked_usage", cohort["version_provenance"])
         self.assertEqual("watched_only", cohort["duration_definition"],
                          ">= 0.1.126 is the watched-only definition")
+        assert_no_identifiers(payload)
+
+    def test_an_older_release_keeps_its_announcement_and_its_definition(self):
+        # The strict shape must not reject a real old build: 0.1.61 announced itself the same way
+        # and sits before the watched-only cut, so it stays measured under its own definition.
+        payload = measure.build_report(
+            [quality("dev-tv", session_id=SID_TV)],
+            [],
+            [usage(session_id=SID_TV, device_id="dev-tv", ua="Adult Hub TV/0.1.61 (Android TV)")],
+            **WINDOW)
+        cohort = payload["cohorts"][0]
+        self.assertEqual("0.1.61", cohort["client_version"])
+        self.assertEqual("linked_usage", cohort["version_provenance"])
+        self.assertEqual("wall_clock", cohort["duration_definition"])
         assert_no_identifiers(payload)
 
     def test_before_and_after_0_1_126_stay_separate_cohorts(self):
