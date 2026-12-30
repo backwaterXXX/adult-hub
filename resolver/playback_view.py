@@ -542,6 +542,11 @@ class _Registry:
         rather than promising an order a restart could not reproduce.  A stored binding is final for the
         viewer: once its bytes went out untransformed, a decision settling afterwards may publish a view
         for *other* viewers but never move this one.
+
+        A stored binding is only final while the durable ledger can say so: an identity record that could
+        not be persisted is refused with :class:`ViewBindingError` instead of being remembered in RAM,
+        because the next request after a restart would then judge the file from scratch and hand this
+        viewer the view under bytes it already received untransformed (ledger38 B).
         """
         representation = _representation_of(value)
         with self._lock:
@@ -564,8 +569,11 @@ class _Registry:
         durable_ok = True
         if representation is not None:
             durable_ok = self._persist(bucket_key, representation)
-            if not durable_ok and representation != _IDENTITY:
-                return False
+            if not durable_ok:
+                if representation != _IDENTITY:
+                    return False
+                raise ViewBindingError(
+                    f"durable MP4 view identity unwritable for {bucket_key[1]}")
         with self._lock:
             current = self._bindings.get(bucket_key)
             if current is not None and current.value == _IDENTITY and value != _IDENTITY:
@@ -651,7 +659,15 @@ class _Registry:
             if not members:
                 self._variants.pop(variant, None)
 
-    def pinned(self, bucket_key: tuple) -> Any:
+    def pinned(self, bucket_key: tuple, *, fail_closed: bool = False) -> Any:
+        """The record for one viewer, or None when nothing is known about it.
+
+        ``fail_closed`` is for a caller that is about to choose bytes for a named session: an unreadable
+        durable ledger is not evidence that this viewer never received view bytes, so it raises
+        :class:`ViewBindingError` instead of answering None (ledger38 A).  A caller that only reads headers
+        leaves it False: no validator is the safe answer there, and the policy turns a bare 206 into a
+        whole-representation 200.
+        """
         with self._lock:
             binding = self._bindings.get(bucket_key)
             if binding is not None:
@@ -664,6 +680,9 @@ class _Registry:
         try:
             entries = self._scope_entries(scope)
         except binding_store.BindingStoreError as exc:
+            if fail_closed:
+                raise ViewBindingError(
+                    f"durable MP4 view binding unreadable for {ref}") from exc
             _LOGGER.warning("durable MP4 view binding unreadable for %s: %s", ref, exc)
             return None
         representation = entries.get(binding_store.file_key_hash(ref, file_key, int(total)))
@@ -935,7 +954,7 @@ def transport_choice(*, ref: str, file_key: str, total: Any, offset: int,
         bound = _unbound_view(ref=ref, file_key=file_key, total=total)
         return TRANSPORT_VIEW if isinstance(bound, FileView) else TRANSPORT_OFF
     session_id, file_id, pin_key, total_int = keys
-    entry = _REGISTRY.pinned(pin_key)
+    entry = _REGISTRY.pinned(pin_key, fail_closed=True)
     if entry == _IDENTITY:
         return TRANSPORT_IDENTITY
     if isinstance(entry, BoundView):
@@ -1004,7 +1023,7 @@ async def select_view(*, ref: str, file_key: str, total: int, offset: int,  # no
                             total=_positive_total(total), fetch=fetch, manager=manager,
                             file_key=file_key, stream_kwargs=stream_kwargs)
     session_id, file_id, pin_key, total_int = keys
-    entry = _REGISTRY.pinned(pin_key)
+    entry = _REGISTRY.pinned(pin_key, fail_closed=True)
     if entry == _IDENTITY:
         return None
     offset = int(offset or 0)
@@ -1040,6 +1059,11 @@ async def select_view(*, ref: str, file_key: str, total: int, offset: int,  # no
                                        manager=manager, stream_kwargs=stream_kwargs)
     except asyncio.CancelledError:
         raise
+    except ViewBindingError:
+        # A ledger fault or a refused binding is a decision about this viewer's bytes, not a source
+        # fault: falling through here would answer the request with stored bytes it may already have
+        # received as view bytes (ledger38 A).
+        raise
     except Exception as exc:  # a source or layout fault must cost bytes, never the response
         _LOGGER.warning("view selection fell back to stored bytes for %s: %s", ref,
                         type(exc).__name__)
@@ -1047,7 +1071,7 @@ async def select_view(*, ref: str, file_key: str, total: int, offset: int,  # no
         return None
     if served is None or served.state != "layout":
         return None
-    if _REGISTRY.pinned(pin_key) == _IDENTITY:
+    if _REGISTRY.pinned(pin_key, fail_closed=True) == _IDENTITY:
         # A second connection of this session was answered from the stored file while this one was
         # waiting for the decision: those bytes went out first, so they are the representation.
         return None
@@ -1271,7 +1295,7 @@ async def _decide(view: FileView, *, file_id: tuple, pin_key: tuple, ref: str, f
     # publish a file-wide "stored" verdict and deny the proved view to every other viewer until this
     # entry aged out.  The binding is written first so no further connection of that session can slip
     # into the view between the two statements.
-    keep_stored = view.veto or _REGISTRY.pinned(pin_key) == _IDENTITY
+    keep_stored = view.veto or _REGISTRY.pinned(pin_key, fail_closed=True) == _IDENTITY
     if keep_stored and fail_closed:
         _REGISTRY.publish(file_id, view, state="layout", digest=digest, layout=layout,
                           header=layout.header, spans=runs)

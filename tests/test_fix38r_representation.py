@@ -24,6 +24,7 @@ never in the hermetic sandbox; the pure decisions it leans on are covered offlin
 """
 from __future__ import annotations
 
+import fcntl
 import os
 import unittest
 from unittest.mock import patch
@@ -56,6 +57,26 @@ class _Fix(_Base):
             if bucket_key[0] == session_id:
                 return bucket_key
         raise AssertionError(f"nothing is recorded for session {session_id}")
+
+    # ------------------------------------------------------------------ ledger faults
+
+    def _ledger_path(self) -> str:
+        return str(playback_view.binding_store.binding_path())
+
+    def _corrupt_ledger(self) -> None:
+        """The shape a truncated write, a foreign file or a restored stale volume has.
+
+        Written after ``reset_state``, so the durable record is the only thing the process could read and
+        the read is the failure under test, not a cache the test happened to leave warm.
+        """
+        with open(self._ledger_path(), "wb") as handle:
+            handle.write(b'{"v": 1, "scopes": {"00000000000000000000000000000000": ')
+
+    def _refuse_ledger_writes(self):
+        """Durable reads keep answering; only the atomic replace fails — the shape of ledger38 B."""
+        return patch.object(
+            playback_view.binding_store, "_write_locked",
+            side_effect=playback_view.binding_store.BindingStoreError("binding ledger write failed"))
 
 
 # --------------------------------------------------------------------------------------------- B1
@@ -374,18 +395,26 @@ class TestDurableBindingFailsClosed(_Fix):
     """B2 durable security: an unreadable/unwritable ledger never lets view bytes out unbound."""
 
     async def test_a_view_that_cannot_be_persisted_is_not_served(self):
+        from fastapi import HTTPException
         blocked = os.path.join(self.binding_dir, "as-directory")
         os.makedirs(blocked)
         with patch.dict(os.environ, {
             playback_view.binding_store.FLAG_BINDING_PATH: blocked,
         }):
             playback_view.reset_state()
-            status, headers, body, _e, _reads = await self._get(self.start_range)
-        self.assertEqual(status, 206)
-        self.assertEqual(body, self.file["bytes"][:self.start_len],
-                         "a view was served although its durable binding could not be written")
-        self.assertIsNone(headers.get("etag"),
-                          "a validator was advertised for an unpersisted view binding")
+            self.source.requests.clear()
+            with self.assertRaises(HTTPException) as caught:
+                await self._get(self.start_range)
+        # ledger38 B tightened this contract: the stored fall-back used to be the second fail-open,
+        # because the session was then bound to identity in RAM only, and the next request after a
+        # restart judged the file from scratch and handed the viewer view bytes under stored ones.  A
+        # binding that cannot be recorded now refuses the request instead of answering it.
+        self.assertEqual(caught.exception.status_code, 502,
+                         "an unrecordable binding fell through to bytes instead of refusing them")
+        self.assertEqual(self.source.bytes_read, 0,
+                         "the refused request still fetched file bytes it never sent")
+        self.assertEqual(playback_view.view_stats()["pins"], 0,
+                         "a binding the ledger could not keep was remembered in RAM")
 
     async def test_a_bound_view_that_cannot_be_reproduced_is_not_replaced_by_stored_bytes(self):
         from fastapi import HTTPException
@@ -408,6 +437,132 @@ class TestDurableBindingFailsClosed(_Fix):
             self.source.bytes_read,
             min(self.total, playback_view.prefix_budget_bytes()) + 2 * BLOCK,
             "an unreproducible binding read more than the bounded foreground head")
+
+
+class TestTheDurableLedgerFaultIsNotAnAnswer(_Fix):
+    """ledger38 A/B: a broken ledger is a fault, not the absence of a binding, on a seek with no If-Range.
+
+    ``final38r-result.md`` confirmed two fail-opens on the restart path.  Both are proven here the way a
+    player hits them: a session that had already been served bytes, a process restart, and the next seek
+    sent without ``If-Range`` (nothing the ``If-Range`` policy can catch).  The provider read counter is
+    part of every assertion, because a refusal that still fetched the file is a stall, not a fix.
+    """
+
+    # ------------------------------------------------------------------------------------- A: read
+
+    async def test_an_unreadable_ledger_refuses_a_narrow_seek_after_a_restart(self):
+        from fastapi import HTTPException
+        await self._bound_view()
+        playback_view.reset_state()
+        self._corrupt_ledger()
+        self.source.requests.clear()
+        with self.assertRaises(HTTPException) as caught:
+            await self._get(self._window(4, 1))
+        self.assertEqual(caught.exception.status_code, 502,
+                         "an unreadable ledger was read as 'no binding', so a seek without If-Range "
+                         "answered a view watcher from the stored file")
+        self.assertEqual(self.source.bytes_read, 0,
+                         "the refused narrow seek still read the file to answer it")
+        self.assertEqual(playback_view.view_stats()["pins"], 0,
+                         "the refusal installed a binding no ledger backs")
+
+    async def test_an_unreadable_ledger_refuses_a_wide_seek_after_a_restart(self):
+        from fastapi import HTTPException
+        await self._bound_view()
+        playback_view.reset_state()
+        self._corrupt_ledger()
+        self.source.requests.clear()
+        with self.assertRaises(HTTPException) as caught:
+            await self._get(self._window(4, 40))
+        self.assertEqual(caught.exception.status_code, 502,
+                         "a wide seek without If-Range judged the file from scratch while the ledger "
+                         "that recorded its answer was unreadable")
+        self.assertEqual(self.source.bytes_read, 0,
+                         "the refused wide seek bought a head read for a request that sent no bytes")
+
+    async def test_a_ledger_whose_lock_will_not_free_refuses_the_seek_after_a_restart(self):
+        # The second cause final38r named: not corruption but the 0.25 s lock budget running out.
+        from fastapi import HTTPException
+        await self._bound_view()
+        playback_view.reset_state()
+        handle = os.open(self._ledger_path() + ".lock", os.O_CREAT | os.O_RDWR, 0o660)
+        self.addCleanup(os.close, handle)
+        fcntl.flock(handle, fcntl.LOCK_EX)
+        try:
+            self.source.requests.clear()
+            with self.assertRaises(HTTPException) as caught:
+                await self._get(self._window(4, 1))
+        finally:
+            fcntl.flock(handle, fcntl.LOCK_UN)
+        self.assertEqual(caught.exception.status_code, 502,
+                         "a busy ledger lock was treated as the absence of a binding")
+        self.assertEqual(self.source.bytes_read, 0,
+                         "a timed-out lock still cost the source a read")
+
+    async def test_a_broken_ledger_still_changes_nothing_with_the_switch_off(self):
+        # Activation safety: the refusal belongs to the view path, so 0.8.37 bytes stay 0.8.37 bytes.
+        await self._bound_view()
+        playback_view.reset_state()
+        self._corrupt_ledger()
+        status, headers, body, _e, _r = await self._stored(self._window(4, 1))
+        begin = self.head_len + 4 * CHUNK
+        self.assertEqual(status, 206)
+        self.assertEqual(body, self.file["bytes"][begin:begin + CHUNK],
+                         "with the feature off a broken ledger changed the served bytes")
+        self.assertIsNone(headers.get("etag"))
+
+    # -------------------------------------------------------------------------------- B: identity
+
+    async def test_an_unwritable_identity_record_refuses_the_stored_seek(self):
+        from fastapi import HTTPException
+        self.source.requests.clear()
+        with self._refuse_ledger_writes():
+            with self.assertRaises(HTTPException) as caught:
+                await self._get(self._window(4, 1))
+        self.assertEqual(caught.exception.status_code, 502,
+                         "stored bytes went out on an identity fact the ledger could not keep")
+        self.assertEqual(self.source.bytes_read, 0,
+                         "the refused request still fetched the bytes it did not send")
+        self.assertEqual(playback_view.view_stats()["pins"], 0,
+                         "an unpersistable identity was remembered in RAM only")
+        self.assertFalse(os.path.exists(self._ledger_path()),
+                         "a request that was refused still left a durable record behind")
+
+    async def test_a_refused_identity_leads_to_one_clean_representation_after_the_restart(self):
+        """The Bloker B sequence end to end: refusal, restart, then the wide seek that used to splice.
+
+        Before the fix the first request was answered from the stored file with no durable record, so
+        this same wide seek after the restart was judged onto the view — two byte orders inside one
+        playback.  Refusing the first request is what makes the second one the viewer's real start.
+        """
+        from fastapi import HTTPException
+        begin = self.head_len + 4 * CHUNK
+        with self._refuse_ledger_writes():
+            with self.assertRaises(HTTPException) as caught:
+                await self._get(self._window(4, 1))
+        self.assertEqual(caught.exception.status_code, 502)
+        self.assertEqual(self.source.bytes_read, 0,
+                         "the refused request had already handed the viewer bytes to splice under")
+        playback_view.reset_state()
+        self.source.requests.clear()
+        status, headers, body, _e, _r = await self._get(self._window(4, 40))
+        self.assertEqual(status, 206)
+        self.assertEqual(body, self.virtual()[begin:begin + 40 * CHUNK],
+                         "the seek after the restart was answered from the stored file")
+        self.assertEqual(headers.get("etag"), playback_view.session_etag(
+            ref=REF, total=self.total, session_id=SESSION),
+            "the bytes went out under a validator that named another order")
+
+    async def test_a_proved_view_still_needs_its_identity_record_to_be_kept(self):
+        from fastapi import HTTPException
+        self.source.requests.clear()
+        with self._refuse_ledger_writes():
+            with self.assertRaises(HTTPException) as caught:
+                await self._get(self.start_range)
+        self.assertEqual(caught.exception.status_code, 502,
+                         "a proved view was traded for an unrecorded stored answer")
+        self.assertEqual(playback_view.view_stats()["pins"], 0,
+                         "the abandoned fall-back left a record for a viewer that got no bytes")
 
 
 if __name__ == "__main__":
