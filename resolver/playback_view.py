@@ -1443,6 +1443,17 @@ async def _proof(layout: Any, total: int, budget: int, ref: str,
         return None, "layout-error"
 
 
+def _head_stream_kwargs(stream_kwargs: dict) -> dict:
+    """``stream_kwargs`` for a deciding read: the same blocks, without the session's window address.
+
+    A head block is evidence about the file, not the window the viewer is watching.  Registered as that
+    window, the session's own next request supersedes it: the manager cancels the in-flight fetch, the
+    claimant is handed ``CancelledError`` instead of a verdict, and the file stays undecided for everybody
+    else (streamqa38 B6 -- one viewer's giving up may not un-decide the file).
+    """
+    return {key: value for key, value in stream_kwargs.items() if key != "playback_session_id"}
+
+
 async def _read_head_block(buf: bytearray, *, manager, file_key: str, total: int,
                            fetch: Callable[[int, int], Awaitable[bytes]],
                            stream_kwargs: dict, budget: int) -> bool:
@@ -1456,7 +1467,8 @@ async def _read_head_block(buf: bytearray, *, manager, file_key: str, total: int
         return False
     length = min(int(manager.block_size), total - start, budget - start)
     got = 0
-    stream = manager.stream(file_key, start, length, total, fetch, **stream_kwargs)
+    stream = manager.stream(file_key, start, length, total, fetch,
+                            **_head_stream_kwargs(stream_kwargs))
     try:
         async for chunk in stream:
             buf.extend(chunk)
