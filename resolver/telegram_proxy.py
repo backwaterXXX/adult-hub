@@ -14,7 +14,7 @@ from starlette.background import BackgroundTask
 from starlette.requests import ClientDisconnect
 from common import telegram_playback_activity
 from common import transfer_priority
-from resolver import usage_stats
+from resolver import playback_view, range_policy, usage_stats
 from resolver.providers.telegram_errors import TelegramMessageNotFound
 
 _LOGGER = logging.getLogger(__name__)
@@ -529,6 +529,28 @@ async def proxy_telegram_response(  # noqa: C901 - lease lifecycle and truthfuln
         # and return 504 even for playback that never needed the size.
         total = await _probe_total_size(services, prov, ref, required=bool(rng_raw))
 
+        # serve38: a playback session bound to a byte-order view of this file has a second, honest
+        # identity -- the view digest -- so it can be validated the way any other representation is.
+        # A stale If-Range validator means the player is holding a different representation than the
+        # one this session is bound to, so the range is dropped and the whole bound representation is
+        # answered as 200 rather than splicing two byte orders together.  With no bound view every one
+        # of these lines is a no-op and the response is the one 0.8.37 produced.
+        playback_session_id = _extract_playback_session_id(request)
+        bound_etag = playback_view.session_etag(ref=ref, total=total,
+                                                session_id=playback_session_id)
+        # B3/B4: a partial 206 is honest only while the client's If-Range still names the bytes we will
+        # send.  A mismatch, or a validator we cannot compare because the binding was lost to a restart
+        # or an LRU/TTL eviction, falls back to a whole-representation 200 (correct per RFC 9110); a bare
+        # 206 onto stale bytes or any 4xx would be the wrong answer.  With no view bound and no validator
+        # presented, every line here is a no-op and the response is the one 0.8.37 produced.
+        if rng_raw and range_policy.if_range_unsatisfied(
+                request.headers.get("if-range"), bound_etag):
+            rng_raw = None
+        # B5: with the feature on, one playback URL can carry either stored or view bytes per session, so
+        # its responses must not be cached or reused across sessions.  Flag off (or any non-playback
+        # role) leaves the response exactly as 0.8.37 produced it -- the helper adds nothing.
+        cache_invisible = role == "playback" and playback_view.view_enabled()
+
         rng = services.parse_range_request(rng_raw, total)
         if total is None:
             # Without a known file size no truthful 206 Content-Range exists. Ignore
@@ -542,13 +564,18 @@ async def proxy_telegram_response(  # noqa: C901 - lease lifecycle and truthfuln
         partial_headers = None
         if rng is not None and total is not None:
             partial_headers = _range_headers(offset, length, total)
+            partial_headers.update(range_policy.playback_response_headers(
+                cache_invisible=cache_invisible, etag=bound_etag))
             if is_head:
                 # Same truthful headers/status as GET without creating or
                 # consuming the download iterator.
                 return Response(content=b"", status_code=206, headers=partial_headers,
                                 media_type="application/octet-stream")
         elif is_head:
-            return _head_response(total)
+            head = _head_response(total)
+            head.headers.update(range_policy.playback_response_headers(
+                cache_invisible=cache_invisible, etag=bound_etag))
+            return head
 
         # Download_range is an async generator, so opening it does not contact Telegram. Stalls are
         # bounded per chunk in the download stream instead, so no timeout is applied here.
@@ -563,7 +590,8 @@ async def proxy_telegram_response(  # noqa: C901 - lease lifecycle and truthfuln
                 _watch_for_disconnect(receive, disconnect_event))
 
         # Binding also writes request.state, so the usage row of this very request
-        # reports the session the download window was superseded by.
+        # reports the session the download window was superseded by.  Already bound above, so
+        # this returns the memoised value.
         playback_session_id = _extract_playback_session_id(request)
 
         with transfer_priority.transfer_role("background" if role in {"background", "probe"} else "playback"), \
@@ -587,6 +615,13 @@ async def proxy_telegram_response(  # noqa: C901 - lease lifecycle and truthfuln
             # Feature disabled: keep the old post-first-chunk lease behaviour.
             playback_handle = await _start_playback(services, ref, total)
 
+        # The read below is what decides a view, so the validator is taken from the registry only now:
+        # the request that bound this session to a representation advertises that representation.
+        view_etag = playback_view.session_etag(ref=ref, total=total,
+                                               session_id=playback_session_id)
+        if partial_headers is not None and view_etag is not None:
+            partial_headers["ETag"] = view_etag
+
         body = _tg_gen(
             services, iterator, ref, playback_handle, first_chunk,
             heartbeat_task=heartbeat_task, role=role, disconnect_event=disconnect_event,
@@ -608,6 +643,8 @@ async def proxy_telegram_response(  # noqa: C901 - lease lifecycle and truthfuln
                 media_type="application/octet-stream", **response_kwargs)
         else:
             tg_headers = {"Accept-Ranges": "bytes", "Content-Type": "application/octet-stream"}
+            tg_headers.update(range_policy.playback_response_headers(
+                cache_invisible=cache_invisible, etag=view_etag))
             if total is not None:
                 # A full response needs the same known byte length as a range response.
                 # Without it, clients such as FFmpeg can treat the response as an

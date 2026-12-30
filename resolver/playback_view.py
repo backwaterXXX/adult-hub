@@ -1,0 +1,1126 @@
+"""serve38: one MP4 byte-order view, bound to one playback session, on the real Range path.
+
+Transport side of the layout contract (``resolver.mp4_layout.build_layout``).  A layout is a
+*different representation of the same file*: identical length, identical packet bytes, a rewritten
+chunk-offset table in the head and the mdat payload handed back in presentation order.  This module
+decides **whether** a file is served that way, **which** sessions are bound to the choice, and **how**
+a virtual byte range becomes a handful of provider reads.
+
+Two invariants drive every branch:
+
+* No response mixes representations. A session is bound before its first byte is produced, the head
+  bytes come from the layout itself, and the block-cache namespaces of the two representations cannot
+  collide because the virtual key carries the layout digest.
+* Nothing is fetched that the viewer does not need. The head used for the decision is read through
+  the ordinary block mechanism under the ordinary key, one block at a time, so an ordinary file keeps
+  exactly those bytes in the source cache and pays no second read. A payload block reads each physical
+  byte once, in maximal runs; gaps are never filled in.
+
+Disabled by default: with ``MP4_VIEW_ENABLED`` unset, every entry point short-circuits and the Range
+path is the one that shipped in 0.8.37.
+"""
+from __future__ import annotations
+
+import asyncio
+import bisect
+import hashlib
+import logging
+import os
+import threading
+import time
+from collections import OrderedDict
+from typing import Any, AsyncIterator, Awaitable, Callable, Optional
+
+from resolver import playback_view_tail as tail_view
+
+_LOGGER = logging.getLogger(__name__)
+
+#: The provider's own "probe, not window" threshold: a probe is answered immediately and never
+#: triggers a layout decision.
+SMALL_PROBE_BYTES = 131072
+#: Contract ceiling for ``build_layout(prefix, ...)``.
+CONTRACT_PREFIX_CEILING = 4 * 1024 * 1024
+#: Top-level boxes walked while looking for moov+mdat. More than this is not a head we understand.
+_TOP_BOX_LIMIT = 64
+#: Physical runs accepted for one whole payload (index45-scale is ~1e5).
+_MAX_TOTAL_SPANS = 300_000
+#: Ceiling for one joined physical read: a planned read never grows past this even inside one block.
+_MAX_RUN_BYTES = 8 * 1024 * 1024
+#: Join two physical extents at most this far apart, so an interleaved block costs a handful of
+#: reads without paying for a jump across the file.
+_MERGE_GAP = 64 * 1024
+#: RAM ceiling for retained heads+layouts across files (a view is never evicted while bound).
+_MAX_RETAINED_BYTES = 96 * 1024 * 1024
+
+FLAG_ENABLED = "MP4_VIEW_ENABLED"
+FLAG_PREFIX_BUDGET = "MP4_VIEW_PREFIX_BUDGET"
+FLAG_DECIDE_WAIT = "MP4_VIEW_DECIDE_WAIT"
+FLAG_MAX_FILES = "MP4_VIEW_MAX_FILES"
+FLAG_MAX_PINS = "MP4_VIEW_MAX_PINS"
+
+_HEAD_SCAN_BOXES = (b"ftyp", b"free", b"skip", b"pnot")
+#: Boxes whose presence means "we cannot reason about this head at all".
+_HEAD_REJECT_BOXES = (b"moof", b"uuid", b"meta", b"styp", b"sidx")
+
+_IDENTITY = "identity"
+_AMBIGUOUS = object()
+_builder_state: dict[str, Any] = {"tried": False, "builder": None}
+
+
+def _truthy(raw: Optional[str]) -> bool:
+    return (raw or "").strip().lower() in ("1", "true", "yes", "on")
+
+
+def _bounded_int(name: str, default: int, lo: int, hi: int) -> int:
+    try:
+        value = int((os.getenv(name) or "").strip())
+    except ValueError:
+        return default
+    return max(lo, min(hi, value))
+
+
+def view_enabled() -> bool:
+    return _truthy(os.getenv(FLAG_ENABLED))
+
+
+def prefix_budget_bytes() -> int:
+    """Head bytes the layout module may be handed, never past the contract ceiling."""
+    return min(CONTRACT_PREFIX_CEILING,
+               _bounded_int(FLAG_PREFIX_BUDGET, CONTRACT_PREFIX_CEILING, 8192,
+                            CONTRACT_PREFIX_CEILING))
+
+
+def decide_wait_seconds() -> float:
+    return max(0.01, float(_bounded_int(FLAG_DECIDE_WAIT, 3, 0, 30)))
+
+
+def _max_file_views() -> int:
+    return _bounded_int(FLAG_MAX_FILES, 4, 1, 64)
+
+
+def _max_pins() -> int:
+    return _bounded_int(FLAG_MAX_PINS, 4096, 1, 1 << 16)
+
+
+def _layout_builder() -> Optional[Callable[..., Any]]:
+    """``resolver.mp4_layout.build_layout``, or None: no module means no file is ever transformed."""
+    if not _builder_state["tried"]:
+        _builder_state["tried"] = True
+        try:
+            from resolver.mp4_layout import build_layout
+        except Exception:
+            _LOGGER.info("mp4_layout unavailable; playback stays on the original representation")
+        else:
+            _builder_state["builder"] = build_layout if callable(build_layout) else None
+    return _builder_state["builder"]
+
+
+# --------------------------------------------------------------------------- head scan
+
+
+def _head_box(buf: bytes, pos: int, budget: int) -> tuple[str, int, bytes, int]:
+    """``(verdict, size, kind, header_len)`` for the top-level box starting at ``pos``.
+
+    ``ok`` may be stepped over, ``more`` needs another block, ``reject`` ends the attempt and
+    ``eof`` is a box that declares no length and therefore runs to the end of the file.
+    """
+    if pos >= len(buf):
+        return ("reject", 0, b"", 0) if pos >= budget else ("more", 0, b"", 0)
+    if pos >= budget:
+        return ("reject", 0, b"", 0)
+    if len(buf) - pos < 8:
+        return ("reject", 0, b"", 0) if pos + 8 > budget else ("more", 0, b"", 0)
+    size = int.from_bytes(buf[pos:pos + 4], "big")
+    kind = buf[pos + 4:pos + 8]
+    if kind in _HEAD_REJECT_BOXES:
+        return ("reject", 0, kind, 0)
+    if size == 0:
+        return ("eof", 0, kind, 8)
+    header_len = 8
+    if size == 1:
+        if len(buf) - pos < 16 or pos + 16 > budget:
+            return ("reject", 0, kind, 0)
+        size = int.from_bytes(buf[pos + 8:pos + 16], "big")
+        header_len = 16
+    if size < header_len:
+        return ("reject", 0, kind, 0)
+    return ("ok", size, kind, header_len)
+
+
+def _head_verdict(verdict: str, pos: int, kind: bytes, header_len: int, moov_done: bool):
+    """What a non-``ok`` box header means for the head scan."""
+    if verdict in ("more", "reject"):
+        return (verdict, 0)
+    # An open-ended box is only usable as the mdat whose payload we are about to reorder.
+    if verdict == "eof" and kind == b"mdat" and moov_done:
+        return ("ready", pos + header_len)
+    return ("reject", 0)
+
+
+def head_plan(buf: bytes, budget: int) -> tuple[str, int]:
+    """Where the mdat payload starts, judging only the head bytes read so far.
+
+    ``("ready", payload_start)`` needs ``len(buf) >= payload_start``, ``("more", 0)`` means another
+    block may settle it, ``("reject", 0)`` means this head will never qualify.  Only box headers are
+    parsed: declared sizes are validated, nothing is allocated from them, and a file that puts moov
+    after mdat (or is fragmented) is refused without reading further.
+    """
+    pos = 0
+    moov_done = False
+    for _ in range(_TOP_BOX_LIMIT):
+        verdict, size, kind, header_len = _head_box(buf, pos, budget)
+        if verdict != "ok":
+            return _head_verdict(verdict, pos, kind, header_len, moov_done)
+        if kind == b"moov":
+            if pos + size > len(buf):
+                return ("more", 0)
+            moov_done = True
+        elif kind == b"mdat":
+            return _mdat_plan(pos, header_len, budget, moov_done)
+        elif kind not in _HEAD_SCAN_BOXES:
+            return ("reject", 0)
+        pos += size
+    return ("reject", 0)
+
+
+def _mdat_plan(pos: int, header_len: int, budget: int, moov_done: bool) -> tuple[str, int]:
+    """The payload start, once the mdat that follows moov has been found."""
+    if not moov_done:
+        return ("reject", 0)
+    payload_start = pos + header_len
+    return ("reject", 0) if payload_start > budget else ("ready", payload_start)
+
+
+# --------------------------------------------------------------------------- layout proof
+
+
+class LayoutRejected(Exception):
+    """The layout module declined, or returned something that must not be served."""
+
+
+def _span_item(item: Any, inside: int) -> tuple[int, int]:
+    """One ``(physical_offset, count)`` span, proven to lie inside the first ``inside`` bytes.
+
+    A span is a mapping, not a read: layout38 emits one run per contiguous stretch of a track, and at
+    index45 scale the longest is over 100 MiB, so bounding spans by a read size rejects every real
+    file.  Bytes given to ``fetch`` stay bounded by the block window in :func:`_spans`.
+    """
+    if not isinstance(item, (tuple, list)) or len(item) != 2:
+        raise LayoutRejected("span shape")
+    off, count = item
+    if isinstance(off, bool) or isinstance(count, bool):
+        raise LayoutRejected("span scalar")
+    if not isinstance(off, int) or not isinstance(count, int):
+        raise LayoutRejected("span type")
+    if off < 0 or count <= 0 or off + count > inside:
+        raise LayoutRejected("span bounds")
+    return off, count
+
+
+def validate_layout(layout: Any, file_size: int, budget: int,
+                    source_start: Optional[int] = None) -> tuple[str, int]:
+    """Prove the virtual file tiles the physical payload exactly; return ``(digest, run_count)``.
+
+    Runs off the event loop, once per file.  A layout that leaves a gap, overlaps extents, reaches
+    past the declared size or disagrees with the head length it was supposed to keep would hand the
+    viewer a silently corrupt file, so any doubt here means the original representation.
+
+    ``source_start`` is where the layout's source ranges begin.  It is the head length for a file whose
+    index was already ahead of its payload, and the physical first media byte for one whose index was
+    moved there (tjoin38), which shifts the whole source window down by the room the index needs.
+    """
+    head_len = _layout_head(layout, file_size, budget)
+    runs = _payload_runs(layout, head_len, file_size, source_start)
+    _assert_tiling(runs, head_len, file_size, source_start)
+    return _view_digest(layout.header, file_size), len(runs)
+
+
+def _layout_head(layout: Any, file_size: int, budget: int) -> int:
+    """The head length the layout claims, proven to be a length we can serve bytes from."""
+    header = getattr(layout, "header", None)
+    if not isinstance(header, (bytes, memoryview)):
+        raise LayoutRejected("header type")
+    head_len = len(header)
+    if head_len <= 0 or head_len > budget or head_len >= file_size:
+        raise LayoutRejected("header length")
+    if not callable(getattr(layout, "iter_spans", None)):
+        raise LayoutRejected("iter_spans missing")
+    return head_len
+
+
+def _payload_runs(layout: Any, head_len: int, file_size: int,
+                  source_start: Optional[int] = None) -> list[tuple[int, int]]:
+    """Every payload span, checked to cover the virtual payload area exactly once."""
+    runs: list[tuple[int, int]] = []
+    cursor = head_len
+    floor = head_len if source_start is None else int(source_start)
+    for item in layout.iter_spans(head_len, file_size):
+        off, count = _span_item(item, file_size)
+        if off < floor:
+            raise LayoutRejected("span past bounds")
+        cursor += count
+        runs.append((off, count))
+        if len(runs) > _MAX_TOTAL_SPANS:
+            raise LayoutRejected("span count")
+    if not runs:
+        raise LayoutRejected("empty payload")
+    if cursor != file_size:
+        raise LayoutRejected("payload not tiled")
+    return runs
+
+
+def _assert_tiling(runs: list[tuple[int, int]], head_len: int, file_size: int,
+                   source_start: Optional[int] = None) -> None:
+    """The physical side must cover ``file_size - head_len`` bytes with no gap and no overlap.
+
+    Virtual order is presentation order, so contiguity is checked on sorted addresses: a layout that
+    leaves a hole would make us invent bytes, and one that reads an extent twice would read it twice.
+    The window is the same size as the virtual payload area wherever it begins, which is what lets a
+    file with its index moved in front of the payload tile the source it really has.
+    """
+    anchor = head_len if source_start is None else int(source_start)
+    width = file_size - head_len
+    if anchor < 0 or anchor + width > file_size:
+        raise LayoutRejected("source window")
+    cursor = anchor
+    for off, count in sorted(runs):
+        if off < cursor:
+            raise LayoutRejected("overlapping extents")
+        if off > cursor:
+            raise LayoutRejected("uncovered extents")
+        cursor = off + count
+    if cursor != anchor + width:
+        raise LayoutRejected("payload tail")
+
+
+def _view_digest(header: bytes, file_size: int) -> str:
+    digest = hashlib.sha256()
+    digest.update(header)
+    digest.update(b"\x00")
+    digest.update(str(file_size).encode("ascii"))
+    return digest.hexdigest()[:16]
+
+
+# --------------------------------------------------------------------------- registry
+
+
+class FileView:
+    """One file's decision, shared by every session that plays it in this process."""
+
+    __slots__ = ("state", "claimant", "digest", "layout", "header", "reason", "decided_at",
+                 "spans", "retries", "veto")
+
+    def __init__(self, claimant: str) -> None:
+        self.state = "pending"
+        self.claimant = claimant
+        #: A same-session reader that refused to block on this decision.  The claimant must then serve
+        #: that session the stored file too: it may not switch a viewer who is already streaming.
+        self.veto = False
+        self.digest: Optional[str] = None
+        self.layout: Any = None
+        self.header: Optional[bytes] = None
+        self.reason = ""
+        self.decided_at = 0.0
+        self.spans = 0
+        self.retries = 0
+
+    @property
+    def head_len(self) -> int:
+        return len(self.header) if self.header is not None else 0
+
+    @property
+    def retained_bytes(self) -> int:
+        return self.head_len if self.state == "layout" else 0
+
+    def virtual_key(self, base_key: str) -> str:
+        return f"{base_key}|v38:{self.digest}"
+
+
+class _Registry:
+    """Bounded memory of decisions and session bindings, safe to touch from any loop or thread."""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._views: OrderedDict[tuple, FileView] = OrderedDict()
+        self._pins: OrderedDict[tuple, Any] = OrderedDict()
+        self._session_digests: OrderedDict[tuple, Any] = OrderedDict()
+        self._retained = 0
+
+    def claim(self, file_id: tuple, session_id: str) -> tuple[Optional[FileView], bool]:
+        """``(view, we_claim_it)``: only one caller ever gets ``True`` for an undecided file.
+
+        ``(None, False)`` means the retained-head budget is already spent: nothing is remembered and
+        the caller stays on the original representation without waiting.
+        """
+        with self._lock:
+            view = self._views.get(file_id)
+            if view is None:
+                if self._retained + prefix_budget_bytes() > _MAX_RETAINED_BYTES:
+                    return None, False
+                view = FileView(session_id)
+                self._views[file_id] = view
+                return view, True
+            self._views.move_to_end(file_id)
+            if view.state == "pending":
+                if view.claimant == session_id or view.claimant is None:
+                    view.claimant = session_id
+                    return view, True
+                return view, False
+            # Already decided: nothing to claim, but a retired entry may be re-decided.
+            return view, False
+
+    def view(self, file_id: tuple) -> Optional[FileView]:
+        with self._lock:
+            return self._views.get(file_id)
+
+    def publish(self, file_id: tuple, view: FileView, *, state: str, digest: Optional[str] = None,
+                layout: Any = None, header: Optional[bytes] = None, reason: str = "",
+                spans: int = 0) -> None:
+        with self._lock:
+            was_retained = view.retained_bytes
+            view.state = state
+            view.digest = digest
+            view.layout = layout
+            view.header = bytes(header) if isinstance(header, (bytes, memoryview)) else None
+            view.reason = reason
+            view.spans = spans
+            view.claimant = None
+            view.decided_at = time.monotonic()
+            self._retained += view.retained_bytes - was_retained
+            self._views[file_id] = view
+            self._views.move_to_end(file_id)
+            self._trim_views()
+
+    def release(self, file_id: tuple, view: FileView) -> None:
+        """Retire an undecided claim: a failed head read is not evidence about the file."""
+        with self._lock:
+            view.state = "pending"
+            view.claimant = None
+            view.retries += 1
+            if view.retries > 3:
+                self._views.pop(file_id, None)
+
+    def pin(self, pin_key: tuple, value: Any) -> None:
+        """Remember the representation one session of one file is served from.
+
+        The session index that backs response validators is written only once the binding is a fact:
+        pinning a decision that has not settled yet says nothing about the bytes, and recording it
+        would later look like a second representation of the same file.
+        """
+        definite = value == _IDENTITY or (isinstance(value, FileView) and value.state != "pending")
+        digest = value.digest if isinstance(value, FileView) and value.state == "layout" else None
+        with self._lock:
+            self._pins[pin_key] = value
+            self._pins.move_to_end(pin_key)
+            while len(self._pins) > _max_pins():
+                self._pins.popitem(last=False)
+            if definite:
+                self._note_session(pin_key, digest)
+
+    def _note_session(self, pin_key: tuple, digest: Optional[str]) -> None:
+        """Index the binding by what an HTTP handler can see, for response validators.
+
+        A session is bound to one representation of one file, but variant documents can share a ref
+        and a length, so a disagreement publishes no validator at all rather than an ETag that might
+        describe the wrong byte order.  Keys under ``pin`` so both bounds stay in step.
+        """
+        key = (pin_key[0], pin_key[1], pin_key[3])
+        if key not in self._session_digests:
+            self._session_digests[key] = digest
+        elif self._session_digests[key] != digest:
+            self._session_digests[key] = _AMBIGUOUS
+        self._session_digests.move_to_end(key)
+        while len(self._session_digests) > _max_pins():
+            self._session_digests.popitem(last=False)
+
+    def session_digest(self, *, session_id: str, ref: str, total: int) -> Optional[str]:
+        with self._lock:
+            digest = self._session_digests.get((session_id, ref, int(total)))
+            return digest if digest not in (None, _AMBIGUOUS) else None
+
+    def unpin(self, pin_key: tuple) -> None:
+        with self._lock:
+            self._pins.pop(pin_key, None)
+
+    def pinned(self, pin_key: tuple) -> Any:
+        with self._lock:
+            entry = self._pins.get(pin_key)
+            if entry is not None:
+                self._pins.move_to_end(pin_key)
+            return entry
+
+    def bound_digest(self, file_id: tuple, pin_key: tuple) -> Optional[str]:
+        """Digest of the representation this session is bound to, or None for the original file.
+
+        Read-only: the HTTP layer calls it while building response headers, so it must never wait on
+        a pending decision or start one.
+        """
+        with self._lock:
+            entry = self._pins.get(pin_key)
+            if isinstance(entry, FileView):
+                return entry.digest if entry.state == "layout" else None
+            if entry == _IDENTITY:
+                return None
+            view = self._views.get(file_id)
+            if view is not None and view.state == "layout":
+                return view.digest
+            return None
+
+    def stats(self) -> dict:
+        with self._lock:
+            states: dict[str, int] = {}
+            for view in self._views.values():
+                states[view.state] = states.get(view.state, 0) + 1
+            return {"file_views": len(self._views), "pins": len(self._pins),
+                    "retained_bytes": self._retained, "states": states}
+
+    def clear(self) -> None:
+        with self._lock:
+            self._views.clear()
+            self._pins.clear()
+            self._session_digests.clear()
+            self._retained = 0
+
+    def _trim_views(self) -> None:
+        limit = _max_file_views()
+        ttl = 6 * 3600.0
+        now = time.monotonic()
+        pinned = {id(v) for v in self._pins.values() if isinstance(v, FileView)}
+        while len(self._views) > limit or any(
+                v.state != "pending" and now - v.decided_at > ttl for v in self._views.values()):
+            for file_id, view in list(self._views.items()):
+                expired = view.state != "pending" and now - view.decided_at > ttl
+                if id(view) in pinned or not (expired or len(self._views) > limit):
+                    continue
+                self._retained -= view.retained_bytes
+                view.header = None
+                view.layout = None
+                self._views.pop(file_id, None)
+                break
+            else:
+                break
+
+
+_REGISTRY = _Registry()
+
+
+def view_stats() -> dict:
+    return _REGISTRY.stats()
+
+
+def reset_state() -> None:
+    """Test seam: forget every decision, binding and cached layout import. Production never calls it."""
+    _REGISTRY.clear()
+    _builder_state["tried"] = False
+    _builder_state["builder"] = None
+
+
+def file_identity(*, ref: str, file_key: str, total: int) -> tuple:
+    return (ref, file_key, int(total))
+
+
+def bound_digest(*, ref: str, file_key: str, total: int,
+                 session_id: Optional[str]) -> Optional[str]:
+    """The view digest this session must be served under, for response headers. None = original."""
+    if not session_id or not view_enabled() or not ref or not file_key or int(total) <= 0:
+        return None
+    return _REGISTRY.bound_digest(file_identity(ref=ref, file_key=file_key, total=int(total)),
+                                 _pin_key(session_id, ref=ref, file_key=file_key, total=int(total)))
+
+
+def session_etag(*, ref: str, total: Any, session_id: Optional[str]) -> Optional[str]:
+    """The ETag of the view this session is bound to, or None when none may be advertised.
+
+    The HTTP layer asks while writing response headers, so this reads the registry only: it never
+    starts or waits for a decision, and a file served as stored keeps the headers it always had.
+    """
+    if not session_id or not ref or not view_enabled():
+        return None
+    digest = _REGISTRY.session_digest(session_id=session_id, ref=ref,
+                                      total=_positive_total(total))
+    return f'"v38-{digest}"' if digest else None
+
+
+def _pin_key(session_id: str, *, ref: str, file_key: str, total: int) -> tuple:
+    return (session_id, ref, file_key, int(total))
+
+
+# --------------------------------------------------------------------------- provider seam
+
+
+def _context() -> tuple[Optional[str], Optional[str]]:
+    try:
+        from common import transfer_priority
+    except Exception:  # pragma: no cover - import surface is stable
+        return None, None
+    session = getattr(transfer_priority, "current_playback_session_id", lambda: None)()
+    role = getattr(transfer_priority, "current_transfer_role", lambda: None)()
+    return (str(session) if session else None), (str(role) if role else None)
+
+
+TRANSPORT_OFF = "off"
+TRANSPORT_IDENTITY = "identity"
+TRANSPORT_VIEW = "view"
+
+
+def _positive_total(total: Any) -> int:
+    try:
+        value = int(total)
+    except (TypeError, ValueError):
+        return 0
+    return value if value > 0 else 0
+
+
+def _published_view_without_session(*, ref: str, file_key: str,
+                                    total: Any) -> Optional[FileView]:
+    """The already-decided layout of a file, for a playback read that carries no session id.
+
+    A view is a deterministic reordering of one file's bytes (the digest is a function of the header
+    and size, not the viewer), so once a file has been published as a view every playback read of it on
+    the same route must keep that order.  A web .15 seek that arrives without a session id would
+    otherwise be handed stored bytes under the same URL a bound read was already receiving as view
+    bytes — two representations spliced into one playback.  This returns the existing view in exactly
+    that gap: never a decision, never a wait, never a pin (there is no session to own them).
+
+    It stays silent — returns None, so the caller falls through to 0.8.37 — for any request this module
+    must not touch: flag off, a read that names its session (that path is ``transport_choice``'s job),
+    a role other than playback (a background scan, a pHash read, a probe), an unknown length, or a file
+    nobody has decided.  Access control is unchanged: this only picks the byte order of an already
+    authorized read, and the caller has already passed its own authorization.
+    """
+    if not view_enabled():
+        return None
+    session_id, role = _context()
+    if session_id or role != "playback":
+        return None
+    total_int = _positive_total(total)
+    if not ref or not file_key or total_int <= 0:
+        return None
+    view = _REGISTRY.view(file_identity(ref=ref, file_key=file_key, total=total_int))
+    return view if view is not None and view.state == "layout" else None
+
+
+def _binding_keys(*, ref: str, file_key: str, total: Any,
+                  offset: int) -> Optional[tuple]:
+    """``(session_id, file_id, pin_key, total)``, or None when a view can never serve this read.
+
+    Only a playback read of an identified file with a known length is a candidate.  Everything else
+    — a probe role, a background scan, a session the caller never named, a file whose size the
+    document does not state — is answered ``None`` and nothing is remembered about it, so the
+    transport those reads use is exactly the one that shipped in 0.8.37.
+    """
+    if not view_enabled():
+        return None
+    session_id, role = _context()
+    total_int = _positive_total(total)
+    if not session_id or role != "playback" or not total_int:
+        return None
+    if not ref or not file_key or int(offset or 0) < 0:
+        return None
+    return (session_id, file_identity(ref=ref, file_key=file_key, total=total_int),
+            _pin_key(session_id, ref=ref, file_key=file_key, total=total_int), total_int)
+
+
+def transport_choice(*, ref: str, file_key: str, total: Any, offset: int,
+                     length: Optional[int], blocks: bool = True) -> str:
+    """Which transport the provider should take for this read, binding the session when it must.
+
+    ``off`` — this module stays out of the way entirely: no pin, no machinery, same bytes.
+    ``identity`` — the session is about to be served the stored file and is pinned to it for as long
+    as it lives, so a decision for the same file afterwards cannot swap its view mid-playback.
+    ``view`` — build the block machinery and call :func:`select_view`, which returns either the
+    reordered representation or, having pinned the session to ``identity``, the stored file.
+
+    ``blocks`` says whether the caller has block machinery to read a head with (the provider's
+    parallel streaming).  Without it no decision may *start*, but a session already inside a view
+    continues there: abandoning it would splice two representations into one playback.
+
+    Cheap and synchronous: an env lookup, a context read, registry lookups.  Never blocks, never
+    decides, never allocates.
+    """
+    keys = _binding_keys(ref=ref, file_key=file_key, total=total, offset=offset)
+    if keys is None:
+        # No session id (a web .15 seek) on an already-viewed file must keep the view, not silently
+        # switch the same URL to stored bytes.  Undecided files and non-playback roles stay OFF.
+        if _published_view_without_session(ref=ref, file_key=file_key, total=total) is not None:
+            return TRANSPORT_VIEW
+        return TRANSPORT_OFF
+    session_id, file_id, pin_key, total_int = keys
+    entry = _REGISTRY.pinned(pin_key)
+    if entry == _IDENTITY:
+        return TRANSPORT_IDENTITY
+    view = entry if isinstance(entry, FileView) else _REGISTRY.view(file_id)
+    if view is not None:
+        if _bound_view_is_viewable(view, session_id) and (blocks or view.state == "layout"):
+            return TRANSPORT_VIEW
+        # Stored bytes are about to be delivered, so the session is bound here: a decision that
+        # settles later must not change what this viewer is already watching.
+        _REGISTRY.pin(pin_key, _IDENTITY)
+        return TRANSPORT_IDENTITY
+    if not blocks:
+        _REGISTRY.pin(pin_key, _IDENTITY)
+        return TRANSPORT_IDENTITY
+    if int(offset or 0) == 0 and _window(offset, length, total_int) > SMALL_PROBE_BYTES:
+        return TRANSPORT_VIEW
+    # A probe or a deep seek produces no head worth judging and is answered from the stored file:
+    # bind the session now so no later decision changes what it is watching.
+    _REGISTRY.pin(pin_key, _IDENTITY)
+    return TRANSPORT_IDENTITY
+
+
+def _bound_view_is_viewable(view: FileView, session_id: str) -> bool:
+    """Whether a session with a known view of this file can still be served from it."""
+    if view.state == "layout":
+        return True
+    # A pending decision may only be waited out by the session that owns it — anyone else is bound to
+    # the stored file rather than delayed by a decision that is not theirs.  An abandoned claim (the
+    # read failed, so nothing was learned about the file) has no owner and may be taken over.
+    return view.state == "pending" and view.claimant in (None, session_id)
+
+
+def _window(offset: int, length: Optional[int], total: int) -> int:
+    end = total if length is None else min(total, int(offset) + int(length))
+    return max(0, end - int(offset))
+
+
+async def select_view(*, ref: str, file_key: str, total: int, offset: int,
+                      length: Optional[int], fetch: Callable[[int, int], Awaitable[bytes]],
+                      manager: Any,
+                      stream_kwargs: Optional[dict] = None) -> Optional[AsyncIterator[bytes]]:
+    """Bind this request's session to one representation and return its stream, or None for stored.
+
+    ``None`` means "serve the file exactly as 0.8.37 does".  Head blocks read while deciding are
+    cached under the stored key, so falling through costs no second provider trip.
+    """
+    keys = _binding_keys(ref=ref, file_key=file_key, total=total, offset=offset)
+    if keys is None:
+        # A sessionless playback read of a file already published as a view keeps that byte order
+        # (transport_choice chose TRANSPORT_VIEW for it); nothing else falls through here unchanged.
+        view = _published_view_without_session(ref=ref, file_key=file_key, total=total)
+        if view is None:
+            return None
+        return _stream_view(view, offset=int(offset or 0), length=length,
+                            total=_positive_total(total), fetch=fetch, manager=manager,
+                            file_key=file_key, stream_kwargs=stream_kwargs)
+    session_id, file_id, pin_key, total_int = keys
+    entry = _REGISTRY.pinned(pin_key)
+    if entry == _IDENTITY:
+        return None
+    view = entry if isinstance(entry, FileView) else _REGISTRY.view(file_id)
+    offset = int(offset or 0)
+    try:
+        served = await _resolved_view(view, session_id=session_id, file_id=file_id,
+                                       pin_key=pin_key, ref=ref, file_key=file_key, offset=offset,
+                                       length=length, total=total_int, fetch=fetch,
+                                       manager=manager, stream_kwargs=stream_kwargs)
+    except asyncio.CancelledError:
+        raise
+    except Exception as exc:  # a source or layout fault must cost bytes, never the response
+        _LOGGER.warning("view selection fell back to stored bytes for %s: %s", ref,
+                        type(exc).__name__)
+        _REGISTRY.pin(pin_key, _IDENTITY)
+        return None
+    if served is None or served.state != "layout":
+        return None
+    _REGISTRY.pin(pin_key, served)  # the digest exists only now: record this view as the session's own
+    return _stream_view(served, offset=offset, length=length, total=total_int, fetch=fetch,
+                        manager=manager, file_key=file_key, stream_kwargs=stream_kwargs)
+
+
+async def _resolved_view(view: Optional[FileView], *, session_id: str, file_id: tuple,
+                         pin_key: tuple, ref: str, file_key: str, offset: int,
+                         length: Optional[int], total: int, fetch, manager,
+                         stream_kwargs: Optional[dict]) -> Optional[FileView]:
+    """The view this read must use, binding the session to the stored file when it cannot."""
+    if view is None or (view.state == "pending" and view.claimant is None):
+        # Nothing decided this file, and nobody is trying any more: a failed read must not leave a
+        # file permanently undecided, so the next qualified read takes the claim over.
+        return await _decide_head(session_id=session_id, file_id=file_id, pin_key=pin_key, ref=ref,
+                                  file_key=file_key, offset=offset, length=length, total=total,
+                                  fetch=fetch, manager=manager, stream_kwargs=stream_kwargs)
+    if view.state == "pending" and view.claimant == session_id:
+        view = await _wait_or_veto(view)
+    if view is not None and view.state == "layout":
+        _REGISTRY.pin(pin_key, view)
+        return view
+    # Nothing viewable for this read, so stored bytes go out: bind the session before the first byte,
+    # whether the decision is somebody else's business or an unresolved wait of our own.
+    _REGISTRY.pin(pin_key, _IDENTITY)
+    return None
+
+
+async def _wait_or_veto(view: FileView) -> Optional[FileView]:
+    """Wait this session's own budget for the decision its other connection started, else veto it.
+
+    A reader must not block on a seek, so an unresolved wait stops the race instead: the claimant is
+    told to serve the stored file and this reader joins it.  Either way both connections of the
+    session end up inside one representation.
+    """
+    waited = await _await_decision(view)
+    if waited is not None and waited.state == "pending":
+        waited.veto = True
+    return waited
+
+
+async def _decide_head(*, session_id: str, file_id: tuple, pin_key: tuple, ref: str, file_key: str,
+                       offset: int, length: Optional[int], total: int, fetch, manager,
+                       stream_kwargs: Optional[dict]) -> Optional[FileView]:
+    """The first qualified read of an undecided file: claim it, read its head, publish the result."""
+    window = _window(offset, length, total)
+    if offset != 0 or window <= SMALL_PROBE_BYTES:
+        _REGISTRY.pin(pin_key, _IDENTITY)
+        return None
+    view, we_claim = _REGISTRY.claim(file_id, session_id)
+    if view is None:
+        _REGISTRY.pin(pin_key, _IDENTITY)
+        return None
+    # Bound before the first byte: another connection of this session now follows this decision
+    # instead of racing it.
+    _REGISTRY.pin(pin_key, view)
+    if not we_claim:
+        return await _resolved_view(view, session_id=session_id, file_id=file_id, pin_key=pin_key,
+                                    ref=ref, file_key=file_key, offset=offset, length=length,
+                                    total=total, fetch=fetch, manager=manager,
+                                    stream_kwargs=stream_kwargs)
+    return await _decide(view, file_id=file_id, pin_key=pin_key, ref=ref, file_key=file_key,
+                         total=total, fetch=fetch, manager=manager, window=window,
+                         stream_kwargs=stream_kwargs or {})
+
+
+async def _await_decision(view: FileView) -> Optional[FileView]:
+    """Follow this session's own in-flight decision, bounded.  None means the claim was abandoned.
+
+    Polled rather than awaited on an Event so it works under any loop, including the one a test
+    happens to be running, and never needs a loop object captured at claim time.
+    """
+    deadline = time.monotonic() + decide_wait_seconds()
+    while True:
+        if view.state != "pending":
+            return view
+        if view.claimant is None:
+            return None
+        if time.monotonic() >= deadline:
+            return view
+        await asyncio.sleep(0.02)
+
+
+async def _resolve_layout(*, builder, buf: bytearray, status: str, payload_start: int,
+                          total: int, budget: int, ref: str, file_key: str, fetch, manager,
+                          stream_kwargs: dict) -> tuple[str, Any, int, str]:
+    """``(outcome, layout, source_start, reason)`` from one head scan.
+
+    ``outcome`` is ``"layout"`` (a layout, or None with a decline reason), ``"inconclusive"`` (the head
+    learned nothing about the format — release the claim, do not switch representation) or ``"decline"``
+    (the head is definitively not a view — publish stored with the reason).  A ready head is judged by
+    this module's builder; a rejected head is the case tjoin38 exists for — an index stored behind the
+    payload — so the tail adapter reads it by the declared mdat size, and this module's own verdict is
+    kept when the head turns out not to be a tail file after all.
+    """
+    if status == "ready":
+        layout, reason = await _ask_builder(builder, bytes(buf[:payload_start]), total, ref)
+        return ("layout", layout, payload_start, reason)
+    if status == "rejected":
+        layout, source_start, reason = await tail_view.tail_layout(
+            head=bytes(buf), total=total, budget=budget, fetch=fetch, manager=manager,
+            file_key=file_key, stream_kwargs=stream_kwargs, ref=ref)
+        if layout is None and not reason:
+            reason = "head-shape"
+        return ("layout", layout, source_start, reason)
+    if status in _INCONCLUSIVE_HEAD:
+        return ("inconclusive", None, 0, "")
+    return ("decline", None, 0, status)
+
+
+async def _decide(view: FileView, *, file_id: tuple, pin_key: tuple, ref: str, file_key: str,
+                  total: int, fetch: Callable[[int, int], Awaitable[bytes]], manager: Any,
+                  window: int, stream_kwargs: dict) -> Optional[FileView]:
+    """Read the head through the ordinary block mechanism and ask the layout module about it.
+
+    Either the file is published as a view, or it is published as ``none`` with a reason so nobody
+    parses the same head again, or nothing was learned and the claim is released for another read to
+    take over.  The last case must still bind *this* session to the stored file: it is about to be
+    served stored bytes, and a later decision for the same file may not switch it underneath.
+    """
+    builder = _layout_builder()
+    block = int(getattr(manager, "block_size", 0) or 0)
+    budget = min(prefix_budget_bytes(), window)
+    if builder is None or block <= 0:
+        return _decline(file_id, view,
+                        "no-layout-module" if builder is None else "no-block-size")
+    buf = bytearray()
+    try:
+        status, payload_start = await _head_prefix(
+            buf, manager=manager, file_key=file_key, total=total, fetch=fetch,
+            stream_kwargs=stream_kwargs, budget=budget, ceiling=prefix_budget_bytes())
+        outcome, layout, source_start, reason = await _resolve_layout(
+            builder=builder, buf=buf, status=status, payload_start=payload_start, total=total,
+            budget=budget, ref=ref, file_key=file_key, fetch=fetch, manager=manager,
+            stream_kwargs=stream_kwargs)
+        if outcome == "inconclusive":
+            return _inconclusive(file_id, view, pin_key)
+        if outcome != "layout" or layout is None:
+            return _decline(file_id, view, reason)
+        proof, reason = await _proof(layout, total, budget, ref, source_start)
+        if proof is None:
+            return _decline(file_id, view, reason)
+        digest, runs = proof
+    except asyncio.CancelledError:
+        _REGISTRY.release(file_id, view)
+        raise
+    except Exception as exc:
+        _LOGGER.info("layout head read failed for %s: %s", ref, type(exc).__name__)
+        _REGISTRY.release(file_id, view)
+        raise
+    if view.veto:
+        # A connection of this very session gave up waiting, so stored bytes are already going out to
+        # it and the session keeps them.  That is a fact about one viewer's stall, not about the file:
+        # declining here would publish a file-wide "stored" verdict and deny the proved view to every
+        # other viewer until this entry aged out.  The binding is written first so no further
+        # connection of that session can slip into the view between the two statements.
+        _REGISTRY.pin(pin_key, _IDENTITY)
+    _REGISTRY.publish(file_id, view, state="layout", digest=digest, layout=layout,
+                      header=layout.header, spans=runs)
+    return None if view.veto else view
+
+
+def _decline(file_id: tuple, view: FileView, reason: str) -> None:
+    """Record that this file is served as stored, with the reason a log can quote."""
+    _REGISTRY.publish(file_id, view, state="none", reason=reason)
+    return None
+
+
+#: Head reads that say nothing about the file: the request or the source stopped us, not the format.
+_INCONCLUSIVE_HEAD = ("head-over-request", "head-unavailable")
+
+
+def _inconclusive(file_id: tuple, view: FileView, pin_key: tuple) -> None:
+    """Give the claim back, and bind this session to the bytes it is about to be served.
+
+    A bounded first request reads less of the head than the prefix budget allows, so the file stays
+    undecided for a later open-ended read; the session that asked must not be allowed to change
+    representation underneath it, because stored bytes go out now.
+    """
+    _REGISTRY.release(file_id, view)
+    _REGISTRY.pin(pin_key, _IDENTITY)
+    return None
+
+
+async def _head_prefix(buf: bytearray, *, manager, file_key: str, total: int, fetch,
+                       stream_kwargs: dict, budget: int, ceiling: int) -> tuple[str, int]:
+    """Pull head blocks until the scan can judge them: ``(status, payload_start)``.
+
+    ``ready`` found the start of the mdat payload and ``rejected`` means no further byte can make this
+    head qualify.  The three stop conditions are kept apart because only two of them are evidence
+    about the file: ``head-over-budget`` and ``head-beyond-eof`` are, ``head-over-request`` (the
+    caller asked for less than the budget) and ``head-unavailable`` (the source fell silent) are not.
+    """
+    while True:
+        status, payload_start = head_plan(bytes(buf), budget)
+        if status == "reject":
+            return ("rejected", 0)
+        if status == "ready":
+            return ("ready", payload_start)
+        if len(buf) >= min(budget, total):
+            if total <= budget:
+                return ("head-beyond-eof", 0)
+            return ("head-over-request" if budget < ceiling else "head-over-budget", 0)
+        if not await _read_head_block(buf, manager=manager, file_key=file_key, total=total,
+                                      fetch=fetch, stream_kwargs=stream_kwargs, budget=budget):
+            return ("head-unavailable", 0)
+
+
+async def _ask_builder(builder: Callable[..., Any], prefix: bytes, total: int,
+                       ref: str) -> tuple[Any, str]:
+    """``(layout, reason)`` — one of the two is set.  Off the event loop, over untrusted head bytes."""
+    try:
+        layout = await asyncio.to_thread(builder, prefix, total)
+    except Exception as exc:
+        _LOGGER.info("mp4_layout failed for %s: %s", ref, type(exc).__name__)
+        return None, "layout-error"
+    if layout is None:
+        return None, "layout-none"
+    if len(getattr(layout, "header", b"") or b"") != len(prefix):
+        # The contract promises a head of exactly the original length, holding the rewritten offset
+        # table the player will read.  A layout that moved it would desynchronise every sample
+        # offset and shift every payload byte the viewer has already been promised.
+        _LOGGER.info("mp4_layout head length mismatch for %s", ref)
+        return None, "head-length-drift"
+    return layout, ""
+
+
+async def _proof(layout: Any, total: int, budget: int, ref: str,
+                 source_start: Optional[int] = None) -> tuple[Optional[tuple[str, int]], str]:
+    """Whole-file span proof off the event loop: ``(digest, runs)`` or the reason it failed."""
+    try:
+        return await asyncio.to_thread(validate_layout, layout, total, budget,
+                                       source_start), ""
+    except LayoutRejected as exc:
+        _LOGGER.info("mp4_layout rejected for %s: %s", ref, exc)
+        return None, "layout-invalid"
+    except Exception as exc:  # pragma: no cover - defensive against a foreign layout module
+        _LOGGER.info("layout proof failed for %s: %s", ref, type(exc).__name__)
+        return None, "layout-error"
+
+
+async def _read_head_block(buf: bytearray, *, manager, file_key: str, total: int,
+                           fetch: Callable[[int, int], Awaitable[bytes]],
+                           stream_kwargs: dict, budget: int) -> bool:
+    """Append one head block, read under the stored key so the viewer's own next read hits cache.
+
+    The block is clamped to the head budget, which is itself clamped to the caller's window: deciding
+    never pulls bytes the request did not ask for.
+    """
+    start = len(buf)
+    if start >= total or start >= budget:
+        return False
+    length = min(int(manager.block_size), total - start, budget - start)
+    got = 0
+    stream = manager.stream(file_key, start, length, total, fetch, **stream_kwargs)
+    try:
+        async for chunk in stream:
+            buf.extend(chunk)
+            got += len(chunk)
+    finally:
+        await _aclose(stream)
+    return got > 0
+
+
+async def _aclose(stream: Any) -> None:
+    aclose = getattr(stream, "aclose", None)
+    if callable(aclose):
+        try:
+            await aclose()
+        except Exception:
+            _LOGGER.debug("Ignored exception closing a head stream", exc_info=True)
+
+
+# --------------------------------------------------------------------------- virtual window
+
+
+def _stream_view(view: FileView, *, offset: int, length: Optional[int], total: int, fetch,
+                 manager, file_key: str, stream_kwargs: Optional[dict]):
+    return _virtual_window(view, offset=offset, length=length, total=total, fetch=fetch,
+                           manager=manager, file_key=file_key,
+                           stream_kwargs=dict(stream_kwargs or {}))
+
+
+async def _virtual_window(view: FileView, *, offset: int, length: Optional[int], total: int,
+                          fetch, manager, file_key: str, stream_kwargs: dict):
+    """Serve ``[offset, offset+length)`` of the transformed file, head first, then payload runs."""
+    head_len = view.head_len
+    end = total if length is None else min(total, offset + int(length))
+    if offset >= end:
+        return
+    if offset < head_len:
+        take = min(end, head_len)
+        piece = view.header[offset:take]
+        if piece:
+            yield piece
+        offset = take
+    if offset >= end:
+        return
+    assemble = _assembler(header=view.header, head_len=head_len, total=total,
+                          layout=view.layout, fetch=fetch)
+    stream = manager.stream(view.virtual_key(file_key), offset, end - offset, total, assemble,
+                            **stream_kwargs)
+    try:
+        async for chunk in stream:
+            yield chunk
+    finally:
+        await _aclose(stream)
+
+
+def _assembler(*, header: bytes, head_len: int, total: int, layout: Any,
+               fetch: Callable[[int, int], Awaitable[bytes]]):
+    """Turn one virtual block into a handful of provider reads: never one read per sample, gap-free.
+
+    The spans of a block arrive in presentation order, so consecutive pieces come from far apart in
+    the file.  They are therefore planned by *physical* address: overlapping or nearby extents are
+    joined into one read and sliced back apart, which is what keeps a seek cheap.
+    """
+
+    async def _assemble(virtual_offset: int, virtual_length: int) -> bytes:
+        begin = int(virtual_offset)
+        finish = min(begin + int(virtual_length), total)
+        out = bytearray()
+        if begin < head_len:
+            out.extend(header[begin:min(finish, head_len)])
+            begin = head_len
+        if finish <= begin:
+            return bytes(out)
+        spans = _spans(layout, begin, finish, total=total)
+        out.extend(await _gather(spans, fetch=fetch, needed=finish - begin))
+        return bytes(out)
+
+    return _assemble
+
+
+async def _gather(spans: list[tuple[int, int]], *,
+                  fetch: Callable[[int, int], Awaitable[bytes]], needed: int) -> bytes:
+    """Read the physical extents behind ``spans`` and return them in virtual order."""
+    runs = _physical_runs(spans)
+    buffers = []
+    fetched = 0
+    for off, count in runs:
+        data = await fetch(off, count)
+        if not isinstance(data, (bytes, bytearray, memoryview)):
+            raise LayoutRejected("span read type")
+        if len(data) != count:
+            raise LayoutRejected("span read length")
+        fetched += count
+        buffers.append((off, bytes(data)))
+    out = bytearray()
+    starts = [off for off, _ in runs]
+    for off, count in spans:
+        out.extend(_slice(buffers, starts, off, count))
+    if len(out) != needed:
+        raise LayoutRejected("span coverage")
+    return bytes(out)
+
+
+def _slice(buffers: list[tuple[int, bytes]], starts: list[int], off: int, count: int) -> bytes:
+    """``count`` bytes at physical ``off``, taken out of whichever joined read covers it."""
+    index = bisect.bisect_right(starts, off) - 1
+    if index < 0:
+        raise LayoutRejected("span outside read")
+    base, data = buffers[index]
+    begin = off - base
+    if begin < 0 or begin + count > len(data):
+        raise LayoutRejected("span outside read")
+    return data[begin:begin + count]
+
+
+def _physical_runs(spans: list[tuple[int, int]]) -> list[tuple[int, int]]:
+    """Physical reads that serve these spans: joined where they nearly touch and cheaply so.
+
+    Two bounds, because a gap between sorted spans is by construction bytes nobody asked for.  Under
+    ``_MERGE_GAP`` a hole is worth filling; past it the jump is real.  And a hole only gets filled
+    while it stays inside the payload it unlocks, since the track this block serves can also be the
+    scattered one — chunks a full ``_MERGE_GAP`` apart with a kilobyte of use between them, where
+    joining every gap turns one block into thirty times its own bytes.
+    """
+    runs: list[list[int]] = []
+    for off, count in sorted(spans):
+        if runs:
+            prev = runs[-1]
+            gap = off - (prev[0] + prev[1])
+            if gap <= min(_MERGE_GAP, prev[2]) and off + count <= prev[0] + _MAX_RUN_BYTES:
+                prev[1] = max(prev[0] + prev[1], off + count) - prev[0]
+                prev[2] += count
+                continue
+        runs.append([off, count, count])
+    return [(off, length) for off, length, _useful in runs]
+
+
+def _spans(layout: Any, start: int, end: int, *, total: int) -> list[tuple[int, int]]:
+    spans: list[tuple[int, int]] = []
+    virtual_cursor = start
+    for item in layout.iter_spans(start, end):
+        off, count = _span_item(item, total)
+        if virtual_cursor + count > end:
+            raise LayoutRejected("span overrun")
+        virtual_cursor += count
+        spans.append((off, count))
+    if virtual_cursor != end:
+        raise LayoutRejected("span gap")
+    return spans
