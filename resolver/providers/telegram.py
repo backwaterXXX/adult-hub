@@ -1171,8 +1171,9 @@ class TelegramProvider(BaseProvider):
 
             # Small probes <= 128KiB stay sequential (no large prefetch)
             is_small_probe = (length is not None and length <= 131072)
+            parallel_enabled = _is_parallel_stream_enabled()
             use_parallel = (
-                _is_parallel_stream_enabled()
+                parallel_enabled
                 and total is not None
                 and total > 0
                 and not is_small_probe
@@ -1182,7 +1183,7 @@ class TelegramProvider(BaseProvider):
                 client, download_target, ref=ref, channel_ref=channel_ref, message_id=message_id,
                 target_doc=target_doc, unique_id=unique_id, total=total, account_id=_account_id,
                 bitrate_bps=bitrate_bps, offset=offset or 0, length=length,
-                use_parallel=use_parallel,
+                use_parallel=use_parallel, blocks=parallel_enabled,
             )
             if stream is None:
                 async for chunk in _stream_sequential_metered(
@@ -1210,6 +1211,7 @@ class TelegramProvider(BaseProvider):
         offset: int,
         length: Optional[int],
         use_parallel: bool,
+        blocks: Optional[bool] = None,
     ) -> Optional[AsyncIterator[bytes]]:
         """The block-backed stream for one range read, or ``None`` for the sequential path.
 
@@ -1226,7 +1228,7 @@ class TelegramProvider(BaseProvider):
             cache_key = f"tg:{channel_ref}:{message_id}:{target_doc_id}:{total_int}"
             choice = playback_view.transport_choice(
                 ref=ref, file_key=cache_key, total=total_int, offset=offset, length=length,
-                blocks=use_parallel)
+                blocks=use_parallel if blocks is None else blocks)
         if choice != playback_view.TRANSPORT_VIEW and not use_parallel:
             return None
         manager = _get_global_stream_manager()

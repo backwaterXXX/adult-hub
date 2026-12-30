@@ -27,7 +27,9 @@ import asyncio
 import importlib
 import inspect
 import os
+import shutil
 import sys
+import tempfile
 from contextlib import suppress
 from pathlib import Path
 from typing import Any, Optional
@@ -245,6 +247,8 @@ class _TailRange(e2e._Base):
     async def asyncSetUp(self) -> None:
         playback_view.reset_state()
         self.addCleanup(playback_view.reset_state)
+        self.binding_dir = tempfile.mkdtemp(prefix="mp4-view-bindings-")
+        self.addCleanup(shutil.rmtree, self.binding_dir, ignore_errors=True)
         tail_view.reset_state()
         self.addCleanup(tail_view.reset_state)
         self.fx = self.fixture()
@@ -261,6 +265,8 @@ class _TailRange(e2e._Base):
             playback_view.FLAG_ENABLED: self.flag,
             playback_view.FLAG_DECIDE_WAIT: "5",
             playback_view.FLAG_PREFIX_BUDGET: str(BUDGET),
+            playback_view.binding_store.FLAG_BINDING_PATH:
+                os.path.join(self.binding_dir, "bindings.json"),
             "TELEGRAM_PARALLEL_STREAM_ENABLED": "true",
             "PLAYBACK_PRIORITY_ENABLED": "false",
         })
@@ -590,6 +596,9 @@ class TestNothingIsViewedWithoutTheConditions(_TailRange):
         (_s, off_headers, off_body, _e, _r), _bytes = await self.stored_run(START)
         self.stored_etag = off_headers.get("etag")
         self.stored_body = off_body
+        # These gates test what a session with no prior durable binding is served; the baseline
+        # view decision above was this same session, so clear its ledger before the cases run.
+        playback_view.reset_state(durable=True)
 
     async def _assert_stored(self, range_header: str, **kwargs) -> None:
         (_s, off_headers, off_body, _e, _r), _stored_bytes = await self.stored_run(range_header)

@@ -17,7 +17,9 @@ from __future__ import annotations
 import asyncio
 import importlib.util
 import os
+import shutil
 import sys
+import tempfile
 import threading
 import unittest
 from pathlib import Path
@@ -82,10 +84,16 @@ class _Base(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self) -> None:
         playback_view.reset_state()
         self.addCleanup(playback_view.reset_state)
+        self.binding_dir = tempfile.mkdtemp(prefix="mp4-view-bindings-")
+        self.addCleanup(shutil.rmtree, self.binding_dir, ignore_errors=True)
         tail_view.reset_state()
         self.addCleanup(tail_view.reset_state)
-        self.env = patch.dict(os.environ, {playback_view.FLAG_ENABLED: "true",
-                                          playback_view.FLAG_PREFIX_BUDGET: str(BUDGET)})
+        self.env = patch.dict(os.environ, {
+            playback_view.FLAG_ENABLED: "true",
+            playback_view.FLAG_PREFIX_BUDGET: str(BUDGET),
+            playback_view.binding_store.FLAG_BINDING_PATH:
+                os.path.join(self.binding_dir, "bindings.json"),
+        })
         self.env.start()
         self.addCleanup(self.env.stop)
         self.mgr = ParallelTelegramStreamManager(

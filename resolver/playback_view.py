@@ -31,6 +31,7 @@ import time
 from collections import OrderedDict
 from typing import Any, AsyncIterator, Awaitable, Callable, Optional
 
+from resolver import playback_binding_store as binding_store
 from resolver import playback_view_tail as tail_view
 
 _LOGGER = logging.getLogger(__name__)
@@ -68,6 +69,10 @@ _IDENTITY = "identity"
 #: unknowable, which is why it gets a record and never a response validator.
 _UNBOUND = "\x00unbound"
 _builder_state: dict[str, Any] = {"tried": False, "builder": None}
+#: Durable scope snapshots are cached briefly per process so a Range hot path stays I/O-free while
+#: expiries and other processes' updates are still picked up.  The cache itself is bounded.
+_DURABLE_CACHE_SECONDS = 5.0
+_DURABLE_SCOPE_CACHE = 512
 
 
 def _truthy(raw: Optional[str]) -> bool:
@@ -339,6 +344,30 @@ class FileView:
         return f"{base_key}|v38:{self.digest}"
 
 
+class BoundView:
+    """A session's durable view digest, recovered after RAM loss before the layout is rebuilt."""
+
+    __slots__ = ("digest",)
+
+    def __init__(self, digest: str) -> None:
+        self.digest = digest
+
+
+def _representation_of(value: Any) -> Optional[str]:
+    if value == _IDENTITY:
+        return _IDENTITY
+    if isinstance(value, BoundView):
+        return value.digest
+    if isinstance(value, FileView) and value.state == "layout" and value.digest:
+        return value.digest
+    return None
+
+
+def _view_digest_of(value: Any) -> Optional[str]:
+    representation = _representation_of(value)
+    return None if representation in (None, _IDENTITY) else representation
+
+
 class _Binding:
     """One viewer's representation of one file, and nothing else.
 
@@ -367,6 +396,8 @@ class _Registry:
         # be recognised as a disagreement.  Derived bookkeeping: an entry exists only while its bindings do.
         self._variants: dict[tuple, list] = {}
         self._retained = 0
+        self._durable_scopes: OrderedDict[str, dict[str, tuple[str, float]]] = OrderedDict()
+        self._durable_loaded: dict[str, float] = {}
 
     def claim(self, file_id: tuple, session_id: str) -> tuple[Optional[FileView], bool]:
         """``(view, we_claim_it)``: only one caller ever gets ``True`` for an undecided file.
@@ -422,19 +453,124 @@ class _Registry:
             if view.retries > 3:
                 self._views.pop(file_id, None)
 
-    def pin(self, bucket_key: tuple, value: Any) -> None:
+    def _remember_scope_locked(self, scope: str, records: dict[str, tuple[str, float]],
+                               loaded_at: float) -> None:
+        self._durable_scopes[scope] = records
+        self._durable_loaded[scope] = loaded_at
+        self._durable_scopes.move_to_end(scope)
+        while len(self._durable_scopes) > _DURABLE_SCOPE_CACHE:
+            oldest, _ = self._durable_scopes.popitem(last=False)
+            self._durable_loaded.pop(oldest, None)
+
+    def _scope_records(self, scope: str, *, refresh: bool = False) -> dict[str, tuple[str, float]]:
+        now = time.time()
+        with self._lock:
+            cached = self._durable_scopes.get(scope)
+            if not refresh and cached is not None:
+                if now - self._durable_loaded.get(scope, 0.0) < _DURABLE_CACHE_SECONDS:
+                    self._durable_scopes.move_to_end(scope)
+                    return dict(cached)
+        loaded = binding_store.load_scope_records(scope)
+        with self._lock:
+            self._remember_scope_locked(scope, dict(loaded), time.time())
+            return dict(loaded)
+
+    def _scope_entries(self, scope: str) -> dict[str, str]:
+        now = time.time()
+        return {file_hash: representation
+                for file_hash, (representation, expires) in self._scope_records(scope).items()
+                if expires > now}
+
+    def _persist(self, bucket_key: tuple, representation: str) -> bool:
+        session_id, ref, file_key, total = bucket_key
+        if session_id == _UNBOUND or not view_enabled():
+            return True
+        scope = binding_store.scope_key(session_id, ref, int(total))
+        file_hash = binding_store.file_key_hash(ref, file_key, int(total))
+        now = time.time()
+        with self._lock:
+            cached = self._durable_scopes.get(scope)
+            loaded_at = self._durable_loaded.get(scope, 0.0)
+            fresh = cached is not None and now - loaded_at < _DURABLE_CACHE_SECONDS
+            if fresh:
+                record = cached.get(file_hash)
+                if record is not None and record[0] == representation and record[1] > now:
+                    self._durable_scopes.move_to_end(scope)
+                    return True
+        try:
+            if not fresh:
+                records = self._scope_records(scope, refresh=True)
+                record = records.get(file_hash)
+                if record is not None and record[0] == representation and record[1] > time.time():
+                    return True
+            expires = binding_store.bind(scope, file_hash, representation)
+        except binding_store.BindingStoreError as exc:
+            _LOGGER.warning("durable MP4 view binding unavailable for %s: %s", ref, exc)
+            return False
+        with self._lock:
+            current = self._durable_scopes.get(scope)
+            if current is None:
+                self._remember_scope_locked(scope, {}, time.time())
+                current = self._durable_scopes[scope]
+            current[file_hash] = (representation, expires)
+            self._durable_scopes.move_to_end(scope)
+        return True
+
+    def _durable_same_locked(self, bucket_key: tuple, representation: str) -> bool:
+        session_id, ref, file_key, total = bucket_key
+        if session_id == _UNBOUND or not view_enabled():
+            return True
+        scope = binding_store.scope_key(session_id, ref, int(total))
+        file_hash = binding_store.file_key_hash(ref, file_key, int(total))
+        now = time.time()
+        cached = self._durable_scopes.get(scope)
+        if cached is None or now - self._durable_loaded.get(scope, 0.0) >= _DURABLE_CACHE_SECONDS:
+            return False
+        record = cached.get(file_hash)
+        if record is None or record[0] != representation or record[1] <= now:
+            return False
+        self._durable_scopes.move_to_end(scope)
+        return True
+
+    def pin(self, bucket_key: tuple, value: Any) -> bool:
         """Remember the representation one viewer of one file is served from.
 
         The record is what a response validator is later read back from, so it is written the moment a
-        representation becomes a fact for this viewer: before the first byte leaves, not after.  A stored
-        binding is final for the viewer: once its bytes went out untransformed, a decision settling
-        afterwards may publish a view for *other* viewers but never move this one.
+        representation becomes a fact for this viewer: before the first byte leaves, not after.  Named
+        sessions also persist that fact for the lifetime of their playback session, atomically on the
+        data volume; a failed write therefore refuses a new view binding (the caller serves stored bytes)
+        rather than promising an order a restart could not reproduce.  A stored binding is final for the
+        viewer: once its bytes went out untransformed, a decision settling afterwards may publish a view
+        for *other* viewers but never move this one.
         """
+        representation = _representation_of(value)
+        with self._lock:
+            current = self._bindings.get(bucket_key)
+            if current is not None:
+                if current.value == _IDENTITY and value != _IDENTITY:
+                    self._bindings.move_to_end(bucket_key)   # as fresh as the viewer reading it, unchanged
+                    return False
+                if _representation_of(current.value) == representation:
+                    # Same fact already installed: no ledger I/O on the hot path of every Range request.
+                    # A view already bound keeps serving the same bytes even if the ledger later turns
+                    # unwritable; identity still checks/refreshes the durable record so a stored viewer
+                    # is not left one restart away from being moved onto a view.  The pending decision
+                    # is the one value whose representation is not a fact yet, so it never takes this path.
+                    if (representation is None or representation != _IDENTITY
+                            or self._durable_same_locked(bucket_key, representation)):
+                        current.value = value
+                        self._bindings.move_to_end(bucket_key)
+                        return True
+        durable_ok = True
+        if representation is not None:
+            durable_ok = self._persist(bucket_key, representation)
+            if not durable_ok and representation != _IDENTITY:
+                return False
         with self._lock:
             current = self._bindings.get(bucket_key)
             if current is not None and current.value == _IDENTITY and value != _IDENTITY:
-                self._bindings.move_to_end(bucket_key)   # as fresh as the viewer reading it, unchanged
-                return
+                self._bindings.move_to_end(bucket_key)
+                return False
             if current is None:
                 self._bindings[bucket_key] = _Binding(value)
                 self._variants.setdefault(_variant_key(bucket_key), []).append(bucket_key)
@@ -442,35 +578,67 @@ class _Registry:
                 current.value = value
             self._bindings.move_to_end(bucket_key)
             self._trim_bindings()
+        return durable_ok
 
     def session_digest(self, *, session_id: str, ref: str, total: int) -> Optional[str]:
         """The view digest every binding of this ``(session, ref, total)`` agrees on, else None.
 
-        None means "advertise no validator", which is the safe answer in three distinct situations: the
-        viewer was served the stored file, variant documents sharing a ref disagree, or the record is gone
-        and nothing can be promised on top of what is no longer held.  The last case is why the digest is
-        read out of the live record instead of an index kept beside it: the two cannot drift apart.
+        None means "advertise no validator", which is the safe answer when the viewer was served the
+        stored file, variant documents sharing a ref disagree, or no binding is left.  Live RAM bindings
+        and the durable session scope are read together so a restart cannot drop one variant's verdict.
         """
-        with self._lock:
-            members = self._variants.get((session_id, ref, int(total)))
-            if not members:
+        total_int = int(total)
+        durable: dict[str, str] = {}
+        if session_id != _UNBOUND:
+            scope = binding_store.scope_key(session_id, ref, total_int)
+            try:
+                durable = dict(self._scope_entries(scope))
+            except binding_store.BindingStoreError as exc:
+                _LOGGER.warning("durable MP4 view binding unreadable for %s: %s", ref, exc)
                 return None
-            digest: Optional[str] = None
+        with self._lock:
+            effective = dict(durable)
+            members = self._variants.get((session_id, ref, total_int)) or []
+            if not members and not effective:
+                return None
             for bucket_key in members:
                 binding = self._bindings.get(bucket_key)
                 if binding is None:
                     return None
-                value = binding.value
-                if not isinstance(value, FileView) or value.state != "layout" or not value.digest:
+                representation = _representation_of(binding.value)
+                if representation is None:
                     return None
-                if digest is not None and digest != value.digest:
+                file_hash = binding_store.file_key_hash(
+                    bucket_key[1], bucket_key[2], int(bucket_key[3]))
+                previous = effective.get(file_hash)
+                if previous is not None and previous != representation:
                     return None
-                digest = value.digest
+                effective[file_hash] = representation
+            digest: Optional[str] = None
+            for representation in effective.values():
+                if representation == _IDENTITY:
+                    return None
+                if digest is not None and digest != representation:
+                    return None
+                digest = representation
             return digest
 
     def unpin(self, bucket_key: tuple) -> None:
         with self._lock:
             self._forget(bucket_key)
+        session_id, ref, file_key, total = bucket_key
+        if session_id == _UNBOUND:
+            return
+        scope = binding_store.scope_key(session_id, ref, int(total))
+        file_hash = binding_store.file_key_hash(ref, file_key, int(total))
+        try:
+            binding_store.forget(scope, file_hash)
+        except binding_store.BindingStoreError as exc:
+            _LOGGER.warning("durable MP4 view binding forget failed for %s: %s", ref, exc)
+        with self._lock:
+            entries = self._durable_scopes.get(scope)
+            if entries is not None:
+                entries.pop(file_hash, None)
 
     def _forget(self, bucket_key: tuple) -> None:
         """Drop one binding together with the bookkeeping derived from it (lock held)."""
@@ -486,10 +654,32 @@ class _Registry:
     def pinned(self, bucket_key: tuple) -> Any:
         with self._lock:
             binding = self._bindings.get(bucket_key)
-            if binding is None:
-                return None
+            if binding is not None:
+                self._bindings.move_to_end(bucket_key)
+                return binding.value
+        session_id, ref, file_key, total = bucket_key
+        if session_id == _UNBOUND or not view_enabled():
+            return None
+        scope = binding_store.scope_key(session_id, ref, int(total))
+        try:
+            entries = self._scope_entries(scope)
+        except binding_store.BindingStoreError as exc:
+            _LOGGER.warning("durable MP4 view binding unreadable for %s: %s", ref, exc)
+            return None
+        representation = entries.get(binding_store.file_key_hash(ref, file_key, int(total)))
+        if representation is None:
+            return None
+        value: Any = _IDENTITY if representation == _IDENTITY else BoundView(representation)
+        with self._lock:
+            current = self._bindings.get(bucket_key)
+            if current is not None:
+                self._bindings.move_to_end(bucket_key)
+                return current.value
+            self._bindings[bucket_key] = _Binding(value)
+            self._variants.setdefault(_variant_key(bucket_key), []).append(bucket_key)
             self._bindings.move_to_end(bucket_key)
-            return binding.value
+            self._trim_bindings()
+        return value
 
     def bound_digest(self, file_id: tuple, bucket_key: tuple) -> Optional[str]:
         """Digest of the representation this viewer is bound to, or None for the original file.
@@ -497,14 +687,7 @@ class _Registry:
         Read-only: the HTTP layer calls it while building response headers, so it must never wait on
         a pending decision or start one.
         """
-        with self._lock:
-            binding = self._bindings.get(bucket_key)
-            if binding is None:
-                return None
-            value = binding.value
-            if isinstance(value, FileView):
-                return value.digest if value.state == "layout" else None
-            return None
+        return _view_digest_of(self.pinned(bucket_key))
 
     def stats(self) -> dict:
         with self._lock:
@@ -519,6 +702,8 @@ class _Registry:
             self._views.clear()
             self._bindings.clear()
             self._variants.clear()
+            self._durable_scopes.clear()
+            self._durable_loaded.clear()
             self._retained = 0
 
     def _is_losable(self, bucket_key: tuple) -> bool:
@@ -582,11 +767,20 @@ def view_stats() -> dict:
     return _REGISTRY.stats()
 
 
-def reset_state() -> None:
-    """Test seam: forget every decision, binding and cached layout import. Production never calls it."""
+def reset_state(*, durable: bool = False) -> None:
+    """Test seam: forget every in-memory decision, binding and cached layout import.
+
+    ``durable=True`` also clears the configured durable binding ledger; production never calls it, while
+    a plain call simulates a process restart (RAM lost, persisted session bindings survive).
+    """
     _REGISTRY.clear()
     _builder_state["tried"] = False
     _builder_state["builder"] = None
+    if durable:
+        try:
+            binding_store.clear()
+        except binding_store.BindingStoreError as exc:
+            _LOGGER.warning("durable MP4 view binding clear failed: %s", exc)
 
 
 def file_identity(*, ref: str, file_key: str, total: int) -> tuple:
@@ -744,6 +938,8 @@ def transport_choice(*, ref: str, file_key: str, total: Any, offset: int,
     entry = _REGISTRY.pinned(pin_key)
     if entry == _IDENTITY:
         return TRANSPORT_IDENTITY
+    if isinstance(entry, BoundView):
+        return TRANSPORT_VIEW
     view = entry if isinstance(entry, FileView) else _REGISTRY.view(file_id)
     if view is not None:
         if _bound_view_is_viewable(view, session_id) and (blocks or view.state == "layout"):
@@ -783,6 +979,10 @@ def _window(offset: int, length: Optional[int], total: int) -> int:
     return max(0, end - int(offset))
 
 
+class ViewBindingError(RuntimeError):
+    """A durable view binding could not be reproduced; serving stored bytes would splice orders."""
+
+
 async def select_view(*, ref: str, file_key: str, total: int, offset: int,
                       length: Optional[int], fetch: Callable[[int, int], Awaitable[bytes]],
                       manager: Any,
@@ -807,8 +1007,32 @@ async def select_view(*, ref: str, file_key: str, total: int, offset: int,
     entry = _REGISTRY.pinned(pin_key)
     if entry == _IDENTITY:
         return None
-    view = entry if isinstance(entry, FileView) else _REGISTRY.view(file_id)
     offset = int(offset or 0)
+    if isinstance(entry, BoundView):
+        try:
+            served = await _recover_bound_view(
+                entry.digest, session_id=session_id, file_id=file_id, pin_key=pin_key,
+                ref=ref, file_key=file_key, offset=offset, length=length, total=total_int,
+                fetch=fetch, manager=manager, stream_kwargs=stream_kwargs)
+        except asyncio.CancelledError:
+            raise
+        except ViewBindingError:
+            raise
+        except Exception as exc:
+            raise ViewBindingError(
+                f"durable view recovery failed for {ref}: {type(exc).__name__}") from exc
+        if served is None or served.state != "layout":
+            raise ViewBindingError(f"durable view recovery produced no layout for {ref}")
+        try:
+            pinned = _REGISTRY.pin(pin_key, served)
+        except Exception as exc:
+            raise ViewBindingError(
+                f"durable view binding could not be retained for {ref}: {type(exc).__name__}") from exc
+        if not pinned:
+            raise ViewBindingError(f"durable view binding could not be retained for {ref}")
+        return _stream_view(served, offset=offset, length=length, total=total_int, fetch=fetch,
+                            manager=manager, file_key=file_key, stream_kwargs=stream_kwargs)
+    view = entry if isinstance(entry, FileView) else _REGISTRY.view(file_id)
     try:
         served = await _resolved_view(view, session_id=session_id, file_id=file_id,
                                        pin_key=pin_key, ref=ref, file_key=file_key, offset=offset,
@@ -827,9 +1051,54 @@ async def select_view(*, ref: str, file_key: str, total: int, offset: int,
         # A second connection of this session was answered from the stored file while this one was
         # waiting for the decision: those bytes went out first, so they are the representation.
         return None
-    _REGISTRY.pin(pin_key, served)  # the digest exists only now: record this view as the session's own
+    if not _REGISTRY.pin(pin_key, served):
+        _REGISTRY.pin(pin_key, _IDENTITY)
+        return None
     return _stream_view(served, offset=offset, length=length, total=total_int, fetch=fetch,
                         manager=manager, file_key=file_key, stream_kwargs=stream_kwargs)
+
+
+async def _recover_bound_view(expected: str, *, session_id: str, file_id: tuple, pin_key: tuple,
+                              ref: str, file_key: str, offset: int, length: Optional[int],
+                              total: int, fetch, manager,
+                              stream_kwargs: Optional[dict]) -> Optional[FileView]:
+    """Rebuild the layout for a durable session binding, bounded in the foreground, and verify it."""
+    view = _REGISTRY.view(file_id)
+    we_claim = False
+    if view is not None and view.state == "pending":
+        if view.claimant is None:
+            view, we_claim = _REGISTRY.claim(file_id, session_id)
+        else:
+            view = await _await_decision(view)
+            if view is None:
+                view, we_claim = _REGISTRY.claim(file_id, session_id)
+            elif view.state == "pending":
+                if view.claimant is None:
+                    view, we_claim = _REGISTRY.claim(file_id, session_id)
+                else:
+                    raise ViewBindingError(
+                        f"durable view decision is still in flight for {ref}")
+    elif view is None or view.state == "pending":
+        view, we_claim = _REGISTRY.claim(file_id, session_id)
+    if view is None:
+        return None
+    if view.state == "layout":
+        if view.digest != expected or view.header is None or view.layout is None:
+            raise ViewBindingError(f"durable layout digest mismatch for {ref}")
+        return view
+    if view.state != "pending":
+        raise ViewBindingError(f"durable view declined for {ref}: {view.reason}")
+    if not we_claim:
+        return None
+    await _decide(view, file_id=file_id, pin_key=pin_key, ref=ref, file_key=file_key,
+                  total=total, fetch=fetch, manager=manager,
+                  window=_window(offset, length, total), stream_kwargs=stream_kwargs or {},
+                  offset=offset, full_budget=True, fail_closed=True)
+    if view.state != "layout":
+        raise ViewBindingError(f"durable view unavailable for {ref}: {view.reason or view.state}")
+    if view.digest != expected or view.header is None or view.layout is None:
+        raise ViewBindingError(f"durable layout digest mismatch for {ref}")
+    return view
 
 
 async def _resolved_view(view: Optional[FileView], *, session_id: str, file_id: tuple,
@@ -846,7 +1115,6 @@ async def _resolved_view(view: Optional[FileView], *, session_id: str, file_id: 
     if view.state == "pending" and view.claimant == session_id:
         view = await _wait_or_veto(view)
     if view is not None and view.state == "layout":
-        _REGISTRY.pin(pin_key, view)
         return view
     # Nothing viewable for this read, so stored bytes go out: bind the session before the first byte,
     # whether the decision is somebody else's business or an unresolved wait of our own.
@@ -895,8 +1163,8 @@ async def _decide_head(*, session_id: str, file_id: tuple, pin_key: tuple, ref: 
                                     total=total, fetch=fetch, manager=manager,
                                     stream_kwargs=stream_kwargs)
     return await _decide(view, file_id=file_id, pin_key=pin_key, ref=ref, file_key=file_key,
-                         total=total, fetch=fetch, manager=manager, window=window, offset=offset,
-                         stream_kwargs=stream_kwargs or {})
+                         total=total, fetch=fetch, manager=manager, window=window,
+                         stream_kwargs=stream_kwargs or {}, offset=offset)
 
 
 async def _await_decision(view: FileView) -> Optional[FileView]:
@@ -945,7 +1213,8 @@ async def _resolve_layout(*, builder, buf: bytearray, status: str, payload_start
 
 async def _decide(view: FileView, *, file_id: tuple, pin_key: tuple, ref: str, file_key: str,
                   total: int, fetch: Callable[[int, int], Awaitable[bytes]], manager: Any,
-                  window: int, offset: int, stream_kwargs: dict) -> Optional[FileView]:
+                  window: int, stream_kwargs: dict, offset: int = 0,
+                  full_budget: bool = False, fail_closed: bool = False) -> Optional[FileView]:
     """Read the head through the ordinary block mechanism and ask the layout module about it.
 
     Either the file is published as a view, or it is published as ``none`` with a reason so nobody
@@ -953,17 +1222,19 @@ async def _decide(view: FileView, *, file_id: tuple, pin_key: tuple, ref: str, f
     take over.  The last case must still bind *this* session to the stored file: it is about to be
     served stored bytes, and a later decision for the same file may not switch it underneath.
 
-    ``budget`` separates the two ways a read can be too small for an index.  A read at the head is
-    charged to its own window, because those bytes are being delivered anyway and a bounded start must
-    leave the file decidable rather than prefetch what nobody asked for.  A read away from the head is
-    charged to the operator's head budget: its window can never contain the index at any size, so
-    clamping by the window would learn nothing and answer the reconnecting viewer from stored bytes --
-    gate38r B2, the splice this whole record exists to prevent.  Either way one head is read per file
-    per process, never more than the budget, and the blocks land in the ordinary cache.
+    ``budget`` separates the ways a read can be too small for an index.  A read that starts inside the
+    head is charged to its own window, because those bytes are being delivered anyway and a bounded
+    start must leave the file decidable rather than prefetch what nobody asked for.  A read away from
+    the head, and a foreground recovery of a durable binding, are charged to the operator's configured
+    head budget: their window can never contain the index at any size, so clamping by it would judge
+    nothing and answer a reconnecting viewer from stored bytes -- gate38r B2, the splice this record
+    exists to prevent.  Either way one head is read per file per process, never more than the budget,
+    and the blocks land in the ordinary cache.
     """
     builder = _layout_builder()
     block = int(getattr(manager, "block_size", 0) or 0)
-    budget = min(prefix_budget_bytes(), window) if offset <= 0 else prefix_budget_bytes()
+    configured = prefix_budget_bytes()
+    budget = configured if (full_budget or int(offset or 0) > 0) else min(configured, window)
     if builder is None or block <= 0:
         return _decline(file_id, view,
                         "no-layout-module" if builder is None else "no-block-size")
@@ -971,12 +1242,15 @@ async def _decide(view: FileView, *, file_id: tuple, pin_key: tuple, ref: str, f
     try:
         status, payload_start = await _head_prefix(
             buf, manager=manager, file_key=file_key, total=total, fetch=fetch,
-            stream_kwargs=stream_kwargs, budget=budget, ceiling=prefix_budget_bytes())
+            stream_kwargs=stream_kwargs, budget=budget, ceiling=configured)
         outcome, layout, source_start, reason = await _resolve_layout(
             builder=builder, buf=buf, status=status, payload_start=payload_start, total=total,
             budget=budget, ref=ref, file_key=file_key, fetch=fetch, manager=manager,
             stream_kwargs=stream_kwargs)
         if outcome == "inconclusive":
+            if fail_closed:
+                _REGISTRY.release(file_id, view)
+                return None
             return _inconclusive(file_id, view, pin_key)
         if outcome != "layout" or layout is None:
             return _decline(file_id, view, reason)
@@ -998,6 +1272,10 @@ async def _decide(view: FileView, *, file_id: tuple, pin_key: tuple, ref: str, f
     # entry aged out.  The binding is written first so no further connection of that session can slip
     # into the view between the two statements.
     keep_stored = view.veto or _REGISTRY.pinned(pin_key) == _IDENTITY
+    if keep_stored and fail_closed:
+        _REGISTRY.publish(file_id, view, state="layout", digest=digest, layout=layout,
+                          header=layout.header, spans=runs)
+        raise ViewBindingError(f"durable view claim conflicted with stored bytes for {ref}")
     if keep_stored:
         _REGISTRY.pin(pin_key, _IDENTITY)
     _REGISTRY.publish(file_id, view, state="layout", digest=digest, layout=layout,

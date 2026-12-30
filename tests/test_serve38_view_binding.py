@@ -14,7 +14,9 @@ from __future__ import annotations
 import asyncio
 import importlib.util
 import os
+import shutil
 import sys
+import tempfile
 import types
 import unittest
 from pathlib import Path
@@ -78,6 +80,8 @@ class _Base(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self) -> None:
         playback_view.reset_state()
         self.addCleanup(playback_view.reset_state)
+        self.binding_dir = tempfile.mkdtemp(prefix="mp4-view-bindings-")
+        self.addCleanup(shutil.rmtree, self.binding_dir, ignore_errors=True)
         self.module = _load_double()
         # pad=BLOCK puts a free box ahead of moov, so the head spans two source blocks: a decision
         # then genuinely takes time and a reader has something to wait for.
@@ -89,8 +93,12 @@ class _Base(unittest.IsolatedAsyncioTestCase):
             max_cache_bytes=8 * 1024 * 1024, cache_ttl_seconds=120.0,
             download_timeout_seconds=30.0, timeout_retries=0, error_retries=0)
         self.addCleanup(self.mgr.close)
-        self.env = patch.dict(os.environ, {playback_view.FLAG_ENABLED: "true",
-                                           playback_view.FLAG_DECIDE_WAIT: "5"})
+        self.env = patch.dict(os.environ, {
+            playback_view.FLAG_ENABLED: "true",
+            playback_view.FLAG_DECIDE_WAIT: "5",
+            playback_view.binding_store.FLAG_BINDING_PATH:
+                os.path.join(self.binding_dir, "bindings.json"),
+        })
         self.env.start()
         self.addCleanup(self.env.stop)
 

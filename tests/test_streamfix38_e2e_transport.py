@@ -155,8 +155,8 @@ class TestALostBindingIsRevalidated(_Transport):
 
     async def test_a_lost_binding_is_revalidated_instead_of_spliced(self):
         etag = await self._bound_view()
-        # A restart or an eviction: the player still holds a header the registry no longer has.
-        playback_view.reset_state()
+        # A total loss (expired/cleared ledger): the player still holds a header the registry no longer has.
+        playback_view.reset_state(durable=True)
         status, headers, body, _elapsed, _reads = await self._get(self._window(4, 1), if_range=etag)
         self.assertEqual(
             status, 200,
@@ -170,14 +170,52 @@ class TestALostBindingIsRevalidated(_Transport):
 
     async def test_repeated_loss_of_the_same_binding_revalidates_identically(self):
         first = await self._bound_view()
-        playback_view.reset_state()
+        playback_view.reset_state(durable=True)
         _s, headers, body, _e, _r = await self._get(self._window(4, 1), if_range=first)
         self.assertEqual(headers.get("etag"), first)
-        playback_view.reset_state()
+        playback_view.reset_state(durable=True)
         _s2, headers2, body2, _e2, _r2 = await self._get(self._window(6, 1), if_range=first)
         self.assertEqual(_s2, 200)
         self.assertEqual(headers2.get("etag"), first)
         self.assertEqual(body2, body, "the same file produced two whole representations in one process")
+
+    async def test_a_ram_loss_alone_preserves_the_binding_for_clients_without_if_range(self):
+        etag = await self._bound_view()
+        playback_view.reset_state()
+        self.source.requests.clear()
+        begin = self.head_len + 4 * CHUNK
+        status, headers, body, _elapsed, reads = await self._get(self._window(4, 1))
+        self.assertEqual(status, 206)
+        self.assertEqual(headers.get("content-range"),
+                         f"bytes {begin}-{begin + CHUNK - 1}/{self.total}")
+        self.assertEqual(body, self.virtual()[begin:begin + CHUNK],
+                         "a narrow seek after RAM loss returned stored bytes to a view watcher")
+        self.assertEqual(headers.get("etag"), etag)
+        self.assertLessEqual(self.source.bytes_read,
+                             min(self.total, playback_view.prefix_budget_bytes()) + CHUNK + 2 * BLOCK)
+
+    async def test_a_wide_seek_after_ram_loss_recovers_without_a_validator(self):
+        etag = await self._bound_view()
+        playback_view.reset_state()
+        self.source.requests.clear()
+        begin = self.head_len + 4 * CHUNK
+        length = 40 * CHUNK
+        self.assertGreater(length, playback_view.SMALL_PROBE_BYTES)
+        status, headers, body, _elapsed, reads = await self._get(self._window(4, 40))
+        self.assertEqual(status, 206)
+        self.assertEqual(body, self.virtual()[begin:begin + length])
+        self.assertEqual(headers.get("etag"), etag)
+
+    async def test_an_identity_binding_survives_ram_loss_and_blocks_a_later_wide_seek(self):
+        begin = self.head_len + 4 * CHUNK
+        _s, headers, body, _e, _r = await self._get(self._window(4, 1))
+        self.assertEqual(body, self.file["bytes"][begin:begin + CHUNK])
+        self.assertIsNone(headers.get("etag"))
+        playback_view.reset_state()
+        _s2, headers2, body2, _e2, _r2 = await self._get(self._window(4, 40))
+        self.assertEqual(body2, self.file["bytes"][begin:begin + 40 * CHUNK],
+                         "an identity-bound session was switched to the view after RAM loss")
+        self.assertIsNone(headers2.get("etag"))
 
     async def test_a_matching_validator_still_streams_its_range(self):
         # The fix must not blunt the ordinary path: a validator that does match keeps its 206.
@@ -214,7 +252,7 @@ class TestTheWholeResponseStaysStreaming(_Transport):
 
     async def _open_whole_response(self):
         etag = await self._bound_view()
-        playback_view.reset_state()
+        playback_view.reset_state(durable=True)
         self.source.requests.clear()
         response = await self._response(self._window(4, 1), if_range=etag)
         self.assertEqual(response.status_code, 200)
@@ -340,7 +378,7 @@ class TestPlaybackResponsesAreCacheInvisible(_Transport):
 
     async def test_the_whole_response_advertises_them_too(self):
         etag = await self._bound_view()
-        playback_view.reset_state()
+        playback_view.reset_state(durable=True)
         _s, headers, _b, _e, _r = await self._get(self._window(4, 1), if_range=etag)
         self._assert_uncached(headers)
 

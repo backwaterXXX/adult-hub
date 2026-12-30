@@ -23,7 +23,9 @@ import asyncio
 import importlib.util
 import inspect as inspect_module
 import os
+import shutil
 import sys
+import tempfile
 import time
 import types
 import unittest
@@ -135,6 +137,8 @@ class _Base(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self) -> None:
         playback_view.reset_state()
         self.addCleanup(playback_view.reset_state)
+        self.binding_dir = tempfile.mkdtemp(prefix="mp4-view-bindings-")
+        self.addCleanup(shutil.rmtree, self.binding_dir, ignore_errors=True)
         self.module = self._load_double()
         self.file = self._build_file()
         self.total = len(self.file["bytes"])
@@ -174,6 +178,8 @@ class _Base(unittest.IsolatedAsyncioTestCase):
             playback_view.FLAG_ENABLED: self.flag,
             playback_view.FLAG_DECIDE_WAIT: "5",
             playback_view.FLAG_PREFIX_BUDGET: str(4 * 1024 * 1024),
+            playback_view.binding_store.FLAG_BINDING_PATH:
+                os.path.join(self.binding_dir, "bindings.json"),
             "TELEGRAM_PARALLEL_STREAM_ENABLED": "true",
             "PLAYBACK_PRIORITY_ENABLED": "false",
         }

@@ -198,25 +198,56 @@ class TestAReconnectingSeekIsNotGuessedAt(_Fix):
         _s, _h, body, _e, _r = await self._get(self._window(4, 1))
         self.assertEqual(body, self.virtual()[begin:begin + CHUNK])
 
-    async def test_a_narrow_seek_alone_does_not_buy_a_head_read(self):
-        """The limit, stated rather than hidden.
+    async def test_a_narrow_seek_after_a_lost_binding_recovers_the_view(self):
+        """B2 with durable identity: a narrow seek after RAM loss rebuilds the bound view in the foreground.
 
-        B2 is closed for every read whose window can carry a verdict, and for a client holding the
-        validator this route publishes (an uncomparable ``If-Range`` is a whole 200, never a spliced 206).
-        A player that kept view bytes, presents no validator and asks for less than a probe is the case no
-        in-process state survives; buying a head read for every narrow seek of an unknown file would tax
-        ordinary traffic to close it, so ``fix38r-result.md`` carries it as the residual risk that keeps
-        activation gated on proof of stable session/If-Range clients.
+        The durable session record says this viewer was already served the view digest; a client
+        without ``If-Range`` asking for one chunk after a restart must not be handed stored bytes.
+        The recovery is paid from the same bounded prefix budget as any first decision, only on the
+        request that needs it, never as a background prefetch.
         """
-        await self._bound_view()
+        etag = await self._bound_view()
         playback_view.reset_state()
         self.source.requests.clear()
-        status, headers, body, _e, _reads = await self._get(self._window(4, 1))
+        status, headers, body, _e, reads = await self._get(self._window(4, 1))
+        begin = self.head_len + 4 * CHUNK
         self.assertEqual(status, 206)
-        self.assertEqual(body, self.file["bytes"][self.head_len + 4 * CHUNK:][:CHUNK])
-        self.assertLessEqual(self.source.bytes_read, 2 * BLOCK,
-                             "a probe-sized seek went hunting for a head it cannot fit in its window")
+        self.assertEqual(headers.get("content-range"),
+                         f"bytes {begin}-{begin + CHUNK - 1}/{self.total}")
+        self.assertEqual(body, self.virtual()[begin:begin + CHUNK],
+                         "a narrow seek after RAM loss was answered from the stored file")
+        self.assertNotEqual(body, self.file["bytes"][begin:begin + CHUNK])
+        self.assertEqual(headers.get("etag"), etag)
+        head_budget = min(self.total, playback_view.prefix_budget_bytes())
+        self.assertLessEqual(self.source.bytes_read, head_budget + CHUNK + 2 * BLOCK,
+                             f"a narrow recovery cost {self.source.bytes_read} B")
+
+    async def test_a_fresh_narrow_seek_buys_no_head_read_and_stays_stored(self):
+        """A narrow request with no durable binding is still the shipped stored read."""
+        self.source.requests.clear()
+        status, headers, body, _e, reads = await self._get(self._window(4, 1))
+        begin = self.head_len + 4 * CHUNK
+        self.assertEqual(status, 206)
+        self.assertEqual(body, self.file["bytes"][begin:begin + CHUNK])
         self.assertIsNone(headers.get("etag"))
+        self.assertEqual(playback_view.view_stats()["file_views"], 0)
+        self.assertLessEqual(self.source.bytes_read, CHUNK + 2 * BLOCK,
+                             "a fresh narrow seek went hunting for a head it cannot fit in its window")
+
+    async def test_a_persisted_identity_binding_keeps_a_wide_seek_on_stored_bytes(self):
+        """A session first handed stored bytes remains stored after RAM loss, even for a wide seek."""
+        begin = self.head_len + 4 * CHUNK
+        status, headers, body, _e, _r = await self._get(self._window(4, 1))
+        self.assertEqual(status, 206)
+        self.assertEqual(body, self.file["bytes"][begin:begin + CHUNK])
+        self.assertIsNone(headers.get("etag"))
+        playback_view.reset_state()
+        _s2, headers2, body2, _e2, _r2 = await self._get(self._window(4, 40))
+        self.assertEqual(body2, self.file["bytes"][begin:begin + 40 * CHUNK],
+                         "a session served stored bytes was moved onto the view after RAM loss")
+        self.assertIsNone(headers2.get("etag"))
+        self.assertNotIn("layout", playback_view.view_stats()["states"],
+                         "a durable stored binding still let the file decide a view for this session")
 
 
 # --------------------------------------------------------------------------------------------- B3
@@ -337,6 +368,46 @@ class TestOneRecordPerViewer(_Fix):
         status, _h, body, _e, _r = await self._get(self._window(4, 1), if_range=etag)
         self.assertEqual(status, 200, "a token whose file identity is in dispute was answered with a 206")
         self.assertEqual(body, self.virtual(), "the dispute was settled in favour of the stored file")
+
+
+class TestDurableBindingFailsClosed(_Fix):
+    """B2 durable security: an unreadable/unwritable ledger never lets view bytes out unbound."""
+
+    async def test_a_view_that_cannot_be_persisted_is_not_served(self):
+        blocked = os.path.join(self.binding_dir, "as-directory")
+        os.makedirs(blocked)
+        with patch.dict(os.environ, {
+            playback_view.binding_store.FLAG_BINDING_PATH: blocked,
+        }):
+            playback_view.reset_state()
+            status, headers, body, _e, _reads = await self._get(self.start_range)
+        self.assertEqual(status, 206)
+        self.assertEqual(body, self.file["bytes"][:self.start_len],
+                         "a view was served although its durable binding could not be written")
+        self.assertIsNone(headers.get("etag"),
+                          "a validator was advertised for an unpersisted view binding")
+
+    async def test_a_bound_view_that_cannot_be_reproduced_is_not_replaced_by_stored_bytes(self):
+        from fastapi import HTTPException
+        etag = await self._bound_view()
+        bucket = self._session_bucket()
+        # A durable record whose digest no longer matches the file bytes after a restart.
+        playback_view._REGISTRY.unpin(bucket)
+        playback_view._REGISTRY._views.clear()
+        playback_view._REGISTRY._retained = 0
+        file_hash = playback_view.binding_store.file_key_hash(bucket[1], bucket[2], int(bucket[3]))
+        scope = playback_view.binding_store.scope_key(bucket[0], bucket[1], int(bucket[3]))
+        playback_view.binding_store.bind(scope, file_hash, "0000000000000000")
+        playback_view.reset_state()
+        self.source.requests.clear()
+        with self.assertRaises(HTTPException) as caught:
+            await self._get(self._window(4, 1), if_range=etag)
+        self.assertEqual(caught.exception.status_code, 502,
+                         "an unreproducible durable binding fell through to stored bytes")
+        self.assertLessEqual(
+            self.source.bytes_read,
+            min(self.total, playback_view.prefix_budget_bytes()) + 2 * BLOCK,
+            "an unreproducible binding read more than the bounded foreground head")
 
 
 if __name__ == "__main__":

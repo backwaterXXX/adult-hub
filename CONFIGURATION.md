@@ -59,6 +59,8 @@ Configure these settings in `.env` or Compose only when tuning specific performa
 | `TELEGRAM_STREAM_CACHE_TTL_SECONDS`| `300` | Cache lifetime for idle playback stream chunks (5 minutes). |
 | `PLAYBACK_BUFFER_HYSTERESIS_ENABLED` | `false` | Hold the adaptive read-ahead reserve instead of following each instantaneous sample: deeper right away, shallower only after a confirmed dwell. Ships off (0.8.24) because its gain is measured in simulation only; the retire dwell reuses the governor's `background_resume_stable_seconds` (`15` by default). |
 | `MP4_VIEW_ENABLED` | `false` | Serve a self-identified playback session a view of the MP4 — same length and packet bytes, chunk offsets rewritten so the head plays in presentation order — instead of the stored byte order. Ships off (0.8.38); one name drives the whole mechanism and the resolver reads it per request, so either direction needs a recreate. |
+| `MP4_VIEW_BINDING_PATH` | `/data/cache/mp4-view-bindings.json` | Durable hashed per-session representation ledger for the safe MP4 view, on the persistent data volume; fail-closed when unreadable or unwritable. |
+| `MP4_VIEW_BINDING_TTL_SECONDS` | `21600` | Fixed lifetime of one durable view binding (6 hours; bounded `0.05..604800`); repeating the same binding does not refresh it. |
 | `TELEGRAM_DOWNLOAD_BLOCK_TIMEOUT_SECONDS` | `45` | Per-block stall timeout; failed blocks retry immediately. |
 | `TELEGRAM_SESSION_PATH` | `/data/telegram.session` | MTProto session database path (falls back to legacy `/cache/telegram.session` if present). |
 | `TELEGRAM_SIGNATURE_CHANNEL` | `""` | Telegram handle used in video captions to detect cast lists. |
@@ -119,6 +121,19 @@ arrives after a restart is judged from the file rather than guessed, a request t
 is bound to the stored answer it gave, and a read that names no session is fixed by its first response and
 is never handed a validator it could not honour.  That is why switching the name either way is a recreate
 and not a mid-stream change.
+
+Named sessions also keep their chosen representation in a small opaque ledger on the persistent data
+volume (`MP4_VIEW_BINDING_PATH`, default `/data/cache/mp4-view-bindings.json`) so a resolver restart or
+RAM eviction does not move a client without `If-Range` to the other byte order.  A record holds only a
+hash of the session/file identity and either `identity` or the 16-hex view digest, expires after
+`MP4_VIEW_BINDING_TTL_SECONDS` (default `21600`, bounded to `0.05..604800`; a repeat of the same value
+does not slide the expiry), and the ledger is capped at 8192 entries (earliest expiry evicted first).
+Writes are atomic and fail closed: if the ledger cannot be read or written, a new view binding is refused
+and stored bytes are served, and a session already bound to a view gets an error rather than a silent
+switch if that view cannot be reproduced.  Recovering a lost layout reads the head in the foreground on
+the request that needs it, bounded by `MP4_VIEW_PREFIX_BUDGET` (default 4 MiB), and never prefetches in
+the background.  Short per-process scope caches (5 s, at most 512 scopes) avoid ledger I/O on Range
+requests while still observing expiry and updates from another resolver process.
 
 The resolver reads the name from its own process environment while it plans a read, so the operator's
 route is: set `MP4_VIEW_ENABLED=true` in the deployment `.env`, then recreate the resolver
