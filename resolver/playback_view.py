@@ -875,9 +875,10 @@ async def _decide_head(*, session_id: str, file_id: tuple, pin_key: tuple, ref: 
     # Only a probe is answered without judging the file, and it is bound to the stored answer so that no
     # later decision moves it.  A seek judges too: the bytes a reconnecting viewer was served before this
     # process knew nothing about the file are unknowable, so the representation has to come from the file
-    # itself, where a restart gives the same answer as the process it replaced (gate38r B2).  The head it
-    # reads is clamped to the requested window below, so a read that cannot fit a verdict in its own bytes
-    # stays inconclusive rather than prefetching.
+    # itself, where a restart gives the same answer as the process it replaced (gate38r B2).  Only a read
+    # that starts inside the head is clamped to its own window below: away from the head the requested
+    # bytes can never contain the index, so clamping by them would judge nothing and simply re-open the
+    # splice this is meant to close.
     if window <= SMALL_PROBE_BYTES:
         _REGISTRY.pin(pin_key, _IDENTITY)
         return None
@@ -894,7 +895,7 @@ async def _decide_head(*, session_id: str, file_id: tuple, pin_key: tuple, ref: 
                                     total=total, fetch=fetch, manager=manager,
                                     stream_kwargs=stream_kwargs)
     return await _decide(view, file_id=file_id, pin_key=pin_key, ref=ref, file_key=file_key,
-                         total=total, fetch=fetch, manager=manager, window=window,
+                         total=total, fetch=fetch, manager=manager, window=window, offset=offset,
                          stream_kwargs=stream_kwargs or {})
 
 
@@ -944,17 +945,25 @@ async def _resolve_layout(*, builder, buf: bytearray, status: str, payload_start
 
 async def _decide(view: FileView, *, file_id: tuple, pin_key: tuple, ref: str, file_key: str,
                   total: int, fetch: Callable[[int, int], Awaitable[bytes]], manager: Any,
-                  window: int, stream_kwargs: dict) -> Optional[FileView]:
+                  window: int, offset: int, stream_kwargs: dict) -> Optional[FileView]:
     """Read the head through the ordinary block mechanism and ask the layout module about it.
 
     Either the file is published as a view, or it is published as ``none`` with a reason so nobody
     parses the same head again, or nothing was learned and the claim is released for another read to
     take over.  The last case must still bind *this* session to the stored file: it is about to be
     served stored bytes, and a later decision for the same file may not switch it underneath.
+
+    ``budget`` separates the two ways a read can be too small for an index.  A read at the head is
+    charged to its own window, because those bytes are being delivered anyway and a bounded start must
+    leave the file decidable rather than prefetch what nobody asked for.  A read away from the head is
+    charged to the operator's head budget: its window can never contain the index at any size, so
+    clamping by the window would learn nothing and answer the reconnecting viewer from stored bytes --
+    gate38r B2, the splice this whole record exists to prevent.  Either way one head is read per file
+    per process, never more than the budget, and the blocks land in the ordinary cache.
     """
     builder = _layout_builder()
     block = int(getattr(manager, "block_size", 0) or 0)
-    budget = min(prefix_budget_bytes(), window)
+    budget = min(prefix_budget_bytes(), window) if offset <= 0 else prefix_budget_bytes()
     if builder is None or block <= 0:
         return _decline(file_id, view,
                         "no-layout-module" if builder is None else "no-block-size")

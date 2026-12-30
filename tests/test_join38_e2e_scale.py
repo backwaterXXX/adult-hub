@@ -585,12 +585,21 @@ class TestContinuityOfRepresentation(_Scale):
         begin, length = self._window_at(chunk, 4)
         self.assertGreater(length, playback_view.SMALL_PROBE_BYTES,
                            "the window stopped being one that can carry a verdict")
+        self.assertLess(length, self.file["head_len"],
+                        "the window now holds the index, so this stopped being a bounded seek")
+        spent_before = self.source.bytes_read
         _s, headers, body, _e, _r = await self._get(self._range(begin, length), session_id=sid)
         self.assertEqual(body, self._view_bytes(begin, length),
                          "a reconnecting seek was answered from the stored file after a view")
         self.assertEqual(headers.get("etag"),
                          playback_view.session_etag(ref=e2e.REF, total=self.total, session_id=sid))
         self.assertEqual(self._stats()["states"], {"layout": 1})
+        # The verdict is bought with the operator's head budget, never with the window: at this offset the
+        # requested bytes cannot contain the index at any size, so the bound that stops a bounded *start*
+        # from prefetching would leave a reconnecting viewer spliced.  One head, then ordinary payload.
+        self.assertLessEqual(self.source.bytes_read - spent_before,
+                             length + playback_view.prefix_budget_bytes() + 2 * PROD_BLOCK,
+                             "recovering the order cost more than one head budget plus the window")
         _s2, _h2, head, _e2, _r2 = await self._get(self._range(0, 4096), session_id=sid)
         self.assertEqual(head, self.head[:4096],
                          "the recovered session was served stored bytes for its next request")
