@@ -2284,3 +2284,343 @@ def attention_digest(conn, *, hours: int = 24, limit: int = 20) -> dict[str, Any
         "failed": int(failed),
         "needs_attention": bool(grouped),
     }
+
+# --------------------------------------------------------------------------- #
+# Catalog failures: a counted fate instead of a log line
+# --------------------------------------------------------------------------- #
+
+#: :mod:`common.catalog_audit` counts a failing check and logs it, and the count is gone the
+#: moment the next run replaces the report. A damage that names a film can be given a fate in
+#: this journal: one row per ``(video_id, cause)``, saying what the film is missing and what
+#: the automation will not do about it. Nothing here writes the catalog, and nothing here
+#: asks a person for a decision - the rows are history, not work.
+CATALOG_FATE_KIND = "catalog_failure"
+CATALOG_FATE_ACTOR = "catalog-fate"
+CATALOG_FATE_RELEASER = "catalog-fate:closed"
+
+#: One rule id per cause, so ``cause`` is part of the *indexed* predicate
+#: (``automation_decisions_rule`` on ``rule_id``, ``automation_decisions_video`` on
+#: ``video_id``) rather than a key buried in ``details`` that every question would have to
+#: scan the journal to read. These ids are deliberately absent from :data:`RULES`: they are
+#: not switches an operator turns and not evaluations of a claim, and every rule the engine
+#: ships has to be classified in :mod:`common.automation_attention`, which this module does
+#: not own.
+CATALOG_FATE_RULE_IDS = {
+    "identity_split": "defer.catalog_identity_split",
+    "credit_unclaimed": "defer.catalog_credit_unclaimed",
+}
+CATALOG_FATE_CAUSES = tuple(CATALOG_FATE_RULE_IDS)
+
+#: The class a fate is filed under, and what a person is told. A fate row carries no
+#: ``proposal_id``, no ``automation_proposal_state`` row and ``changed = false``, so it
+#: cannot join the queue the panel reads: a catalog failure waits for the catalog to change,
+#: exactly like the source fates :mod:`common.external_metadata` files.
+CATALOG_FATE_CLASS = "waiting"
+CATALOG_FATE_STEPS = {
+    "identity_split": (
+        "a credit on this film answers to two identities, and the automation does not choose"
+        " which person was meant",
+        "merge or separate the identities; the film stays watchable either way"),
+    "credit_unclaimed": (
+        "a credit on this film names nobody the catalogue claims, so no profile page holds it",
+        "add the profile or correct the credit; nothing is written on its own"),
+}
+
+#: How many films one cause may hold open at once. The journal is append-only, so an
+#: unbounded per-film fate for a damage that sits on hundreds of films is the "hundreds of
+#: rows for one outage" the first attempt was refused for; the ceiling keeps the rows
+#: proportional and reports the rest as skipped instead of dropping them quietly.
+CATALOG_FATE_MAX_OPEN = 25
+CATALOG_FATE_BATCH = 10
+CATALOG_FATE_DETAIL_NAMES = 4
+CATALOG_FATE_NOTE_MAX = 160
+CATALOG_FATE_NOTE_TAIL = "; no write, no proposal, no reviewer"
+#: Where each cause's pass stopped, so the next run resumes behind that film instead of
+#: rereading the head of the population. At most one entry per cause is remembered, so the
+#: row cannot grow with the catalog.
+CATALOG_FATE_CURSOR_KEY = "catalog_audit_fate_after"
+CATALOG_FATE_CURSOR_CAUSES = max(1, len(CATALOG_FATE_RULE_IDS))
+#: How many films one read of the unresolved view names, whatever the row count says.
+CATALOG_FATE_SAMPLE_FILMS = 6
+
+
+def _fate_checks() -> dict[str, str]:
+    """Which audit check stands behind each cause, read from the audit's own table."""
+    from common import catalog_audit
+
+    return {cause: check for check, cause in catalog_audit.FATE_CAUSES.items()}
+
+
+def _decode_catalog_fate_cursors(value: Any) -> dict[str, str]:
+    if not isinstance(value, str):
+        return {}
+    try:
+        body = json.loads(value)
+    except ValueError:
+        return {}
+    if not isinstance(body, dict):
+        return {}
+    return {cause: str(body[cause]) for cause in CATALOG_FATE_RULE_IDS
+            if isinstance(body.get(cause), str) and body[cause]}
+
+
+def catalog_fate_cursors(conn) -> dict[str, str]:
+    """Every stored fate-pass position; absent or unreadable is no position at all."""
+    try:
+        row = conn.execute("SELECT value FROM meta WHERE key = %s",
+                           (CATALOG_FATE_CURSOR_KEY,)).fetchone()
+    except Exception:
+        return {}
+    return _decode_catalog_fate_cursors(row[0] if row is not None else None)
+
+
+def catalog_fate_cursor(conn, cause: str) -> str:
+    """The film id this cause's next pass resumes behind; ``""`` is the head."""
+    return catalog_fate_cursors(conn).get(str(cause or "")) or ""
+
+
+def _write_catalog_fate_cursors(conn, cursors: dict[str, str]) -> None:
+    keep = [(cause, cursors[cause]) for cause in CATALOG_FATE_CAUSES
+            if cursors.get(cause)][:CATALOG_FATE_CURSOR_CAUSES]
+    conn.execute("INSERT INTO meta (key, value) VALUES (%s, %s)"
+                 " ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value",
+                 (CATALOG_FATE_CURSOR_KEY, json.dumps(dict(keep), ensure_ascii=False)))
+
+
+def _store_catalog_fate_cursor(conn, cause: str, video_id: str) -> None:
+    if not str(video_id or ""):
+        return
+    cursors = catalog_fate_cursors(conn)
+    cursors[cause] = str(video_id)
+    _write_catalog_fate_cursors(conn, cursors)
+
+
+def _forget_catalog_fate_cursor(conn, cause: str) -> None:
+    cursors = catalog_fate_cursors(conn)
+    if cause not in cursors:
+        return
+    cursors.pop(cause, None)
+    _write_catalog_fate_cursors(conn, cursors)
+
+
+def open_catalog_fate(conn, *, video_id: str, cause: str) -> dict[str, Any] | None:
+    """The fate row this film and this cause already hold open, if there is one.
+
+    Asked with the two indexed columns and nothing else - no ``details->>`` predicate - so
+    one question costs one indexed lookup whatever the journal holds.
+    """
+    rule_id = CATALOG_FATE_RULE_IDS.get(str(cause or ""))
+    if rule_id is None or not str(video_id or ""):
+        return None
+    row = conn.execute(
+        "SELECT decision_id, at FROM automation_decisions"
+        " WHERE video_id = %s AND rule_id = %s AND reverted_at IS NULL"
+        " ORDER BY at DESC, decision_id DESC LIMIT 1",
+        (str(video_id), rule_id)).fetchone()
+    return None if row is None else {"decision_id": int(row[0]), "at": row[1]}
+
+
+def open_catalog_fate_rows(conn, *, cause: str) -> int:
+    """How many films this cause holds open right now."""
+    rule_id = CATALOG_FATE_RULE_IDS.get(str(cause or ""))
+    if rule_id is None:
+        return 0
+    row = conn.execute("SELECT count(*) FROM automation_decisions"
+                       " WHERE rule_id = %s AND reverted_at IS NULL", (rule_id,)).fetchone()
+    return int(row[0] or 0)
+
+
+def _catalog_fate_details(cause: str, subject: dict[str, Any], *, reported: int,
+                          audit_at: str, recheck_seconds: int) -> dict[str, Any]:
+    names = [str(one) for one in subject.get("names") or ()]
+    step = CATALOG_FATE_STEPS[cause][0]
+    return {
+        "cause": cause, "check": _fate_checks()[cause], "class": CATALOG_FATE_CLASS,
+        "reported": int(reported), "audit_generated_at": audit_at,
+        "names": names[:CATALOG_FATE_DETAIL_NAMES], "name_count": len(names),
+        "recheck_seconds": int(recheck_seconds),
+        "note": (f"{cause}: {step} ({len(names)} credit name(s) on this film)"
+                 f"{CATALOG_FATE_NOTE_TAIL}")[:CATALOG_FATE_NOTE_MAX],
+    }
+
+
+def _catalog_fate_reason(cause: str, reported: int) -> str:
+    step, action = CATALOG_FATE_STEPS[cause]
+    return (f"Catalog audit filed this as a failure on one film: {step}. It waits for the"
+            f" catalog to change and is re-audited on the next pass"
+            f" ({reported} group(s) reported); {action}.")
+
+
+def _insert_catalog_fate(conn, *, subject: dict[str, Any], cause: str, reported: int,
+                         audit_at: str, recheck_seconds: int) -> int:
+    row = conn.execute(
+        "INSERT INTO automation_decisions (proposal_id, video_id, kind, rule_id,"
+        " rule_version, decision, outcome, reason, changed, details, actor)"
+        " VALUES (NULL, %s, %s, %s, 1, 'defer', 'closed', %s, false, %s::jsonb, %s)"
+        " RETURNING decision_id",
+        (str(subject["video_id"]), CATALOG_FATE_KIND, CATALOG_FATE_RULE_IDS[cause],
+         _catalog_fate_reason(cause, reported)[:500],
+         json.dumps(_catalog_fate_details(cause, subject, reported=reported,
+                                          audit_at=audit_at,
+                                          recheck_seconds=recheck_seconds),
+                    sort_keys=True, ensure_ascii=False, default=str),
+         CATALOG_FATE_ACTOR)).fetchone()
+    return 0 if row is None else int(row[0])
+
+
+def _file_catalog_fate_cause(conn, cause: str, *, reported: int, batch: int,
+                             max_open: int, dry_run: bool, audit_at: str,
+                             recheck_seconds: int) -> dict[str, Any]:
+    """One cause's page of films: file what is new, step past what is already named."""
+    from common import catalog_audit
+
+    before = catalog_fate_cursor(conn, cause)
+    size = max(1, min(int(batch), catalog_audit.MAX_SUBJECT_LIMIT))
+    subjects = catalog_audit.failure_subjects(conn, cause=cause, after=before, limit=size)
+    reserved = open_catalog_fate_rows(conn, cause=cause)
+    entry = {"cause": cause, "rule_id": CATALOG_FATE_RULE_IDS[cause],
+             "check": _fate_checks()[cause], "reported": int(reported),
+             "scanned": len(subjects), "filed": 0, "planned": 0, "already": 0,
+             "skipped": 0, "cursor": {"before": before, "after": before}}
+    for subject in subjects:
+        if open_catalog_fate(conn, video_id=str(subject["video_id"]), cause=cause):
+            entry["already"] += 1
+            continue
+        if reserved >= max_open:
+            entry["skipped"] += 1
+            continue
+        reserved += 1
+        if dry_run:
+            entry["planned"] += 1
+            continue
+        if _insert_catalog_fate(conn, subject=subject, cause=cause, reported=reported,
+                                audit_at=audit_at, recheck_seconds=recheck_seconds):
+            entry["filed"] += 1
+    if not dry_run:
+        # A full page is stepped over so the next pass starts behind it; a short or empty
+        # page returns the pass to the head, because rows that settled leave the selection
+        # by themselves and a film earlier in the keyset must not wait for a manual reset.
+        if len(subjects) >= size and subjects:
+            _store_catalog_fate_cursor(conn, cause, str(subjects[-1]["video_id"]))
+        else:
+            _forget_catalog_fate_cursor(conn, cause)
+        entry["cursor"]["after"] = catalog_fate_cursor(conn, cause)
+    entry["open_rows"] = open_catalog_fate_rows(conn, cause=cause)
+    entry["ceiling"] = int(max_open)
+    entry["ceiling_hit"] = entry["skipped"] > 0 or entry["open_rows"] >= int(max_open)
+    entry["class"] = CATALOG_FATE_CLASS
+    entry["retry"] = {"recheck_seconds": int(recheck_seconds),
+                      "step": "re-audited by the next catalog audit pass"}
+    entry["skip_step"] = CATALOG_FATE_STEPS[cause][1] if entry["ceiling_hit"] else ""
+    return entry
+
+
+def file_catalog_fates(conn, *, report: dict[str, Any] | None = None,
+                       batch: int = CATALOG_FATE_BATCH,
+                       max_open: int = CATALOG_FATE_MAX_OPEN,
+                       dry_run: bool = False) -> dict[str, Any]:
+    """Turn a failing catalog audit into counted fates, one film at a time.
+
+    Idempotent by ``(video_id, cause)``: a film that already holds an open fate for this
+    cause is stepped past, so ten passes over the same damage cost the same rows as one.
+    Bounded per cause by ``max_open``, and what the ceiling refuses is reported as skipped.
+    ``dry_run`` reads everything and writes nothing, the cursors included. Nothing here ever
+    sets ``reverted_at``: a fate stops being open when a person closes it or a repair pass
+    files the change - never because a counter happened to read zero on a later run.
+    """
+    from common import catalog_audit
+
+    if report is None:
+        report = catalog_audit.build_report(conn)
+    counts = catalog_audit.failing_counts(report)
+    recheck = int(getattr(catalog_audit, "DEFAULT_MAX_AGE_HOURS", 48)) * 3600
+    audit_at = str(report.get("generated_at") or "")
+    entries = []
+    for cause in catalog_audit.tracked_causes(report):
+        if cause not in CATALOG_FATE_RULE_IDS:
+            continue
+        entries.append(_file_catalog_fate_cause(
+            conn, cause, reported=int(counts.get(cause) or 0), batch=batch,
+            max_open=max_open, dry_run=bool(dry_run), audit_at=audit_at,
+            recheck_seconds=recheck))
+    out = {"dry_run": bool(dry_run), "failing": int(report.get("failing") or 0),
+           "causes": entries,
+           "filed": sum(int(one["filed"]) for one in entries),
+           "planned": sum(int(one["planned"]) for one in entries),
+           "skipped": sum(int(one["skipped"]) for one in entries),
+           "changed": False}
+    out["line"] = catalog_fate_line(out)
+    return out
+
+
+def catalog_fate_line(summary: dict[str, Any]) -> str:
+    """The log line a failing audit now ends with: a fate per cause, and its ceiling.
+
+    ``summary_line`` says a check failed; this says what became of it, so the worker log
+    answers "what happened to those two failures" without a database query.
+    """
+    entries = summary.get("causes") or []
+    if not entries:
+        if not summary.get("failing"):
+            return "catalog fate: nothing to track"
+        return "catalog fate: no failing check names a film"
+    parts = [f"{one['cause']} filed={one['filed']} open={one['open_rows']}/{one['ceiling']}"
+             f" skipped={one['skipped']}" for one in entries]
+    head = f"catalog fate: {summary['failing']} check(s)"
+    if summary.get("dry_run"):
+        head += f" would file {summary.get('planned', 0)}"
+    return f"{head} ({'; '.join(parts)})"
+
+
+def unresolved_catalog_fates(conn, *,
+                             max_open: int = CATALOG_FATE_MAX_OPEN) -> dict[str, Any]:
+    """Which catalog failures are still unresolved, read from the journal alone.
+
+    The tracking side of the audit: an operator asks this instead of digging through last
+    night's log line. It counts the open rows per cause, the films they name and how long the
+    oldest has waited, and it closes nothing - reading a state is not a way to change it.
+    """
+    causes = []
+    for cause in CATALOG_FATE_CAUSES:
+        row = conn.execute(
+            "SELECT count(*), count(DISTINCT video_id), min(at), max(at),"
+            f"       (array_agg(video_id ORDER BY at))[1:{CATALOG_FATE_SAMPLE_FILMS}]"
+            " FROM automation_decisions WHERE rule_id = %s AND reverted_at IS NULL",
+            (CATALOG_FATE_RULE_IDS[cause],)).fetchone()
+        open_rows = int(row[0] or 0) if row else 0
+        causes.append({"cause": cause, "rule_id": CATALOG_FATE_RULE_IDS[cause],
+                       "open_rows": open_rows,
+                       "films": int(row[1] or 0) if row else 0,
+                       "oldest_at": row[2] if row else None,
+                       "last_at": row[3] if row else None,
+                       "sample_video_ids": [str(one) for one in (row[4] or ())] if row else [],
+                       "ceiling": int(max_open),
+                       "needs_operator": open_rows >= int(max_open)})
+    return {"causes": causes,
+            "open_rows": sum(int(one["open_rows"]) for one in causes)}
+
+
+def close_catalog_fate(conn, *, video_id: str, cause: str,
+                       actor: str = "operator", reason: str = "") -> dict[str, Any]:
+    """Withdraw one film's fate by hand: the only way a fate row stops being open.
+
+    Deliberately unreachable from :func:`file_catalog_fates`. A later audit that stops
+    counting the damage leaves the row exactly as it was - that would be the automatic
+    "resolved" nobody asked for, and it would hide the fact that the catalog was broken while
+    a counter moved. ``reverted_by`` names who asked, which is what separates an override
+    from a journal row that aged out.
+    """
+    key = str(video_id or "").strip()
+    if not key:
+        raise ValueError("a video id is required to close a fate")
+    found = open_catalog_fate(conn, video_id=key, cause=cause)
+    if found is None:
+        return {"closed": 0, "video_id": key, "cause": str(cause or "")}
+    stamp = f"{CATALOG_FATE_RELEASER}:{str(actor or 'operator')[:80]}"
+    cur = conn.execute(
+        "UPDATE automation_decisions SET reverted_at = CURRENT_TIMESTAMP, reverted_by = %s"
+        " WHERE decision_id = %s AND reverted_at IS NULL",
+        (stamp[:120], int(found["decision_id"])))
+    return {"closed": int(getattr(cur, "rowcount", 0) or 0), "video_id": key,
+            "cause": str(cause or ""), "decision_id": int(found["decision_id"]),
+            "reason": str(reason or "")[:CATALOG_FATE_NOTE_MAX]}

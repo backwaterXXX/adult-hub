@@ -601,3 +601,98 @@ def summary_line(report: dict) -> str:
             f" ({', '.join(parts)}){tail}")
 
 
+
+# --------------------------------------------------------------------------- #
+# From a count to a fate: which films a failing check actually sits on
+# --------------------------------------------------------------------------- #
+
+#: The failing checks that name a film, and the cause a fate row carries for them. A
+#: check missing here stays a count and a log line: an artwork INFO or the age of a
+#: snapshot is not damage on an identifiable film, and inventing a subject for it would
+#: be a guess dressed up as a decision.
+FATE_CAUSES = {"duplicate_identities": "identity_split",
+               "unresolved_credits": "credit_unclaimed"}
+
+#: One keyset page of subjects, and the ceiling a caller may ask for.
+MAX_SUBJECT_LIMIT = 100
+
+
+def tracked_causes(report: dict) -> tuple[str, ...]:
+    """Which causes the failing checks of one report stand for, in a fixed order.
+
+    The gate is the one ``build_report`` already applies to ``failing`` - severity
+    ``error``/``warning`` with a count above zero - so a check that stopped failing stops
+    filing, and an INFO check (the inactive credits, missing artwork) never files a fate.
+    """
+    return tuple(FATE_CAUSES[one["key"]] for one in report["checks"]
+                 if one["key"] in FATE_CAUSES
+                 and one["severity"] in (ERROR, WARNING) and one["count"] > 0)
+
+
+def failing_counts(report: dict) -> dict[str, int]:
+    """How many groups/names the check behind each cause reported, keyed by cause.
+
+    The fate row carries this number so a journal entry says which incident it belongs to
+    instead of only naming the film: without it the row is a claim about a film that no
+    audit produced.
+    """
+    return {FATE_CAUSES[one["key"]]: int(one["count"]) for one in report["checks"]
+            if one["key"] in FATE_CAUSES and int(one["count"] or 0) > 0}
+
+
+def _split_name_keys(conn) -> list[str]:
+    """Spellings that answer to more than one canonical id, case- and space-folded.
+
+    The same table and the same multi-word filter as ``_duplicate_identities``: a
+    single-word name repeated across ids is two people sharing a short name, not a split.
+    """
+    return [str(row[0]) for row in conn.execute(
+        "SELECT lower(btrim(canonical_name)) FROM performer_stats"
+        " WHERE array_length(string_to_array(btrim(canonical_name), ' '), 1) > 1"
+        " GROUP BY 1 HAVING count(DISTINCT canonical_id) > 1 ORDER BY 1").fetchall()]
+
+
+def _unclaimed_name_keys(conn) -> list[str]:
+    """The credit strings ``unresolved_credits`` counts, from the audit's own read.
+
+    Asked of :func:`_unclaimed_credits` rather than re-derived here, so the fate and the
+    counter cannot drift into two different populations.
+    """
+    return [str(one["name"]).lower() for one in _unclaimed_credits(conn)[0]]
+
+
+def _cause_keys(conn, cause: str) -> list[str]:
+    if cause == "identity_split":
+        return _split_name_keys(conn)
+    if cause == "credit_unclaimed":
+        return _unclaimed_name_keys(conn)
+    return []
+
+
+def failure_subjects(conn, *, cause: str, after: str | None = None,
+                     limit: int = 10) -> list[dict]:
+    """The films this cause sits on, lowest id first, starting behind ``after``.
+
+    One row per film, so the subject a fate names is ``(video_id, cause)``: two films
+    carrying the same damage are two subjects, and one film carrying two kinds of damage
+    is two subjects under two causes. The read is keyset-ordered on
+    ``video_performers.video_id`` (the leading column of its primary key) instead of
+    ``OFFSET``, so a page is an index range that stops where it said it stopped and the
+    next pass resumes behind the film it reached instead of rereading the same head.
+    ``_published_films`` keeps the read inside the films the catalog shows: filing a fate
+    for damage no reader can see would be noise, and the audit still counts it.
+    """
+    keys = _cause_keys(conn, cause)
+    if not keys:
+        return []
+    rows = conn.execute(
+        "SELECT vp.video_id,"
+        "       array_agg(btrim(vp.performer_name) ORDER BY btrim(vp.performer_name)) AS names"
+        " FROM video_performers vp"
+        " JOIN videos v ON v.id = vp.video_id"
+        f" WHERE lower(btrim(vp.performer_name)) = ANY(%s) AND vp.video_id > %s"
+        f"   AND {_published_films(conn)}"
+        " GROUP BY vp.video_id ORDER BY vp.video_id LIMIT %s",
+        (keys, str(after or ""), max(1, min(int(limit), MAX_SUBJECT_LIMIT)))).fetchall()
+    return [{"video_id": str(row[0]), "cause": cause,
+             "names": [str(one) for one in (row[1] or ())]} for row in rows]
