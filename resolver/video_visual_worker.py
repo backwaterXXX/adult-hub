@@ -10,7 +10,7 @@ import time
 import urllib.error
 import urllib.request
 
-from common import adaptive_throttle, db, phash_range_cache, transfer_priority
+from common import adaptive_throttle, db, phash_range_cache, range_probe, transfer_priority
 from common.extraction_causes import sanitize_detail
 from common.phash_endpoint import EndpointError
 from common.telegram_transfer_budget import (DailyTelegramTransferBudgetExceeded,
@@ -273,6 +273,9 @@ def _purge_range_caches_due(clock=None) -> None:
 
 
 def main() -> int:
+    # Frames and signatures are fetched here, through the gateway in ``sync/``:
+    # the bytes belong to this resolver process, so it says so before any work.
+    range_probe.declare_process_role("resolver")
     signal.signal(signal.SIGTERM, _stop)
     signal.signal(signal.SIGINT, _stop)
     if not _enabled():

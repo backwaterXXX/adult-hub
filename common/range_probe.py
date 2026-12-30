@@ -11,7 +11,10 @@ summing the same bytes across layers. Repeated bytes also split by request
 attempt: what a retry (``a>1``) re-paid, and what overlapping first attempts
 (``a=1``) fetched twice - only the second part is what de-duplication removes.
 Each record stamps the writing process's ``pid`` and a short ``service`` role
-tag, so concatenating or copying event files never loses that attribution.
+tag, so concatenating or copying event files never loses that attribution.  The
+tag names the process that fetched, not the package the gateway lives in: an
+extraction child started as ``resolver.phash_subprocess_entry`` is a resolver
+download even though it imports ``sync.video_fingerprints``.
 
 Measurement is disabled unless ``RANGE_PROBE_ENABLED`` is set, is size-capped
 on disk, and every entry point swallows its own failures: a broken probe must
@@ -30,6 +33,7 @@ import hashlib
 import json
 import os
 import re
+import sys
 import threading
 import time
 import uuid
@@ -124,6 +128,44 @@ def process_pid() -> int:
         return int(os.getpid())
     except (TypeError, ValueError):
         return 0
+
+
+# The gateway is shared code: ``resolver/phash_subprocess_entry.py`` and
+# ``resolver/video_visual_worker.py`` import it out of ``sync/``, so the module a
+# probe lives in says nothing about the container that paid for the bytes.  A
+# process therefore states its role where it starts, and one that never stated a
+# role is read from the entry point the interpreter was executed as - never
+# guessed, because a wrong tag silently books a resolver download to sync.
+ENTRY_PACKAGE_ROLES = {"resolver": "resolver", "sync": "sync"}
+
+_process_role_lock = threading.Lock()
+_process_role: Optional[str] = None
+
+
+def entry_point_role() -> str:
+    """Role of the module this process was started as, or ``UNLABELLED``."""
+    spec = getattr(sys.modules.get("__main__"), "__spec__", None)
+    package = str(getattr(spec, "name", "") or "").partition(".")[0]
+    return ENTRY_PACKAGE_ROLES.get(package, UNLABELLED)
+
+
+def declare_process_role(role: str) -> str:
+    """Fix the producer role of this process; the first call wins.
+
+    Startup code calls it once, before any fetch, so the tag cannot drift while a
+    measurement window is open, and no operator marker is needed to set it.
+    """
+    global _process_role
+    with _process_role_lock:
+        if _process_role is None:
+            _process_role = service_label(role)
+        return _process_role
+
+
+def process_role() -> str:
+    """The role stamped on every event this process writes."""
+    declared = _process_role
+    return declared if declared is not None else entry_point_role()
 
 
 class _Sink:
@@ -301,8 +343,9 @@ def new_probe(cache_root: Optional[str] = None, video_id: Optional[str] = None,
     """Build a probe, or None when disabled or the sink cannot be created.
 
     ``service`` is a short role tag (``sync``, ``resolver``) written into every
-    event so an offline report can aggregate per container; it is sanitised to
-    ``[A-Za-z0-9._-]`` and carries no path, host name or user data.
+    event so an offline report can aggregate per container; it defaults to the
+    role of the running process.  It is sanitised to ``[A-Za-z0-9._-]`` and
+    carries no path, host name or user data.
     """
     try:
         source = os.environ if environ is None else environ
@@ -311,7 +354,7 @@ def new_probe(cache_root: Optional[str] = None, video_id: Optional[str] = None,
         directory = probe_directory(cache_root, source)
         if not directory or not video_id:
             return None
-        sink = _get_sink(directory, source, service)
+        sink = _get_sink(directory, source, service or process_role())
         if sink is None:
             return None
         return RangeProbe(sink, video_id, variant, cache_id)

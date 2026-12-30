@@ -6,6 +6,7 @@ import time
 import json
 import random
 from common import db
+from common import range_probe
 from common.performers import is_performer_segment
 import fcntl
 import logging
@@ -988,6 +989,9 @@ def _run_sync_locked(source_filter: Optional[str] = None, sync_mode: str = "sche
 
 
 if __name__ == "__main__":
+    # Started by ``sync/runner.py`` as its own process: the fingerprints and the
+    # visual frames it fetches are sync's bytes, whatever module they call from.
+    range_probe.declare_process_role("sync")
     parser = argparse.ArgumentParser()
     parser.add_argument("--source", help="Sync one configured provider or Telegram channel")
     parser.add_argument("--sync-mode", choices=("scheduled", "new", "backfill"), default="scheduled",

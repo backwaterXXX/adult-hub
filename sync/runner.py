@@ -9,6 +9,7 @@ import threading
 import tempfile
 from typing import Optional
 from common.logging_setup import configure_logging
+from common import range_probe
 
 LOGGER = configure_logging("sync.runner")
 
@@ -1227,6 +1228,9 @@ def run_loop():
 
 
 if __name__ == "__main__":
+    # The sync daemon and the children it starts are the sync side of the range
+    # gateway; the role is stated once here, before any job can fetch (0.8.37).
+    range_probe.declare_process_role("sync")
     _init_config()
     install_signal_handlers()
     log_startup_banner()
