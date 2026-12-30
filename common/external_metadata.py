@@ -583,7 +583,7 @@ def _blank_verdict() -> dict:
 
 def _error_verdict(previous, *, error: Exception | None, error_code: str, error_detail: str,
                    error_streak: int, retry_seconds: int | None, held: int,
-                   cause: str | None) -> dict:
+                   cause: str | None, live_record_fate=None) -> dict:
     """One attempt's fate, and whether anybody has to hear about it.
 
     `decided` is the whole noise control. A source-scoped verdict is news once per
@@ -592,6 +592,12 @@ def _error_verdict(previous, *, error: Exception | None, error_code: str, error_
     record-scoped verdict is news when the record's own fate changes: the row before
     this attempt is read from the register, so a crash and a replay say the same thing
     and write nothing.
+
+    `live_record_fate` is read only when the register alone would silence the verdict,
+    because the register can only say what the last attempt computed, not what was ever
+    filed. A row aged under the old ladder agrees with its own successor while the
+    journal holds no name for either, and a month-long wait nobody can point at is the
+    silent rejection this table exists to prevent.
     """
     read_cause = classify_source_error(error, code=error_code, detail=error_detail, cause=cause)
     verdict = source_fate(read_cause, error_streak=error_streak,
@@ -609,7 +615,10 @@ def _error_verdict(previous, *, error: Exception | None, error_code: str, error_
         return verdict
     earlier = classify_source_error(code=previous[3], detail=previous[4])
     before = source_fate(earlier, error_streak=int(previous[2] or 0), hold_seconds=held)
-    if before["fate"] == verdict["fate"] and before["cause"] == verdict["cause"]:
+    if before["fate"] != verdict["fate"] or before["cause"] != verdict["cause"]:
+        return verdict
+    named = live_record_fate() if live_record_fate is not None else None
+    if named is not None and str(named.get("fate") or "") == str(verdict["fate"]):
         verdict["decided"] = verdict["episode"] = False
     return verdict
 
@@ -672,7 +681,9 @@ def record_attempt(conn, entity_type: str, entity_key: str, source: str,
     else:
         verdict = _error_verdict(previous, error=error, error_code=error_code,
                                  error_detail=error_detail, error_streak=error_streak,
-                                 retry_seconds=retry_seconds, held=held, cause=cause)
+                                 retry_seconds=retry_seconds, held=held, cause=cause,
+                                 live_record_fate=lambda: _read_state(
+                                     conn, _record_key(entity_type, key, source)))
         delay = int(verdict["seconds"])
     with conn:
         if answer:
