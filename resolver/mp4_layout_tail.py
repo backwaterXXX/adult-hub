@@ -138,7 +138,7 @@ class _Reader:
             raise _Refuse("chain", "a second mdat leaves no single payload area")
         self._media = (start, end)
 
-    def read(self, pos: int, length: int, peek: bool = False) -> bytes:
+    def read(self, pos: int, length: int, peek: bool = False) -> bytes:  # noqa: C901 - byte-source guards
         if isinstance(pos, bool) or isinstance(length, bool) \
                 or not isinstance(pos, int) or not isinstance(length, int):
             raise _Refuse("input", "reads need integer offsets and lengths")
@@ -220,7 +220,7 @@ def _chain(reader: _Reader) -> list[_Top]:
     return boxes
 
 
-def _classify(boxes: Sequence[_Top]) -> tuple[str, _Top, _Top, tuple[_Top, ...]]:
+def _classify(boxes: Sequence[_Top]) -> tuple[str, _Top, _Top, tuple[_Top, ...]]:  # noqa: C901 - box-chain shapes
     """``("faststart" | "tail", mdat, moov, boxes between them)`` for one progressive file."""
     mdats = [box for box in boxes if box.kind == b"mdat"]
     moovs = [box for box in boxes if box.kind == b"moov"]

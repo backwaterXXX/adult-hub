@@ -13,7 +13,6 @@ import array
 import contextlib
 import random
 import re
-import time
 import unittest
 from typing import ClassVar
 from unittest import mock
@@ -493,7 +492,6 @@ def chain_of(data: bytes, file_size: int) -> list[tuple[bytes, int, int]]:
     while pos + 8 <= len(data):
         size = int.from_bytes(data[pos:pos + 4], "big")
         kind = data[pos + 4:pos + 8]
-        head = 16 if size == 1 else 8
         if size == 1:
             size = int.from_bytes(data[pos + 8:pos + 16], "big")
         elif size == 0:
@@ -601,7 +599,6 @@ class TestHeaderRead(unittest.TestCase):
         self.assertGreater(fixture.move(), 0)
 
     def test_a_chain_that_never_ends_is_refused(self):
-        fixture = tail_scattered()
         endless = tail38.diagnose(_many_boxes(), (1 << 30))
         self.assertFalse(endless["accept"])
         self.assertIn(endless["code"], ("chain", "read", "unsupported-box", "mdat-count"))
@@ -795,7 +792,6 @@ class TestSamplesAndTimes(unittest.TestCase):
             layout = build(fixture)
         self.assertIsNotNone(layout)
         declared = [value for _, _w, values in tables_of(layout.header) for value in values]
-        source = fixture.source()
         for kind in ("v", "a"):
             for index, physical in enumerate(fixture.offsets(kind)):
                 virtual = declared[fixture.total_chunks - 1 - index if False else
@@ -993,8 +989,6 @@ class TestRefusals(unittest.TestCase):
     def test_boxes_the_view_cannot_reason_about_are_refused(self):
         for extra in (box(b"sidx", b"\0" * 8), box(b"moof", b"\0" * 8),
                       box(b"uuid", b"\0" * 16), box(b"styp", b"\0" * 8)):
-            fixture = Tail([("v", 3200), ("a", 3200)], v_sample=32768, a_sample=2048,
-                           tail_pad=len(extra))
             broken = Tail([("v", 3200), ("a", 3200)], v_sample=32768, a_sample=2048,
                           extra_pre=extra)
             with self.subTest(box=extra[4:8]):
@@ -1336,8 +1330,6 @@ class TestModuleHygiene(unittest.TestCase):
                           "read_headers"])
 
     def test_the_parser_is_reused_and_not_copied(self):
-        import inspect
-
         base = set(dir(mp4_layout))
         mine = {name for name, value in vars(tail38).items()
                 if callable(value) and getattr(value, "__module__", "")
