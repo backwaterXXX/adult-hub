@@ -45,12 +45,12 @@ def mvhd(duration: int, timescale: int = MOVIE_TS) -> bytes:
 
 
 def tkhd(duration: int, *, version: int = 0, flags: int = 3, layer: int = 0,
-         group: int = 0, track_id: int = 1) -> bytes:
+         group: int = 0, track_id: int = 1, volume: int = 0) -> bytes:
     if version == 1:
         lead = b"\0" * 16 + u32(track_id) + b"\0" * 4 + duration.to_bytes(8, "big")
     else:
         lead = b"\0" * 8 + u32(track_id) + b"\0" * 4 + u32(duration)
-    return fullbox(b"tkhd", lead + b"\0" * 8 + i16(layer) + i16(group) + i16(0)
+    return fullbox(b"tkhd", lead + b"\0" * 8 + i16(layer) + i16(group) + i16(volume)
                    + b"\0" * 2 + b"\0" * 36 + u32(0) + u32(0), version=version, flags=flags)
 
 
@@ -132,16 +132,29 @@ def elst(entries: list[tuple[int, int, int]], *, version: int = 0) -> bytes:
     return fullbox(b"elst", body, version=version)
 
 
-def sgpd(grouping: bytes, *distances: int, version: int = 1) -> bytes:
-    if version == 0:
-        entries = b"".join((d & 0xFFFF).to_bytes(2, "big") for d in distances)
-    else:
-        entries = b"".join(d.to_bytes(4, "big", signed=True) for d in distances)
-    return fullbox(b"sgpd", grouping + u32(len(distances)) + entries, version=version)
+def sgpd(grouping: bytes, *distances: int, version: int = 1, structure: int = 0,
+         width: int | None = None, trailing: bytes = b"") -> bytes:
+    """One ``sgpd`` as 14496-12 numbers it: type, [structure at v1], default_length, count, entries.
+
+    ``default_length`` is the size of a single description, not the length of the entry block,
+    and ``group_description_count`` follows it; a roll description is one signed 16-bit
+    ``roll_distance``.  Writing the count where the length belongs makes a track appear to
+    declare no preroll, or a preroll of the entry count, which is a different number.
+    """
+    entry = (2 if grouping == b"roll" else 4) if width is None else width
+    body = grouping
+    if version >= 1:
+        body += u32(structure)
+    body += u32(entry) + u32(len(distances))
+    body += b"".join(d.to_bytes(entry, "big", signed=True) for d in distances)
+    return fullbox(b"sgpd", body + trailing, version=version)
 
 
-def sbgp(grouping: bytes) -> bytes:
-    return fullbox(b"sbgp", grouping + u32(1) + u32(1))
+def sbgp(grouping: bytes, indices: tuple[int, ...] = (1,), *, version: int = 0,
+         purpose: bytes = b"all ") -> bytes:
+    """One ``sbgp``: type, then the grouping_purpose at version 0 or the repeated type at 1."""
+    return fullbox(b"sbgp", grouping + (grouping if version == 1 else purpose)
+                   + u32(len(indices)) + b"".join(u32(i) for i in indices), version=version)
 
 
 # --------------------------------------------------------------------------- #

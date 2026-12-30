@@ -62,6 +62,10 @@ GAIN_WINDOWS = (0.30, 0.45, 0.60, 0.75)      # positions across the presentation
 BLOCK = 512 * 1024                           # resolver cache block, for the gain estimate
 MIN_SEPARATION = 32 << 20                    # median physical A/V distance at equal time
 MIN_SEPARATION_P10 = 8 << 20                 # and consistently so, not one isolated jump
+MIN_ALIGNED_SHARE = 0.90                     # of the transferred bytes, not of the pair count
+MIN_SAVED_BLOCKS = 16                        # blocks a window really stops fetching
+FULL_VOLUME = 0x0100                         # tkhd volume 1.0 in 16.16 fixed point
+MAX_AUDIO_ALTERNATE_GROUP = 1                # a lone audio track may label only this set
 MIN_CUT = 0.10                               # block transfer cut, avverify's floor
 MIN_IDENTITY_RANGES = 12                     # ranges a window costs as stored
 MIN_IDENTITY_BLOCKS = 16                     # and the blocks those ranges move
@@ -163,6 +167,8 @@ class _Track:
     samples: int
     shift_us: int
     edit_applied: str = "none"
+    alternate_group: int = 0
+    volume: int = 0
 
     def __len__(self) -> int:
         return len(self.src)
@@ -369,20 +375,44 @@ def _timebase(data: bytes, trak: _Box) -> tuple[int, int, str]:
     return timescale, duration, handler
 
 
-def _default_track(data: bytes, trak: _Box) -> None:
+def _default_track(data: bytes, trak: _Box) -> tuple[int, int]:
+    """Track header gate: returns the declared alternate_group and the volume field.
+
+    A non-zero ``alternate_group`` is the muxer's way of saying "this track belongs to an
+    alternative set".  It only threatens the presentation when the set has more than one
+    member, and a file that reaches this point has already been pinned to exactly one
+    video and one audio ``trak``, so the audio set here can hold only this track.  The
+    group number is handed back to :func:`_gate_alternatives`, which keeps the claim
+    narrow: the sole audio track may label group ``MAX_AUDIO_ALTERNATE_GROUP``, any other
+    non-zero shape is refused, and a track that is muted or off the movie never was an
+    alternative worth presenting.
+    """
     tkhd = _child(_children(data, trak.payload, trak.end), b"tkhd", required=False)
     if tkhd is None:
-        return
+        return 0, 0
     version, _pos = _full(data, tkhd)
     if version > 1:
         raise _Refuse("tkhd", f"unsupported version {version}")
     base = tkhd.payload + 4 + (40 if version == 1 else 28)   # two reserved words precede layer
-    if base + 4 > tkhd.end:
+    if base + 6 > tkhd.end:
         raise _Refuse("tkhd", "truncated track header")
     layer = int.from_bytes(data[base:base + 2], "big", signed=True)
     group = int.from_bytes(data[base + 2:base + 4], "big", signed=True)
-    if not _flags(data, tkhd) & 3 or layer != 0 or group != 0:
+    volume = int.from_bytes(data[base + 4:base + 6], "big")
+    if not _flags(data, tkhd) & 3 or layer != 0 or group < 0:
         raise _Refuse("not-default", f"flags {_flags(data, tkhd)} layer {layer} group {group}")
+    return group, volume
+
+
+def _gate_alternatives(video: "_Track", audio: "_Track") -> None:
+    """One presented track per handler: no alternative set to choose between."""
+    if video.alternate_group:
+        raise _Refuse("not-default", f"video labels alternate_group {video.alternate_group}")
+    if audio.alternate_group > MAX_AUDIO_ALTERNATE_GROUP:
+        raise _Refuse("not-default", f"audio labels alternate_group {audio.alternate_group}")
+    if audio.alternate_group and audio.volume != FULL_VOLUME:
+        raise _Refuse("not-default", f"audio of group {audio.alternate_group} is at volume "
+                                     f"{audio.volume}, not the intended presentation")
 
 
 def _check_dref(data: bytes, minf: _Box) -> None:
@@ -466,47 +496,150 @@ def _chunk_plan(data: bytes, stbl: Sequence[_Box], n_chunks: int) -> array.array
     return plan
 
 
+def _fourcc(data: bytes, pos: int, end: int) -> bytes:
+    if pos < 0 or pos + 4 > end:
+        raise _Refuse("box", "truncated four-character code")
+    return data[pos:pos + 4]
+
+
+def _roll_descriptions(data: bytes, box: _Box) -> tuple[bytes, int, int]:
+    """What a single ``sgpd`` declares: its grouping_type, its preroll, its entry count.
+
+    The layout is version/flags, grouping_type, then at version 1 a
+    grouping_type_structure, then default_length, then group_description_count and only
+    after that the descriptions themselves.  Reading the count one field early turns
+    ``default_length`` into an entry count and lands the walk inside the header, so the
+    track can be measured as declaring a distance it never declared.  Only the fixed-width
+    16-bit ``roll_distance`` is interpreted: with ``default_length`` 0 every description is
+    a nested box of its own, a shape whose format is not settled here, so it is refused.
+
+    A negative ``roll_distance`` is the samples a decoder needs before the group, a positive
+    one the samples after it.  The absolute value is kept because it can only over-estimate
+    what the edit list must cover, and over-estimating costs a refusal, never a broken seek.
+    """
+    version, pos = _full(data, box)
+    if version > 1:
+        raise _Refuse("grouping", f"sgpd version {version}")
+    grouping = _fourcc(data, pos, box.end)
+    if grouping not in _INERT_GROUPINGS:
+        raise _Refuse("grouping", f"sgpd {grouping!r} is not inert")
+    at = pos + 4
+    if version == 1:
+        if _u32(data, at, box.end) != 0:
+            raise _Refuse("grouping", "sgpd carries a grouping_type_structure")
+        at += 4
+    width = _u32(data, at, box.end)                     # default_length
+    at += 4
+    count = _count(data, at, box.end, "sgpd", MAX_RUNS)
+    at += 4
+    if grouping != b"roll":
+        return grouping, 0, count
+    if width != 2:
+        raise _Refuse("grouping", f"sgpd roll describes {width} B entries, not 2")
+    if at + count * 2 != box.end:
+        raise _Refuse("grouping", f"sgpd roll leaves {box.end - at - count * 2} B outside "
+                                  f"{count} descriptions")
+    roll = 0
+    for entry in range(count):
+        start = at + 2 * entry
+        roll = max(roll, abs(int.from_bytes(data[start:start + 2], "big", signed=True)))
+    return grouping, roll, count
+
+
+def _sample_groups(data: bytes, box: _Box) -> tuple[bytes, int, int]:
+    """Structural check of one ``sbgp``: version, purpose and exact length.
+
+    Returns the grouping_type, where its entries start and how many there are.
+    """
+    version, pos = _full(data, box)
+    grouping = _fourcc(data, pos, box.end)
+    if grouping not in _INERT_GROUPINGS:
+        raise _Refuse("grouping", f"sbgp {grouping!r} is not inert")
+    at = pos + 4
+    if version == 1:
+        if _fourcc(data, at, box.end) != grouping:
+            raise _Refuse("grouping", "sbgp version 1 repeats another grouping_type")
+    elif version == 0:
+        # version 0 carries a grouping_purpose instead; only 'all ' means one entry per
+        # sample in order, which is the mapping this parser is allowed to lean on.
+        if _fourcc(data, at, box.end) != b"all ":
+            raise _Refuse("grouping", f"sbgp purpose {_fourcc(data, at, box.end)!r}")
+    else:
+        raise _Refuse("grouping", f"sbgp version {version}")
+    at += 4
+    count = _count(data, at, box.end, "sbgp", MAX_SAMPLES)
+    at += 4
+    if at + count * 4 != box.end:
+        raise _Refuse("grouping", f"sbgp leaves {box.end - at - count * 4} B outside "
+                                  f"{count} entries")
+    return grouping, at, count
+
+
+def _leading_ticks(counts: array.array, deltas: array.array, samples: int) -> int:
+    """Media ticks the first ``samples`` of a track occupy, summed straight from stts.
+
+    Exact rather than scaled: the same duration read back through microseconds loses up to
+    a tick to the floor, which is precisely the margin an AAC priming edit list leaves.
+    """
+    remaining = samples
+    ticks = 0
+    for count, delta in zip(counts, deltas):
+        if remaining <= 0:
+            break
+        take = int(count) if count < remaining else remaining
+        ticks += take * int(delta)
+        remaining -= take
+    return ticks
+
+
 def _priming_roll(data: bytes, stbl: Sequence[_Box]) -> int:
-    """Largest inert roll distance in the groupings, i.e. the declared decoder preroll."""
+    """Declared decoder preroll of this track, in samples.
+
+    An ``sbgp`` only claims anything when an ``sgpd`` of the same grouping_type backs it,
+    and the order of boxes inside an ``stbl`` is free, so the descriptions are collected
+    before any map is checked against them.
+    """
+    declared: dict[bytes, int] = {}
     roll = 0
     for box in stbl:
-        if box.kind not in (b"sgpd", b"sbgp"):
+        if box.kind != b"sgpd":
             continue
-        version, pos = _full(data, box)
-        if box.payload + 12 > box.end:
-            raise _Refuse("box", f"truncated {box.kind!r}")
-        grouping = data[pos:pos + 4]
-        if grouping not in _INERT_GROUPINGS:
-            raise _Refuse("grouping", f"{box.kind!r} {grouping!r} is not inert")
-        if box.kind != b"sgpd" or grouping != b"roll":
+        if declared:
+            raise _Refuse("grouping", "a second sgpd in one stbl")
+        grouping, distance, count = _roll_descriptions(data, box)
+        declared[grouping] = count
+        roll = max(roll, distance)
+    for box in stbl:
+        if box.kind != b"sbgp":
             continue
-        if version > 1:
-            raise _Refuse("grouping", f"sgpd roll version {version}")
-        entries = _count(data, pos + 4, box.end, "sgpd", MAX_RUNS)
-        step = 2 if version == 0 else 4
-        if pos + 8 + entries * step > box.end:
-            raise _Refuse("grouping", f"sgpd roll overruns its box by "
-                                      f"{pos + 8 + entries * step - box.end} B")
-        for entry in range(entries):
-            at = pos + 8 + entry * step
-            roll = max(roll, abs(int.from_bytes(data[at:at + step], "big",
-                                                signed=version == 1)))
+        grouping, at, count = _sample_groups(data, box)
+        descriptions = declared.get(grouping, 0)
+        if not descriptions:
+            raise _Refuse("grouping", f"sbgp {grouping!r} has no sgpd of that grouping")
+        for entry in range(count):
+            index = _u32(data, at + 4 * entry, box.end)
+            if index > descriptions:      # 0 is defined: this sample is in no group
+                raise _Refuse("grouping", f"sbgp entry {index} has no description, "
+                                          f"{descriptions} declared")
     return roll
 
 
 def _edit_shift(data: bytes, trak: _Box, movie_timescale: int, media_timescale: int,
-                media_ticks: int) -> tuple[int, str]:
-    """Constant presentation shift in microseconds, plus how it was obtained.
+                media_ticks: int) -> tuple[int, str, int]:
+    """Shift in microseconds, how it was obtained, and the media ticks the edit starts on.
 
     Permuting whole chunks can only ever apply one constant offset per track, so a
-    single edit covering all the media is the only edit shape accepted here.
+    single edit covering all the media is the only edit shape accepted here.  The raw tick
+    count travels with the microsecond value: a preroll has to be compared against it in
+    the unit the edit list speaks, because the microsecond form is floored and a floored
+    comparison rejects the exact coverage AAC priming produces.
     """
     edts = _child(_children(data, trak.payload, trak.end), b"edts", required=False)
     if edts is None:
-        return 0, "none"
+        return 0, "none", 0
     elst = _child(_children(data, edts.payload, edts.end), b"elst", required=False)
     if elst is None:
-        return 0, "none"
+        return 0, "none", 0
     version, pos = _full(data, elst)
     count = _count(data, pos, elst.end, "elst", 4)
     step = 20 if version == 1 else 12
@@ -531,7 +664,7 @@ def _edit_shift(data: bytes, trak: _Box, movie_timescale: int, media_timescale: 
     # a muxer may round the segment down, so allow one movie tick of slack
     if (segment + 1) * media_timescale < mapped * movie_timescale:
         raise _Refuse("edit-coverage", f"edit maps {segment} movie ticks onto {mapped}")
-    return -int(media * US // media_timescale), "constant-shift"
+    return -int(media * US // media_timescale), "constant-shift", media
 
 
 def _sample_sizes(data: bytes, stbl: Sequence[_Box]) -> tuple[int, array.array, int]:
@@ -624,7 +757,7 @@ def _walk_samples(track: _Track, plan: array.array, fixed: int, sizes: array.arr
 
 def _read_track(data: bytes, trak: _Box, movie_timescale: int) -> _Track:
     timescale, duration, handler = _timebase(data, trak)
-    _default_track(data, trak)
+    alternate_group, volume = _default_track(data, trak)
     minf = _media_box(data, trak, b"minf")
     _check_dref(data, minf)
     outer = _child(_children(data, minf.payload, minf.end), b"stbl")
@@ -655,17 +788,20 @@ def _read_track(data: bytes, trak: _Box, movie_timescale: int) -> _Track:
         raise _Refuse("stsc-exhausted",
                       f"{handler} tables disagree: {count} samples, {sum(plan)} mapped, "
                       f"{len(offsets)} chunks")
-    shift_us, edit_applied = _edit_shift(data, trak, movie_timescale, timescale, media_ticks)
+    shift_us, edit_applied, edit_ticks = _edit_shift(data, trak, movie_timescale, timescale,
+                                                     media_ticks)
     roll = _priming_roll(data, tables)
     if edit_applied != "constant-shift" and roll:
         raise _Refuse("priming-unexpressed", f"{handler} declares preroll with no covering edit")
-    if roll * int(deltas_v[0]) * US > -shift_us * timescale:
+    if _leading_ticks(counts_v, deltas_v, roll) > edit_ticks:
         raise _Refuse("priming-unexpressed",
                       f"{handler} preroll of {roll} samples is not covered by the edit")
     track = _Track(handler, codec, timescale, offsets, _zeros("Q", len(offsets)),
                    _zeros("q", len(offsets)), _zeros("q", len(offsets)),
                    _zeros("q", len(offsets)), pos, width, count, shift_us)
     track.edit_applied = edit_applied
+    track.alternate_group = alternate_group
+    track.volume = volume
     clock = _Clock(counts_v, deltas_v, None if ctts is None else ctts[0],
                    None if ctts is None else ctts[1], timescale,
                    left=int(counts_v[0]), delta=int(deltas_v[0]),
@@ -765,24 +901,45 @@ def _assign_virtual(order: array.array, size: array.array, region_start: int) ->
     return virt, cursor
 
 
-def _separation(order: array.array, src: array.array, n0: int) -> list[int]:
-    """Physical byte distance between the two tracks at one moment of the programme."""
+def _separation(order: array.array, src: array.array, size: array.array,
+                n0: int) -> tuple[list[int], float]:
+    """Physical byte distance between the two tracks at one moment of the programme.
+
+    The share is weighted by the bytes a reader really moves to, not by the number of
+    aligned pairs.  A dense prologue of small chunks produces many pairs and few bytes, so
+    a rank statistic such as ``dists[len // 10]`` let the acceptance of a genuinely
+    scattered file turn on how finely one track happened to be chunked; the byte share
+    turns on what the scatter costs.  Distances at or under the floor still carry their
+    full byte weight, so nothing is quietly re-weighted out of the denominator.
+    """
     live_v = -1
     live_a = -1
     dists: list[int] = []
+    moved = 0
+    near = 0
     for index in order:
         if index < n0:
             if live_a >= 0:
                 dists.append(abs(int(src[index]) - int(src[live_a])))
+                weight = int(size[index])
+                moved += weight
+                if dists[-1] < MIN_SEPARATION_P10:
+                    near += weight
             live_v = index
         else:
             if live_v >= 0:
                 dists.append(abs(int(src[index]) - int(src[live_v])))
+                weight = int(size[index])
+                moved += weight
+                if dists[-1] < MIN_SEPARATION_P10:
+                    near += weight
             live_a = index
     if len(dists) < MIN_ALIGNED_PAIRS:
         raise _Refuse("no-overlap", f"only {len(dists)} aligned pairs")
+    if moved <= 0:
+        raise _Refuse("no-overlap", "aligned pairs carry no bytes")
     dists.sort()
-    return dists
+    return dists, near / moved
 
 
 def _walk_runs(sel: Sequence[int], pos: array.array, size: array.array) -> tuple[
@@ -851,14 +1008,19 @@ def _gain(order: array.array, src: array.array, size: array.array, lo: array.arr
     cut = min(row["cut"] for row in rows)
     ranges = min(row["stored_ranges"] for row in rows)
     blocks = min(row["stored_blocks"] for row in rows)
+    saved = min(row["stored_blocks"] - row["virtual_blocks"] for row in rows)
     if ranges < MIN_IDENTITY_RANGES:
         raise _Refuse("no-gain", f"a window costs only {ranges} ranges as stored")
     if blocks < MIN_IDENTITY_BLOCKS:
         raise _Refuse("no-gain", f"a window costs only {blocks} stored blocks")
     if cut < MIN_CUT:
         raise _Refuse("no-gain", f"the block transfer cut is {cut:.3f}")
+    # A ratio alone is not a saving: a window of a few blocks can cut in half and still
+    # fetch nothing back.  Require whole blocks of payload to stop moving.
+    if saved < MIN_SAVED_BLOCKS:
+        raise _Refuse("no-gain", f"the worst window stops fetching only {saved} blocks")
     return {"windows": rows, "cut": round(cut, 4), "worst_stored_ranges": ranges,
-            "worst_stored_blocks": blocks,
+            "worst_stored_blocks": blocks, "worst_saved_blocks": saved,
             "presentation_span_s": round((end - start) / US, 3)}
 
 
@@ -941,22 +1103,24 @@ def _core(prefix: bytes, file_size: int) -> tuple[Layout | None, dict]:
     if [track.handler for track in tracks] != ["vide", "soun"]:
         raise _Refuse("track-mix", f"{[track.handler for track in tracks]}")
     video, audio = tracks
+    _gate_alternatives(video, audio)
     src, size, lo, hi = _combined(tracks)
     region_start, region_end = _tile(src, size, head_len, mdat.end)
     order = _merge_order(video, audio)
     virt, tiled_end = _assign_virtual(order, size, region_start)
     if tiled_end != region_end:
         raise _Refuse("layout-tiles", f"placements end at {tiled_end}, region ends {region_end}")
-    dists = _separation(order, src, len(video))
-    if dists[len(dists) // 2] < MIN_SEPARATION or dists[len(dists) // 10] < MIN_SEPARATION_P10:
+    dists, near_share = _separation(order, src, size, len(video))
+    if dists[len(dists) // 2] < MIN_SEPARATION or near_share > 1.0 - MIN_ALIGNED_SHARE:
         raise _Refuse("not-scattered",
                       f"aligned separation median {dists[len(dists) // 2]}, "
-                      f"p10 {dists[len(dists) // 10]}")
+                      f"bytes within {MIN_SEPARATION_P10} B {(near_share * 100):.2f}%")
     _validate_virtual(tracks, virt, head_len, region_end)
     metrics = {"chunks": len(order), "samples": sum(track.samples for track in tracks),
                "separation_median": dists[len(dists) // 2],
                "separation_p10": dists[len(dists) // 10],
                "separation_max": dists[-1],
+               "separation_near_bytes_share": round(near_share, 5),
                "edits": {track.handler: track.edit_applied for track in tracks}}
     metrics.update(_gain(order, src, size, lo, hi, virt))
     header, changed = _patch_header(prefix, head_len, tracks, virt)
