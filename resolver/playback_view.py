@@ -368,6 +368,24 @@ def _view_digest_of(value: Any) -> Optional[str]:
     return None if representation in (None, _IDENTITY) else representation
 
 
+def _agreeing_digest(representations: Any) -> Optional[str]:
+    """The single view digest these representations share, or None when they do not agree.
+
+    ``identity`` anywhere in the set means one viewer of this session was served the stored file, so no
+    validator may name a view, and two different digests mean variant documents disagree.  Read together
+    with the merged durable/live bindings in :meth:`_Registry.session_digest`, which keeps its own
+    reconciliation inside the complexity budget this check was taken out of.
+    """
+    digest: Optional[str] = None
+    for representation in representations:
+        if representation == _IDENTITY:
+            return None
+        if digest is not None and digest != representation:
+            return None
+        digest = representation
+    return digest
+
+
 class _Binding:
     """One viewer's representation of one file, and nothing else.
 
@@ -588,7 +606,7 @@ class _Registry:
             self._trim_bindings()
         return durable_ok
 
-    def session_digest(self, *, session_id: str, ref: str, total: int) -> Optional[str]:  # noqa: C901 - durable and live bindings reconciled together
+    def session_digest(self, *, session_id: str, ref: str, total: int) -> Optional[str]:
         """The view digest every binding of this ``(session, ref, total)`` agrees on, else None.
 
         None means "advertise no validator", which is the safe answer when the viewer was served the
@@ -622,14 +640,7 @@ class _Registry:
                 if previous is not None and previous != representation:
                     return None
                 effective[file_hash] = representation
-            digest: Optional[str] = None
-            for representation in effective.values():
-                if representation == _IDENTITY:
-                    return None
-                if digest is not None and digest != representation:
-                    return None
-                digest = representation
-            return digest
+            return _agreeing_digest(effective.values())
 
     def unpin(self, bucket_key: tuple) -> None:
         with self._lock:
@@ -1002,7 +1013,85 @@ class ViewBindingError(RuntimeError):
     """A durable view binding could not be reproduced; serving stored bytes would splice orders."""
 
 
-async def select_view(*, ref: str, file_key: str, total: int, offset: int,  # noqa: C901 - representation selection branches
+async def _stream_recovered_binding(entry: BoundView, *, session_id: str, file_id: tuple,
+                                    pin_key: tuple, ref: str, file_key: str, offset: int,
+                                    length: Optional[int], total: int,
+                                    fetch: Callable[[int, int], Awaitable[bytes]], manager: Any,
+                                    stream_kwargs: Optional[dict]) -> AsyncIterator[bytes]:
+    """Bytes for a session the ledger already bound to a view: rebuilt, re-bound, then streamed.
+
+    Every failure here is a :class:`ViewBindingError` rather than a fall-through to stored bytes: this
+    viewer was already answered with view bytes, so a stored answer would splice two orders into one
+    playback, which is exactly what the durable binding exists to prevent.
+    """
+    try:
+        served = await _recover_bound_view(
+            entry.digest, session_id=session_id, file_id=file_id, pin_key=pin_key,
+            ref=ref, file_key=file_key, offset=offset, length=length, total=total,
+            fetch=fetch, manager=manager, stream_kwargs=stream_kwargs)
+    except asyncio.CancelledError:
+        raise
+    except ViewBindingError:
+        raise
+    except Exception as exc:
+        raise ViewBindingError(
+            f"durable view recovery failed for {ref}: {type(exc).__name__}") from exc
+    if served is None or served.state != "layout":
+        raise ViewBindingError(f"durable view recovery produced no layout for {ref}")
+    try:
+        pinned = _REGISTRY.pin(pin_key, served)
+    except Exception as exc:
+        raise ViewBindingError(
+            f"durable view binding could not be retained for {ref}: {type(exc).__name__}") from exc
+    if not pinned:
+        raise ViewBindingError(f"durable view binding could not be retained for {ref}")
+    return _stream_view(served, offset=offset, length=length, total=total, fetch=fetch,
+                        manager=manager, file_key=file_key, stream_kwargs=stream_kwargs)
+
+
+async def _stream_decided_binding(entry: Any, *, session_id: str, file_id: tuple, pin_key: tuple,
+                                  ref: str, file_key: str, offset: int, length: Optional[int],
+                                  total: int, fetch: Callable[[int, int], Awaitable[bytes]],
+                                  manager: Any,
+                                  stream_kwargs: Optional[dict]) -> Optional[AsyncIterator[bytes]]:
+    """Bytes for a session with no durable view record yet: decide, bind, then stream, or None.
+
+    ``None`` is the answer whenever the file turns out not to be a view — the source or layout faulted,
+    the layout was never proved, or another connection of this session was answered from the stored file
+    first and those bytes are the representation this viewer has.
+    """
+    view = entry if isinstance(entry, FileView) else _REGISTRY.view(file_id)
+    try:
+        served = await _resolved_view(view, session_id=session_id, file_id=file_id,
+                                      pin_key=pin_key, ref=ref, file_key=file_key, offset=offset,
+                                      length=length, total=total, fetch=fetch,
+                                      manager=manager, stream_kwargs=stream_kwargs)
+    except asyncio.CancelledError:
+        raise
+    except ViewBindingError:
+        # A ledger fault or a refused binding is a decision about this viewer's bytes, not a source
+        # fault: falling through here would answer the request with stored bytes it may already have
+        # received as view bytes (ledger38 A).
+        raise
+    except Exception as exc:  # a source or layout fault must cost bytes, never the response
+        _LOGGER.warning("view selection fell back to stored bytes for %s: %s", ref,
+                        type(exc).__name__)
+        _REGISTRY.pin(pin_key, _IDENTITY)
+        return None
+    if served is None or served.state != "layout":
+        return None
+    if _REGISTRY.pinned(pin_key, fail_closed=True) == _IDENTITY:
+        # A second connection of this session was answered from the stored file while this one was
+        # waiting for the decision: those bytes went out first, so they are the representation.
+        return None
+    if not _REGISTRY.pin(pin_key, served):
+        _REGISTRY.pin(pin_key, _IDENTITY)
+        return None
+    return _stream_view(served, offset=offset, length=length, total=total, fetch=fetch,
+                        manager=manager, file_key=file_key, stream_kwargs=stream_kwargs)
+
+
+async def select_view(*, ref: str, file_key: str, total: int, offset: int,
                       length: Optional[int], fetch: Callable[[int, int], Awaitable[bytes]],
                       manager: Any,
                       stream_kwargs: Optional[dict] = None) -> Optional[AsyncIterator[bytes]]:
@@ -1028,87 +1117,56 @@ async def select_view(*, ref: str, file_key: str, total: int, offset: int,  # no
         return None
     offset = int(offset or 0)
     if isinstance(entry, BoundView):
-        try:
-            served = await _recover_bound_view(
-                entry.digest, session_id=session_id, file_id=file_id, pin_key=pin_key,
-                ref=ref, file_key=file_key, offset=offset, length=length, total=total_int,
-                fetch=fetch, manager=manager, stream_kwargs=stream_kwargs)
-        except asyncio.CancelledError:
-            raise
-        except ViewBindingError:
-            raise
-        except Exception as exc:
-            raise ViewBindingError(
-                f"durable view recovery failed for {ref}: {type(exc).__name__}") from exc
-        if served is None or served.state != "layout":
-            raise ViewBindingError(f"durable view recovery produced no layout for {ref}")
-        try:
-            pinned = _REGISTRY.pin(pin_key, served)
-        except Exception as exc:
-            raise ViewBindingError(
-                f"durable view binding could not be retained for {ref}: {type(exc).__name__}") from exc
-        if not pinned:
-            raise ViewBindingError(f"durable view binding could not be retained for {ref}")
-        return _stream_view(served, offset=offset, length=length, total=total_int, fetch=fetch,
-                            manager=manager, file_key=file_key, stream_kwargs=stream_kwargs)
-    view = entry if isinstance(entry, FileView) else _REGISTRY.view(file_id)
-    try:
-        served = await _resolved_view(view, session_id=session_id, file_id=file_id,
-                                       pin_key=pin_key, ref=ref, file_key=file_key, offset=offset,
-                                       length=length, total=total_int, fetch=fetch,
-                                       manager=manager, stream_kwargs=stream_kwargs)
-    except asyncio.CancelledError:
-        raise
-    except ViewBindingError:
-        # A ledger fault or a refused binding is a decision about this viewer's bytes, not a source
-        # fault: falling through here would answer the request with stored bytes it may already have
-        # received as view bytes (ledger38 A).
-        raise
-    except Exception as exc:  # a source or layout fault must cost bytes, never the response
-        _LOGGER.warning("view selection fell back to stored bytes for %s: %s", ref,
-                        type(exc).__name__)
-        _REGISTRY.pin(pin_key, _IDENTITY)
-        return None
-    if served is None or served.state != "layout":
-        return None
-    if _REGISTRY.pinned(pin_key, fail_closed=True) == _IDENTITY:
-        # A second connection of this session was answered from the stored file while this one was
-        # waiting for the decision: those bytes went out first, so they are the representation.
-        return None
-    if not _REGISTRY.pin(pin_key, served):
-        _REGISTRY.pin(pin_key, _IDENTITY)
-        return None
-    return _stream_view(served, offset=offset, length=length, total=total_int, fetch=fetch,
-                        manager=manager, file_key=file_key, stream_kwargs=stream_kwargs)
+        return await _stream_recovered_binding(
+            entry, session_id=session_id, file_id=file_id, pin_key=pin_key, ref=ref,
+            file_key=file_key, offset=offset, length=length, total=total_int, fetch=fetch,
+            manager=manager, stream_kwargs=stream_kwargs)
+    return await _stream_decided_binding(entry, session_id=session_id, file_id=file_id,
+                                         pin_key=pin_key, ref=ref, file_key=file_key, offset=offset,
+                                         length=length, total=total_int, fetch=fetch,
+                                         manager=manager, stream_kwargs=stream_kwargs)
 
 
-async def _recover_bound_view(expected: str, *, session_id: str, file_id: tuple, pin_key: tuple,  # noqa: C901 - claim/wait branches
+async def _pending_claim(file_id: tuple, session_id: str, ref: str,
+                         view: Optional[FileView]) -> tuple[Optional[FileView], bool]:
+    """The view this request has to work on, and whether taking the decision is its own job.
+
+    A pending view whose claimant disappeared while this request waited is claimed again, exactly as the
+    first caller did: the durable binding says a layout was proved once, so walking away from the claim
+    would be a stall rather than an answer.
+    """
+    if view is not None and view.state == "pending":
+        if view.claimant is None:
+            return _REGISTRY.claim(file_id, session_id)
+        view = await _await_decision(view)
+        if view is None:
+            return _REGISTRY.claim(file_id, session_id)
+        if view.state != "pending":
+            return view, False
+        if view.claimant is not None:
+            raise ViewBindingError(f"durable view decision is still in flight for {ref}")
+        return _REGISTRY.claim(file_id, session_id)
+    if view is None or view.state == "pending":
+        return _REGISTRY.claim(file_id, session_id)
+    return view, False
+
+
+def _assert_reproduced_layout(view: FileView, expected: str, ref: str) -> None:
+    """The layout on hand must be the one the ledger recorded, header and spans included."""
+    if view.digest != expected or view.header is None or view.layout is None:
+        raise ViewBindingError(f"durable layout digest mismatch for {ref}")
+
+
+async def _recover_bound_view(expected: str, *, session_id: str, file_id: tuple, pin_key: tuple,
                               ref: str, file_key: str, offset: int, length: Optional[int],
                               total: int, fetch, manager,
                               stream_kwargs: Optional[dict]) -> Optional[FileView]:
     """Rebuild the layout for a durable session binding, bounded in the foreground, and verify it."""
-    view = _REGISTRY.view(file_id)
-    we_claim = False
-    if view is not None and view.state == "pending":
-        if view.claimant is None:
-            view, we_claim = _REGISTRY.claim(file_id, session_id)
-        else:
-            view = await _await_decision(view)
-            if view is None:
-                view, we_claim = _REGISTRY.claim(file_id, session_id)
-            elif view.state == "pending":
-                if view.claimant is None:
-                    view, we_claim = _REGISTRY.claim(file_id, session_id)
-                else:
-                    raise ViewBindingError(
-                        f"durable view decision is still in flight for {ref}")
-    elif view is None or view.state == "pending":
-        view, we_claim = _REGISTRY.claim(file_id, session_id)
+    view, we_claim = await _pending_claim(file_id, session_id, ref, _REGISTRY.view(file_id))
     if view is None:
         return None
     if view.state == "layout":
-        if view.digest != expected or view.header is None or view.layout is None:
-            raise ViewBindingError(f"durable layout digest mismatch for {ref}")
+        _assert_reproduced_layout(view, expected, ref)
         return view
     if view.state != "pending":
         raise ViewBindingError(f"durable view declined for {ref}: {view.reason}")
@@ -1120,8 +1178,7 @@ async def _recover_bound_view(expected: str, *, session_id: str, file_id: tuple,
                   offset=offset, full_budget=True, fail_closed=True)
     if view.state != "layout":
         raise ViewBindingError(f"durable view unavailable for {ref}: {view.reason or view.state}")
-    if view.digest != expected or view.header is None or view.layout is None:
-        raise ViewBindingError(f"durable layout digest mismatch for {ref}")
+    _assert_reproduced_layout(view, expected, ref)
     return view
 
 

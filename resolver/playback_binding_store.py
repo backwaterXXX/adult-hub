@@ -119,7 +119,24 @@ def _release(fd: int) -> None:
         os.close(fd)
 
 
-def _read_locked(path: Path) -> dict:  # noqa: C901 - structural validation kept inline
+def _record_entry(file_hash: object, record: object) -> tuple[str, float]:
+    """The ``(representation, expiry)`` one ledger line is allowed to carry.
+
+    Split out of :func:`_read_locked` only so the ledger walk stays inside the complexity budget; every
+    check runs in the same order, on the same values, before any entry is trusted.
+    """
+    if (not isinstance(file_hash, str) or not _KEY_RE.fullmatch(file_hash)
+            or not isinstance(record, list)
+            or len(record) != 2 or not _valid_repr(record[0])):
+        raise BindingStoreError("binding ledger record is invalid")
+    expires = record[1]
+    if (not isinstance(expires, (int, float)) or isinstance(expires, bool)
+            or not math.isfinite(float(expires))):
+        raise BindingStoreError("binding ledger expiry is invalid")
+    return record[0], float(expires)
+
+
+def _read_locked(path: Path) -> dict:
     try:
         raw = path.read_bytes()
     except FileNotFoundError:
@@ -143,15 +160,8 @@ def _read_locked(path: Path) -> dict:  # noqa: C901 - structural validation kept
             raise BindingStoreError("binding ledger scope entry is invalid")
         clean: dict[str, list] = {}
         for file_hash, record in files.items():
-            if (not isinstance(file_hash, str) or not _KEY_RE.fullmatch(file_hash)
-                    or not isinstance(record, list)
-                    or len(record) != 2 or not _valid_repr(record[0])):
-                raise BindingStoreError("binding ledger record is invalid")
-            expires = record[1]
-            if (not isinstance(expires, (int, float)) or isinstance(expires, bool)
-                    or not math.isfinite(float(expires))):
-                raise BindingStoreError("binding ledger expiry is invalid")
-            clean[file_hash] = [record[0], float(expires)]
+            representation, expires = _record_entry(file_hash, record)
+            clean[file_hash] = [representation, expires]
         parsed[scope] = clean
     return parsed
 
