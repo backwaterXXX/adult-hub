@@ -377,9 +377,11 @@ class LedgerReadOnRealSchemaTest(_Base):
         was filed as a fresh measurement.  Anchoring it to the cut-off keeps the claim testable.
         """
         with self.conn:
+            # ``common.db`` rewrites ``created_at = %s`` to ``to_timestamp(%s)``, which is the
+            # connection's epoch-seconds convention, so the bound is an epoch and not a datetime.
             self.conn.execute(
                 "UPDATE video_face_evidence SET created_at = %s - interval '1 day'"
-                " WHERE job_id = %s", (before, job_id))
+                " WHERE job_id = %s", (before.timestamp(), job_id))
 
     def _written(self) -> list[dict]:
         self._seed()
