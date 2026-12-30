@@ -58,6 +58,7 @@ Configure these settings in `.env` or Compose only when tuning specific performa
 | `TELEGRAM_STREAM_CACHE_BYTES` | `268435456`| In-memory ring buffer size for active streams (256 MB). |
 | `TELEGRAM_STREAM_CACHE_TTL_SECONDS`| `300` | Cache lifetime for idle playback stream chunks (5 minutes). |
 | `PLAYBACK_BUFFER_HYSTERESIS_ENABLED` | `false` | Hold the adaptive read-ahead reserve instead of following each instantaneous sample: deeper right away, shallower only after a confirmed dwell. Ships off (0.8.24) because its gain is measured in simulation only; the retire dwell reuses the governor's `background_resume_stable_seconds` (`15` by default). |
+| `MP4_VIEW_ENABLED` | `false` | Serve a self-identified playback session a view of the MP4 — same length and packet bytes, chunk offsets rewritten so the head plays in presentation order — instead of the stored byte order. Ships off (0.8.38); one name drives the whole mechanism and the resolver reads it per request, so either direction needs a recreate. |
 | `TELEGRAM_DOWNLOAD_BLOCK_TIMEOUT_SECONDS` | `45` | Per-block stall timeout; failed blocks retry immediately. |
 | `TELEGRAM_SESSION_PATH` | `/data/telegram.session` | MTProto session database path (falls back to legacy `/cache/telegram.session` if present). |
 | `TELEGRAM_SIGNATURE_CHANNEL` | `""` | Telegram handle used in video captions to detect cast lists. |
@@ -102,6 +103,25 @@ It ships off because its only measured gain so far is a simulation, and because 
 (Android TV 0.1.126, web 0.2.11, desktop 0.2.103) either lack a buffer actuator or are not calibrated;
 the switch is therefore a server-side experiment for one canary window, with the pilot's stop
 criteria applied rather than a tuning pass. See `docs/ROADMAP.md`, *Następnie 1*.
+
+#### Safe MP4 view (0.8.38+, off by default)
+
+`MP4_VIEW_ENABLED` is the one switch for the presentation-order view of an MP4.  With it off every file
+goes out in the byte order it was stored in.  With it on, a playback session that names itself may be
+served a view of the same file instead: identical length, identical packet bytes, a chunk-offset table
+rewritten in the head so the first bytes play in presentation order.  No second variable is needed to
+turn the mechanism on — the remaining `MP4_VIEW_*` names only tune a switch that is already on — and a
+file that never qualifies keeps the representation it was uploaded with.
+
+The resolver reads the name from its own process environment while it plans a read, so the operator's
+route is: set `MP4_VIEW_ENABLED=true` in the deployment `.env`, then recreate the resolver
+(`docker compose up -d --force-recreate resolver`); with `false` the same recreate is the kill switch.
+Every maintained stack — `docker-compose.yml`, `compose.standalone.yml`,
+`release/standalone/docker-compose.yml`, `docker-compose.dev.yml` — passes the name to the resolver with
+a `false` default, so a release from `main` needs no compose edit and nothing written into a running
+container.  Only the `resolver` service receives it — the view exists on the resolver's playback path
+alone, and background reads never qualify — and `resolver-standby`, where a stack defines one, inherits
+the value through `extends`.
 
 #### Adaptive background resource policy
 
