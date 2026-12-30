@@ -9,6 +9,9 @@ Categories must not be summed when they overlap:
   provider_dropped ⊆ provider_payload (dropped subset of received)
   cache_hit_bytes ⊆ client_bytes (a hit serve is also a client serve)
   read_ahead_served_bytes ⊆ client_bytes (disjoint from cache_hit_bytes)
+  shared_fetch_cross_task_bytes ⊆ shared_fetch_saved_bytes
+  shared_fetch_saved_bytes is an avoided-request counter, not traffic: it never
+  enters provider_payload_bytes / client_bytes and must not be summed with them
   resident gauge is instantaneous and not part of any period sum
 
 What the two cache fields mean, because a ratio of either to client_bytes is
@@ -27,8 +30,32 @@ wrong both ways):
                           it trends to 0% when the reader outruns its own
                           prefetch (provider-bound) and to ~100% when the
                           prefetch is instant, in both cases with zero saved.
-  Bytes two concurrent readers share (one provider trip, two serves) appear as
-  provider_payload_bytes < client_bytes, not in either cache field.
+  Bytes two concurrent readers share (one provider trip, two serves) showed up
+  only as provider_payload_bytes < client_bytes, not in either cache field. That
+  inequality bounds but does not attribute: a block re-read by the same task, a
+  task's own read-ahead and a join across tasks all widen it identically, so the
+  saving is counted directly instead -- at the serve, in telegram_stream
+  ``_book_shared_serve``, never at the join:
+  shared_fetch_joins          readers delivered a block whose provider trip another
+                              reader's serve had already paid for. One trip pays one
+                              block, so a trip serving N readers books N-1 joins.
+  shared_fetch_saved_bytes    the block length each of those readers never requested
+                              (so saved == sum of booked block lengths). A lower
+                              bound on wire bytes: the request-size ladder can round
+                              a real avoided request up above it. A trip that failed,
+                              was abandoned, or was never reached books nothing --
+                              an undelivered block saved nothing.
+  shared_fetch_cross_task_bytes
+                              the subset where the manager can prove the served
+                              reader was a different task than the reader whose serve
+                              the trip paid for (another transfer role, another
+                              job_key, or two distinct playback sessions). The
+                              remainder, saved - cross_task, is sharing that happened
+                              with no task identity to prove it against: it is NOT a
+                              zero measurement, and a report must say "not measured"
+                              for it. Savings as a share of would-be provider traffic
+                              is saved / (provider_payload + saved); never against
+                              client_bytes, which also counts cache hits.
 
 Periodic log semantics
 ----------------------
@@ -208,6 +235,9 @@ class RoleTransferCounters:
         "blocks_completed",
         "block_completed_bytes",
         "evicted_unused_bytes",
+        "shared_fetch_joins",
+        "shared_fetch_saved_bytes",
+        "shared_fetch_cross_task_bytes",
     )
 
     def __init__(self) -> None:
@@ -219,6 +249,9 @@ class RoleTransferCounters:
         self.blocks_completed = 0
         self.block_completed_bytes = 0
         self.evicted_unused_bytes = 0
+        self.shared_fetch_joins = 0
+        self.shared_fetch_saved_bytes = 0
+        self.shared_fetch_cross_task_bytes = 0
 
     def snapshot(self) -> Dict[str, int]:
         return {
@@ -230,6 +263,9 @@ class RoleTransferCounters:
             "blocks_completed": self.blocks_completed,
             "block_completed_bytes": self.block_completed_bytes,
             "evicted_unused_bytes": self.evicted_unused_bytes,
+            "shared_fetch_joins": self.shared_fetch_joins,
+            "shared_fetch_saved_bytes": self.shared_fetch_saved_bytes,
+            "shared_fetch_cross_task_bytes": self.shared_fetch_cross_task_bytes,
         }
 
 
@@ -543,6 +579,28 @@ class TransferMetrics:
             return
         with self._lock:
             self._roles[self._bucket(role)].evicted_unused_bytes += size
+
+    def add_shared_fetch(
+        self, n: int, cross_task: bool = False, role: str = "playback"
+    ) -> None:
+        """Book a reader that was served a block whose fetch it never requested.
+
+        ``n`` is the block length that reader took from a trip another reader's serve
+        had already paid for. An avoided request never happened, so this must not feed
+        provider_payload_bytes or client_bytes: the savings share of would-be traffic
+        is saved / (provider_payload + saved). ``cross_task`` is True only where the
+        caller proved the served reader was a different task than the reader the trip
+        paid for; False means "not proven", never "same task", so a reader of that
+        remainder has to report the between-task figure as unmeasured.
+        """
+        if n <= 0:
+            return
+        with self._lock:
+            bucket = self._roles[self._bucket(role)]
+            bucket.shared_fetch_joins += 1
+            bucket.shared_fetch_saved_bytes += n
+            if cross_task:
+                bucket.shared_fetch_cross_task_bytes += n
 
     def set_cache_resident_bytes(self, n: int) -> None:
         with self._lock:

@@ -247,3 +247,239 @@ class TestReportCli(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class TestMetricsSavingsReport(unittest.TestCase):
+    """The offline GB/% reading of the sharing ledger (ROADMAP 'Następnie 3').
+
+    Synthetic ``transfer_metrics`` lines only - no ledger, no process, no database.
+    """
+
+    @staticmethod
+    def window(*, joins=0, saved=0, cross=0, paid=0, ledger=True) -> dict:
+        """One periodic ``delta``: what a single window moved."""
+        block = {"provider_payload_bytes": paid, "client_bytes": paid + saved,
+                 "cache_hit_bytes": saved // 2}
+        if ledger:
+            block.update({"shared_fetch_joins": joins,
+                          "shared_fetch_saved_bytes": saved,
+                          "shared_fetch_cross_task_bytes": cross})
+        return block
+
+    @staticmethod
+    def role(*, joins=0, saved=0, cross=0, paid=0, ledger=True) -> dict:
+        block = {"provider_payload_bytes": paid, "client_bytes": paid + saved,
+                 "cache_hit_bytes": 0}
+        if ledger:
+            block.update({"shared_fetch_joins": joins,
+                          "shared_fetch_saved_bytes": saved,
+                          "shared_fetch_cross_task_bytes": cross})
+        return block
+
+    def line(self, seq, delta, *, run_id="r1", cumulative=None, playback=None,
+             background=None, with_seq=True) -> str:
+        record = {"run_id": run_id, "logged_at": float(1_000 + seq), "window_s": 60.0,
+                  "delta": delta,
+                  "cumulative": delta if cumulative is None else cumulative}
+        if with_seq:
+            record["seq"] = seq
+        if playback is not None:
+            record["playback"] = playback
+        if background is not None:
+            record["background"] = background
+        return f"2026-12-23 10:00:00 INFO transfer_metrics {json.dumps(record)}\n"
+
+    def savings(self, *lines: str, run_id: str = "r1") -> dict:
+        with tempfile.TemporaryDirectory() as root:
+            path = Path(root) / "resolver.log"
+            path.write_text("".join(lines), encoding="utf-8")
+            parsed = report.parse_metrics_log(str(path))
+            self.assertEqual(parsed["bad_lines"], 0)
+            return parsed["runs"][run_id]["savings"]
+
+    def test_a_window_of_proven_deltas_reads_as_gb_and_percent(self):
+        block = self.savings(
+            self.line(1, self.window(joins=2, saved=200, cross=200, paid=100)),
+            self.line(2, self.window(joins=1, saved=100, cross=100, paid=100)),
+        )
+        self.assertTrue(block["measured"], block.get("reason"))
+        self.assertEqual((block["shared_fetch_joins"], block["shared_fetch_saved_bytes"],
+                          block["provider_payload_bytes"]), (3, 300, 200))
+        # GB = bytes / 1e9, the unit this tool already prints, and never rounded away.
+        self.assertAlmostEqual(block["shared_fetch_saved_bytes_gb"], 300 / 1e9, places=9)
+        self.assertGreater(block["shared_fetch_saved_bytes_gb"], 0)
+        # The denominator is would-be provider traffic: paid + avoided. Against
+        # client_bytes the same event would read as 60 % of traffic, which counts the
+        # serve the provider did pay as a saving.
+        self.assertEqual(block["denominator"],
+                         "shared_fetch_saved_bytes + provider_payload_bytes")
+        self.assertEqual(block["denominator_bytes"], 500)
+        self.assertAlmostEqual(block["pct_of_would_be_provider_traffic"], 60.0, places=4)
+        self.assertEqual(block["seq"], [1, 2])
+        self.assertTrue(block["cross_task"]["measured"])
+        self.assertEqual(block["cross_task"]["shared_fetch_cross_task_bytes"], 300)
+
+    def test_the_first_window_counts_and_cumulative_is_never_summed(self):
+        # SEEK75 R3: line 1 has delta == cumulative, later lines are windows. Summing
+        # ``cumulative`` instead would multiply the same bytes.
+        block = self.savings(
+            self.line(1, self.window(joins=1, saved=100, cross=100, paid=50),
+                      cumulative=self.window(joins=1, saved=100, cross=100, paid=50)),
+            self.line(2, self.window(joins=1, saved=100, cross=100, paid=50),
+                      cumulative=self.window(joins=2, saved=200, cross=200, paid=100)),
+        )
+        self.assertEqual((block["shared_fetch_saved_bytes"],
+                          block["provider_payload_bytes"]), (200, 100))
+        self.assertAlmostEqual(block["pct_of_would_be_provider_traffic"], 66.6667, places=4)
+
+    def test_a_release_without_the_ledger_is_no_data_and_not_a_zero(self):
+        block = self.savings(
+            self.line(1, self.window(paid=5_000, ledger=False)),
+            self.line(2, self.window(paid=6_000, ledger=False)))
+        self.assertFalse(block["measured"])
+        self.assertEqual(block["status"], "no data")
+        self.assertIn("predates the ledger", block["reason"])
+        self.assertIsNone(block["pct_of_would_be_provider_traffic"])
+        text = io.StringIO()
+        with contextlib.redirect_stdout(text):
+            report._print_metrics_savings({"runs": {"r1": {"savings": block}}})
+        printed = text.getvalue()
+        self.assertIn("NO DATA", printed)
+        self.assertIn("Not a measured 0 %", printed)
+        self.assertNotIn("0.0%", printed)
+
+    def test_a_hole_in_the_sequence_is_no_data(self):
+        block = self.savings(
+            self.line(1, self.window(joins=1, saved=100, cross=100, paid=50)),
+            self.line(3, self.window(joins=1, saved=100, cross=100, paid=50)))
+        self.assertFalse(block["measured"])
+        self.assertIn("continuous", block["reason"])
+
+    def test_a_repeated_window_is_no_data(self):
+        block = self.savings(
+            self.line(1, self.window(joins=1, saved=100, cross=100, paid=50)),
+            self.line(1, self.window(joins=1, saved=100, cross=100, paid=50)))
+        self.assertFalse(block["measured"])
+        self.assertIn("summed twice", block["reason"])
+
+    def test_an_unorderable_window_is_no_data(self):
+        block = self.savings(
+            self.line(1, self.window(joins=1, saved=100, cross=100, paid=50),
+                      with_seq=False))
+        self.assertFalse(block["measured"])
+        self.assertIn("no seq", block["reason"])
+
+    def test_two_process_runs_are_not_folded_into_one_window(self):
+        with tempfile.TemporaryDirectory() as root:
+            path = Path(root) / "resolver.log"
+            path.write_text(
+                self.line(1, self.window(joins=1, saved=100, cross=100, paid=50),
+                          run_id="r1")
+                + self.line(2, self.window(joins=1, saved=100, cross=100, paid=50),
+                            run_id="r1")
+                # A restart zeroes the counters and the sequence: the first line of the
+                # new run is a fresh series, never a continuation of the old one.
+                + self.line(1, self.window(joins=4, saved=4_000, cross=4_000, paid=2_000),
+                            run_id="r2"),
+                encoding="utf-8")
+            parsed = report.parse_metrics_log(str(path))
+            first = parsed["runs"]["r1"]["savings"]
+            second = parsed["runs"]["r2"]["savings"]
+            self.assertEqual((first["lines"], first["shared_fetch_saved_bytes"]), (2, 200))
+            self.assertEqual((second["lines"], second["shared_fetch_saved_bytes"]), (1, 4_000))
+
+    def test_savings_without_task_identity_are_reported_unmeasured(self):
+        # ``job_key == account_id`` is the production shape: the join is real but only
+        # part of it is provably between tasks. The remainder must read as unmeasured.
+        block = self.savings(
+            self.line(1, self.window(joins=3, saved=300, cross=100, paid=100)))
+        self.assertTrue(block["measured"])
+        cross = block["cross_task"]
+        self.assertFalse(cross["measured"])
+        self.assertEqual(cross["status"], "no data")
+        self.assertEqual(cross["shared_fetch_unattributed_bytes"], 200)
+        self.assertIsNone(cross["pct_of_saved_bytes"])
+        self.assertIsNone(cross["pct_of_would_be_provider_traffic"])
+        text = io.StringIO()
+        with contextlib.redirect_stdout(text):
+            report._print_metrics_savings({"runs": {"r1": {"savings": block}}})
+        printed = text.getvalue()
+        self.assertIn("NOT MEASURED", printed)
+        self.assertIn("must not be read as 0 %", printed)
+        self.assertNotIn("between-task subset:      0", printed)
+
+    def test_a_window_with_no_traffic_has_no_denominator(self):
+        block = self.savings(self.line(1, self.window()))
+        self.assertFalse(block["measured"])
+        self.assertIn("nothing to divide", block["reason"])
+        self.assertEqual(block["shared_fetch_saved_bytes"], 0)
+
+    def test_more_cross_task_than_saved_bytes_is_a_mixed_source(self):
+        block = self.savings(
+            self.line(1, self.window(joins=1, saved=100, cross=150, paid=50)))
+        self.assertFalse(block["measured"])
+        self.assertIn("mixed or partial", block["reason"])
+        # The refusal is explicit, so a reader cannot mistake the block for a measured 0.
+        self.assertEqual(block["shared_fetch_saved_bytes"], 100)
+
+    def test_roles_are_folded_from_their_own_cumulative_snapshots(self):
+        block = self.savings(
+            self.line(1, self.window(joins=2, saved=300, cross=300, paid=150),
+                      playback=self.role(joins=1, saved=100, cross=100, paid=50),
+                      background=self.role()),
+            self.line(2, self.window(joins=1, saved=200, cross=200, paid=0),
+                      playback=self.role(joins=2, saved=200, cross=200, paid=100),
+                      background=self.role(joins=1, saved=100, cross=100, paid=50)))
+        self.assertEqual((block["shared_fetch_joins"], block["shared_fetch_saved_bytes"],
+                          block["provider_payload_bytes"]), (3, 500, 150))
+        playback = block["roles"]["playback"]
+        self.assertTrue(playback["measured"])
+        # First snapshot is its own delta, second line differences against it: 100 + 100.
+        self.assertEqual((playback["shared_fetch_joins"],
+                          playback["shared_fetch_saved_bytes"],
+                          playback["provider_payload_bytes"]), (2, 200, 100))
+        background = block["roles"]["background"]
+        self.assertTrue(background["measured"])
+        self.assertEqual((background["shared_fetch_joins"],
+                          background["shared_fetch_saved_bytes"]), (1, 100))
+
+    def test_a_role_counter_that_regresses_is_not_a_series(self):
+        block = self.savings(
+            self.line(1, self.window(joins=1, saved=100, cross=100, paid=50),
+                      playback=self.role(joins=1, saved=100, cross=100, paid=50),
+                      background=self.role()),
+            self.line(2, self.window(joins=1, saved=100, cross=100, paid=50),
+                      playback=self.role(joins=0, saved=0, cross=0, paid=0),
+                      background=self.role()))
+        self.assertTrue(block["measured"])
+        self.assertFalse(block["roles"]["playback"]["measured"])
+        self.assertIn("non-monotonic", block["roles"]["playback"]["reason"])
+
+    def test_metrics_lines_alone_drive_the_cli(self):
+        # Production runs with the probe off, so the GB/% reading must not need probe
+        # files: --metrics-log on its own has to work and stay offline.
+        with tempfile.TemporaryDirectory() as root:
+            log = Path(root) / "resolver.log"
+            log.write_text(
+                self.line(1, self.window(joins=2, saved=200, cross=200, paid=100),
+                          playback=self.role(joins=2, saved=200, cross=200, paid=100),
+                          background=self.role()),
+                encoding="utf-8")
+            out = Path(root) / "savings.json"
+            code, printed = run(["--metrics-log", str(log), "--json", str(out)])
+            self.assertEqual(code, 0, printed)
+            self.assertIn("transfer_metrics lines only", printed)
+            self.assertIn("saved by sharing", printed)
+            self.assertIn("share of would-be traffic", printed)
+            payload = json.loads(out.read_text(encoding="utf-8"))
+            self.assertEqual(payload["savings"]["r1"]["shared_fetch_saved_bytes"], 200)
+            self.assertEqual(payload["savings"]["r1"]["roles"]["playback"]
+                             ["pct_of_would_be_provider_traffic"], 66.6667)
+            self.assertIn("generated_at", payload)
+
+    def test_an_unreadable_metrics_log_is_reported_not_raised(self):
+        with tempfile.TemporaryDirectory() as root:
+            code, printed = run(["--metrics-log", str(Path(root) / "absent.log")])
+            self.assertEqual(code, 0, printed)
+            self.assertIn("could not read metrics log", printed)
+            self.assertIn("NO DATA", printed)

@@ -170,6 +170,9 @@ class _Job:
         "pin_owned",
         "abandoned",
         "session_id",
+        "shared_served",
+        "shared_paid",
+        "stored_at",
     )
 
     def __init__(
@@ -227,6 +230,13 @@ class _Job:
         # abandoned transfer be named rather than only totalled.  A block two sessions
         # share is fetched once, so it is booked to the one that opened it.
         self.session_id: Optional[str] = None
+        # Readers whose block this trip actually delivered, and the signature of the
+        # one of them the paid trip is charged to.  Savings are booked on delivery (see
+        # ``_book_shared_serve``), so a join whose fetch failed, was abandoned or never
+        # reached its reader is not in here at all.  Both die with the job.
+        self.shared_served: Set[object] = set()
+        self.shared_paid: Optional[Tuple[str, str, Optional[str], Optional[str]]] = None
+        self.stored_at: Optional[float] = None
 
     @staticmethod
     def _consume_future_exception(fut: asyncio.Future) -> None:
@@ -256,6 +266,10 @@ def _stream_identity(
     and the shared-fetch index are all per-account, so a queue key that drops the account
     would let two accounts meet on one attempt. Where the caller already passes
     ``job_key == account_id`` (the provider does) the key stays exactly as it was.
+
+    The queue key is a scheduling identity, never a task identity: with the provider's
+    ``job_key == account_id`` every reader of one account gets the same key, so sharing
+    attribution reads the reader off ``_task_signature``, not off this key.
     """
     effective_account_id = account_id or job_key
     if job_key and account_id and account_id != job_key:
@@ -263,6 +277,24 @@ def _stream_identity(
     if job_key:
         return effective_account_id, f"{key}::{job_key}"
     return effective_account_id, key
+
+
+def _task_signature(
+    account_id: Optional[str], job_key: Optional[str], background: bool,
+    playback_session_id: Optional[str],
+) -> Tuple[str, str, Optional[str], Optional[str]]:
+    """What identifies one *reader* (not its queue slot) for sharing attribution.
+
+    Compared in process only and never logged: the ledger books byte counts, and a
+    ``None`` session says "not provable", which the report has to publish as
+    unmeasured rather than as a zero.
+    """
+    return (
+        account_id or job_key or "",
+        "background" if background else "playback",
+        job_key,
+        playback_session_id or None,
+    )
 
 
 def _validate_fetched_block(job: _Job, data: object) -> bytes:
@@ -1432,6 +1464,8 @@ class ParallelTelegramStreamManager:
                 now - start_time,
             )
 
+        job.stored_at = now
+
         if not job.future.done():
             # Signal only; the bytes live exclusively in the cache
             # entry (pinned for demand readers above).
@@ -1636,6 +1670,11 @@ class ParallelTelegramStreamManager:
                         self._record_served_chunk(
                             entry, chunk, from_cache, background, opened_at,
                         )
+                        self._book_shared_serve(
+                            job, consumer_token, from_cache,
+                            _task_signature(effective_account_id, job_key, background,
+                                            playback_session_id),
+                        )
                         idle.note_yield()
                         yield chunk
                 finally:
@@ -1698,6 +1737,54 @@ class ParallelTelegramStreamManager:
         else:
             metrics.add_read_ahead_served_bytes(len(chunk), role)
 
+    def _book_shared_serve(
+        self,
+        job: Optional[_Job],
+        consumer_token: object,
+        from_cache: bool,
+        signature: Tuple[str, str, Optional[str], Optional[str]],
+    ) -> None:
+        """Book the one saving a shared fetch provably made: a delivered block.
+
+        A trip pays for one block, so the first reader it serves absorbs that block
+        and every further reader of the same trip is one request that never happened.
+        Booking on delivery rather than on the join is what keeps the ledger honest
+        about the cases a join cannot distinguish: a fetch that then failed, one
+        everybody abandoned, a read-ahead block nobody reached, and the eviction-retry
+        loop that passes a reader over the same job twice all deliver nothing, so they
+        book nothing. A cancelled owner is the subtle one: two readers left served by
+        the owner's paid trip save one block, not two, because the surviving first
+        serve absorbs it.
+
+        ``shared_fetch_cross_task_bytes`` narrows that total to the joins the manager
+        can prove were a *different task* than the serve the trip paid for: another
+        transfer role, another ``job_key``, or two known playback sessions. Equal
+        ``job_key == account_id`` with no session on either side is real sharing but
+        unprovable attribution, so it stays out of the cross-task figure, which the
+        report must then read as "not measured" and never as zero.
+
+        Runs once per delivered block per reader (no allocation on the hit path), off
+        the chunk loop, and takes no lock beyond the metrics lock the counter needs.
+        """
+        if job is None or (from_cache and job.stored_at is None):
+            return
+        served = job.shared_served
+        if consumer_token in served:
+            return
+        served.add(consumer_token)
+        paid = job.shared_paid
+        if paid is None:
+            job.shared_paid = signature
+            return
+        _, paid_role, paid_job_key, paid_session = paid
+        _, role, job_key, session = signature
+        get_transfer_metrics().add_shared_fetch(
+            job.length,
+            cross_task=(paid_role != role or paid_job_key != job_key
+                        or bool(paid_session and session and paid_session != session)),
+            role=role,
+        )
+
     async def _unpin(self, entry: _CacheEntry) -> None:
         async with self._lock:
             # Ownership in _acquire_block/_release_consumer_locked keeps this count
@@ -1756,6 +1843,15 @@ class ParallelTelegramStreamManager:
                 if entry is not None:
                     from_cache = True
                     owns_pin = True
+                    # A read-ahead join whose block landed before the demand pass still
+                    # belongs to that trip; stored_at rejects ordinary cache hits and a
+                    # block replaced by another fetch.
+                    joined = registered_jobs.get((job_key, cur_blk))
+                    if (joined is not None and joined.stored_at == entry.stored_at
+                            and joined.future.done()
+                            and not joined.future.cancelled()
+                            and joined.future.exception() is None):
+                        job = joined
                 else:
                     if not background and getattr(consumer_token, "superseded", False):
                         raise _SupersededWindowStopped
@@ -1947,6 +2043,11 @@ class ParallelTelegramStreamManager:
         existing_job = self._jobs.get(ahead_job_key) or self._shared_fetch_locked(
             job_key, ahead_blk, key, account_id, blk_len)
         if existing_job is not None:
+            # Nothing is booked here: an ahead block this reader never reaches can be
+            # retired before it fetches (a seek drops five such attempts), and a block
+            # it does reach is booked at delivery by ``_book_shared_serve`` -- which is
+            # also what makes a join first made in read-ahead count once, when the
+            # demand pass later finds the same trip already serving it.
             existing_job.consumers.add(consumer_token)
             registered_jobs[ahead_job_key] = existing_job
             self._name_job_session(existing_job, consumer_token)
