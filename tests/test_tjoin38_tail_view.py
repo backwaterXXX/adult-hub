@@ -477,14 +477,15 @@ class TestContractCorrection(_Base):
         over = _Anchored(layout, total, "past")
         with self.assertRaises(playback_view.LayoutRejected) as caught:
             playback_view.validate_layout(over, total, BUDGET, head_len)
-        self.assertIn("span past bounds", str(caught.exception))
+        self.assertIn("span bounds", str(caught.exception))
 
     async def test_a_tail_layout_that_leaves_a_hole_is_rejected(self):
         fixture = key_case()
         layout, anchor, reason, _src = await self.decide(fixture)
         assert layout is not None, reason
+        self.assertGreater(anchor, 0, "the fixture stopped moving the source window")
         for mode, message in (("hole", "payload not tiled"), ("overlap", "payload not tiled"),
-                              ("past", "span past bounds")):
+                              ("past", "span bounds"), ("below", "span past bounds")):
             with self.subTest(mode=mode):
                 liar = _Anchored(layout, fixture.file_size, mode)
                 with self.assertRaises(playback_view.LayoutRejected) as caught:
@@ -531,6 +532,11 @@ class _Anchored:
         elif mode == "overlap":
             off, length = spans[0]
             spans[0] = (off, length + 1)
+        elif mode == "below":
+            # Reaching under the anchor is a different fault from reaching past the end: the bytes it
+            # names are the moved index, not media, and only the source window's floor can see it.
+            off, length = spans[0]
+            spans[0] = (0, off + length)
         elif mode != "plain":  # pragma: no cover - a test-authoring mistake
             raise AssertionError(mode)
         self._spans = spans

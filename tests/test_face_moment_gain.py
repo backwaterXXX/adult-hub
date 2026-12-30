@@ -369,11 +369,17 @@ class LedgerReadOnRealSchemaTest(_Base):
                     "         'done', 'phash') ON CONFLICT (id) DO NOTHING",
                     (job, self.FILMS[index], version))
 
-    def _age(self, job_id: str, *, days: int) -> None:
+    def _age(self, job_id: str, *, before: datetime) -> None:
+        """Date the ledger one day ahead of the reporting cut-off, so it stays legacy when run.
+
+        ``created_at`` is the write instant, so an age in days expired this fixture by itself: five
+        days past the date this file was written, the "old" row stopped being older than ``since`` and
+        was filed as a fresh measurement.  Anchoring it to the cut-off keeps the claim testable.
+        """
         with self.conn:
             self.conn.execute(
-                "UPDATE video_face_evidence SET created_at = created_at - %s WHERE job_id = %s",
-                (timedelta(days=days), job_id))
+                "UPDATE video_face_evidence SET created_at = %s - interval '1 day'"
+                " WHERE job_id = %s", (before, job_id))
 
     def _written(self) -> list[dict]:
         self._seed()
@@ -392,8 +398,8 @@ class LedgerReadOnRealSchemaTest(_Base):
             store_moments(self.conn, job_id="job-thin", video_id=self.FILMS[3], run_number=2,
                           moments=[{"moment_ordinal": 1, "timestamp_seconds": 60.0,
                                     "image_bytes": b"EEEE"}])
-        self._age("job-old", days=5)
-        self._age("job-keep", days=5)
+        self._age("job-old", before=START)
+        self._age("job-keep", before=START)
         return film_ledgers(self.conn, video_ids=list(self.FILMS), limit=50)
 
     def test_the_statement_reads_what_the_production_writer_left_behind(self):

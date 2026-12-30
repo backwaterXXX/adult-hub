@@ -205,6 +205,10 @@ class _Base(unittest.IsolatedAsyncioTestCase):
             media=SimpleNamespace(document=SimpleNamespace(id=DOC_ID, size=self.total,
                                                             duration=None, attributes=[]),
                                   alt_documents=[]))
+        # Held on the test as well: the identity a view is chosen for is this document, so a test that
+        # wants a second file of the same length has to move the document id, not the probe's size.
+        self.message = message
+        self.document = message.media.document
         router = SimpleNamespace(
             handle_request_exception=lambda *_a, **_k: None,
             record_buffer_init_latency=lambda *_a, **_k: None,

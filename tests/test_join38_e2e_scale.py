@@ -15,7 +15,6 @@ from __future__ import annotations
 
 import asyncio
 import os
-import resource
 import sys
 import time
 import unittest
@@ -79,6 +78,16 @@ def _placements(kind: str):
     return _cache[key]
 
 
+def _resident_bytes() -> int:
+    """What this process holds in memory right now, rather than the largest it ever was.
+
+    ``ru_maxrss`` is a lifetime high-water mark, so on a process that synthesised a 3.6 GiB layout it
+    would charge the fixture's scratch memory to a single window of playback and say nothing about it.
+    """
+    with open("/proc/self/statm", "rb") as handle:
+        return int(handle.read().split()[1]) * os.sysconf("SC_PAGE_SIZE")
+
+
 class _LazyBytes:
     """The stored file as a sequence, computed from the offset: 3.6 GiB is never materialised."""
 
@@ -101,8 +110,16 @@ def _stored(file: dict, offset: int, length: int) -> bytes:
     head = file.get("head")
     if head is None or offset >= len(head):
         return synth.source_bytes(file, offset, length)
-    take = min(length, len(head) - offset)
-    return head[offset:offset + take] + _stored(file, offset + take, length - take)
+    out = bytearray()
+    pos, remaining = int(offset), int(length)
+    while remaining > 0:
+        take = min(remaining, len(head) - pos)
+        if take <= 0:
+            out += synth.source_bytes(file, pos, remaining)
+            break
+        out += head[pos:pos + take]
+        pos, remaining = pos + take, remaining - take
+    return bytes(out)
 
 
 class _ScaleSource:
@@ -133,10 +150,6 @@ class _ScaleSource:
     @property
     def bytes_read(self) -> int:
         return sum(length for _off, length in self.requests)
-
-    def in_band(self, lo: int, hi: int, *, since: int = 0) -> list[tuple[int, int]]:
-        """Reads that started inside the physical gap between the two tracks of one instant."""
-        return [req for req in self.requests[since:] if lo <= req[0] < hi]
 
 
 class _Scale(_Base):
@@ -207,12 +220,25 @@ class _Scale(_Base):
         begin = rows[0][0]
         return begin, max(off + size for off, size in rows) - begin
 
-    def _gap_band(self, seconds: float) -> tuple[int, int]:
-        """Stored addresses holding nothing of that moment: between the runs of the two tracks."""
-        chunk, pv, pa = self._instant(seconds)
-        lo, hi = (pv, pa) if pv < pa else (pa, pv)
-        first = synth.VIDEO if pv < pa else synth.AUDIO
-        return lo + int(self.file["sizes"][first][chunk]), hi
+    def _planned_reads(self, begin: int, length: int) -> list[tuple[int, int]]:
+        """The provider reads this virtual window needs, computed with production's own planner.
+
+        The deep-seek cost assertions quote this instead of a constant: a window is served one virtual
+        block at a time, and each block's spans are joined into maximal runs, so the number and the
+        byte total of the reads follows from the layout rather than from the length asked for.
+        """
+        out: list[tuple[int, int]] = []
+        for blk in range(begin // PROD_BLOCK, (begin + length - 1) // PROD_BLOCK + 1):
+            off = blk * PROD_BLOCK
+            out.extend(playback_view._physical_runs(playback_view._spans(
+                self.layout_obj, off, min(off + PROD_BLOCK, self.total), total=self.total)))
+        return out
+
+    def _stored_hull(self, chunk: int, pairs: int) -> int:
+        """Stored bytes one Range would have to cover to hold both tracks of ``pairs`` instants."""
+        spans = [(int(self.file["starts"][t][k]), int(self.file["sizes"][t][k]))
+                 for t in (synth.VIDEO, synth.AUDIO) for k in range(chunk, chunk + pairs)]
+        return max(off + size for off, size in spans) - min(off for off, _size in spans)
 
     @staticmethod
     def _range(start: int, length: int) -> str:
@@ -257,38 +283,58 @@ class TestDeepSeekAtScale(_Scale):
         status, headers, body, _elapsed, _reads = await self._get(self._range(begin, length))
         new = self.source.requests[since:]
         took = time.monotonic() - started
+        planned = self._planned_reads(begin, length)
+        own_bytes = sum(count for _off, count in planned)
+        fetched = sum(count for _off, count in new)
         self.assertEqual(status, 206)
         self.assertEqual(headers.get("content-range"),
                          f"bytes {begin}-{begin + length - 1}/{self.total}")
         self.assertEqual(int(headers["content-length"]), length)
         self.assertEqual(body, self._view_bytes(begin, length),
                          "the served window is not the presentation order layout38 describes")
-        self.assertEqual(self.source.in_band(*self._gap_band(DEEP_SECONDS), since=since), [],
-                         f"the seek walked {len(new)} reads through the empty 163 MiB band")
-        fetched = sum(count for _off, count in new)
-        self.assertLessEqual(fetched, length + 2 * PROD_BLOCK,
-                             f"a {length} B window cost {fetched} B from the source")
-        self.assertLessEqual(len(new), length // PROD_BLOCK + 4,
-                             f"a {length} B window cost {len(new)} provider reads")
+        # Every run the layout says this window lives in was read, so both tracks of the instant are
+        # really there, and the total is bounded by that set: the 163 MiB of stored distance between
+        # the two tracks is a fact about the file, not a cost the viewer pays.
+        self.assertEqual([run for run in planned if run not in new], [],
+                         f"the seek skipped runs of its own window: {len(new)} reads for "
+                         f"{len(planned)} planned")
+        self.assertLessEqual(fetched, 2 * own_bytes,
+                             f"a window of {own_bytes} B of own runs cost {fetched} B from the source")
+        self.assertLessEqual(len(new), 2 * len(planned),
+                             f"a window of {len(planned)} runs cost {len(new)} provider reads")
+        self.assertLess(fetched * 20, self._stored_hull(chunk, PAIRS),
+                         "the view costs no materially less than the stored span it replaces")
         self.assertLess(took, 3.0, f"the deep seek took {took:.2f}s")
 
     async def test_the_same_range_of_the_stored_file_is_the_defect(self):
-        """Before: one stored Range covers a moment of one track, and nothing of the other."""
+        """Before: those addresses name another moment, and both tracks of this one are elsewhere."""
         chunk, pv, pa = self._instant(DEEP_SECONDS)
         self.assertGreater(abs(pv - pa) // MiB, 100,
                            "the fixture stopped modelling the measured separation")
         begin, length = self._window_at(chunk, 12)
+        hull = self._stored_hull(chunk, 12)
+        self.assertGreater(hull // MiB, 100,
+                           f"the stored span of 12 instants fell to {hull // MiB} MiB")
+        self.assertLess(length * 60, hull,
+                       f"the view window ({length} B) is no shorter than the stored span ({hull} B)")
         _s, _h, stored, _e, reads = await self._stored(self._range(begin, length))
         self.assertEqual(stored, self.file["bytes"][begin:begin + length])
-        tracks, pos = [], begin
+        seen, pos = [], begin
         while pos < begin + length:
             found = synth.chunk_at(self.file, pos)
             self.assertIsNotNone(found, "the window left the media area")
-            tracks.append(found[0])
+            seen.append((found[0], found[1]))
             pos = found[2] + found[3]
-        self.assertEqual(len(set(tracks)), 1,
-                         f"stored bytes of one window mixed tracks: {set(tracks)}")
-        self.assertLessEqual(len(reads), 3)
+        for track in (synth.VIDEO, synth.AUDIO):
+            self.assertNotIn(
+                (track, chunk), seen,
+                f"a stored read of the view's addresses yielded track {track} of the asked-for instant")
+        blocks = list(range(begin // PROD_BLOCK, (begin + length - 1) // PROD_BLOCK + 1))
+        self.assertEqual(reads[:len(blocks)],
+                         [(blk * PROD_BLOCK, PROD_BLOCK) for blk in blocks],
+                         f"the stored path did not read its own whole blocks: {reads[:4]}")
+        self.assertLessEqual(len(reads), len(blocks) + 3,
+                             f"a {length} B stored Range cost {len(reads)} reads")
         self.assertEqual(self._stats(), {"file_views": 0, "pins": 0, "retained_bytes": 0,
                                          "states": {}}, "the flag was consulted while switched off")
 
@@ -313,9 +359,13 @@ class TestDeepSeekAtScale(_Scale):
                              list(range(chunk, chunk + len(rows))),
                              f"track {track} skipped or repeated chunks in the served order")
             dts = [dts for t in rows for (_s, dts, _p) in t["table"]]
-            pts = [pts for t in rows for (_s, _d, pts) in t["table"]]
-            self.assertEqual(pts, sorted(pts), f"track {track} arrived out of presentation order")
             self.assertEqual(dts, sorted(dts), f"track {track} lost its decode order")
+            # A chunk's own sample order is the ``ctts`` reorder of the file, which ``check_samples``
+            # compares against the source row by row: the view orders chunks, never samples, so the
+            # presentation claim is that consecutive chunks start later on the timeline.
+            leading = [t["table"][0][2] for t in rows]
+            self.assertEqual(leading, sorted(leading),
+                             f"track {track} arrived out of presentation order")
         video = [t for t in tags if t["track"] == synth.VIDEO]
         audio = [t for t in tags if t["track"] == synth.AUDIO]
         self.assertEqual([t["index"] for t in audio][:len(video)],
@@ -350,11 +400,22 @@ class TestDeepSeekAtScale(_Scale):
             self.assertEqual(body, self._view_bytes(begin, length),
                              f"the seek to {seconds:.0f}s was not the view's own bytes")
             new = self.source.requests[since:]
-            costs.append((len(new), sum(count for _o, count in new)))
-            self.assertEqual(self.source.in_band(*self._gap_band(seconds), since=since), [],
-                             f"the seek to {seconds:.0f}s crossed the gap between the tracks")
+            planned = self._planned_reads(begin, length)
+            own_bytes = sum(count for _off, count in planned)
+            fetched = sum(count for _off, count in new)
+            # The cost of a seek is the runs its own window lives in, so the ~163 MiB of stored
+            # distance between the two tracks never enters it, and no seek re-reads the head.
+            self.assertEqual([run for run in planned if run not in new], [],
+                             f"the seek to {seconds:.0f}s skipped runs of its own window")
+            self.assertLessEqual(fetched, 2 * own_bytes,
+                                 f"the seek to {seconds:.0f}s cost {fetched} B for {own_bytes} B of runs")
+            self.assertEqual([off for off, _c in new if off < len(self.head)], [],
+                             f"the seek to {seconds:.0f}s re-read the head")
+            costs.append((len(new), fetched))
         self.assertTrue(all(rows <= costs[0][0] + 2 for rows, _b in costs),
                         f"a later seek cost more reads than the first: {costs}")
+        self.assertTrue(all(fetched <= costs[0][1] + 2 * PROD_BLOCK for _rows, fetched in costs),
+                        f"a later seek cost more bytes than the first: {costs}")
         self.assertEqual(self._stats()["states"], {"layout": 1},
                          "a second decision ran during one session")
 
@@ -451,14 +512,16 @@ class TestContinuityOfRepresentation(_Scale):
         first, second = await asyncio.gather(
             self._get(self._range(begin, length), session_id=SESSION),
             self._get(self._range(begin, length), session_id=OTHER))
-        spent = len(self.source.requests) - before
+        spent = self.source.requests[before:]
         self.assertEqual(first[2], second[2])
         self.assertEqual(first[2], self._view_bytes(begin, length))
         self.assertEqual(first[1].get("etag"), second[1].get("etag"))
-        planned = len(playback_view._physical_runs(
-            list(self.layout_obj.iter_spans(begin, begin + length))))
-        self.assertLessEqual(spent, planned + 2,
-                             f"two receivers cost {spent} reads where {planned} suffice")
+        # Two viewers, one block window: the plan is the same list of physical runs either way, so the
+        # second reader attaches to the fetch already in flight instead of asking the source for those
+        # bytes again.  This is the whole-window plan, block by block, not a guessed constant.
+        planned = self._planned_reads(begin, length)
+        self.assertEqual(sorted(spent), sorted(planned),
+                         f"two receivers cost {len(spent)} reads where {len(planned)} suffice")
         self.assertEqual(self._stats()["states"], {"layout": 1}, "two decisions ran for one file")
 
     async def test_the_registry_bounds_what_a_long_session_can_hold(self):
@@ -515,19 +578,24 @@ class TestOversizedIndex(_WideIndex):
     async def test_an_index_larger_than_the_budget_is_read_only_up_to_the_budget(self):
         self.assertGreater(len(self.file["prefix"]), playback_view.CONTRACT_PREFIX_CEILING,
                            "the fixture no longer exceeds the prefix budget")
-        _s, headers, body, _e, _r = await self._get(self._range(0, PROD_BLOCK))
-        self.assertEqual(self.source.bytes_read, playback_view.CONTRACT_PREFIX_CEILING,
+        # The request has to be at least as wide as the budget, or the hunt stops on the caller's
+        # window instead of on the budget and says nothing about the file (see the bounded start).
+        window = playback_view.CONTRACT_PREFIX_CEILING
+        _s, headers, body, _e, _r = await self._get(self._range(0, window))
+        self.assertEqual(self.source.bytes_read, window,
                          f"{self.source.bytes_read} B were read hunting for a head outside its budget")
-        self.assertEqual(len(self.source.requests),
-                         playback_view.CONTRACT_PREFIX_CEILING // PROD_BLOCK,
+        self.assertEqual(len(self.source.requests), window // PROD_BLOCK,
                          "the head hunt did not stop on block boundaries")
-        self.assertEqual(body[:PROD_BLOCK], self.file["bytes"][:PROD_BLOCK])
+        self.assertEqual(body, self.file["bytes"][:window],
+                         "an over-budget head was served as anything but the stored bytes")
         self.assertIsNone(headers.get("etag"))
-        self.assertEqual(self._stats()["states"], {"none": 1})
+        self.assertEqual(self._stats()["states"], {"none": 1},
+                         "a head that outgrew the budget was left undecided")
         before = len(self.source.requests)
-        _s2, _h2, _b2, _e2, after = await self._get(self._range(PROD_BLOCK, PROD_BLOCK),
-                                                    session_id=OTHER)
-        self.assertEqual(len(after), before + 1,
+        _s2, _h2, body2, _e2, after = await self._get(self._range(PROD_BLOCK, PROD_BLOCK),
+                                                      session_id=OTHER)
+        self.assertEqual(body2, self.file["bytes"][PROD_BLOCK:2 * PROD_BLOCK])
+        self.assertEqual(len(after), before,
                          "the refused file was probed again for the next viewer")
 
 
@@ -602,6 +670,7 @@ class TestBudgetIsKept(_Scale):
         chunk, _pv, _pa = self._instant(DEEP_SECONDS)
         begin, length = self._window_at(chunk, PAIRS)
         before_source = self.source.bytes_read
+        resident = _resident_bytes()
         _s, _h, body, _e, _r = await self._get(self._range(begin, length))
         spent = self.source.bytes_read - before_source
         self.assertEqual(len(body), length)
@@ -610,8 +679,12 @@ class TestBudgetIsKept(_Scale):
         held = sum(len(piece) for entry in self.mgr._cache.values()
                    for piece in getattr(entry, "blocks", {}).values())
         self.assertLessEqual(held, 64 * MiB, f"the block cache holds {held // MiB} MiB")
-        peak = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss * 1024
-        self.assertLess(peak, 512 * MiB, f"the test process peaked at {peak // MiB} MiB")
+        # What one window leaves behind, not the lifetime peak of a process that built a 3.6 GiB
+        # index: a window is ~1.5 MiB of media, so anything past a few blocks is retention.
+        growth = _resident_bytes() - resident
+        self.assertLess(growth, 32 * MiB, f"one window of playback kept {growth // MiB} MiB")
+        self.assertLessEqual(self._stats()["retained_bytes"], playback_view.CONTRACT_PREFIX_CEILING,
+                             "the registry holds more than the head budget it was given")
 
 
 if __name__ == "__main__":

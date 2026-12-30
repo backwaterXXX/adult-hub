@@ -28,16 +28,10 @@ import unittest
 from unittest.mock import patch
 
 from resolver import playback_view
-from tests.test_serve38_e2e_range import (BLOCK, CHUNK, OTHER, REF, SESSION, _Base)
+from tests.test_serve38_e2e_range import (BLOCK, CHUNK, DOC_ID, OTHER, REF, SESSION, _Base)
 
 CACHE_CONTROL = "private, no-store"
 SESSION_VARY = "X-Playback-Session-Id"
-
-
-def _other_size(total: int):
-    async def _file_size(_ref):
-        return total
-    return _file_size
 
 
 class _Transport(_Base):
@@ -102,12 +96,19 @@ class TestSessionlessPlaybackKeepsTheRepresentation(_Transport):
         busy = asyncio.create_task(self._get(self.start_range, session_id=SESSION))
         self.addCleanup(self._release_gate)
         await asyncio.sleep(0.05)
+        # Up to the gated block, so the only thing that could hold this reader is the decision.  The
+        # two of them share a block cache, and waiting for a byte another reader asked for first is
+        # correct; waiting for *the verdict* is not.
+        probe_end = 2 * BLOCK - 1
         started = time.monotonic()
-        status, headers, body, _elapsed, _reads = await self._get(self.start_range, session_id=None)
+        response = await self._response(f"bytes=0-{probe_end}", session_id=None)
         self.assertLess(time.monotonic() - started, 1.0,
                         "an undecided sessionless read waited on a decision it does not own")
-        self.assertEqual(status, 206)
-        self._assert_stored(headers, body)
+        self.assertEqual(response.status_code, 206)
+        body = await self._drain(response)
+        headers = dict(response.headers)
+        self.assertEqual(body, self.file["bytes"][:2 * BLOCK])
+        self.assertIsNone(headers.get("etag"), "a validator was published for a stored response")
         self.assertEqual(playback_view.view_stats()["states"], {"pending": 1},
                          "a sessionless read settled or took over somebody else's decision")
         self.source.gate.set()
@@ -125,11 +126,13 @@ class TestSessionlessPlaybackKeepsTheRepresentation(_Transport):
 
     async def test_a_different_file_keeps_its_own_representation(self):
         # Riding is chosen by verified file identity, so a second document is untouched by the first.
+        # Identity is the document, not the length: two variants of one message are two files.
         await self._bound_view()
-        self.provider.file_size = _other_size(self.total + BLOCK)
+        self.document.id = DOC_ID + 1
         _status, headers, body, _elapsed, _reads = await self._get(self.start_range, session_id=None)
-        self.assertEqual(body, self.file["bytes"][:self.start_len])
-        self.assertIsNone(headers.get("etag"))
+        self.assertEqual(body, self.file["bytes"][:self.start_len],
+                         "a second document was served the first one's byte order")
+        self.assertIsNone(headers.get("etag"), "a second document inherited the first one's view")
 
     async def test_a_sessionless_read_advertises_no_validator_it_cannot_honour(self):
         # It rides the view but owns no binding, so it must not be handed an If-Range token to lose.
