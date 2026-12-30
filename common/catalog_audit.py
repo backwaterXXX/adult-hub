@@ -17,6 +17,19 @@ from pathlib import Path
 
 from common import db
 from common import performer_photos as performer_photo_files
+from common.cast_corrections import load_confirmed_aliases
+from common.performer_catalog import normalize_name
+from common.performer_identity_links import (
+    CROSS_SOURCES,
+    LINK_KINDS,
+    LINK_TABLE,
+    POLARITY_CONTRADICTS,
+    STATUS_CONFIRMED,
+    STATUS_PROPOSED,
+    pair_key,
+    provider_of,
+    table_exists,
+)
 from common.performers import (is_known_non_performer_label, is_non_performer_name,
                                strip_studio_prefix)
 
@@ -25,6 +38,51 @@ WARNING = "warning"
 INFO = "info"
 
 DEFAULT_MAX_AGE_HOURS = 48
+
+# What a reported split is known *from*, and what that leaves to do. A group is
+# labelled, never dropped: `duplicate_identities` keeps its severity, its count
+# and its place in the gate whatever a group reads as, so an unproven pair can
+# not be folded into a clean report and a proven one can not be quieted.
+#
+# The labels are read per pair and only then gathered into one word for the group,
+# because a group of three rows is not one verdict: a contradiction between A and B
+# says nothing about C, and a proof about A and B says nothing about C either.
+BASIS_CONFIRMED_DUPLICATE = "confirmed_duplicate"
+BASIS_CONFIRMED_DISTINCT = "confirmed_distinct"
+BASIS_CHECKED_ALIAS = "checked_alias"
+BASIS_NO_EVIDENCE = "no_evidence"
+# A live `contradicts` row that nobody confirmed. The attribution gate blocks on it
+# (``load_link_state`` counts proposed counter-evidence), so the pair is not mergeable
+# - but no person has answered "same person or not" either, so it is not proof.
+BASIS_CONTRADICTION_HOLD = "contradiction_hold"
+# Confirmed proof with a live counter-claim on top of it: the gate holds the peer as
+# contradicted and will not release the link, so sending the operator to merge here
+# would recommend the opposite of what the running system does.
+BASIS_MERGE_HOLD = "merge_hold"
+# The pairs of this group answer differently, so no single word covers the group and
+# the work is per pair: read `pairs`.
+BASIS_MIXED = "mixed"
+# The claims table is not in this schema: the audit could not look, which is not
+# the same statement as "nothing proves it".
+BASIS_NOT_EVALUATED = "not_evaluated"
+
+BASIS_ORDER = (BASIS_CONFIRMED_DUPLICATE, BASIS_MIXED, BASIS_CHECKED_ALIAS,
+               BASIS_CONFIRMED_DISTINCT, BASIS_MERGE_HOLD, BASIS_CONTRADICTION_HOLD,
+               BASIS_NO_EVIDENCE, BASIS_NOT_EVALUATED)
+
+#: The assigned further path, so a repeated collision stops being re-derived by
+#: hand on every run. None of these paths is a write this report performs.
+BASIS_PATH = {
+    BASIS_CONFIRMED_DUPLICATE: "operator merge or deactivation of one id",
+    BASIS_MIXED: "one word per pair: act on the pairs, not on the group",
+    BASIS_CHECKED_ALIAS: "existing approved-alias path (canonical_credit_spelling)",
+    BASIS_CONFIRMED_DISTINCT: "no merge; two people share a spelling",
+    BASIS_MERGE_HOLD: "no merge while the gate blocks; a person settles the pair first",
+    BASIS_CONTRADICTION_HOLD: "no merge; an unconfirmed counter-claim blocks the gate",
+    BASIS_NO_EVIDENCE: "left separate; closes on a data change (source id in cast, "
+                       "or the catalog learning the name)",
+    BASIS_NOT_EVALUATED: "re-check once performer_identity_links exists",
+}
 
 
 def _check(key: str, title: str, severity: str, count: int, details: list[dict],
@@ -36,12 +94,144 @@ def _check(key: str, title: str, severity: str, count: int, details: list[dict],
     return entry
 
 
+def _identity_claims(conn, ids: set) -> dict | None:
+    """What the persisted claims say about pairs among these catalogue rows, in one read.
+
+    ``None`` when this schema has no claims table, so the caller says it could not
+    check instead of claiming it checked and found nothing. The predicates are
+    :func:`common.performer_identity_links.load_link_state`'s own, because a report
+    that reads differently would recommend what the running gate refuses: live means
+    ``confirmed`` *or* ``proposed``, every live ``contradicts`` row blocks (acquisition
+    only ever proposes, and a proposed contradiction blocks until a person settles it),
+    while positive proof needs a confirmed id-level kind joining the two audited
+    providers. A ``retracted`` row is read by neither. Nothing here decides a claim.
+    """
+    if not table_exists(conn, LINK_TABLE):
+        return None
+    proven: set[tuple[str, str]] = set()
+    contradicted: set[tuple[str, str]] = set()
+    refuted: set[tuple[str, str]] = set()
+    if ids:
+        ordered = sorted(ids)
+        rows = conn.execute(f"""
+            SELECT left_performer_id, right_performer_id, polarity, status, evidence_kind
+            FROM {LINK_TABLE}
+            WHERE status = ANY(%s)
+              AND (left_performer_id = ANY(%s) OR right_performer_id = ANY(%s))
+            ORDER BY link_id
+        """, ([STATUS_CONFIRMED, STATUS_PROPOSED], ordered, ordered)).fetchall()
+        for left, right, polarity, status, kind in rows:
+            pair = pair_key(str(left), str(right))
+            if str(polarity) == POLARITY_CONTRADICTS:
+                contradicted.add(pair)
+                if str(status) == STATUS_CONFIRMED:
+                    refuted.add(pair)
+            elif (str(status) == STATUS_CONFIRMED
+                  and str(kind) in LINK_KINDS - {"scene_co_credit"}
+                  and {provider_of(pair[0]), provider_of(pair[1])} == CROSS_SOURCES):
+                proven.add(pair)
+    return {"proven": proven, "contradicted": contradicted, "refuted": refuted}
+
+
+def _member_pairs(group: dict) -> list[tuple[str, str]]:
+    """Every pair of distinct ids this reported group holds, in a fixed order."""
+    members = sorted({str(one["id"]) for one in group["identities"]})
+    return [pair_key(left, right)
+            for index, left in enumerate(members) for right in members[index + 1:]]
+
+
+def _claimable(pair: tuple[str, str]) -> bool:
+    """Whether any claim can exist about this pair, let alone a confirmed one.
+
+    ``performer_identity_links`` stores ``provider_pair`` as two provider labels and
+    its check refuses a pair of one provider, so a same-provider pair has no evidence
+    to wait for: the report leaves it unproven instead of inventing a verdict for it.
+    """
+    return provider_of(pair[0]) != provider_of(pair[1])
+
+
+def _accepted_alias_owners(conn, keys: set) -> dict[str, str]:
+    """Which reported name keys the spelling correction really resolves, and to whom.
+
+    This is the correction's own function, not a narrower copy of it: a
+    ``reviewed`` alias on one side of the collision is still dropped when another
+    active catalogue row spells itself that name, or when its owner's canonical
+    spelling is not unique. Naming ``canonical_credit_spelling`` for such an alias
+    pointed at a path that refuses it (rev837 P1-3), so the label now asks the path
+    itself and can not drift from it. Costs one catalogue read per report.
+    """
+    if not keys:
+        return {}
+    if not (table_exists(conn, "performer_catalog")
+            and table_exists(conn, "performer_catalog_aliases")):
+        return {}
+    index = load_confirmed_aliases(conn)
+    return {key: str(index[key]["performer_id"]) for key in keys if key in index}
+
+
+def _pair_basis(pair: tuple[str, str], claims: dict) -> str:
+    """One verdict for one pair, and only from what that pair persists.
+
+    Counter-evidence is read first, the way ``_base_verdict`` in
+    :mod:`common.identity_links` orders it. A confirmed contradiction is somebody's
+    answer, so it says *distinct*; a contradiction nobody confirmed is not an answer,
+    so it holds rather than proves - and it holds over a confirmed proof, because that
+    is what the live gate does with it.
+    """
+    if pair in claims["refuted"]:
+        return BASIS_CONFIRMED_DISTINCT
+    if pair in claims["contradicted"]:
+        return BASIS_MERGE_HOLD if pair in claims["proven"] else BASIS_CONTRADICTION_HOLD
+    if pair in claims["proven"]:
+        return BASIS_CONFIRMED_DUPLICATE
+    return BASIS_NO_EVIDENCE
+
+
+def _group_basis(group: dict, claims: dict, aliases: dict) -> str:
+    """One word for the group, used only when one word covers every pair of it.
+
+    ``confirmed_duplicate`` needs each claimable pair of the group proven, so the
+    report closes no transitive gap and never folds an unclaimed member into a split
+    somebody confirmed: proof about A and B says nothing about C, since a name is not
+    evidence of identity here (:mod:`common.identity_links`), and the group label is
+    not allowed to be worth more than the pairs under it.
+    """
+    labels = [_pair_basis(pair, claims) for pair in _member_pairs(group) if _claimable(pair)]
+    if not labels:
+        return BASIS_CHECKED_ALIAS if _alias_holder(group, aliases) else BASIS_NO_EVIDENCE
+    if len(set(labels)) > 1:
+        return BASIS_MIXED
+    only = labels[0]
+    if only == BASIS_NO_EVIDENCE and _alias_holder(group, aliases):
+        return BASIS_CHECKED_ALIAS
+    return only
+
+
+def _alias_holder(group: dict, aliases: dict) -> str | None:
+    """The row a checked spelling points at, when this group holds it."""
+    holder = aliases.get(normalize_name(str(group["name"])))
+    members = {str(one["id"]) for one in group["identities"]}
+    return holder if holder in members else None
+
+
 def _duplicate_identities(conn, limit: int) -> dict:
     """One multi-word name stored under more than one canonical id.
 
     Mononyms are left out on purpose: ``Angel`` and ``Kris`` are different
     people sharing a short name, while a two-word name repeating across ids is
     the split that ``merge_performer_names.py --unify-split-identities`` fixes.
+
+    A repeated name is a name collision; it is not by itself evidence of one
+    identity, and the rest of the system says so in two places
+    (:mod:`common.identity_links` - "a name, alias or face match never does";
+    ``review.name_ambiguous`` in :mod:`common.automation`). So every group carries
+    ``pairs`` - one ``basis`` per pair, from the persisted, reversible claims about
+    that pair - plus a group ``basis`` that only says what all of them agree on, and
+    a ``note`` that counts both levels. Reading them costs a fixed few indexed
+    SELECTs per report whatever the number of groups; nothing is cached, so a
+    retracted claim stops changing the label on the next run, and no group is ever
+    excluded for good. Labelling is all this does: it closes no group by itself,
+    merges nobody, and leaves the gate exactly where the operator put it.
     """
     rows = conn.execute("""
         SELECT canonical_name, canonical_id, video_count
@@ -55,8 +245,30 @@ def _duplicate_identities(conn, limit: int) -> dict:
         entry["identities"].append({"id": canonical_id, "videos": int(videos)})
     split = [item for item in grouped.values() if len(item["identities"]) > 1]
     split.sort(key=lambda item: -sum(one["videos"] for one in item["identities"]))
+    ids = {str(one["id"]) for item in split for one in item["identities"]}
+    claims = _identity_claims(conn, ids)
+    keys = {normalize_name(str(item["name"])) for item in split}
+    aliases = _accepted_alias_owners(conn, keys)
+    groups: dict[str, int] = {}
+    pair_counts: dict[str, int] = {}
+    for item in split:
+        members = _member_pairs(item) if claims is not None else []
+        item["pairs"] = [{"ids": list(pair), "basis": _pair_basis(pair, claims)}
+                         for pair in members]
+        basis = (BASIS_NOT_EVALUATED if claims is None
+                 else _group_basis(item, claims, aliases))
+        item["basis"] = basis
+        groups[basis] = groups.get(basis, 0) + 1
+        for row in item["pairs"]:
+            pair_counts[row["basis"]] = pair_counts.get(row["basis"], 0) + 1
+    note = "; ".join(f"{basis}={groups[basis]} ({BASIS_PATH[basis]})"
+                     for basis in BASIS_ORDER if basis in groups)
+    if pair_counts:
+        counted = ", ".join(f"{basis}={pair_counts[basis]}"
+                            for basis in BASIS_ORDER if basis in pair_counts)
+        note += f"; pairs: {counted}"
     return _check("duplicate_identities", "Performers split across two identities", ERROR,
-                  len(split), split[:limit])
+                  len(split), split[:limit], note=note)
 
 
 def _studio_prefixed_names(conn, limit: int) -> dict:
@@ -72,16 +284,39 @@ def _studio_prefixed_names(conn, limit: int) -> dict:
 
 
 def _known_names(conn) -> set[str]:
+    """Names some active profile claims, keyed the way the reader compares them.
+
+    A credit is claimed when ``_performers_lateral_sql`` in
+    :mod:`resolver.client_catalog` would bind it: ``lower(pc.name)`` of an ``active``
+    catalogue row, or ``lower(a.alias)`` of an ``approved`` alias whose owner is
+    ``active``. Both keys are asked of those two tables rather than inferred from a
+    nightly snapshot, because ``performer_stats`` only describes films that were
+    publishable while it was built - so a cast written after it, or a profile holding
+    no published film of its own, reads here as damage while the live page shows the
+    credit under a real profile id. The snapshot branches stay: they are the only
+    claim on synthetic and catalogue-less rows. The alias branch used to read
+    ``performer_catalog_aliases.normalized``, which is ``normalize_name(alias)`` -
+    letters and digits, spaces removed - so it could never equal a multi-word credit:
+    for exactly the aliases a person approved by hand it claimed nothing.
+    """
     known: set[str] = set()
     for name, search_names in conn.execute(
             "SELECT canonical_name, search_names FROM performer_stats").fetchall():
         known.add((name or "").strip().lower())
         for alias in search_names or ():
             known.add(alias.strip().lower())
-    for (normalized,) in conn.execute(
-            "SELECT normalized FROM performer_catalog_aliases").fetchall():
-        if normalized:
-            known.add(normalized.strip().lower())
+    if table_exists(conn, "performer_catalog"):
+        for (key,) in conn.execute(
+                "SELECT lower(name) FROM performer_catalog WHERE active").fetchall():
+            if key:
+                known.add(key)
+        if table_exists(conn, "performer_catalog_aliases"):
+            for (key,) in conn.execute(
+                    "SELECT lower(a.alias) FROM performer_catalog_aliases a"
+                    " JOIN performer_catalog pc ON pc.id = a.performer_id"
+                    " WHERE a.approved AND pc.active").fetchall():
+                if key:
+                    known.add(key)
     return known
 
 

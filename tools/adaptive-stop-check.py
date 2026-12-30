@@ -183,6 +183,96 @@ def churn_reading(advice: dict):
     return num(advice.get("reserve_transitions")), "klucz płaski"
 
 
+def churn_source(advice: dict) -> tuple:
+    """Co musi zostać bez zmian między dwiema migawkami, by ich licznik opisywał tę samą sesję.
+
+    ``transitions`` jest licznikiem w pamięci procesu (per film dla stanu filmskiego): restart
+    procesu, zwolniony klucz rezerwy albo odpytanie innego filmu czynią go nieporównywalnym
+    z poprzednim odczytem.  Etykieta źródła plus identyfikator filmu (gdy źródłem jest film)
+    pozwalają odrzucić takie okno zamiast podawać różnicę na nich jak za churn.
+    """
+    _, source = churn_reading(advice)
+    item = advice.get("advice_item_id") if source == "film" else None
+    return source, item
+
+
+def process_churn_reading(advice: dict):
+    """Agregat procesu: suma zmian rady po wszystkich filmach, nigdy licznik jednej sesji."""
+    value = num(budget_of(advice).get("transitions"))
+    return value if value is not None else num(advice.get("reserve_transitions"))
+
+
+def aggregate_rate(events: list[dict]):
+    """Zmiana/h agregatu procesu w oknie, albo ``None`` gdy okno nie da się na jego wskazać."""
+    values = [process_churn_reading(a) for a in events]
+    if any(value is None for value in values) or values[-1] < values[0]:
+        return None
+    return (values[-1] - values[0]) / span_hours(events[0], events[-1])
+
+
+def hysteresis_off(events: list[dict]) -> bool:
+    """Każda migawka stwierdza wprost, że histerezy nie ma: zmiana rady nie mogła zajść.
+
+    To nie jest brak danych — klienci z wycofaną flagą dostają plan chwilowy, więc zero zmian
+    jest odpowiedzią na kryterium.  Stan kłamliwy (wyłączony przełącznik, a pod nim trzymane
+    bloki albo rosnący licznik) wyłapuje ``check_switch``, osobno i mocniej niż to okno.
+    """
+    return bool(events) and all(budget_of(a).get("enabled") is False for a in events)
+
+
+def churn_fragment_rates(events: list[dict]):
+    """Zmiana/h po każdym niespadekowanym odcinku okna dość długim, by być pomiarem (>= 1 h)."""
+    start = 0
+    for index in range(1, len(events) + 1):
+        if index == len(events) or churn_reading(events[index])[0] < churn_reading(events[index - 1])[0]:
+            piece = events[start:index]
+            if len(piece) > 1 and (piece_span := span_hours(piece[0], piece[-1])) >= MIN_WINDOW_HOURS:
+                yield (churn_reading(piece[-1])[0] - churn_reading(piece[0])[0]) / piece_span
+            start = index
+
+
+def _churn_identity_gap(rep: Report, sources: set) -> bool:
+    """Czy liczniku nie da się przypisać do pytającej sesji; True znaczy, że odpowiedź wydana."""
+    if len(sources) > 1:
+        # Klucz strumienia (kanał/wiadomość/dokument) zostaje w pliku migawek: operator musi
+        # widzieć, ile podmiotów okno miesza, a nie czyje to identyfikatory.
+        shown = f"{len(sources)} tożsamości pośród źródeł {sorted({src for src, _ in sources})}"
+        rep.emit("INSUFFICIENT", "churn",
+                 f"okno mieszy źródła rady ({shown}): churn ma być na sesję/film, nie agregat "
+                 "procesu ani obcy film")
+        return True
+    if any(source == "film" and item is None for source, item in sources):
+        rep.emit("INSUFFICIENT", "churn",
+                 "migawka z licznikiem filmskim bez advice_item_id (rada nie związana z sesją): "
+                 "licznik może opisywać inny film niż pytający — churn nie do przypisania na sesję")
+        return True
+    return False
+
+
+def _churn_without_a_session_counter(rep: Report, timed: list[dict], source: str,
+                                     rate: float) -> None:
+    """Okno, w którym mierzony jest cały proces, a nie pytany widz.
+
+    Kryterium ROADMAP pyta o jedną sesję, a ``reserve_budget.transitions`` i stary klucz płaski
+    sumują wszystkie filmy procesu: mała liczba stamtąd nie dowodzi <= 4/h dla żadnego widza, więc
+    nie może dać GO.  Przekroczenie zostaje STOP-em (był nim i wcześniej), a sama liczba —
+    informacją opisową.
+    """
+    if rate > CHURN_MAX_PER_HOUR:
+        rep.emit("STOP", "churn",
+                 f"{rate:.2f} zmiany/h ({source}) > {CHURN_MAX_PER_HOUR} (ROADMAP Następnie 1)")
+    elif hysteresis_off(timed):
+        rep.emit("GO", "churn",
+                 f"{rate:.2f} zmiany/h: histereza wyłączona we wszystkich {len(timed)} migawkach, "
+                 f"rada jest planem chwilowym — zero zmian to pomiar, nie brak danych")
+    else:
+        rep.emit("INSUFFICIENT", "churn",
+                 f"{rate:.2f} zmiany/h ({source}) to suma po wszystkich filmach procesu, nie "
+                 f"licznik jednej sesji: <= {CHURN_MAX_PER_HOUR}/h na sesję dowodzą tylko "
+                 "migawki z radą związaną z sesją (advice_bound + advice_item_id + "
+                 "reserve_item_diagnostics)")
+
+
 def check_churn(rep: Report, events: list[dict]) -> None:
     timed = [a for a in events if "t" in a and churn_reading(a)[0] is not None]
     if len(timed) < 2:
@@ -192,17 +282,42 @@ def check_churn(rep: Report, events: list[dict]) -> None:
     if span <= 0:
         rep.emit("INSUFFICIENT", "churn", "znaczniki czasu nie rosną")
         return
+    if _churn_identity_gap(rep, {churn_source(a) for a in timed}):
+        return
+    values = [churn_reading(a)[0] for a in timed]
+    if any(below < above for above, below in zip(values, values[1:])):
+        # Reset odbiera prawu liczyć różnicę przez całe okno, ale nie kasuje dowodu: jeżeli już
+        # widoczny odcinek przekracza próg, STOP pozostaje STOP-em.
+        burst = max(churn_fragment_rates(timed), default=0.0)
+        if burst > CHURN_MAX_PER_HOUR:
+            rep.emit("STOP", "churn",
+                     f"licznik spadł w oknie (restart), ale jego odcinek już daje {burst:.2f} zmiany/h "
+                     f"> {CHURN_MAX_PER_HOUR} (ROADMAP Następnie 1)")
+            return
+        rep.emit("INSUFFICIENT", "churn",
+                 "licznik zmian spadł w oknie (restart procesu lub zwolniony klucz rezerwy): "
+                 "to nie zero i nie jedna sesja — pomiar churn nieautorytatywny, zbierz okno bez resecie")
+        return
     source = churn_reading(timed[0])[1]
-    rate = (churn_reading(timed[-1])[0] - churn_reading(timed[0])[0]) / span
+    rate = (values[-1] - values[0]) / span
     if span < MIN_WINDOW_HOURS:
         rep.emit("INSUFFICIENT", "churn",
                  f"okno {span:.2f} h < {MIN_WINDOW_HOURS} h: {rate:.2f} zmiany/h to jeszcze pomiar")
-    elif rate > CHURN_MAX_PER_HOUR:
+        return
+    if source != "film":
+        _churn_without_a_session_counter(rep, timed, source, rate)
+        return
+    if rate > CHURN_MAX_PER_HOUR:
         rep.emit("STOP", "churn",
                  f"{rate:.2f} zmiany/h ({source}) > {CHURN_MAX_PER_HOUR} (ROADMAP Następnie 1)")
     else:
         rep.emit("GO", "churn",
                  f"{rate:.2f} zmiany/h ({source}) <= {CHURN_MAX_PER_HOUR} w oknie {span:.1f} h")
+        noise = aggregate_rate(timed)
+        if noise is not None and noise > CHURN_MAX_PER_HOUR:
+            rep.emit("OBSERVE", "churn",
+                     f"agregat procesu w tym oknie: {noise:.2f} zmiany/h — opis szumu innych filmów, "
+                     "nie dowód ani zaprzeczenie warunku dla tej sesji")
 
 
 def committed_mib(block: dict) -> float | None:
@@ -447,7 +562,8 @@ def _load(path: str | None) -> dict | None:
 
 def selftest(_argv: list[str]) -> int:
     """Każde okno musi dać zapadnięty kod; bez sieci, bez produkcji, tylko biblioteka standardowa."""
-    def snapshot(minutes: int, advice: dict | None = None, block: dict | None = None) -> dict:
+    def snapshot(minutes: int, advice: dict | None = None, block: dict | None = None,
+                 item: dict | None = None) -> dict:
         row = {
             "recommended_profile": "standard", "target_buffer_seconds": 20.0, "min_buffer_ms": 6000,
             "max_buffer_ms": 40000, "rebuffer_ms": 2000, "parallel_downloads": 3,
@@ -464,14 +580,25 @@ def selftest(_argv: list[str]) -> int:
         }
         row.update(advice or {})
         row["reserve_budget"].update(block or {})
+        if item is not None:
+            row["reserve_item_diagnostics"] = {
+                "enabled": True, "committed_seconds": 20.0, "committed_blocks": 40,
+                "pending_blocks": 0, "pending_age_seconds": None, "holds": 4,
+                "seconds_since_change": 1.0, "retire_dwell_seconds": 15.0, "transitions": 1,
+            }
+            row["reserve_item_diagnostics"].update(item)
+            row.setdefault("advice_bound", True)
+            row.setdefault("advice_item_id", "film-A")
         return row
 
-    def window(count: int, advice: dict | None = None, block: dict | None = None) -> list[dict]:
+    def window(count: int, advice: dict | None = None, block: dict | None = None,
+               item: dict | None = None) -> list[dict]:
         rows = []
         for index in range(count):
             per_block = {k: (v(index) if callable(v) else v) for k, v in (block or {}).items()}
             per_advice = {k: (v(index) if callable(v) else v) for k, v in (advice or {}).items()}
-            rows.append(snapshot(index * 10, per_advice, per_block))
+            per_item = {k: (v(index) if callable(v) else v) for k, v in (item or {}).items()}
+            rows.append(snapshot(index * 10, per_advice, per_block, per_item or None))
         return rows
 
     zeroed = {"committed_blocks": 0, "committed_mib": 0.0, "deepest_file_blocks": 0,
@@ -481,8 +608,38 @@ def selftest(_argv: list[str]) -> int:
               "reserve_transitions": 1, "t": "2026-01-01T00:00:00"}]
     baseline = {"TV": {"sessions": 40, "stall_s_per_h": 50.0, "first_frame_p95_ms": 4000}}
     cases = [
-        ("okno bez zarzutu", window(8), {}, 0),
+        ("okno bez zarzutu", window(8, item={"transitions": 1}), {}, 0),
         ("churn 30 zmian/h", window(8, block={"transitions": lambda i: 1 + i * 5}), {}, 2),
+        # ROADMAP Następnie 1: licznik zmian jest w pamięci procesu (per film dla stanu filmskiego),
+        # więc spadek między próbkami to restart/zwolniony klucz, nie zero i nie czysta sesja.
+        ("churn przez restart (proces)", window(8, block={"transitions": lambda i: [1, 4, 8, 12, 16, 3, 5, 7][i]}), {}, 1),
+        ("churn przez restart (film)", window(8, item={"transitions": lambda i: [1, 5, 9, 2, 4, 6, 8, 10][i]}), {}, 1),
+        ("churn miesza film i proces", [snapshot(0, item={"transitions": 1}), snapshot(120)], {}, 1),
+        ("churn na filmie >4/h", window(18, item={"transitions": lambda i: 1 + i * 2}), {}, 2),
+        ("churn na filmie <=4/h", window(18, item={"transitions": lambda i: 1 + (i // 6)}), {}, 0),
+        # qachurn: migawka bez id filmu nie jest jedną sesją, mix bound/unbound nie wolno wywalać
+        # narzędzia, a restart nie może ukryć odcinka, który już przekracza próg.
+        ("churn miesza bound z unbound",
+         [snapshot(0, item={"transitions": 1}),
+          snapshot(60, {"advice_bound": False, "advice_item_id": None}, None, {"transitions": 5}),
+          snapshot(120, {"advice_bound": False, "advice_item_id": None}, None, {"transitions": 9})],
+         {}, 1),
+        ("churn sam unbound (film bez id)",
+         window(8, advice={"advice_bound": False, "advice_item_id": None},
+                item={"transitions": lambda i: 1 + i}), {}, 1),
+        ("churn restart, odcinek >4/h",
+         window(8, item={"transitions": lambda i: [1, 5, 10, 15, 20, 25, 30, 1][i]}), {}, 2),
+        # guards837 (1): suma po wszystkich filmach procesu opisuje radio, nie widza.  Dobra
+        # liczba stamtąd nie może dowieść <= 4/h na sesję, ale przekroczenie nadal zatrzymuje.
+        ("churn agregat procesu w normie to nie dowód", window(8), {}, 1),
+        ("churn agregat procesu >4/h nadal STOP",
+         window(18, block={"transitions": lambda i: 1 + i}), {}, 2),
+        # Wycofanie flagi: rada równa planowi chwilowemu, więc zero zmian jest odpowiedzią.
+        ("churn przy wyłączonej histerezie", window(8, block=dict(zeroed, enabled=False)), {}, 0),
+        # Licznik filmu dowodzi sesji; agregat innych filmów zostaje przy GO jako opis.
+        ("churn film w normie, agregat szumi",
+         window(18, block={"transitions": lambda i: 1 + i * 5},
+                item={"transitions": lambda i: 1 + (i // 6)}), {}, 0),
         ("rezerwa połowy ringa", window(8, block={"committed_mib": 150.0}), {}, 2),
         ("film ponad własnym sufitem", window(6, block={"deepest_file_mib": 70.0}), {}, 2),
         ("migawki z przed patcha", stale, {}, 1),
@@ -503,7 +660,7 @@ def selftest(_argv: list[str]) -> int:
          {"rolled_back": True}, 2),
         ("mały mianownik (14 sesji)", window(8),
          {"baseline": {"TV": {"sessions": 14, "stall_s_per_h": 50.0}}, "observed": {}}, 1),
-        ("wynik lepszy, start w normie", window(8),
+        ("wynik lepszy, start w normie", window(8, item={"transitions": 1}),
          {"baseline": baseline, "observed": {"TV": {"stall_s_per_h": 44.0,
                                                     "first_frame_p95_ms": 4100}}}, 0),
         ("start spowolniony o 25 %", window(8),
@@ -521,7 +678,8 @@ def selftest(_argv: list[str]) -> int:
                        "committed_mib": lambda i: 5.0 + i, "deepest_file_blocks": 10,
                        "deepest_file_mib": 5.0}), {}, 2),
         ("scalona: pytanie z seansem wiąże film",
-         window(8, advice={"advice_scope": "session", "reserve_scope": "item"}), {}, 0),
+         window(8, advice={"advice_scope": "session", "reserve_scope": "item"},
+                item={"transitions": 1}), {}, 0),
         ("scalona: słowo bufora w advice_scope",
          window(8, advice={"advice_scope": "item", "reserve_scope": "item"}), {}, 2),
         ("zapas ratchet 3 h", window(24, advice={"desired_buffer_seconds": 8.0}), {}, 2),

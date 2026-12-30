@@ -462,7 +462,7 @@ class ReplaysAndOrderAreDeterministic(unittest.TestCase):
         first = report(quality_rows=[dict(row) for row in rows])
         second = report(quality_rows=[dict(row) for row in rows])
         self.assertEqual(measure.content_sha256(first), measure.content_sha256(second))
-        self.assertEqual(first["shape"], "playback-measurement/2")
+        self.assertEqual(first["shape"], "playback-measurement/3")
 
 
 class TimestampsStayInTheContract(unittest.TestCase):

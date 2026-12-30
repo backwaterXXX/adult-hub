@@ -567,6 +567,50 @@ class TestIdempotency(unittest.TestCase):
         self.assertEqual(self.store.calls["journal_insert"], 1)
         self.assertEqual(len(self.store.meta), 1)
 
+    def test_an_aged_row_that_never_had_a_fate_named_gets_one(self):
+        """A row aged under the plain ladder is news even though its fate is unchanged.
+
+        The register alone cannot tell "already filed" from "never filed": a row written
+        before the fates existed agrees with its own successor while the journal holds
+        no name for either, and it would be put out of rotation for a month in silence.
+        """
+        streak = meta.source_error_max_streak() + 2
+        self.store.register[KEY] = {
+            "entity_type": "video", "outcome": "error", "error_streak": streak,
+            "last_error_code": "RuntimeError", "last_error_detail": "provider hiccup",
+            "attempt_count": streak, "last_attempt_at": NOW - 17 * DAY,
+            "next_attempt_at": NOW - 10 * DAY,
+        }
+        conn = _Connection(self.store)
+
+        verdict = attempt(conn, "error", error=RuntimeError("provider hiccup"))
+
+        self.assertEqual(verdict["fate"], meta.FATE_EXHAUSTED)
+        self.assertTrue(verdict["decided"])
+        self.assertTrue(verdict["episode"])
+        self.assertGreater(verdict["seconds"], ERROR_RETRY_MAX_SECONDS)
+        self.assertEqual(self.store.register[KEY]["next_attempt_at"],
+                         NOW + NO_MATCH_REFRESH_SECONDS)
+        self.assertEqual([row["rule_id"] for row in self.store.open_fates()],
+                         ["defer.source_exhausted"])
+
+    def test_the_row_so_aged_is_named_once_and_not_once_per_attempt(self):
+        streak = meta.source_error_max_streak() + 2
+        self.store.register[KEY] = {
+            "entity_type": "video", "outcome": "error", "error_streak": streak,
+            "last_error_code": "RuntimeError", "last_error_detail": "provider hiccup",
+            "attempt_count": streak, "last_attempt_at": NOW - 17 * DAY,
+            "next_attempt_at": NOW - 10 * DAY,
+        }
+        conn = _Connection(self.store)
+        for _ in range(6):
+            self.store.register[KEY]["next_attempt_at"] = NOW - DAY
+            attempt(conn, "error", error=RuntimeError("provider hiccup"))
+        self.assertEqual(len(self.store.decisions), 1)
+        self.assertEqual(self.store.calls["journal_insert"], 1)
+        self.assertEqual(len(self.store.meta), 1)
+        self.assertGreaterEqual(self.store.register[KEY]["error_streak"], streak + 6)
+
     def test_threads_recording_one_outage_still_file_one_episode(self):
         hold = meta.source_hold_seconds()
         workers, per_worker = 8, 125

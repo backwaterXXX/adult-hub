@@ -239,7 +239,8 @@ class NoDataIsNotZeroTests(unittest.TestCase):
         payload = report()
         self.assertEqual(payload["cohorts"], [])
         self.assertIsNone(payload["totals"]["denominator_hours"])
-        self.assertEqual(payload["totals"]["clients_at_min"], [])
+        self.assertEqual(payload["totals"]["calibratable_cohorts"], [])
+        self.assertEqual(payload["totals"]["platform_gate"], [])
 
     def test_a_value_that_is_not_a_number_is_not_a_measurement(self):
         self.assertIsNone(measure._num(-5))
@@ -349,10 +350,18 @@ class CohortSplitTests(unittest.TestCase):
         tv = cohort(payload, "android_tv")
         self.assertEqual(tv["sessions"], 31)
         self.assertFalse(tv["denominated_sessions_at_least_min"])
-        self.assertEqual(payload["totals"]["clients_at_min"], [])
+        self.assertEqual(payload["totals"]["calibratable_cohorts"], [])
         self.assertEqual(tv["coverage"]["denominator"], 0.0)
         self.assertFalse(tv["single_device_risk"])
         self.assertEqual(tv["devices"], 31)
+        # The platform gate counts sessions that carry a denominator, so 31 sealed-less rows
+        # answer the roadmap question with a named zero instead of an absent platform.
+        gate = payload["totals"]["platform_gate"]
+        self.assertEqual([row["client_platform"] for row in gate], ["android_tv"])
+        self.assertEqual(gate[0]["sessions"], 31)
+        self.assertEqual(gate[0]["denominated_sessions"], 0)
+        self.assertEqual(gate[0]["denominated_viewer_sessions"], 0)
+        self.assertFalse(gate[0]["at_least_min"])
 
     def test_a_sealed_row_states_its_evidence_instead_of_a_version_storage_never_recorded(self):
         # ``metrics_version`` is not a column and a counter can never be NULL there, so no

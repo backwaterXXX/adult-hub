@@ -277,6 +277,209 @@ class TestVideoDuplicateJobsAudit(BaseVideoDuplicateJobsTestCase):
             (first_job,),
         ).fetchone()[0], "resolved")
 
+    def test_a_family_that_survives_the_next_audit_is_not_recorded_twice(self):
+        """A persisting orphan is one open finding, not one row per pass."""
+        from common.job_queue import enqueue_job
+        stray = self.media / "nested-managed-folder"
+        stray.mkdir()
+        (stray / "leftover.jpg").write_bytes(b"artwork")
+
+        first_job = enqueue_job(self.db_path, "consistency_audit", {"mode": "file_consistency"})
+        self.assertEqual(sync.process_video_duplicate_jobs(self.conn, self.media), 1)
+        second_job = enqueue_job(self.db_path, "consistency_audit", {"mode": "file_consistency"})
+        self.assertEqual(sync.process_video_duplicate_jobs(self.conn, self.media), 1)
+
+        open_rows = self.conn.execute(
+            "SELECT job_id,status FROM admin_audit_items WHERE kind='orphan_file' AND status='open'"
+        ).fetchall()
+        self.assertEqual([(row[0], row[1]) for row in open_rows], [(second_job, "open")])
+        for job_id in (first_job, second_job):
+            result = json.loads(self.conn.execute(
+                "SELECT result FROM video_duplicate_jobs WHERE id=%s", (job_id,)).fetchone()[0])
+            self.assertEqual(result["findings"], 1, "the pass must still report what it saw")
+
+    def test_a_recurring_orphan_finding_carries_the_newest_evidence(self):
+        """Re-stamping keeps the row current instead of opening a second one beside it."""
+        from common.job_queue import enqueue_job
+        stray = self.media / "nested-managed-folder"
+        stray.mkdir()
+        leftover = stray / "leftover.jpg"
+        leftover.write_bytes(b"artwork")
+        first_job = enqueue_job(self.db_path, "consistency_audit", {"mode": "file_consistency"})
+        self.assertEqual(sync.process_video_duplicate_jobs(self.conn, self.media), 1)
+        first = self.conn.execute(
+            "SELECT id,checked_at FROM admin_audit_items WHERE job_id=%s AND kind='orphan_file'",
+            (first_job,),
+        ).fetchone()
+
+        leftover.write_bytes(b"a longer poster than before")
+        second_job = enqueue_job(self.db_path, "consistency_audit", {"mode": "file_consistency"})
+        self.assertEqual(sync.process_video_duplicate_jobs(self.conn, self.media), 1)
+
+        rows = self.conn.execute(
+            "SELECT id,job_id,checked_at,details FROM admin_audit_items "
+            "WHERE kind='orphan_file' AND status='open'").fetchall()
+        self.assertEqual([row[0] for row in rows], [first[0]], "the finding was re-stamped, not replaced")
+        self.assertEqual(rows[0][1], second_job)
+        self.assertGreaterEqual(rows[0][2], first[1])
+        details = rows[0][3] if isinstance(rows[0][3], dict) else json.loads(rows[0][3])
+        self.assertEqual([item["path"] for item in details["files"]], ["nested-managed-folder/leftover.jpg"])
+        self.assertEqual(details["files"][0]["size"], len(b"a longer poster than before"))
+        self.assertEqual(self.conn.execute(
+            "SELECT count(*) FROM admin_audit_items WHERE kind='orphan_file' AND status='resolved'"
+        ).fetchone()[0], 0, "nothing was closed without the library changing")
+
+    def test_the_orphan_backlog_does_not_grow_with_the_number_of_passes(self):
+        from common.job_queue import enqueue_job
+        stray = self.media / "nested-managed-folder"
+        stray.mkdir()
+        for name in ("first.jpg", "second.jpg"):
+            (stray / name).write_bytes(b"artwork")
+        for _ in range(4):
+            enqueue_job(self.db_path, "consistency_audit", {"mode": "file_consistency"})
+            self.assertEqual(sync.process_video_duplicate_jobs(self.conn, self.media), 1)
+        self.assertEqual(self.conn.execute(
+            "SELECT count(*) FROM admin_audit_items WHERE kind='orphan_file' AND status='open'"
+        ).fetchone()[0], 2)
+
+    def test_a_pass_records_the_family_that_stayed_and_closes_only_the_one_that_left(self):
+        from common.job_queue import enqueue_job
+        stray = self.media / "nested-managed-folder"
+        stray.mkdir()
+        (stray / "staying.jpg").write_bytes(b"artwork")
+        leaving = stray / "leaving.jpg"
+        leaving.write_bytes(b"artwork")
+        first_job = enqueue_job(self.db_path, "consistency_audit", {"mode": "file_consistency"})
+        self.assertEqual(sync.process_video_duplicate_jobs(self.conn, self.media), 1)
+
+        leaving.unlink()
+        second_job = enqueue_job(self.db_path, "consistency_audit", {"mode": "file_consistency"})
+        self.assertEqual(sync.process_video_duplicate_jobs(self.conn, self.media), 1)
+
+        rows = self.conn.execute(
+            "SELECT details->'files'->0->>'path',job_id,status FROM admin_audit_items "
+            "WHERE kind='orphan_file' ORDER BY status, details->'files'->0->>'path'").fetchall()
+        self.assertEqual([(row[0], row[2]) for row in rows],
+                         [("nested-managed-folder/staying.jpg", "open"),
+                          ("nested-managed-folder/leaving.jpg", "resolved")])
+        self.assertEqual([row[1] for row in rows if row[2] == "open"], [second_job])
+        self.assertEqual([row[1] for row in rows if row[2] == "resolved"], [first_job])
+
+    def test_the_orphan_pass_looks_up_open_families_once_for_the_whole_pass(self):
+        from sync import duplicate_job_library_audit as audit
+        from common.job_queue import enqueue_job
+        stray = self.media / "nested-managed-folder"
+        stray.mkdir()
+        for index in range(12):
+            (stray / f"leftover-{index}.jpg").write_bytes(b"artwork")
+
+        lookups = []
+        original = audit._open_orphan_findings
+
+        def counted(conn):
+            lookups.append(1)
+            return original(conn)
+
+        enqueue_job(self.db_path, "consistency_audit", {"mode": "file_consistency"})
+        with patch.object(audit, "_open_orphan_findings", counted):
+            self.assertEqual(sync.process_video_duplicate_jobs(self.conn, self.media), 1)
+        self.assertEqual(len(lookups), 1, "one read per pass, not one per family")
+        self.assertEqual(self.conn.execute(
+            "SELECT count(*) FROM admin_audit_items WHERE kind='orphan_file' AND status='open'"
+        ).fetchone()[0], 12)
+
+    def test_a_row_owned_by_an_audit_that_is_still_alive_is_left_alone(self):
+        """Re-stamping is only for passes that cannot write their own row again.
+
+        An operator quarantine plan names its finding by ``(job_id, id)``, so taking a row
+        over while its own audit still runs voids a plan that is about to execute - the same
+        rows ``common.audit_finding_retention`` refuses to prune. A finished pass has no
+        such owner left, so its row is still re-stamped rather than duplicated.
+        """
+        from sync import duplicate_job_library_audit as audit
+        from common.job_queue import enqueue_job
+        live = {"files": [{"path": "nested-managed-folder/live.jpg", "size": 7}]}
+        finished = {"files": [{"path": "nested-managed-folder/finished.jpg", "size": 7}]}
+        with self.conn:
+            for job_id, state, lease in (("audit-live-owner", "processing", "live-lease"),
+                                         ("audit-finished-owner", "done", None)):
+                self.conn.execute(
+                    "INSERT INTO video_duplicate_jobs (id,action,state,payload,created_at,"
+                    "updated_at,lease_token) VALUES (%s,'consistency_audit',%s,'{}',now(),now(),%s)",
+                    (job_id, state, lease))
+            for job_id, family in (("audit-live-owner", live), ("audit-finished-owner", finished)):
+                self.conn.execute(
+                    "INSERT INTO admin_audit_items (job_id,video_id,kind,status,evidence,details,checked_at)"
+                    " VALUES (%s,NULL,'orphan_file','open',%s,%s::jsonb,now())",
+                    (job_id, "Filed by the audit that wrote it.", json.dumps(family)))
+        mapped = audit._open_orphan_findings(self.conn)
+        self.assertEqual(sorted(mapped), ["nested-managed-folder/finished.jpg"],
+                         "a row of a live audit is not offered to this pass")
+
+        pass_job = enqueue_job(self.db_path, "consistency_audit", {"mode": "file_consistency"})
+        ctx = audit._AuditContext(self.conn, pass_job, "file_consistency",
+                                  self.media, None, [], None)
+        audit._store_orphan_findings(ctx, [live, finished])
+
+        rows = self.conn.execute(
+            "SELECT details->'files'->0->>'path',job_id,status,evidence FROM admin_audit_items "
+            "WHERE kind='orphan_file' "
+            "ORDER BY details->'files'->0->>'path',id").fetchall()
+        self.assertEqual([(row[0], row[1]) for row in rows],
+                         [("nested-managed-folder/finished.jpg", pass_job),
+                          ("nested-managed-folder/live.jpg", "audit-live-owner"),
+                          ("nested-managed-folder/live.jpg", pass_job)],
+                         "the live row keeps its owner, the finished one is re-stamped")
+        self.assertEqual([row[2] for row in rows], ["open", "open", "open"])
+        self.assertEqual([row[3] for row in rows if row[1] == "audit-live-owner"],
+                         ["Filed by the audit that wrote it."],
+                         "the live audit's evidence was not overwritten")
+        self.assertEqual(ctx.findings, 2, "both families are still reported by this pass")
+
+    def test_a_family_an_operator_decides_mid_pass_is_still_recorded(self):
+        """The write must notice the row it mapped is gone instead of reporting a finding it kept.
+
+        The map is read once per pass, so a decision committed inside the snapshot window
+        leaves the UPDATE touching no row. Silently accepting that would make the pass
+        report a finding the queue cannot show, and it would overwrite nothing.
+        """
+        from sync import duplicate_job_library_audit as audit
+        from common.job_queue import enqueue_job
+        stray = self.media / "nested-managed-folder"
+        stray.mkdir()
+        (stray / "leftover.jpg").write_bytes(b"artwork")
+        first = enqueue_job(self.db_path, "consistency_audit", {"mode": "file_consistency"})
+        self.assertEqual(sync.process_video_duplicate_jobs(self.conn, self.media), 1)
+        decided = self.conn.execute(
+            "SELECT id FROM admin_audit_items WHERE kind='orphan_file' AND job_id=%s",
+            (first,)).fetchone()[0]
+
+        original = audit._open_orphan_findings
+
+        def decided_after_the_read(conn):
+            mapped = original(conn)
+            with conn:
+                conn.execute("UPDATE admin_audit_items SET status='resolved',evidence=%s WHERE id=%s",
+                             ("Operator quarantined this family.", decided))
+            return mapped
+
+        second = enqueue_job(self.db_path, "consistency_audit", {"mode": "file_consistency"})
+        with patch.object(audit, "_open_orphan_findings", decided_after_the_read):
+            self.assertEqual(sync.process_video_duplicate_jobs(self.conn, self.media), 1)
+
+        rows = self.conn.execute(
+            "SELECT id,job_id,status FROM admin_audit_items WHERE kind='orphan_file' ORDER BY id"
+        ).fetchall()
+        self.assertEqual([row[2] for row in rows], ["resolved", "open"])
+        self.assertEqual(rows[0][0], decided, "the decided row is the one that was closed")
+        self.assertEqual(rows[1][1], second, "this pass recorded the family it still sees")
+        self.assertEqual(self.conn.execute(
+            "SELECT evidence FROM admin_audit_items WHERE id=%s", (decided,)).fetchone()[0],
+            "Operator quarantined this family.", "the decision is not overwritten")
+        result = json.loads(self.conn.execute(
+            "SELECT result FROM video_duplicate_jobs WHERE id=%s", (second,)).fetchone()[0])
+        self.assertEqual(result["findings"], 1, "the report and the queue agree")
+
     def test_orphan_quarantine_preview_refuses_registered_performer_artwork(self):
         from common.admin_operation_orphan_previews import _safe_orphan_files
         performers = self.media / "performers"

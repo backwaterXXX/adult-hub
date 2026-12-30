@@ -13,6 +13,7 @@ import signal
 import sys
 
 from common import extraction_causes
+from common import range_probe
 from common.phash_endpoint import EndpointError, admin_base
 from common.telegram_transfer_budget import (
     DailyTelegramTransferBudgetExceeded,
@@ -163,6 +164,9 @@ def _failure_answer(exc: BaseException) -> dict:
 
 
 def main() -> None:
+    # This child is the resolver paying for the bytes even though the gateway it
+    # calls lives in ``sync/``; the tag is fixed before any fetch (0.8.37).
+    range_probe.declare_process_role("resolver")
     signal.signal(signal.SIGTERM, _handle_sigterm)
     payload = json.load(sys.stdin)
     try:

@@ -1,10 +1,11 @@
-# `measure` — pomiar playbacku per klient (sprawozdanie `playback-measurement/2`)
+# `measure` — pomiar playbacku per klient (sprawozdanie `playback-measurement/3`)
 
 Moduł: `resolver/playback_measurement.py`, odczyt: `tools/report_playback_measurement.py`
 (offline, tylko `SELECT`), testy: `tests/test_playback_measurement.py` (65 przypadków),
-`tests/test_metricfix_contract_2912.py` (26 przypadków na rzeczywistych ciałach DTO Web/Desktop/TV)
-i `tests/test_final41_gates_2912.py` (11 przypadków obiegu: walidacja → zapis → raport → rejestr
-cancel), wszystkie trzy bez bazy danych. Połowa schematowa leży w `tests/test_final41_pg_gates_2912.py`
+`tests/test_metricfix_contract_2912.py` (26 przypadków na rzeczywistych ciałach DTO Web/Desktop/TV),
+`tests/test_final41_gates_2912.py` (11 przypadków obiegu: walidacja → zapis → raport → rejestr
+cancel) i `tests/test_denom_gates_2912.py` (18 przypadków bramki i etykiet wersji),
+wszystkie cztery bez bazy danych. Połowa schematowa leży w `tests/test_final41_pg_gates_2912.py`
 (8 przypadków) i wymaga jednorazowej bazy:
 `pg-test-guard.sh run --owner … --purpose … --persist -- … -m unittest tests.test_final41_pg_gates_2912`.
 
@@ -63,12 +64,18 @@ mianownikami (`base-result.md`). Ten moduł jest tym konsumentem próbek.
 * **Wersje rozdzielone.** Wersja klienta z tokenu UA (`AdultHubTV/x.y.z`, nie z silnika
   transportu), `release_side` z parametru `cutover`, a `duration_definition` zna granicę
   0.1.126 (przed = zegar ścienny, po = czas oglądany) — mieszanie sekund na godzinę przez tę
-  linię jest oznaczone jako bariera.
+  linię jest oznaczone jako bariera. Definicja jedzie z wersją, od której została przeczytana:
+  seans, którego build cofnął się do `unknown` (sprzeczność reportu z własnym wierszem mediów),
+  publikuje `duration_definition = unknown`, a nie etykietę tamtego buildu.
 * **Ruch syntetyczny osobno.** `origin = synthetic|viewer|unknown`; sesje harnessu nie
   wchodzą do baseline’u widza, a kokohorta `unknown` nie jest udowadniana jako prawdziwa.
+  Rozstrzyga sama ramka nagłówka, nie `"{device_name} · …"` z `client_from_request`: nazwa
+  urządzenia to tekst z logowania i widz, który nazwał ekran „Roku test box", pozostaje
+  widzem. Harness nadal jest harnessem, bo wysyła `python-requests`/`python-httpx` w nagłówku,
+  a etykieta bez żadnego nagłówka nie ma co odcinać — dalej orzeka o sobie sama.
 * **Prywatność.** W raporcie nie ma `client_ip`, `user_agent`, `device_id`, `session_id`,
   `video_id` ani tytułów — tylko liczby i słowa z list wymuszanych przez API.
-* **Powtarzalność.** Kształt `playback-measurement/2` oraz `content_sha256` kanonicznego
+* **Powtarzalność.** Kształt `playback-measurement/3` oraz `content_sha256` kanonicznego
   ciała raportu; ten sam eksport daje ten sam skrót niezależnie od kolejności wierszy, a
   powtórzony lub opóźniony raport tej samej sesji `(device_id, session_id)` jest składany
   monotonicznie (większa suma, `started` jako alternatywa, pierwsze niezerowe uzupełnienie),
@@ -78,9 +85,21 @@ mianownikami (`base-result.md`). Ten moduł jest tym konsumentem próbek.
 
 `criteria` w raporcie to `min_denominated_sessions = 30`, `min_session_id_coverage = 0.90`,
 `max_single_device_share = 0.50`. `shape.denominated_sessions_at_least_min` i
-`shape.single_device_risk` przy każdej kohorcie; `totals.clients_at_min` wymienia klientów, dla których
-wolno kalibrować bufor. Reguła STOP z ROADMAP: kohorta poniżej 30 sesji z
-mianownikiem nie kalibruje bufora i nie jest porównywana z inną.
+`shape.single_device_risk` przy każdej kohorcie.
+
+**O trzydzieści pytają dwie różne rzeczy i raport podaje je osobno.** ROADMAP „Teraz 1" liczy
+platformę („≥30 sesji TV i ≥30 web z nie-NULL mianownikiem") — to odpowiada
+`totals.platform_gate`: wpis na `(platforma, release_side)`, liczony z wierszy sesji, po dedupie
+na `(device_id, session_id)`, bez sklejania okresów i bez wierszy `synthetic`/`unknown`; wpis
+dociąga mix buildów (`client_versions`), definicje mianownika, `single_device_risk` i ile sesji
+odrzuciła reguła widza. Uprawnienie do kalibracji to co innego: `totals.calibratable_cohorts`
+wymienia wyłącznie kohorty, które same osiągnęły próg, bo 45 sesji rozłożonych 25/20 na dwa
+buildy to liczba, a nie jedna mierzalna wielkość. Trzeci warunek jest z tej samej przyczyny:
+kohorta musi nazywać jeden build. `unknown` to legalna odpowiedź protokołu (enum ingestu
+`desktop_api._PLAYBACK_QUALITY_PLATFORMS`, a `client_version_of` dla nagłówka czysto silnikowego
+lub z dwoma produktami), więc 30 takich sesji liczy widzów, ale nie opisuje żadnego wydanego
+klienta — pozostaje w `cohorts` i `platform_gate` jako opis, bez uprawnień. Reguła STOP z ROADMAP:
+kohorta poniżej 30 sesji z mianownikiem nie kalibruje bufora i nie jest porównywana z inną.
 
 ## Odczyt
 
