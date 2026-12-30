@@ -162,13 +162,18 @@ class TestBinding(_Base):
         self.assertEqual(choice, playback_view.TRANSPORT_OFF)
         self.assertEqual(playback_view.view_stats()["pins"], 0)
 
-    async def test_a_read_that_cannot_name_its_session_is_not_a_candidate(self):
+    async def test_a_read_that_cannot_name_its_session_is_not_a_decision_candidate(self):
+        # gate38r B3: such a read is still a *reader*, so it gets the one record no session id can cover —
+        # and it stays out of the decision path entirely: no claim, no head read, no file judgement.
         self.publish_double()
         with transfer_priority.transfer_role("playback"), \
                 transfer_priority.playback_session_id_context(None):
             choice = playback_view.transport_choice(ref=REF, file_key=FILE_KEY, total=self.total,
                                                     offset=0, length=self.total)
         self.assertEqual(choice, playback_view.TRANSPORT_OFF)
+        self.assertEqual(self.fetch.requests, [], "an unattributed read touched the source")
+        self.assertEqual(playback_view.view_stats(),
+                         {"file_views": 0, "pins": 1, "retained_bytes": 0, "states": {}})
 
     async def test_an_unknown_length_is_not_a_candidate(self):
         self.publish_double()

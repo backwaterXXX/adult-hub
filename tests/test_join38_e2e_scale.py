@@ -557,19 +557,43 @@ class TestContinuityOfRepresentation(_Scale):
         self.assertEqual(stats["states"], {"layout": 1})
 
     async def test_a_session_that_saw_stored_bytes_is_never_switched_underneath(self):
-        """The mixing hole, closed: a deep seek first, an open start after, inside one session."""
+        """The mixing hole, closed by the record: a probe first, somebody else's verdict after, one session.
+
+        The deep-seek-first shape of this test is what ``gate38r`` B2 rejected: a first read at an offset
+        is not evidence that the viewer started in the stored order, only that this process cannot tell,
+        so it is judged from the file instead (``test_a_reconnecting_seek_joins_the_files_view``).  A read
+        too narrow to carry a verdict is still answered from the stored file, and that binding is what
+        holds the session afterwards.
+        """
         sid = "join38stored0001"
+        _s, headers, probe, _e, _r = await self._get(self._range(0, 4096), session_id=sid)
+        self.assertEqual(probe, self.file["bytes"][:4096])
+        self.assertIsNone(headers.get("etag"), "a session served stored bytes got a view validator")
+        await self._open_start(session_id=OTHER)      # another viewer proves the view for this movie
+        self.assertEqual(self._stats()["states"], {"layout": 1})
         chunk, _pv, _pa = self._instant(DEEP_SECONDS)
         begin, length = self._window_at(chunk, 4)
-        _s, headers, stored, _e, _r = await self._get(self._range(begin, length), session_id=sid)
-        self.assertEqual(stored, self.file["bytes"][begin:begin + length])
-        self.assertIsNone(headers.get("etag"), "a session served stored bytes got a view validator")
-        _s2, h2, body, _e2, _r2 = await self._get(self._range(0, 4096), session_id=sid)
-        self.assertEqual(body, self.file["bytes"][:4096],
+        _s2, h2, body, _e2, _r2 = await self._get(self._range(begin, length), session_id=sid)
+        self.assertEqual(body, self.file["bytes"][begin:begin + length],
                          "the same session was moved onto the view between two requests")
         self.assertIsNone(h2.get("etag"))
-        self.assertEqual(self._stats()["states"].get("layout", 0), 0,
-                         "a session on stored bytes let the file be rewritten under it")
+
+    async def test_a_reconnecting_seek_joins_the_files_view_instead_of_guessing_stored(self):
+        """gate38r B2: a seek into a movie this process knows nothing about is recovered, not assumed."""
+        sid = "join38resume0001"
+        chunk, _pv, _pa = self._instant(DEEP_SECONDS)
+        begin, length = self._window_at(chunk, 4)
+        self.assertGreater(length, playback_view.SMALL_PROBE_BYTES,
+                           "the window stopped being one that can carry a verdict")
+        _s, headers, body, _e, _r = await self._get(self._range(begin, length), session_id=sid)
+        self.assertEqual(body, self._view_bytes(begin, length),
+                         "a reconnecting seek was answered from the stored file after a view")
+        self.assertEqual(headers.get("etag"),
+                         playback_view.session_etag(ref=e2e.REF, total=self.total, session_id=sid))
+        self.assertEqual(self._stats()["states"], {"layout": 1})
+        _s2, _h2, head, _e2, _r2 = await self._get(self._range(0, 4096), session_id=sid)
+        self.assertEqual(head, self.head[:4096],
+                         "the recovered session was served stored bytes for its next request")
 
 
 class TestOrdinaryMoov(_Scale):
@@ -654,10 +678,14 @@ class TestNoRegressionElsewhere(_Scale):
                                          "states": {}})
 
     async def test_a_read_without_a_session_id_is_left_entirely_alone(self):
+        # No decision, no head hunt, no reordered byte: the one record it leaves behind is the unattributed
+        # bucket being fixed to the answer it was served (gate38r B3), not a judgement about the movie.
         _s, headers, body, _e, _r = await self._get(self._range(0, PROD_BLOCK), session_id=None)
         self.assertEqual(body, self.file["bytes"][:PROD_BLOCK])
         self.assertIsNone(headers.get("etag"))
-        self.assertEqual(self._stats()["pins"], 0)
+        self.assertEqual(self._stats()["pins"], 1)
+        self.assertEqual(self._stats()["file_views"], 0)
+        self.assertEqual(self._stats()["states"], {})
 
     async def test_with_the_flag_off_the_response_is_the_shipped_one_and_the_registry_is_empty(self):
         with patch.dict(os.environ, {playback_view.FLAG_ENABLED: "false"}):

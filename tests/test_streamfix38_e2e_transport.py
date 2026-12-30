@@ -83,12 +83,16 @@ class TestSessionlessPlaybackKeepsTheRepresentation(_Transport):
             "a read with no session id was handed stored bytes under a URL already serving a view")
 
     async def test_a_sessionless_read_never_starts_a_decision(self):
-        # Nobody has judged this file: an unverified session must not buy a head read or a pin.
+        # Nobody has judged this file: an unverified session must not buy a head read or a view.  It does
+        # buy itself one record, which is what gate38r B3 asked for: bound by the first read that landed,
+        # so a verdict published afterwards cannot move the bytes this reader is already playing.
         status, headers, body, _elapsed, _reads = await self._get(self.start_range, session_id=None)
         self.assertEqual(status, 206)
         self._assert_stored(headers, body)
         self.assertEqual(playback_view.view_stats(),
-                         {"file_views": 0, "pins": 0, "retained_bytes": 0, "states": {}})
+                         {"file_views": 0, "pins": 1, "retained_bytes": 0, "states": {}})
+        self.assertNotIn("|v38:", str(list(self.mgr._cache)),
+                         "an unattributed read of an undecided file started moving bytes")
 
     async def test_a_sessionless_read_never_waits_on_someone_elses_decision(self):
         self.source.gate = asyncio.Event()

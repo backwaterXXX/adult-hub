@@ -63,7 +63,10 @@ _HEAD_SCAN_BOXES = (b"ftyp", b"free", b"skip", b"pnot")
 _HEAD_REJECT_BOXES = (b"moof", b"uuid", b"meta", b"styp", b"sidx")
 
 _IDENTITY = "identity"
-_AMBIGUOUS = object()
+#: Bucket key for a playback read that names no session.  It is a viewer like any other for the purposes
+#: of this module: its bytes have to keep one order, and only the absence of an identifier makes it
+#: unknowable, which is why it gets a record and never a response validator.
+_UNBOUND = "\x00unbound"
 _builder_state: dict[str, Any] = {"tried": False, "builder": None}
 
 
@@ -336,14 +339,33 @@ class FileView:
         return f"{base_key}|v38:{self.digest}"
 
 
+class _Binding:
+    """One viewer's representation of one file, and nothing else.
+
+    The bound value and the validator that value was advertised under are a single record on purpose.  Held
+    apart (the shape ``gate38r`` rejected) an LRU could drop the binding and keep its digest, and a matching
+    ``If-Range`` would then authorise a 206 of bytes that are no longer the order the token names.  Read
+    together, the digest exists exactly as long as the binding does, and a binding outlives nothing it
+    cannot still serve: a ``FileView`` reached through this record owns its header and spans, so the bytes
+    it promised are still the bytes on hand.
+    """
+
+    __slots__ = ("value",)
+
+    def __init__(self, value: Any) -> None:
+        self.value: Any = value
+
+
 class _Registry:
     """Bounded memory of decisions and session bindings, safe to touch from any loop or thread."""
 
     def __init__(self) -> None:
         self._lock = threading.Lock()
         self._views: OrderedDict[tuple, FileView] = OrderedDict()
-        self._pins: OrderedDict[tuple, Any] = OrderedDict()
-        self._session_digests: OrderedDict[tuple, Any] = OrderedDict()
+        self._bindings: OrderedDict[tuple, _Binding] = OrderedDict()
+        # (session, ref, total) -> the bucket keys under it, so variant documents sharing a ref can still
+        # be recognised as a disagreement.  Derived bookkeeping: an entry exists only while its bindings do.
+        self._variants: dict[tuple, list] = {}
         self._retained = 0
 
     def claim(self, file_id: tuple, session_id: str) -> tuple[Optional[FileView], bool]:
@@ -400,76 +422,88 @@ class _Registry:
             if view.retries > 3:
                 self._views.pop(file_id, None)
 
-    def pin(self, pin_key: tuple, value: Any) -> None:
-        """Remember the representation one session of one file is served from.
+    def pin(self, bucket_key: tuple, value: Any) -> None:
+        """Remember the representation one viewer of one file is served from.
 
-        The session index that backs response validators is written only once the binding is a fact:
-        pinning a decision that has not settled yet says nothing about the bytes, and recording it
-        would later look like a second representation of the same file.
-
-        A stored binding is final for the session: once its bytes went out untransformed, a decision
-        settling afterwards may publish a view for *other* viewers but never move this one.
+        The record is what a response validator is later read back from, so it is written the moment a
+        representation becomes a fact for this viewer: before the first byte leaves, not after.  A stored
+        binding is final for the viewer: once its bytes went out untransformed, a decision settling
+        afterwards may publish a view for *other* viewers but never move this one.
         """
-        definite = value == _IDENTITY or (isinstance(value, FileView) and value.state != "pending")
-        digest = value.digest if isinstance(value, FileView) and value.state == "layout" else None
         with self._lock:
-            if value != _IDENTITY and self._pins.get(pin_key) == _IDENTITY:
-                self._pins.move_to_end(pin_key)      # the binding stays as fresh as the session reading it
+            current = self._bindings.get(bucket_key)
+            if current is not None and current.value == _IDENTITY and value != _IDENTITY:
+                self._bindings.move_to_end(bucket_key)   # as fresh as the viewer reading it, unchanged
                 return
-            self._pins[pin_key] = value
-            self._pins.move_to_end(pin_key)
-            while len(self._pins) > _max_pins():
-                self._pins.popitem(last=False)
-            if definite:
-                self._note_session(pin_key, digest)
-
-    def _note_session(self, pin_key: tuple, digest: Optional[str]) -> None:
-        """Index the binding by what an HTTP handler can see, for response validators.
-
-        A session is bound to one representation of one file, but variant documents can share a ref
-        and a length, so a disagreement publishes no validator at all rather than an ETag that might
-        describe the wrong byte order.  Keys under ``pin`` so both bounds stay in step.
-        """
-        key = (pin_key[0], pin_key[1], pin_key[3])
-        if key not in self._session_digests:
-            self._session_digests[key] = digest
-        elif self._session_digests[key] != digest:
-            self._session_digests[key] = _AMBIGUOUS
-        self._session_digests.move_to_end(key)
-        while len(self._session_digests) > _max_pins():
-            self._session_digests.popitem(last=False)
+            if current is None:
+                self._bindings[bucket_key] = _Binding(value)
+                self._variants.setdefault(_variant_key(bucket_key), []).append(bucket_key)
+            else:
+                current.value = value
+            self._bindings.move_to_end(bucket_key)
+            self._trim_bindings()
 
     def session_digest(self, *, session_id: str, ref: str, total: int) -> Optional[str]:
-        with self._lock:
-            digest = self._session_digests.get((session_id, ref, int(total)))
-            return digest if digest not in (None, _AMBIGUOUS) else None
+        """The view digest every binding of this ``(session, ref, total)`` agrees on, else None.
 
-    def unpin(self, pin_key: tuple) -> None:
+        None means "advertise no validator", which is the safe answer in three distinct situations: the
+        viewer was served the stored file, variant documents sharing a ref disagree, or the record is gone
+        and nothing can be promised on top of what is no longer held.  The last case is why the digest is
+        read out of the live record instead of an index kept beside it: the two cannot drift apart.
+        """
         with self._lock:
-            self._pins.pop(pin_key, None)
+            members = self._variants.get((session_id, ref, int(total)))
+            if not members:
+                return None
+            digest: Optional[str] = None
+            for bucket_key in members:
+                binding = self._bindings.get(bucket_key)
+                if binding is None:
+                    return None
+                value = binding.value
+                if not isinstance(value, FileView) or value.state != "layout" or not value.digest:
+                    return None
+                if digest is not None and digest != value.digest:
+                    return None
+                digest = value.digest
+            return digest
 
-    def pinned(self, pin_key: tuple) -> Any:
+    def unpin(self, bucket_key: tuple) -> None:
         with self._lock:
-            entry = self._pins.get(pin_key)
-            if entry is not None:
-                self._pins.move_to_end(pin_key)
-            return entry
+            self._forget(bucket_key)
 
-    def bound_digest(self, file_id: tuple, pin_key: tuple) -> Optional[str]:
-        """Digest of the representation this session is bound to, or None for the original file.
+    def _forget(self, bucket_key: tuple) -> None:
+        """Drop one binding together with the bookkeeping derived from it (lock held)."""
+        if self._bindings.pop(bucket_key, None) is None:
+            return
+        variant = _variant_key(bucket_key)
+        members = self._variants.get(variant)
+        if members is not None and bucket_key in members:
+            members.remove(bucket_key)
+            if not members:
+                self._variants.pop(variant, None)
+
+    def pinned(self, bucket_key: tuple) -> Any:
+        with self._lock:
+            binding = self._bindings.get(bucket_key)
+            if binding is None:
+                return None
+            self._bindings.move_to_end(bucket_key)
+            return binding.value
+
+    def bound_digest(self, file_id: tuple, bucket_key: tuple) -> Optional[str]:
+        """Digest of the representation this viewer is bound to, or None for the original file.
 
         Read-only: the HTTP layer calls it while building response headers, so it must never wait on
         a pending decision or start one.
         """
         with self._lock:
-            entry = self._pins.get(pin_key)
-            if isinstance(entry, FileView):
-                return entry.digest if entry.state == "layout" else None
-            if entry == _IDENTITY:
+            binding = self._bindings.get(bucket_key)
+            if binding is None:
                 return None
-            view = self._views.get(file_id)
-            if view is not None and view.state == "layout":
-                return view.digest
+            value = binding.value
+            if isinstance(value, FileView):
+                return value.digest if value.state == "layout" else None
             return None
 
     def stats(self) -> dict:
@@ -477,21 +511,55 @@ class _Registry:
             states: dict[str, int] = {}
             for view in self._views.values():
                 states[view.state] = states.get(view.state, 0) + 1
-            return {"file_views": len(self._views), "pins": len(self._pins),
+            return {"file_views": len(self._views), "pins": len(self._bindings),
                     "retained_bytes": self._retained, "states": states}
 
     def clear(self) -> None:
         with self._lock:
             self._views.clear()
-            self._pins.clear()
-            self._session_digests.clear()
+            self._bindings.clear()
+            self._variants.clear()
             self._retained = 0
+
+    def _is_losable(self, bucket_key: tuple) -> bool:
+        """Whether forgetting this record can change the bytes this viewer is served next.
+
+        An undecided claim has promised nothing, and a stored binding whose file has no view to switch to
+        re-derives to the same answer, so either can leave under pressure.  A settled view cannot: a
+        viewer who dropped its record is exactly the case (``gate38r`` B2) where a later read of the same
+        stream was handed stored bytes, because nothing remembered which order it had been watching.
+        """
+        value = self._bindings[bucket_key].value
+        if isinstance(value, FileView):
+            return value.state != "layout"
+        return self._views.get(_file_identity_of(bucket_key)) is None
+
+    def _trim_bindings(self) -> None:
+        """Cap the records, oldest losable first, and never one that still names a live view.
+
+        The overshoot ceiling keeps the exception finite: a process holding more than ``4 *
+        MP4_VIEW_MAX_PINS`` records of settled views drops the oldest regardless, and the consequence for
+        that viewer is a head re-read to re-derive its order rather than a silent switch.
+        """
+        limit = _max_pins()
+        if len(self._bindings) <= limit:
+            return
+        for bucket_key in list(self._bindings):
+            if len(self._bindings) <= limit:
+                return
+            if self._is_losable(bucket_key):
+                self._forget(bucket_key)
+        while len(self._bindings) > limit * 4:
+            oldest = next(iter(self._bindings), None)
+            if oldest is None:
+                return
+            self._forget(oldest)
 
     def _trim_views(self) -> None:
         limit = _max_file_views()
         ttl = 6 * 3600.0
         now = time.monotonic()
-        pinned = {id(v) for v in self._pins.values() if isinstance(v, FileView)}
+        pinned = {id(b.value) for b in self._bindings.values() if isinstance(b.value, FileView)}
         while len(self._views) > limit or any(
                 v.state != "pending" and now - v.decided_at > ttl for v in self._views.values()):
             for file_id, view in list(self._views.items()):
@@ -547,8 +615,18 @@ def session_etag(*, ref: str, total: Any, session_id: Optional[str]) -> Optional
     return f'"v38-{digest}"' if digest else None
 
 
-def _pin_key(session_id: str, *, ref: str, file_key: str, total: int) -> tuple:
-    return (session_id, ref, file_key, int(total))
+def _pin_key(session_id: Optional[str], *, ref: str, file_key: str, total: int) -> tuple:
+    """One viewer's bucket for one file: the session it named, or the unattributable bucket."""
+    return (session_id or _UNBOUND, ref, file_key, int(total))
+
+
+def _variant_key(bucket_key: tuple) -> tuple:
+    """What an HTTP handler can see about a bucket: who is watching, which ref, of what length."""
+    return (bucket_key[0], bucket_key[1], bucket_key[3])
+
+
+def _file_identity_of(bucket_key: tuple) -> tuple:
+    return (bucket_key[1], bucket_key[2], bucket_key[3])
 
 
 # --------------------------------------------------------------------------- provider seam
@@ -577,22 +655,26 @@ def _positive_total(total: Any) -> int:
     return value if value > 0 else 0
 
 
-def _published_view_without_session(*, ref: str, file_key: str,
-                                    total: Any) -> Optional[FileView]:
-    """The already-decided layout of a file, for a playback read that carries no session id.
+def _unbound_view(*, ref: str, file_key: str, total: Any) -> Optional[Any]:
+    """The byte order for playback reads that name no session: the file's view, or stored.  None = off.
 
-    A view is a deterministic reordering of one file's bytes (the digest is a function of the header
-    and size, not the viewer), so once a file has been published as a view every playback read of it on
-    the same route must keep that order.  A web .15 seek that arrives without a session id would
-    otherwise be handed stored bytes under the same URL a bound read was already receiving as view
-    bytes — two representations spliced into one playback.  This returns the existing view in exactly
-    that gap: never a decision, never a wait, never a pin (there is no session to own them).
+    A view is a deterministic reordering of one file's bytes (the digest is a function of the header and
+    size, not the viewer), so once a file has been published as a view every playback read of it on this
+    route must keep that order: a web .15 seek that arrives without a session id would otherwise be handed
+    stored bytes under a URL its previous read received as view bytes — two representations spliced into
+    one playback (streamqa38 B2).
+
+    The same reader is also the one case no pin can cover, because there is no session to pin, and that
+    asymmetry is ``gate38r`` B3: the *first* unattributed read is served stored bytes, the file is decided
+    afterwards, and the next unattributed read of the same player is served the view.  So this bucket is
+    bound like any other, by the first read that lands in it, and the answer is final for as long as the
+    record lives: never a decision, never a wait, never a switch after bytes went out.
 
     It stays silent — returns None, so the caller falls through to 0.8.37 — for any request this module
     must not touch: flag off, a read that names its session (that path is ``transport_choice``'s job),
-    a role other than playback (a background scan, a pHash read, a probe), an unknown length, or a file
-    nobody has decided.  Access control is unchanged: this only picks the byte order of an already
-    authorized read, and the caller has already passed its own authorization.
+    a role other than playback (a background scan, a pHash read, a probe) or an unidentified file.  Access
+    control is unchanged: this only picks the byte order of an already authorized read, and the caller has
+    already passed its own authorization.
     """
     if not view_enabled():
         return None
@@ -602,8 +684,14 @@ def _published_view_without_session(*, ref: str, file_key: str,
     total_int = _positive_total(total)
     if not ref or not file_key or total_int <= 0:
         return None
+    bucket_key = _pin_key(None, ref=ref, file_key=file_key, total=total_int)
+    bound = _REGISTRY.pinned(bucket_key)
+    if bound is not None:
+        return bound
     view = _REGISTRY.view(file_identity(ref=ref, file_key=file_key, total=total_int))
-    return view if view is not None and view.state == "layout" else None
+    chosen = view if view is not None and view.state == "layout" else _IDENTITY
+    _REGISTRY.pin(bucket_key, chosen)
+    return chosen
 
 
 def _binding_keys(*, ref: str, file_key: str, total: Any,
@@ -646,11 +734,12 @@ def transport_choice(*, ref: str, file_key: str, total: Any, offset: int,
     """
     keys = _binding_keys(ref=ref, file_key=file_key, total=total, offset=offset)
     if keys is None:
-        # No session id (a web .15 seek) on an already-viewed file must keep the view, not silently
-        # switch the same URL to stored bytes.  Undecided files and non-playback roles stay OFF.
-        if _published_view_without_session(ref=ref, file_key=file_key, total=total) is not None:
-            return TRANSPORT_VIEW
-        return TRANSPORT_OFF
+        # A read that names no session belongs to the unattributable bucket, which is bound by its first
+        # read: an already-viewed file keeps the view (streamqa38 B2) and an undecided one keeps the stored
+        # file *for good*, so a decision published later cannot flip it (gate38r B3).  Non-playback roles
+        # and unidentified files stay exactly as 0.8.37 served them.
+        bound = _unbound_view(ref=ref, file_key=file_key, total=total)
+        return TRANSPORT_VIEW if isinstance(bound, FileView) else TRANSPORT_OFF
     session_id, file_id, pin_key, total_int = keys
     entry = _REGISTRY.pinned(pin_key)
     if entry == _IDENTITY:
@@ -666,10 +755,15 @@ def transport_choice(*, ref: str, file_key: str, total: Any, offset: int,
     if not blocks:
         _REGISTRY.pin(pin_key, _IDENTITY)
         return TRANSPORT_IDENTITY
-    if int(offset or 0) == 0 and _window(offset, length, total_int) > SMALL_PROBE_BYTES:
+    if _window(offset, length, total_int) > SMALL_PROBE_BYTES:
+        # A seek into a file this process holds nothing about is not evidence that the viewer started in
+        # the stored order: it may be the reconnection of a stream whose view was lost to a restart or an
+        # eviction (gate38r B2).  Guessing stored there would splice two byte orders into one playback, so
+        # the read judges the file the way an opening read does and both processes answer the same way for
+        # the same bytes.  Bounded by the same head budget and paid once per file, off the payload entirely.
         return TRANSPORT_VIEW
-    # A probe or a deep seek produces no head worth judging and is answered from the stored file:
-    # bind the session now so no later decision changes what it is watching.
+    # A probe is answered from the stored file without judging anything: bind the session now so no later
+    # decision changes what it is watching.
     _REGISTRY.pin(pin_key, _IDENTITY)
     return TRANSPORT_IDENTITY
 
@@ -700,12 +794,13 @@ async def select_view(*, ref: str, file_key: str, total: int, offset: int,
     """
     keys = _binding_keys(ref=ref, file_key=file_key, total=total, offset=offset)
     if keys is None:
-        # A sessionless playback read of a file already published as a view keeps that byte order
-        # (transport_choice chose TRANSPORT_VIEW for it); nothing else falls through here unchanged.
-        view = _published_view_without_session(ref=ref, file_key=file_key, total=total)
-        if view is None:
+        # A sessionless playback read of a file already published as a view keeps that byte order, and one
+        # of a file nobody has decided keeps the stored file — both because ``_unbound_view`` bound this
+        # bucket the first time it read, and not because of what happens to be decided now.
+        bound = _unbound_view(ref=ref, file_key=file_key, total=total)
+        if not isinstance(bound, FileView):
             return None
-        return _stream_view(view, offset=int(offset or 0), length=length,
+        return _stream_view(bound, offset=int(offset or 0), length=length,
                             total=_positive_total(total), fetch=fetch, manager=manager,
                             file_key=file_key, stream_kwargs=stream_kwargs)
     session_id, file_id, pin_key, total_int = keys
@@ -777,7 +872,13 @@ async def _decide_head(*, session_id: str, file_id: tuple, pin_key: tuple, ref: 
                        stream_kwargs: Optional[dict]) -> Optional[FileView]:
     """The first qualified read of an undecided file: claim it, read its head, publish the result."""
     window = _window(offset, length, total)
-    if offset != 0 or window <= SMALL_PROBE_BYTES:
+    # Only a probe is answered without judging the file, and it is bound to the stored answer so that no
+    # later decision moves it.  A seek judges too: the bytes a reconnecting viewer was served before this
+    # process knew nothing about the file are unknowable, so the representation has to come from the file
+    # itself, where a restart gives the same answer as the process it replaced (gate38r B2).  The head it
+    # reads is clamped to the requested window below, so a read that cannot fit a verdict in its own bytes
+    # stays inconclusive rather than prefetching.
+    if window <= SMALL_PROBE_BYTES:
         _REGISTRY.pin(pin_key, _IDENTITY)
         return None
     view, we_claim = _REGISTRY.claim(file_id, session_id)

@@ -113,6 +113,13 @@ rewritten in the head so the first bytes play in presentation order.  No second 
 turn the mechanism on — the remaining `MP4_VIEW_*` names only tune a switch that is already on — and a
 file that never qualifies keeps the representation it was uploaded with.
 
+One viewer of one file gets one byte order, from its first byte and for as long as the resolver can still
+say which one it was: the order a session was served in outlives the record's own eviction, a seek that
+arrives after a restart is judged from the file rather than guessed, a request too small to carry a verdict
+is bound to the stored answer it gave, and a read that names no session is fixed by its first response and
+is never handed a validator it could not honour.  That is why switching the name either way is a recreate
+and not a mid-stream change.
+
 The resolver reads the name from its own process environment while it plans a read, so the operator's
 route is: set `MP4_VIEW_ENABLED=true` in the deployment `.env`, then recreate the resolver
 (`docker compose up -d --force-recreate resolver`); with `false` the same recreate is the kill switch.

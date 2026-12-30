@@ -615,10 +615,33 @@ class TestNothingIsViewedWithoutTheConditions(_TailRange):
     async def test_a_probe_window_serves_the_stored_file(self):
         await self._assert_stored(PROBE)
 
-    async def test_a_seek_before_any_decision_serves_the_stored_file(self):
+    async def test_a_narrow_seek_before_any_decision_serves_the_stored_file(self):
+        # The gate that stayed: a request too small to carry a verdict is answered without judging, and
+        # bound so that the verdict a later open start publishes cannot move this reader.
+        await self._assert_stored(f"bytes={WINDOW}-{WINDOW + playback_view.SMALL_PROBE_BYTES // 2 - 1}")
+
+    async def test_a_seek_before_any_decision_judges_the_file_it_cannot_know(self):
+        """gate38r B2: this case moved out of the gates that hold the view off, into the reads that decide.
+
+        A wide seek at a deep offset used to be answered from the stored file on the assumption that
+        whoever asked had started there.  A process that lost the binding cannot tell that apart from a
+        player resuming a stream it had been served in view order, and guessing wrong splices two byte
+        orders into one playback with no validator involved — so the answer comes from the file, which
+        gives a restarted process the same bytes the process it replaced served.
+        """
         playback_view.reset_state()
         self.source.requests.clear()
-        await self._assert_stored(f"bytes={WINDOW}-{2 * WINDOW - 1}")
+        first, last = WINDOW, 2 * WINDOW
+        status, headers, body, _elapsed, _reads = await self._get(f"bytes={first}-{last - 1}")
+        self.assertEqual(status, 206)
+        self.assertEqual(playback_view.view_stats()["states"], {"layout": 1},
+                         "a reconnecting seek left the movie undecided")
+        self.assertEqual(body, self.model.body(first, last),
+                         "a reconnecting seek was answered from the stored file after a view")
+        self.assertEqual(headers.get("etag"), self.view_etag,
+                         "the recovered representation is not the one the viewer was given before")
+        self.assertLessEqual(self.source.bytes_read, (last - first) + BUDGET + BLOCK,
+                             "recovering the order cost more than the window plus one head budget")
 
     async def test_flag_off_serves_the_bytes_the_stored_file_has(self):
         # The comparisons in the cases above are against a real flag-off request of this same file,

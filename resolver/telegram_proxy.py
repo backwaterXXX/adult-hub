@@ -536,22 +536,30 @@ async def proxy_telegram_response(  # noqa: C901 - lease lifecycle and truthfuln
         # answered as 200 rather than splicing two byte orders together.  With no bound view every one
         # of these lines is a no-op and the response is the one 0.8.37 produced.
         playback_session_id = _extract_playback_session_id(request)
-        bound_etag = playback_view.session_etag(ref=ref, total=total,
-                                                session_id=playback_session_id)
-        # B3/B4: a partial 206 is honest only while the client's If-Range still names the bytes we will
-        # send.  A mismatch, or a validator we cannot compare because the binding was lost to a restart
-        # or an LRU/TTL eviction, falls back to a whole-representation 200 (correct per RFC 9110); a bare
-        # 206 onto stale bytes or any 4xx would be the wrong answer.  With no view bound and no validator
-        # presented, every line here is a no-op and the response is the one 0.8.37 produced.
-        if rng_raw and range_policy.if_range_unsatisfied(
-                request.headers.get("if-range"), bound_etag):
-            rng_raw = None
         # B5: with the feature on, one playback URL can carry either stored or view bytes per session, so
         # its responses must not be cached or reused across sessions.  A HEAD names the same URL for the
         # same session, so it says the same thing, and it does so without reading a byte.  Flag off (or
         # any other role) leaves the response exactly as 0.8.37 produced it -- the helper adds nothing.
         cache_invisible = playback_view.view_enabled() and (
             role == "playback" or (is_head and playback_session_id is not None))
+        # B3/B4: a partial 206 is honest only while the client's If-Range still names the bytes we are about
+        # to send.  A mismatch, or a validator we cannot compare because the binding was lost to a restart
+        # or an LRU/TTL eviction, falls back to a whole-representation 200 (correct per RFC 9110); a bare
+        # 206 onto stale bytes or any 4xx would be the wrong answer.
+        #
+        # B1: that trade only exists where this module can bind a representation and name it, so it is
+        # confined to the route that advertises a validator -- the feature on, a session the request named,
+        # a playback (or session-naming HEAD) read.  0.8.37 parsed a Range whatever If-Range said, and a
+        # client holding a stale validator with the feature switched off must still get its 206: dropping
+        # the range there turned a seek into a whole multi-gigabyte transfer on a code path that serves no
+        # view at all.  With no bound view and no validator presented, every line here is a no-op and the
+        # response is the one 0.8.37 produced.
+        bound_etag = None
+        if rng_raw and cache_invisible and playback_session_id is not None:
+            bound_etag = playback_view.session_etag(ref=ref, total=total,
+                                                    session_id=playback_session_id)
+            if range_policy.if_range_unsatisfied(request.headers.get("if-range"), bound_etag):
+                rng_raw = None
 
         rng = services.parse_range_request(rng_raw, total)
         if total is None:
