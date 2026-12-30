@@ -30,6 +30,7 @@ from common.telegram_transfer_budget import (
     refund_telegram_fingerprint_bytes,
     reserve_telegram_fingerprint_bytes,
 )
+from resolver.transfer_metrics import emit_sync_transfer_record, get_transfer_metrics
 
 logger = logging.getLogger(__name__)
 
@@ -189,6 +190,11 @@ class FingerprintBudget:
         # One slot per block in flight, owned by the thread that fills it.
         self._block_gate = threading.Lock()
         self._inflight_blocks: dict[int, tuple[int, threading.Event]] = {}
+        # Who paid for each block this transfer fetched, and which consumers that trip
+        # already served. The trip is the real transfer; every further consumer of the
+        # same block is one download that never happened. Owned by ``_trip_lock``.
+        self._block_trips: dict[int, tuple[int, set[int]]] = {}
+        self._trip_lock = threading.Lock()
         self.prefetch_bytes = prefetch_bytes()
         self.http_client = httpx
         self.max_bytes_per_second = max_bytes_per_second
@@ -467,6 +473,50 @@ class FingerprintBudget:
             del self._inflight_blocks[fetch_start]
         waiting[1].set()
 
+    def _claim_block(self, fetch_start: int) -> None:
+        """Say who is paying for this block, before anybody can be served from it.
+
+        Claimed while the caller still owns the block gate's registration and the block
+        is therefore not published yet, so the payer is on record before a follower can
+        read it. A reader that never reaches the network claims nothing and books nothing.
+        """
+        token = threading.get_ident()
+        with self._trip_lock:
+            self._block_trips[fetch_start] = (token, {token})
+
+    def _forget_block(self, fetch_start: int) -> None:
+        """Drop a claim whose trip failed, so the reader that pays next is the payer.
+
+        Only the claimer may drop it: a reader that failed on its byte budget while
+        another thread was mid-fetch must not delete that thread's claim.
+        """
+        with self._trip_lock:
+            trip = self._block_trips.get(fetch_start)
+            if trip is not None and trip[0] == threading.get_ident():
+                del self._block_trips[fetch_start]
+
+    def _note_block_served(self, fetch_start: int, block_bytes: int) -> None:
+        """Book what a served block cost and what it spared.
+
+        The saving is booked at the serve, never at the wait: a leader that failed, was
+        abandoned or delivered nothing stores no block, so nothing is served from it and
+        nothing is booked. Each consumer is counted once per block, so the one that paid
+        absorbs the trip and a second read of the same block spares nothing extra. A
+        block this transfer never paid for - an earlier job's cached ranges - has no claim
+        here and books nothing at all: that sharing is not measured, and the report says
+        so instead of guessing a saving.
+        """
+        with self._trip_lock:
+            trip = self._block_trips.get(fetch_start)
+            if trip is None:
+                return
+            _payer, served = trip
+            token = threading.get_ident()
+            if token in served:
+                return
+            served.add(token)
+        get_transfer_metrics().add_sync_shared_serve(block_bytes)
+
     def _check_playback_gate(self) -> None:
         if transfer_priority.priority_enabled() and transfer_priority.playback_active():
             raise PlaybackDeferred("pHash transfer deferred for active playback")
@@ -518,6 +568,7 @@ class FingerprintBudget:
                 data.extend(cached_data[cursor - cached_start:cursor - cached_start + take])
                 if self._probe is not None:
                     self._probe.note_local_read("ram", cursor, cursor + take, take, len(cached_data))
+                self._note_block_served(cached_start, len(cached_data))
                 return take, 0, 0
             # Fetch a bounded block and serve FFmpeg's smaller reads from cache.
             fetch_start = cursor // self.prefetch_bytes * self.prefetch_bytes
@@ -550,6 +601,7 @@ class FingerprintBudget:
         data.extend(cached_block[:take])
         if self._probe is not None:
             self._probe.note_local_read("disk", cursor, cursor + take, take, stored)
+        self._note_block_served(fetch_start, stored)
         return take
 
     def release_cache_pin(self) -> None:
@@ -667,6 +719,7 @@ class FingerprintBudget:
         headers = {"Range": f"bytes={fetch_start}-{end}"}
         headers.update(transfer_priority.background_request_headers("phash"))
         chunk_data = bytearray()
+        delivered = False
         try:
             with self.http_client.stream(
                 "GET", self.stream_url,
@@ -702,11 +755,15 @@ class FingerprintBudget:
                         f"Resolver returned {len(chunk_data)} of {length} bytes for "
                         f"{fetch_start}-{end}"
                     )
+                delivered = True
         finally:
             # One HTTP response = one event, retries included: repeated *received*
             # bytes are what the offline report compares against the union.
             if self._probe is not None:
                 self._probe.note_network(fetch_start, end + 1, len(chunk_data), attempt)
+            # The transfer ledger is the same view without the opt-in probe: every byte
+            # the wire carried, and a block only where one actually arrived.
+            get_transfer_metrics().note_sync_range_response(len(chunk_data), delivered)
         return bytes(chunk_data)
 
     def close_probe(self, state: str = "ended") -> None:
@@ -738,9 +795,17 @@ class FingerprintBudget:
                 length = self._budgeted_length(length)
                 if length is None:
                     break
+                # The payer is on record before the network call, so the only trip a
+                # served block can be credited to is one that was actually paid for.
+                self._claim_block(fetch_start)
                 if self._probe is not None:
                     self._probe.note_reserve(fetch_start, length)
                 self._store_block(fetch_start, self._download_block(fetch_start, length))
+            except BaseException:
+                # A trip that paid for nothing must not be the trip later serves are
+                # credited to: whoever fetches this block next is its payer.
+                self._forget_block(fetch_start)
+                raise
             finally:
                 self._release_block(fetch_start)
         if not data:
@@ -1494,6 +1559,7 @@ def telegram_phash(video_id: str, duration: int, *, byte_budget: int = DEFAULT_B
         server.server_close()
         thread.join(timeout=2)
         budget.close_probe("ended")
+        emit_sync_transfer_record()
         budget.release_cache_pin()
 
 
@@ -1556,4 +1622,5 @@ def telegram_frame_samples(video_id: str, timestamps: list[float], *,
         server.server_close()
         thread.join(timeout=2)
         budget.close_probe("ended")
+        emit_sync_transfer_record()
         budget.release_cache_pin()
