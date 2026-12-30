@@ -687,14 +687,13 @@ class TestNoRegressionElsewhere(_Scale):
                                          "states": {}})
 
     async def test_a_read_without_a_session_id_is_left_entirely_alone(self):
-        # No decision, no head hunt, no reordered byte: the one record it leaves behind is the unattributed
-        # bucket being fixed to the answer it was served (gate38r B3), not a judgement about the movie.
+        # No decision, no head hunt, no reordered byte and no record of its own (ttl38): a reader that
+        # cannot name itself is served the stored file and is forgotten the moment the bytes go out.
         _s, headers, body, _e, _r = await self._get(self._range(0, PROD_BLOCK), session_id=None)
         self.assertEqual(body, self.file["bytes"][:PROD_BLOCK])
         self.assertIsNone(headers.get("etag"))
-        self.assertEqual(self._stats()["pins"], 1)
-        self.assertEqual(self._stats()["file_views"], 0)
-        self.assertEqual(self._stats()["states"], {})
+        self.assertEqual(self._stats(), {"file_views": 0, "pins": 0, "retained_bytes": 0,
+                                         "states": {}})
 
     async def test_with_the_flag_off_the_response_is_the_shipped_one_and_the_registry_is_empty(self):
         with patch.dict(os.environ, {playback_view.FLAG_ENABLED: "false"}):

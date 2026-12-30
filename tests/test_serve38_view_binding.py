@@ -13,10 +13,12 @@ from __future__ import annotations
 
 import asyncio
 import importlib.util
+import json
 import os
 import shutil
 import sys
 import tempfile
+import time
 import types
 import unittest
 from pathlib import Path
@@ -171,17 +173,23 @@ class TestBinding(_Base):
         self.assertEqual(playback_view.view_stats()["pins"], 0)
 
     async def test_a_read_that_cannot_name_its_session_is_not_a_decision_candidate(self):
-        # gate38r B3: such a read is still a *reader*, so it gets the one record no session id can cover —
-        # and it stays out of the decision path entirely: no claim, no head read, no file judgement.
+        # ttl38 blocker 1: such a read is not a viewer this module can keep consistent, so it gets no
+        # record at all — no claim, no head read, no file judgement, nothing remembered.  A session id is
+        # what qualifies a reader for the view representation, on both seams and not just the cheap one.
         self.publish_double()
+        choice, served = await self.read(0, self.total, session_id=None)
+        self.assertEqual(choice, playback_view.TRANSPORT_OFF)
+        self.assertIsNone(served, "a reader that names no session was handed a view stream")
         with transfer_priority.transfer_role("playback"), \
                 transfer_priority.playback_session_id_context(None):
-            choice = playback_view.transport_choice(ref=REF, file_key=FILE_KEY, total=self.total,
-                                                    offset=0, length=self.total)
-        self.assertEqual(choice, playback_view.TRANSPORT_OFF)
+            self.assertIsNone(await playback_view.select_view(
+                ref=REF, file_key=FILE_KEY, total=self.total, offset=0, length=self.total,
+                fetch=self.fetch, manager=self.mgr,
+                stream_kwargs={"job_key": "acc1", "account_id": "acc1",
+                               "playback_session_id": None, "background": False}))
         self.assertEqual(self.fetch.requests, [], "an unattributed read touched the source")
         self.assertEqual(playback_view.view_stats(),
-                         {"file_views": 0, "pins": 1, "retained_bytes": 0, "states": {}})
+                         {"file_views": 0, "pins": 0, "retained_bytes": 0, "states": {}})
 
     async def test_an_unknown_length_is_not_a_candidate(self):
         self.publish_double()
@@ -608,6 +616,188 @@ class TestLayoutProof(_Base):
             with self.assertRaises(playback_view.LayoutRejected):
                 playback_view.validate_layout(_Spanner(head, [item]), self.total,
                                               self.file["payload_start"])
+
+
+class TestAnActiveSessionKeepsItsOrder(_Base):
+    """ttl38 blocker 2: a session that keeps reading outlives one binding lifetime, and safely.
+
+    A six-hour binding used to be a hard horizon for anything longer: repeating the same value did not
+    extend it, and once it had passed the ledger read as the absence of a binding, so the next seek was
+    judged from scratch and could hand the viewer the other representation of the same file.  The
+    extension is asked for only when the record is running down (one durable write per half a TTL of
+    continued reading), a lapse inside the grace window is survivable, and a ledger that refuses writes
+    moves nobody.
+    """
+
+    def _key(self) -> tuple:
+        return playback_view._pin_key(SESSION, ref=REF, file_key=FILE_KEY, total=self.total)
+
+    def _ids(self) -> tuple:
+        store = playback_view.binding_store
+        return (store.scope_key(SESSION, REF, self.total),
+                store.file_key_hash(REF, FILE_KEY, self.total))
+
+    async def bind_a_view(self) -> str:
+        """One qualified read: the file became a view and this session owns that order durably."""
+        self.publish_double()
+        choice, served = await self.read(0, self.total)
+        self.assertEqual(choice, playback_view.TRANSPORT_VIEW)
+        self.assertIsNotNone(served, "the qualified read produced no view")
+        digest = playback_view.bound_digest(ref=REF, file_key=FILE_KEY, total=self.total,
+                                          session_id=SESSION)
+        self.assertTrue(digest, "a session bound to a view was left without a digest")
+        return digest
+
+    async def test_reading_extends_the_record_only_when_its_lifetime_is_running_down(self):
+        digest = await self.bind_a_view()
+        store = playback_view.binding_store
+        scope, file_hash = self._ids()
+        ttl = store.binding_ttl_seconds()
+        horizon = store.load_scope_records(scope)[file_hash][1]
+        self.assertAlmostEqual(horizon - time.time(), ttl, delta=60)
+
+        # Half its lifetime still to go: an ordinary read of this session buys no durable write.
+        with patch("time.time", return_value=horizon - ttl / 2):
+            self.assertEqual(playback_view.bound_digest(ref=REF, file_key=FILE_KEY, total=self.total,
+                                                       session_id=SESSION), digest)
+        self.assertEqual(store.load_scope_records(scope, now=horizon)[file_hash][1], horizon,
+                         "a renewal was paid for while the record still had half its lifetime left")
+
+        # Running down: the same read extends it, and the session is never moved off its own bytes.
+        with patch("time.time", return_value=horizon - ttl / 4):
+            self.assertEqual(playback_view.bound_digest(ref=REF, file_key=FILE_KEY, total=self.total,
+                                                       session_id=SESSION), digest)
+        self.assertGreater(store.load_scope_records(scope, now=horizon)[file_hash][1], horizon,
+                           "a session that kept reading fell out of its own binding")
+
+    async def test_a_renewal_is_not_retried_on_every_request(self):
+        await self.bind_a_view()
+        store = playback_view.binding_store
+        scope, file_hash = self._ids()
+        moment = store.load_scope_records(scope)[file_hash][1] - store.binding_ttl_seconds() / 4
+        with patch("time.time", return_value=moment), \
+                patch.object(store, "renew", return_value=None) as renew:
+            for _ in range(5):
+                self.assertIsNotNone(playback_view._REGISTRY.pinned(self._key()))
+        self.assertEqual(renew.call_count, 1,
+                         "every Range request of one active session reached the ledger")
+
+    async def test_a_refused_renewal_leaves_the_session_on_the_bytes_it_was_given(self):
+        digest = await self.bind_a_view()
+        store = playback_view.binding_store
+        scope, file_hash = self._ids()
+        horizon = store.load_scope_records(scope)[file_hash][1]
+        moment = horizon - store.binding_ttl_seconds() / 4
+        with patch("time.time", return_value=moment), \
+                patch.object(store, "_write_locked",
+                             side_effect=store.BindingStoreError("binding ledger write failed")):
+            self.assertEqual(playback_view.bound_digest(ref=REF, file_key=FILE_KEY, total=self.total,
+                                                       session_id=SESSION), digest,
+                             "a ledger that would not take the renewal moved the reader")
+        self.assertEqual(store.load_scope_records(scope, now=moment)[file_hash][1], horizon,
+                         "a failed renewal corrupted the record it could not extend")
+
+    async def test_a_pause_longer_than_the_binding_still_comes_back_as_the_same_order(self):
+        digest = await self.bind_a_view()
+        store = playback_view.binding_store
+        scope, file_hash = self._ids()
+        playback_view.reset_state()                    # a resolver restart into a long pause
+        moment = time.time() + store.binding_ttl_seconds() + 60
+        with patch("time.time", return_value=moment):
+            self.assertEqual(store.load_scope(scope, now=moment), {},
+                             "the live view of the ledger stopped distinguishing a lapsed record")
+            self.assertEqual(playback_view.bound_digest(ref=REF, file_key=FILE_KEY, total=self.total,
+                                                       session_id=SESSION), digest,
+                             "a lapsed record was read as the absence of a binding, so the next read of "
+                             "this session was free to be judged onto the other representation")
+            with transfer_priority.transfer_role("playback"), \
+                    transfer_priority.playback_session_id_context(SESSION):
+                self.assertEqual(
+                    playback_view.transport_choice(ref=REF, file_key=FILE_KEY, total=self.total,
+                                                   offset=0, length=self.total),
+                    playback_view.TRANSPORT_VIEW,
+                    "a resumed session whose binding had lapsed was sent down the stored path")
+        self.assertGreater(store.load_scope_records(scope, now=moment)[file_hash][1], moment,
+                           "the lapse was permanent rather than something the session recovered from")
+
+    async def test_a_record_past_its_grace_period_is_not_resurrected(self):
+        await self.bind_a_view()
+        store = playback_view.binding_store
+        playback_view.reset_state()
+        moment = (time.time() + store.binding_ttl_seconds() + store.LAPSE_GRACE_SECONDS + 60)
+        with patch("time.time", return_value=moment):
+            self.assertIsNone(playback_view._REGISTRY.pinned(self._key()),
+                              "a binding nobody has honoured for twice its lifetime came back")
+            self.assertIsNone(playback_view.bound_digest(ref=REF, file_key=FILE_KEY, total=self.total,
+                                                        session_id=SESSION))
+        self.assertFalse(playback_view._REGISTRY._bindings,
+                         "an answer of nothing still installed a record")
+
+
+class TestAReaderThatCannotNameItself(_Base):
+    """ttl38 blocker 1: only a viewer that names itself qualifies for the view representation.
+
+    A playback read without a stable ``X-Playback-Session-Id`` cannot be recognised on its next request,
+    so any order chosen for it is a promise the proxy keeps only until a restart or an eviction — which
+    is the splice the durable ledger exists to prevent.  Such a read is the stored file, permanently, with
+    nothing remembered about it: not in RAM, not in the ledger, and not as a validator it could not send
+    back.
+    """
+
+    def _scope_of(self, session_id) -> str:
+        store = playback_view.binding_store
+        return store.scope_key(session_id, REF, self.total)
+
+    async def decide_the_file(self) -> None:
+        self.publish_double()
+        choice, served = await self.read(0, self.total)
+        self.assertEqual(choice, playback_view.TRANSPORT_VIEW)
+        self.assertIsNotNone(served)
+
+    async def test_a_read_with_no_session_id_qualifies_for_nothing(self):
+        await self.decide_the_file()
+        ledger = os.path.join(self.binding_dir, "bindings.json")
+        before = playback_view.view_stats()
+        recorded = json.loads(Path(ledger).read_text())["scopes"]
+        self.assertEqual(list(recorded), [self._scope_of(SESSION)],
+                         "the durable ledger remembers a reader it cannot attribute")
+
+        choice, served = await self.read(0, self.total, session_id=None)
+        self.assertEqual(choice, playback_view.TRANSPORT_OFF,
+                         "an unattributed read of a decided file was sent down the view path")
+        self.assertIsNone(served)
+        self.assertEqual(playback_view.view_stats(), before,
+                         "an unattributed read left a record of its own behind")
+        self.assertIsNone(playback_view.bound_digest(ref=REF, file_key=FILE_KEY, total=self.total,
+                                                    session_id=None),
+                          "a validator was derived for a reader with no binding")
+        self.assertIsNone(playback_view.session_etag(ref=REF, total=self.total, session_id=None))
+        self.assertEqual(json.loads(Path(ledger).read_text())["scopes"], recorded,
+                         "an unattributed reader was written into the durable ledger")
+        self.assertNotIn(None, [key[0] for key in playback_view._REGISTRY._bindings])
+        self.assertNotIn("", [key[0] for key in playback_view._REGISTRY._bindings])
+
+    async def test_a_read_with_no_session_id_stays_stored_after_a_restart(self):
+        await self.decide_the_file()
+        await self.read(0, self.total, session_id=None)
+        playback_view.reset_state()                    # RAM lost, the named session's record survives
+        choice, served = await self.read(0, self.total, session_id=None)
+        self.assertEqual(choice, playback_view.TRANSPORT_OFF,
+                         "after a restart an unattributed read rode a view it was never bound to")
+        self.assertIsNone(served)
+        named = await self.read(0, self.total)         # the session that can name itself is recovered
+        self.assertEqual(named[0], playback_view.TRANSPORT_VIEW)
+        self.assertIsNotNone(named[1])
+
+    async def test_the_same_player_returning_with_an_id_is_treated_as_a_new_viewer(self):
+        # Nothing was remembered from the anonymous reads, so a client that grows a session id starts
+        # clean: it is judged like any other viewer rather than moved onto bytes its own earlier reads
+        # were served from a different order.
+        await self.read(0, BLOCK, session_id=None)
+        self.assertEqual(playback_view.view_stats(),
+                         {"file_views": 0, "pins": 0, "retained_bytes": 0, "states": {}})
+        await self.decide_the_file()
+        self.assertEqual(playback_view.view_stats()["pins"], 1)
 
 
 if __name__ == "__main__":

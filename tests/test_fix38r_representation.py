@@ -13,7 +13,9 @@ handler, the real provider, the real block manager, a synthetic MP4 in place of 
   one playback.
 * **B3** — a playback read that names no session was served stored bytes, the file was decided afterwards,
   and the *same* reader's next request got the view.  The same flip, with no validator able to stop it,
-  because a reader this module cannot attribute is never given one.
+  because a reader this module cannot attribute is never given one.  ttl38 closed this at its root: such a
+  reader is served the stored file for good and gets no record, so the flip it complained about has no
+  second half.
 * **B4** — a binding and the digest published for it were two independent LRU indexes, so an eviction could
   leave a validator that no longer named any remembered byte order, and a matching ``If-Range`` then
   authorised the spliced 206 the policy exists to prevent.
@@ -145,14 +147,16 @@ class TestThePolicyOnlyReachesTheRouteThatNamesAValidator(_Fix):
 
     async def test_a_read_that_names_no_session_keeps_its_range(self):
         # Nobody was ever handed a token for this route, so a token cannot be checked against anything;
-        # treating it as a mismatch would tax an anonymous seek with the whole file.
+        # treating it as a mismatch would tax an anonymous seek with the whole file.  The bytes are the
+        # stored file: an unattributed reader qualifies for no representation at all (ttl38), so there is
+        # nothing this request could splice onto.
         await self._bound_view()
         begin = self.head_len + 4 * CHUNK
         status, headers, body, _e, _r = await self._get(self._window(4, 1), session_id=None,
                                                         if_range=FOREIGN)
         self.assertEqual(status, 206)
-        self.assertEqual(body, self.virtual()[begin:begin + CHUNK],
-                         "an unattributed seek of a viewed file was answered from the stored file")
+        self.assertEqual(body, self.file["bytes"][begin:begin + CHUNK],
+                         "an unattributed seek was handed a view it cannot be bound to")
         self.assertIsNone(headers.get("etag"))
 
 
@@ -274,8 +278,14 @@ class TestAReconnectingSeekIsNotGuessedAt(_Fix):
 # --------------------------------------------------------------------------------------------- B3
 
 
-class TestASessionlessReaderIsFixedByItsFirstByte(_Fix):
-    """B3: the bucket with no session is a viewer like any other, bound before its first byte leaves."""
+class TestAReaderWithNoSessionIsNeverBound(_Fix):
+    """B3, closed by ttl38: a reader that cannot name itself is the stored file, and nothing is kept.
+
+    The old answer here bound an anonymous bucket to whatever its first read landed on, which fixed the
+    flip only by inventing a viewer that could never be recognised again — so the record was unreachable
+    after a restart, unvalidated by construction, and the reader could still be moved between two of its
+    own requests.  With no binding and no view bytes there is nothing to flip.
+    """
 
     async def test_a_decision_published_after_it_cannot_move_it(self):
         status, headers, body, _e, _r = await self._get(self.start_range, session_id=None)
@@ -285,29 +295,34 @@ class TestASessionlessReaderIsFixedByItsFirstByte(_Fix):
         stats = playback_view.view_stats()
         self.assertEqual(stats["file_views"], 0, "an unattributed read started a decision")
         self.assertEqual(stats["states"], {})
-        self.assertEqual(stats["pins"], 1, "the unattributed bucket was left free to be decided later")
+        self.assertEqual(stats["pins"], 0, "an unattributed read was given a binding")
 
         await self._bound_view()
         self.assertEqual(playback_view.view_stats()["states"], {"layout": 1})
         _s2, headers2, body2, _e2, _r2 = await self._get(self.start_range, session_id=None)
         self.assertEqual(
             body2, self.file["bytes"][:self.start_len],
-            "a reader that had been served stored bytes was moved onto the view between its own two "
-            "requests, with no validator offered to it and none it could have sent")
+            "a reader that cannot be attributed was moved onto the view once the file had decided")
         self.assertNotEqual(body2, self.virtual()[:self.start_len])
         self.assertIsNone(headers2.get("etag"))
+        self.assertEqual(playback_view.view_stats()["pins"], 1,
+                         "the anonymous reader left a record behind, so a later read of it could be moved")
 
-    async def test_a_seek_of_an_already_viewed_file_rides_the_view_and_buys_no_decision(self):
+    async def test_a_seek_of_an_already_viewed_file_stays_on_the_stored_file(self):
+        # Superseded contract (ttl38): this case used to demand the view, on the reasoning that one file
+        # must keep one byte order on this route.  That reasoning held only for a viewer the proxy can
+        # recognise on its next request; an anonymous one cannot be shown the view without a binding, and
+        # an unbound view is what B2 and B3 were both about.
         await self._bound_view()
         self.source.requests.clear()
         begin = self.head_len + 4 * CHUNK
         _s, headers, body, _e, _r = await self._get(self._window(4, 4), session_id=None)
-        self.assertEqual(body, self.virtual()[begin:begin + 4 * CHUNK],
-                         "an unattributed seek of a viewed file was answered from the stored file")
+        self.assertEqual(body, self.file["bytes"][begin:begin + 4 * CHUNK],
+                         "an unattributed seek was handed view bytes it owns no record of")
         self.assertIsNone(headers.get("etag"))
         self.assertEqual(playback_view.view_stats()["states"], {"layout": 1})
-        self.assertEqual(playback_view.view_stats()["pins"], 2,
-                         "the ride left no record, so the same reader could be flipped back")
+        self.assertEqual(playback_view.view_stats()["pins"], 1,
+                         "the anonymous read added a record of its own")
 
     async def test_a_second_document_of_the_ref_is_not_covered_by_the_firsts_verdict(self):
         await self._bound_view()
@@ -316,6 +331,29 @@ class TestASessionlessReaderIsFixedByItsFirstByte(_Fix):
         self.assertEqual(body, self.file["bytes"][:self.start_len])
         self.assertIsNone(headers.get("etag"))
 
+    async def test_nothing_about_it_reaches_the_durable_ledger(self):
+        # The ledger is what a binding is worth after a restart, and an anonymous reader has no binding to
+        # persist: writing one would be the restart splice this whole file is about, with no session left
+        # to honour it.
+        _s, headers, body, _e, _r = await self._get(self.start_range, session_id=None)
+        self.assertEqual(body, self.file["bytes"][:self.start_len])
+        self.assertIsNone(headers.get("etag"))
+        self.assertFalse(os.path.exists(self._ledger_path()),
+                         "an unattributed reader was written into the durable ledger")
+        await self._bound_view()
+        _s2, headers2, body2, _e2, _r2 = await self._get(self.start_range, session_id=None)
+        self.assertEqual(body2, self.file["bytes"][:self.start_len])
+        self.assertIsNone(headers2.get("etag"))
+
+    async def test_a_restart_changes_nothing_for_a_reader_it_cannot_name(self):
+        await self._bound_view()
+        playback_view.reset_state(durable=True)
+        _s, headers, body, _e, _r = await self._get(self.start_range, session_id=None)
+        self.assertEqual(body, self.file["bytes"][:self.start_len])
+        self.assertIsNone(headers.get("etag"))
+        self.assertEqual(playback_view.view_stats()["pins"], 0,
+                         "an anonymous read created a binding out of nothing")
+
 
 # --------------------------------------------------------------------------------------------- B4
 
@@ -323,13 +361,18 @@ class TestASessionlessReaderIsFixedByItsFirstByte(_Fix):
 class TestOneRecordPerViewer(_Fix):
     """B4: a validator and the binding it describes are one record, so neither can outlive the other."""
 
-    async def test_an_unattributed_viewer_gets_a_record_and_no_token(self):
+    async def test_an_unattributed_viewer_gets_no_record_and_no_token(self):
+        # Was "gets a record": an unattributable bucket (ttl38 blocker 1) could only ever be honoured in
+        # RAM, so the record was a promise the next request could not keep.  No token and no record is
+        # the honest pair — the reader is served the stored file, which needs neither.
         await self._bound_view()
-        _s, headers, _b, _e, _r = await self._get(self._window(4, 1), session_id=None)
+        before = playback_view.view_stats()["pins"]
+        _s, headers, body, _e, _r = await self._get(self._window(4, 1), session_id=None)
         self.assertIsNone(headers.get("etag"),
                           "a token was offered for an order the proxy cannot attribute to anybody")
-        self.assertIn(playback_view._UNBOUND,
-                      [bucket_key[0] for bucket_key in playback_view._REGISTRY._bindings])
+        self.assertEqual(body, self.file["bytes"][self.head_len:self.head_len + CHUNK])
+        self.assertEqual(playback_view.view_stats()["pins"], before)
+        self.assertNotIn(None, [bucket_key[0] for bucket_key in playback_view._REGISTRY._bindings])
 
     async def test_forgetting_the_binding_forgets_the_validator_published_for_it(self):
         await self._bound_view()

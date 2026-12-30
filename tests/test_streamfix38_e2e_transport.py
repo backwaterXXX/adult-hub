@@ -4,8 +4,9 @@ Every case here is a decision the HTTP layer has to get right for one viewer wat
 is a blocker recorded in ``streamqa38``:
 
 * **B2** — a playback read that carries no session id (an older web client, or a seek whose header was
-  dropped) must keep the byte order the same file is already being served in, and must not start, wait
-  on, or join somebody else's decision.
+  dropped) is served the stored file and is remembered by nothing at all: only a viewer that names itself
+  qualifies for the view representation, so it can be kept in one byte order across its own requests
+  (ttl38 tightened this from "rides whatever the file was published as").
 * **B3** — an ``If-Range`` validator the proxy can no longer compare (a process restart, an LRU/TTL
   eviction) must not be answered with a bare 206 the player splices onto stale bytes.
 * **B4** — the whole-representation 200 that replaces such a 206 must stay streaming, bounded and
@@ -68,9 +69,12 @@ class _Transport(_Base):
 
 
 class TestSessionlessPlaybackKeepsTheRepresentation(_Transport):
-    """One film, one byte order: a read with no session id may not switch it (streamqa38 B2)."""
+    """A reader that cannot name itself is served the stored file, always (streamqa38 B2, ttl38)."""
 
-    async def test_a_seek_without_a_session_id_rides_the_published_view(self):
+    async def test_a_seek_without_a_session_id_never_leaves_the_stored_file(self):
+        # The old contract here rode an already-published view, which left the reader with no way to be
+        # recognised on its next request (ttl38 blocker 1): a binding this module cannot re-read is a
+        # splice waiting for a restart, so an unattributed read is now the stored file permanently.
         await self._bound_view()
         begin = self.head_len + 4 * CHUNK
         status, headers, body, _elapsed, _reads = await self._get(self._window(4, 4),
@@ -79,18 +83,31 @@ class TestSessionlessPlaybackKeepsTheRepresentation(_Transport):
         self.assertEqual(headers.get("content-range"),
                          f"bytes {begin}-{begin + 4 * CHUNK - 1}/{self.total}")
         self.assertEqual(
-            body, self.virtual()[begin:begin + 4 * CHUNK],
-            "a read with no session id was handed stored bytes under a URL already serving a view")
+            body, self.file["bytes"][begin:begin + 4 * CHUNK],
+            "a read with no session id was handed view bytes it can never be held to")
+        self.assertIsNone(headers.get("etag"), "a validator was published for an unbound reader")
+
+    async def test_a_sessionless_read_leaves_nothing_behind_it(self):
+        # Nothing is remembered, so nothing can later be mistaken for this reader's binding: the same
+        # player returning with a session id is a new viewer, judged as such, and the file it watched
+        # unattributed keeps serving stored bytes to it.
+        await self._bound_view()
+        before = playback_view.view_stats()
+        _status, _headers, body, _elapsed, _reads = await self._get(self._window(4, 4),
+                                                                   session_id=None)
+        self.assertEqual(body, self.file["bytes"][self.head_len + 4 * CHUNK:
+                                                 self.head_len + 8 * CHUNK])
+        self.assertEqual(playback_view.view_stats(), before,
+                         "an unattributed read was given a record of its own")
 
     async def test_a_sessionless_read_never_starts_a_decision(self):
-        # Nobody has judged this file: an unverified session must not buy a head read or a view.  It does
-        # buy itself one record, which is what gate38r B3 asked for: bound by the first read that landed,
-        # so a verdict published afterwards cannot move the bytes this reader is already playing.
+        # Nobody has judged this file, and an unverified session neither buys a head read nor writes a
+        # record of its own (ttl38): it is the stored file, with nothing remembered about the reader.
         status, headers, body, _elapsed, _reads = await self._get(self.start_range, session_id=None)
         self.assertEqual(status, 206)
         self._assert_stored(headers, body)
         self.assertEqual(playback_view.view_stats(),
-                         {"file_views": 0, "pins": 1, "retained_bytes": 0, "states": {}})
+                         {"file_views": 0, "pins": 0, "retained_bytes": 0, "states": {}})
         self.assertNotIn("|v38:", str(list(self.mgr._cache)),
                          "an unattributed read of an undecided file started moving bytes")
 
@@ -139,10 +156,12 @@ class TestSessionlessPlaybackKeepsTheRepresentation(_Transport):
         self.assertIsNone(headers.get("etag"), "a second document inherited the first one's view")
 
     async def test_a_sessionless_read_advertises_no_validator_it_cannot_honour(self):
-        # It rides the view but owns no binding, so it must not be handed an If-Range token to lose.
+        # It is served the stored file and owns no binding, so there is no representation for an
+        # ``If-Range`` token to pin, and handing it one would promise an order it may not be given.
         await self._bound_view()
-        _status, headers, _body, _elapsed, _reads = await self._get(self._window(4, 1),
-                                                                   session_id=None)
+        _status, headers, body, _elapsed, _reads = await self._get(self._window(4, 1),
+                                                                  session_id=None)
+        self.assertEqual(body, self.file["bytes"][self.head_len:self.head_len + CHUNK])
         self.assertIsNone(headers.get("etag"))
         self._assert_uncached(headers)
 

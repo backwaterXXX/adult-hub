@@ -6,7 +6,7 @@ chunk-offset table in the head and the mdat payload handed back in presentation 
 decides **whether** a file is served that way, **which** sessions are bound to the choice, and **how**
 a virtual byte range becomes a handful of provider reads.
 
-Two invariants drive every branch:
+Three invariants drive every branch:
 
 * No response mixes representations. A session is bound before its first byte is produced, the head
   bytes come from the layout itself, and the block-cache namespaces of the two representations cannot
@@ -15,6 +15,10 @@ Two invariants drive every branch:
   the ordinary block mechanism under the ordinary key, one block at a time, so an ordinary file keeps
   exactly those bytes in the source cache and pays no second read. A payload block reads each physical
   byte once, in maximal runs; gaps are never filled in.
+* Only a viewer that names itself qualifies (ttl38). A playback read without a stable
+  ``X-Playback-Session-Id`` is served the original file, permanently and with nothing remembered about
+  it: the order cannot be re-derived for a reader the proxy cannot attribute, so promising one and
+  losing it is exactly the restart splice the durable ledger exists to prevent.
 
 Disabled by default: with ``MP4_VIEW_ENABLED`` unset, every entry point short-circuits and the Range
 path is the one that shipped in 0.8.37.
@@ -64,15 +68,14 @@ _HEAD_SCAN_BOXES = (b"ftyp", b"free", b"skip", b"pnot")
 _HEAD_REJECT_BOXES = (b"moof", b"uuid", b"meta", b"styp", b"sidx")
 
 _IDENTITY = "identity"
-#: Bucket key for a playback read that names no session.  It is a viewer like any other for the purposes
-#: of this module: its bytes have to keep one order, and only the absence of an identifier makes it
-#: unknowable, which is why it gets a record and never a response validator.
-_UNBOUND = "\x00unbound"
 _builder_state: dict[str, Any] = {"tried": False, "builder": None}
 #: Durable scope snapshots are cached briefly per process so a Range hot path stays I/O-free while
 #: expiries and other processes' updates are still picked up.  The cache itself is bounded.
 _DURABLE_CACHE_SECONDS = 5.0
 _DURABLE_SCOPE_CACHE = 512
+#: Floor between two renewal attempts for one scope, whatever its cached expiry says: the retry spacing
+#: of a write that failed or raced, not a per-request ledger touch (ttl38).
+_RENEW_RETRY_SECONDS = 300.0
 
 
 def _truthy(raw: Optional[str]) -> bool:
@@ -421,6 +424,7 @@ class _Registry:
         self._retained = 0
         self._durable_scopes: OrderedDict[str, dict[str, tuple[str, float]]] = OrderedDict()
         self._durable_loaded: dict[str, float] = {}
+        self._renewals: OrderedDict[str, float] = OrderedDict()
 
     def claim(self, file_id: tuple, session_id: str) -> tuple[Optional[FileView], bool]:
         """``(view, we_claim_it)``: only one caller ever gets ``True`` for an undecided file.
@@ -484,6 +488,7 @@ class _Registry:
         while len(self._durable_scopes) > _DURABLE_SCOPE_CACHE:
             oldest, _ = self._durable_scopes.popitem(last=False)
             self._durable_loaded.pop(oldest, None)
+            self._renewals.pop(oldest, None)
 
     def _scope_records(self, scope: str, *, refresh: bool = False) -> dict[str, tuple[str, float]]:
         now = time.time()
@@ -493,23 +498,23 @@ class _Registry:
                 if now - self._durable_loaded.get(scope, 0.0) < _DURABLE_CACHE_SECONDS:
                     self._durable_scopes.move_to_end(scope)
                     return dict(cached)
-        loaded = binding_store.load_scope_records(scope)
+        loaded = binding_store.load_scope_records(scope, include_lapsed=True)
         with self._lock:
             self._remember_scope_locked(scope, dict(loaded), time.time())
             return dict(loaded)
 
     def _scope_entries(self, scope: str) -> dict[str, str]:
+        """Live bindings of one scope.  A lapsed record is honoured where bytes are chosen, not here."""
         now = time.time()
         return {file_hash: representation
                 for file_hash, (representation, expires) in self._scope_records(scope).items()
                 if expires > now}
 
     def _persist(self, bucket_key: tuple, representation: str) -> bool:
-        session_id, ref, file_key, total = bucket_key
-        if session_id == _UNBOUND or not view_enabled():
+        if not view_enabled():
             return True
-        scope = binding_store.scope_key(session_id, ref, int(total))
-        file_hash = binding_store.file_key_hash(ref, file_key, int(total))
+        ref = bucket_key[1]
+        scope, file_hash = _ledger_ids(bucket_key)
         now = time.time()
         with self._lock:
             cached = self._durable_scopes.get(scope)
@@ -531,20 +536,13 @@ class _Registry:
             _LOGGER.warning("durable MP4 view binding unavailable for %s: %s", ref, exc)
             return False
         with self._lock:
-            current = self._durable_scopes.get(scope)
-            if current is None:
-                self._remember_scope_locked(scope, {}, time.time())
-                current = self._durable_scopes[scope]
-            current[file_hash] = (representation, expires)
-            self._durable_scopes.move_to_end(scope)
+            self._remember_record_locked(scope, file_hash, representation, expires)
         return True
 
     def _durable_same_locked(self, bucket_key: tuple, representation: str) -> bool:
-        session_id, ref, file_key, total = bucket_key
-        if session_id == _UNBOUND or not view_enabled():
+        if not view_enabled():
             return True
-        scope = binding_store.scope_key(session_id, ref, int(total))
-        file_hash = binding_store.file_key_hash(ref, file_key, int(total))
+        scope, file_hash = _ledger_ids(bucket_key)
         now = time.time()
         cached = self._durable_scopes.get(scope)
         if cached is None or now - self._durable_loaded.get(scope, 0.0) >= _DURABLE_CACHE_SECONDS:
@@ -636,13 +634,12 @@ class _Registry:
         """
         total_int = int(total)
         durable: dict[str, str] = {}
-        if session_id != _UNBOUND:
-            scope = binding_store.scope_key(session_id, ref, total_int)
-            try:
-                durable = dict(self._scope_entries(scope))
-            except binding_store.BindingStoreError as exc:
-                _LOGGER.warning("durable MP4 view binding unreadable for %s: %s", ref, exc)
-                return None
+        scope = binding_store.scope_key(session_id, ref, total_int)
+        try:
+            durable = dict(self._scope_entries(scope))
+        except binding_store.BindingStoreError as exc:
+            _LOGGER.warning("durable MP4 view binding unreadable for %s: %s", ref, exc)
+            return None
         with self._lock:
             effective = dict(durable)
             members = self._variants.get((session_id, ref, total_int)) or []
@@ -666,11 +663,8 @@ class _Registry:
     def unpin(self, bucket_key: tuple) -> None:
         with self._lock:
             self._forget(bucket_key)
-        session_id, ref, file_key, total = bucket_key
-        if session_id == _UNBOUND:
-            return
-        scope = binding_store.scope_key(session_id, ref, int(total))
-        file_hash = binding_store.file_key_hash(ref, file_key, int(total))
+        ref = bucket_key[1]
+        scope, file_hash = _ledger_ids(bucket_key)
         try:
             binding_store.forget(scope, file_hash)
         except binding_store.BindingStoreError as exc:
@@ -699,28 +693,61 @@ class _Registry:
         :class:`ViewBindingError` instead of answering None (ledger38 A).  A caller that only reads headers
         leaves it False: no validator is the safe answer there, and the policy turns a bare 206 into a
         whole-representation 200.
+
+        Asking for the record of a session that is still requesting bytes is also what keeps that record
+        alive: an extension due on the cached horizon is applied off the lock, so a stream longer than
+        one TTL is not left one restart away from being re-decided (ttl38).
+        """
+        cached = self._touch(bucket_key)
+        if cached is None:
+            return self._ledger_record(bucket_key, fail_closed=fail_closed)
+        value, due = cached
+        if due:
+            self.renew(bucket_key, value)
+        return value
+
+    def _touch(self, bucket_key: tuple) -> Optional[tuple[Any, bool]]:
+        """The in-RAM record of one viewer and whether its horizon is due, or None if there is none.
+
+        Short-lived by design: the ledger I/O that follows has to happen outside the registry lock, which
+        every other serving path on this process also needs.
         """
         with self._lock:
             binding = self._bindings.get(bucket_key)
-            if binding is not None:
-                self._bindings.move_to_end(bucket_key)
-                return binding.value
-        session_id, ref, file_key, total = bucket_key
-        if session_id == _UNBOUND or not view_enabled():
+            if binding is None:
+                return None
+            self._bindings.move_to_end(bucket_key)
+            return binding.value, self._renewal_due_locked(bucket_key)
+
+    def _ledger_record(self, bucket_key: tuple, *, fail_closed: bool) -> Any:
+        """What the ledger remembers of this viewer: its live record, or one that only lapsed (ttl38).
+
+        A record inside the lapse grace is honoured rather than read as the absence of a binding: the
+        order this session was served in does not change because a horizon passed, and a process
+        restarted into the same pause gives the same answer.  The horizon is extended afterwards, so a
+        lapse the viewer survived is not also the end of its binding.
+        """
+        if not view_enabled():
             return None
-        scope = binding_store.scope_key(session_id, ref, int(total))
+        scope, file_hash = _ledger_ids(bucket_key)
         try:
-            entries = self._scope_entries(scope)
+            record = self._scope_records(scope).get(file_hash)
         except binding_store.BindingStoreError as exc:
             if fail_closed:
                 raise ViewBindingError(
-                    f"durable MP4 view binding unreadable for {ref}") from exc
-            _LOGGER.warning("durable MP4 view binding unreadable for %s: %s", ref, exc)
+                    f"durable MP4 view binding unreadable for {bucket_key[1]}") from exc
+            _LOGGER.warning("durable MP4 view binding unreadable for %s: %s", bucket_key[1], exc)
             return None
-        representation = entries.get(binding_store.file_key_hash(ref, file_key, int(total)))
-        if representation is None:
+        if record is None:
             return None
-        value: Any = _IDENTITY if representation == _IDENTITY else BoundView(representation)
+        value: Any = _IDENTITY if record[0] == _IDENTITY else BoundView(record[0])
+        installed = self._install(bucket_key, value)
+        if record[1] <= time.time():
+            self.renew(bucket_key, installed)
+        return installed
+
+    def _install(self, bucket_key: tuple, value: Any) -> Any:
+        """Remember what the ledger says about this viewer, unless a pin beat us to it (lock taken)."""
         with self._lock:
             current = self._bindings.get(bucket_key)
             if current is not None:
@@ -730,7 +757,62 @@ class _Registry:
             self._variants.setdefault(_variant_key(bucket_key), []).append(bucket_key)
             self._bindings.move_to_end(bucket_key)
             self._trim_bindings()
-        return value
+            return value
+
+    def _renewal_due_locked(self, bucket_key: tuple) -> bool:
+        """Whether this binding's cached horizon says the ledger has to be touched (lock held).
+
+        An undecided claim is not a fact yet, so it is never renewed.  A scope whose cached record was
+        evicted asks once more than strictly needed: the ledger itself refuses the write for a record that
+        is still comfortably live, and :meth:`renew` spaces even those attempts out.
+        """
+        if _representation_of(self._bindings[bucket_key].value) is None or not view_enabled():
+            return False
+        scope, file_hash = _ledger_ids(bucket_key)
+        record = (self._durable_scopes.get(scope) or {}).get(file_hash)
+        return record is None or binding_store.renewal_due(record[1], time.time())
+
+    def renew(self, bucket_key: tuple, value: Any) -> None:
+        """Slide the durable horizon of a record this process is still serving, and only rarely.
+
+        A failed or raced write is not retried for ``_RENEW_RETRY_SECONDS``, so a ledger that refuses
+        writes cannot turn every Range request of an active session into lock contention.  Nothing here
+        chooses bytes: the stream keeps the representation its binding names, and a record that went
+        missing is (re)installed from the fact this process already knows about this viewer.
+        """
+        representation = _representation_of(value)
+        if representation is None or not view_enabled():
+            return
+        scope, file_hash = _ledger_ids(bucket_key)
+        now = time.time()
+        with self._lock:
+            if now < self._renewals.get(scope, 0.0):
+                return
+            self._remember_renewal_locked(scope, now + _RENEW_RETRY_SECONDS)
+        try:
+            expires = binding_store.renew(scope, file_hash, representation)
+        except binding_store.BindingStoreError as exc:
+            _LOGGER.warning("durable MP4 view renewal failed for %s: %s", bucket_key[1], exc)
+            return
+        if expires is None:
+            return
+        with self._lock:
+            self._remember_record_locked(scope, file_hash, representation, expires)
+
+    def _remember_renewal_locked(self, scope: str, not_before: float) -> None:
+        self._renewals[scope] = not_before
+        while len(self._renewals) > _DURABLE_SCOPE_CACHE:
+            self._renewals.popitem(last=False)
+
+    def _remember_record_locked(self, scope: str, file_hash: str, representation: str,
+                                expires: float) -> None:
+        """Keep one refreshed record in the cached scope, restoring the entry if it was evicted."""
+        records = self._durable_scopes.get(scope)
+        if records is None:
+            self._remember_scope_locked(scope, {}, time.time())
+            records = self._durable_scopes[scope]
+        records[file_hash] = (representation, expires)
+        self._durable_scopes.move_to_end(scope)
 
     def bound_digest(self, file_id: tuple, bucket_key: tuple) -> Optional[str]:
         """Digest of the representation this viewer is bound to, or None for the original file.
@@ -755,6 +837,7 @@ class _Registry:
             self._variants.clear()
             self._durable_scopes.clear()
             self._durable_loaded.clear()
+            self._renewals.clear()
             self._retained = 0
 
     def _is_losable(self, bucket_key: tuple) -> bool:
@@ -860,9 +943,20 @@ def session_etag(*, ref: str, total: Any, session_id: Optional[str]) -> Optional
     return f'"v38-{digest}"' if digest else None
 
 
-def _pin_key(session_id: Optional[str], *, ref: str, file_key: str, total: int) -> tuple:
-    """One viewer's bucket for one file: the session it named, or the unattributable bucket."""
-    return (session_id or _UNBOUND, ref, file_key, int(total))
+def _pin_key(session_id: str, *, ref: str, file_key: str, total: int) -> tuple:
+    """One viewer's bucket for one file, named by the stable session that asked for it.
+
+    There is no bucket for an anonymous viewer: a read that names no session is never bound, so it is
+    never served a view (ttl38).
+    """
+    return (session_id, ref, file_key, int(total))
+
+
+def _ledger_ids(bucket_key: tuple) -> tuple[str, str]:
+    """The hashed (scope, file) pair a bucket key is remembered under in the durable ledger."""
+    session_id, ref, file_key, total = bucket_key
+    return (binding_store.scope_key(session_id, ref, int(total)),
+            binding_store.file_key_hash(ref, file_key, int(total)))
 
 
 def _variant_key(bucket_key: tuple) -> tuple:
@@ -898,45 +992,6 @@ def _positive_total(total: Any) -> int:
     except (TypeError, ValueError):
         return 0
     return value if value > 0 else 0
-
-
-def _unbound_view(*, ref: str, file_key: str, total: Any) -> Optional[Any]:
-    """The byte order for playback reads that name no session: the file's view, or stored.  None = off.
-
-    A view is a deterministic reordering of one file's bytes (the digest is a function of the header and
-    size, not the viewer), so once a file has been published as a view every playback read of it on this
-    route must keep that order: a web .15 seek that arrives without a session id would otherwise be handed
-    stored bytes under a URL its previous read received as view bytes — two representations spliced into
-    one playback (streamqa38 B2).
-
-    The same reader is also the one case no pin can cover, because there is no session to pin, and that
-    asymmetry is ``gate38r`` B3: the *first* unattributed read is served stored bytes, the file is decided
-    afterwards, and the next unattributed read of the same player is served the view.  So this bucket is
-    bound like any other, by the first read that lands in it, and the answer is final for as long as the
-    record lives: never a decision, never a wait, never a switch after bytes went out.
-
-    It stays silent — returns None, so the caller falls through to 0.8.37 — for any request this module
-    must not touch: flag off, a read that names its session (that path is ``transport_choice``'s job),
-    a role other than playback (a background scan, a pHash read, a probe) or an unidentified file.  Access
-    control is unchanged: this only picks the byte order of an already authorized read, and the caller has
-    already passed its own authorization.
-    """
-    if not view_enabled():
-        return None
-    session_id, role = _context()
-    if session_id or role != "playback":
-        return None
-    total_int = _positive_total(total)
-    if not ref or not file_key or total_int <= 0:
-        return None
-    bucket_key = _pin_key(None, ref=ref, file_key=file_key, total=total_int)
-    bound = _REGISTRY.pinned(bucket_key)
-    if bound is not None:
-        return bound
-    view = _REGISTRY.view(file_identity(ref=ref, file_key=file_key, total=total_int))
-    chosen = view if view is not None and view.state == "layout" else _IDENTITY
-    _REGISTRY.pin(bucket_key, chosen)
-    return chosen
 
 
 def _binding_keys(*, ref: str, file_key: str, total: Any,
@@ -979,12 +1034,12 @@ def transport_choice(*, ref: str, file_key: str, total: Any, offset: int,
     """
     keys = _binding_keys(ref=ref, file_key=file_key, total=total, offset=offset)
     if keys is None:
-        # A read that names no session belongs to the unattributable bucket, which is bound by its first
-        # read: an already-viewed file keeps the view (streamqa38 B2) and an undecided one keeps the stored
-        # file *for good*, so a decision published later cannot flip it (gate38r B3).  Non-playback roles
-        # and unidentified files stay exactly as 0.8.37 served them.
-        bound = _unbound_view(ref=ref, file_key=file_key, total=total)
-        return TRANSPORT_VIEW if isinstance(bound, FileView) else TRANSPORT_OFF
+        # Only a viewer that names itself qualifies for a view (ttl38).  A read without a stable session
+        # id — an older web client, a seek whose header was dropped, any non-playback role, an
+        # unidentified file — is the stored file, permanently, and nothing is remembered about it, so it
+        # is exactly what 0.8.37 served.  An unbound reader can never be handed view bytes, so there is
+        # no second representation to splice into its playback.
+        return TRANSPORT_OFF
     session_id, file_id, pin_key, total_int = keys
     entry = _REGISTRY.pinned(pin_key, fail_closed=True)
     if entry == _IDENTITY:
@@ -1123,15 +1178,10 @@ async def select_view(*, ref: str, file_key: str, total: int, offset: int,
     """
     keys = _binding_keys(ref=ref, file_key=file_key, total=total, offset=offset)
     if keys is None:
-        # A sessionless playback read of a file already published as a view keeps that byte order, and one
-        # of a file nobody has decided keeps the stored file — both because ``_unbound_view`` bound this
-        # bucket the first time it read, and not because of what happens to be decided now.
-        bound = _unbound_view(ref=ref, file_key=file_key, total=total)
-        if not isinstance(bound, FileView):
-            return None
-        return _stream_view(bound, offset=int(offset or 0), length=length,
-                            total=_positive_total(total), fetch=fetch, manager=manager,
-                            file_key=file_key, stream_kwargs=stream_kwargs)
+        # A read that names no session is served the stored file and leaves no record behind (ttl38): the
+        # view representation exists only for a viewer this module can keep consistent across its own
+        # requests, and an anonymous one cannot be identified again on the next seek.
+        return None
     session_id, file_id, pin_key, total_int = keys
     entry = _REGISTRY.pinned(pin_key, fail_closed=True)
     if entry == _IDENTITY:

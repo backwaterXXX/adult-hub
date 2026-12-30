@@ -6,6 +6,13 @@ record: ``identity`` or the view digest, keyed by hashed session/file identity, 
 session lifetime and stored in an atomically replaced JSON ledger on the persistent data volume --
 the same pattern as the playback-activity and transfer-budget ledgers.  No raw session id, channel or
 file key is written, and failure to read or write is reported to the caller so serving can fail closed.
+
+Two rules keep "one playback session lifetime" true for a session that is still reading (ttl38).  A
+record whose horizon is running down is extended by :func:`renew`, asked for only when
+:func:`renewal_due` says the extension is needed, so one long stream amortises its writes instead of
+paying one per request.  A record whose horizon has passed but which is still inside
+:data:`LAPSE_GRACE_SECONDS` is reported as a binding that lapsed rather than as the absence of one,
+because the byte order a viewer was served does not change when a clock passes.
 """
 from __future__ import annotations
 
@@ -27,6 +34,13 @@ DEFAULT_BINDING_PATH = "/data/cache/mp4-view-bindings.json"
 DEFAULT_BINDING_TTL_SECONDS = 6 * 3600.0
 MIN_BINDING_TTL_SECONDS = 0.05
 MAX_BINDING_TTL_SECONDS = 7 * 24 * 3600.0
+#: Fraction of its lifetime a record may still have before an active session is allowed to extend it.
+#: One write per (1 - ratio) * TTL of continued playback, so the six-hour default costs one long stream
+#: at most one durable write every three hours (ttl38).
+RENEW_REMAINING_RATIO = 0.5
+#: How long past its horizon a record is still read back as a lapsed binding rather than as nothing at
+#: all.  Without it a session that paused longer than the TTL would be answered from a guess.
+LAPSE_GRACE_SECONDS = 6 * 3600.0
 MAX_ENTRIES = 8192
 _LOCK_WAIT_SECONDS = 0.25
 _VERSION = 1
@@ -58,6 +72,17 @@ def binding_ttl_seconds() -> float:
 def binding_path() -> Path:
     raw = (os.getenv(FLAG_BINDING_PATH) or "").strip()
     return Path(raw) if raw else Path(DEFAULT_BINDING_PATH)
+
+
+def renewal_due(expires: float, now: float) -> bool:
+    """Whether a live record has to be extended so an active session cannot outlive it.
+
+    Pure arithmetic on two clocks, so the write-amortisation rule is testable without a ledger: a record
+    is renewable once less than ``RENEW_REMAINING_RATIO`` of its lifetime remains, which is why a
+    six-hour binding costs a continuously reading session one durable write every three hours.
+    """
+    remaining = float(expires) - float(now)
+    return remaining < binding_ttl_seconds() * RENEW_REMAINING_RATIO
 
 
 def _hash(*parts: object) -> str:
@@ -167,10 +192,12 @@ def _read_locked(path: Path) -> dict:
 
 
 def _prune(scopes: dict[str, dict[str, list]], now: float) -> None:
+    """Drop the records past their grace period; a record that only just lapsed is still evidence."""
+    cutoff = now - LAPSE_GRACE_SECONDS
     for scope in list(scopes):
         files = scopes[scope]
         for file_hash in list(files):
-            if files[file_hash][1] <= now:
+            if files[file_hash][1] <= cutoff:
                 del files[file_hash]
         if not files:
             del scopes[scope]
@@ -226,8 +253,14 @@ def _write_locked(path: Path, scopes: dict[str, dict[str, list]]) -> None:
                 pass
 
 
-def load_scope_records(scope: str, *, now: Optional[float] = None) -> dict[str, tuple[str, float]]:
-    """Live bindings for one scope as ``file_hash -> (representation, expires_at)``."""
+def load_scope_records(scope: str, *, now: Optional[float] = None,
+                       include_lapsed: bool = False) -> dict[str, tuple[str, float]]:
+    """Bindings for one scope as ``file_hash -> (representation, expires_at)``.
+
+    Only live records by default.  ``include_lapsed`` also returns the ones inside
+    :data:`LAPSE_GRACE_SECONDS`, which the serving path has to be able to tell apart from a missing
+    record: a viewer whose binding merely lapsed was still handed those bytes (ttl38).
+    """
     moment = _now() if now is None else float(now)
     path = binding_path()
     with _LOCAL_LOCK:
@@ -242,9 +275,10 @@ def load_scope_records(scope: str, *, now: Optional[float] = None) -> dict[str, 
             raise
         except OSError as exc:
             raise BindingStoreError(f"binding ledger read failed: {exc}") from exc
+    floor = moment - (LAPSE_GRACE_SECONDS if include_lapsed else 0.0)
     ents = scopes.get(scope, {})
     return {file_hash: (record[0], float(record[1]))
-            for file_hash, record in ents.items() if record[1] > moment}
+            for file_hash, record in ents.items() if record[1] > floor}
 
 
 def load_scope(scope: str, *, now: Optional[float] = None) -> dict[str, str]:
@@ -257,7 +291,9 @@ def bind(scope: str, file_hash: str, representation: str, *,
          now: Optional[float] = None) -> float:
     """Record ``representation`` for one file in a session scope, atomically and durably.
 
-    Returns the record's expiry (a repeated identical binding keeps its original expiry).
+    Returns the record's expiry.  A repeated identical *live* binding keeps its original expiry, so the
+    ledger is not rewritten by every request of one stream; a binding whose horizon had passed is given
+    a fresh one, because the caller is stating the fact again right now (ttl38).
     """
     if not _valid_repr(representation):
         raise BindingStoreError("invalid representation binding")
@@ -273,7 +309,7 @@ def bind(scope: str, file_hash: str, representation: str, *,
                 _prune(scopes, moment)
                 files = scopes.setdefault(scope, {})
                 current = files.get(file_hash)
-                if current is not None and current[0] == representation:
+                if current is not None and current[0] == representation and current[1] > moment:
                     return float(current[1])
                 files[file_hash] = [representation, expires]
                 _trim(scopes, (scope, file_hash))
@@ -285,6 +321,46 @@ def bind(scope: str, file_hash: str, representation: str, *,
             raise
         except OSError as exc:
             raise BindingStoreError(f"binding ledger update failed: {exc}") from exc
+
+
+def renew(scope: str, file_hash: str, representation: str, *,
+          now: Optional[float] = None) -> Optional[float]:
+    """Extend the horizon of a record a session is still using; ``None`` when nothing was written.
+
+    This is the only way a playback session longer than one TTL keeps the representation it was handed,
+    so it is asked for by :func:`renewal_due` and not per request.  The three answers the ledger can
+    give are kept apart deliberately: a record that is still comfortably live is left alone and costs no
+    write, a missing or lapsed record of the same representation is (re)installed for a fresh lifetime,
+    and a record that names a *different* representation is not touched here -- arbitrating that
+    contradiction belongs to the caller's binding rules, not to a refresh.
+    """
+    if not _valid_repr(representation):
+        raise BindingStoreError("invalid representation binding")
+    moment = _now() if now is None else float(now)
+    expires = moment + binding_ttl_seconds()
+    path = binding_path()
+    with _LOCAL_LOCK:
+        fd = _lock(path)
+        try:
+            _acquire(fd, exclusive=True)
+            try:
+                scopes = _read_locked(path)
+                _prune(scopes, moment)
+                current = scopes.get(scope, {}).get(file_hash)
+                if current is not None and current[0] != representation:
+                    return None
+                if current is not None and not renewal_due(float(current[1]), moment):
+                    return None
+                scopes.setdefault(scope, {})[file_hash] = [representation, expires]
+                _trim(scopes, (scope, file_hash))
+                _write_locked(path, scopes)
+                return expires
+            finally:
+                _release(fd)
+        except BindingStoreError:
+            raise
+        except OSError as exc:
+            raise BindingStoreError(f"binding ledger renewal failed: {exc}") from exc
 
 
 def forget(scope: str, file_hash: str, *, now: Optional[float] = None) -> None:

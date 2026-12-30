@@ -60,7 +60,7 @@ Configure these settings in `.env` or Compose only when tuning specific performa
 | `PLAYBACK_BUFFER_HYSTERESIS_ENABLED` | `false` | Hold the adaptive read-ahead reserve instead of following each instantaneous sample: deeper right away, shallower only after a confirmed dwell. Ships off (0.8.24) because its gain is measured in simulation only; the retire dwell reuses the governor's `background_resume_stable_seconds` (`15` by default). |
 | `MP4_VIEW_ENABLED` | `false` | Serve a self-identified playback session a view of the MP4 — same length and packet bytes, chunk offsets rewritten so the head plays in presentation order — instead of the stored byte order. Ships off (0.8.38); one name drives the whole mechanism and the resolver reads it per request, so either direction needs a recreate. |
 | `MP4_VIEW_BINDING_PATH` | `/data/cache/mp4-view-bindings.json` | Durable hashed per-session representation ledger for the safe MP4 view, on the persistent data volume; fail-closed when unreadable or unwritable. |
-| `MP4_VIEW_BINDING_TTL_SECONDS` | `21600` | Fixed lifetime of one durable view binding (6 hours; bounded `0.05..604800`); repeating the same binding does not refresh it. |
+| `MP4_VIEW_BINDING_TTL_SECONDS` | `21600` | Lifetime of one durable view binding (6 hours; bounded `0.05..604800`). A session that is still reading extends it once less than half of it remains, so one long stream costs at most one write every 3 hours; a record past its horizon is still honoured for another 6 hours. |
 | `TELEGRAM_DOWNLOAD_BLOCK_TIMEOUT_SECONDS` | `45` | Per-block stall timeout; failed blocks retry immediately. |
 | `TELEGRAM_SESSION_PATH` | `/data/telegram.session` | MTProto session database path (falls back to legacy `/cache/telegram.session` if present). |
 | `TELEGRAM_SIGNATURE_CHANNEL` | `""` | Telegram handle used in video captions to detect cast lists. |
@@ -118,16 +118,23 @@ file that never qualifies keeps the representation it was uploaded with.
 One viewer of one file gets one byte order, from its first byte and for as long as the resolver can still
 say which one it was: the order a session was served in outlives the record's own eviction, a seek that
 arrives after a restart is judged from the file rather than guessed, a request too small to carry a verdict
-is bound to the stored answer it gave, and a read that names no session is fixed by its first response and
-is never handed a validator it could not honour.  That is why switching the name either way is a recreate
-and not a mid-stream change.
+is bound to the stored answer it gave, and a read that names no session is served the stored file and
+leaves nothing behind it.  Qualifying for a view means having a stable `X-Playback-Session-Id` to be
+recognised by, because an order this module cannot re-attach to its reader on the next request is a promise
+it cannot keep across a restart (ttl38).  That is why switching the name either way is a recreate and not a
+mid-stream change.
 
 Named sessions also keep their chosen representation in a small opaque ledger on the persistent data
 volume (`MP4_VIEW_BINDING_PATH`, default `/data/cache/mp4-view-bindings.json`) so a resolver restart or
 RAM eviction does not move a client without `If-Range` to the other byte order.  A record holds only a
 hash of the session/file identity and either `identity` or the 16-hex view digest, expires after
-`MP4_VIEW_BINDING_TTL_SECONDS` (default `21600`, bounded to `0.05..604800`; a repeat of the same value
-does not slide the expiry), and the ledger is capped at 8192 entries (earliest expiry evicted first).
+`MP4_VIEW_BINDING_TTL_SECONDS` (default `21600`, bounded to `0.05..604800`; a repeat of a still-live value
+costs no write, and a session that is still reading extends its record once less than half of it remains —
+so one continuous stream pays at most one durable write every 3 hours, instead of a hard horizon it could
+wake up past), and the ledger is capped at 8192 entries (earliest expiry evicted first).  A record is read
+back as a lapsed binding rather than as nothing at all for a further 6 hours, so a viewer whose playback
+paused past its expiry is still served the order it was already watching, and that read gives the record a
+fresh horizon.
 Writes are atomic and fail closed: if the ledger cannot be read or written, a new view binding is refused
 and stored bytes are served, and a session already bound to a view gets an error rather than a silent
 switch if that view cannot be reproduced.  Recovering a lost layout reads the head in the foreground on

@@ -73,19 +73,120 @@ class TestLedgerRoundTrip(_Ledger):
 
 
 class TestLifetimeAndBounds(_Ledger):
-    def test_expiry_is_session_lived_and_same_value_does_not_refresh_it(self):
+    def test_expiry_is_session_lived_and_a_repeat_of_a_live_value_costs_no_write(self):
         scope, file_hash = self._ids()
         store.bind(scope, file_hash, "identity", now=1000)
         self.assertEqual(store.load_scope(scope, now=1099), {file_hash: "identity"})
         self.assertEqual(store.load_scope(scope, now=1100), {})
-        # A repeat write of the same value is a no-op: a long playback session does not slide its TTL.
-        store.bind(scope, file_hash, "identity", now=1080)
+        # A repeat write of a live binding keeps its original expiry: the ledger is not rewritten by every
+        # request of one stream.  Refreshing a record that is still reading is `renew`'s job, and it asks
+        # only in the last half of the lifetime (ttl38) -- so this bind() at 1080 must not slide anything.
+        self.assertEqual(store.bind(scope, file_hash, "identity", now=1080), 1100.0)
         self.assertEqual(store.load_scope(scope, now=1100), {},
-                         "repeating the same binding refreshed the fixed session TTL")
-        # After expiry a fresh decision can bind a new representation for a new lifetime.
-        store.bind(scope, file_hash, "0123456789abcdef", now=1101)
-        self.assertEqual(store.load_scope(scope, now=1150), {file_hash: "0123456789abcdef"})
-        self.assertEqual(store.load_scope(scope, now=1201), {})
+                         "repeating a live binding refreshed the session TTL")
+        # A binding whose horizon had passed is a stale claim: the caller states the fact again now, so it
+        # gets a fresh lifetime rather than the read-as-nothing that used to strand an active session.
+        self.assertEqual(store.bind(scope, file_hash, "identity", now=1101), 1201.0)
+        self.assertEqual(store.load_scope(scope, now=1200), {file_hash: "identity"})
+
+    def test_a_lapsed_record_is_reported_as_lapsed_rather_than_as_absent(self):
+        scope, file_hash = self._ids()
+        store.bind(scope, file_hash, "0123456789abcdef", now=1000)
+        # Live view of the ledger: nothing.  What the serving path may still conclude: it handed view bytes.
+        self.assertEqual(store.load_scope(scope, now=1100), {})
+        self.assertEqual(store.load_scope_records(scope, now=1100), {})
+        self.assertEqual(store.load_scope_records(scope, now=1100, include_lapsed=True),
+                         {file_hash: ("0123456789abcdef", 1100.0)})
+        # Past the grace period the record is gone, not merely lapsed: it is no longer evidence of
+        # anything, and a process that starts afresh is allowed to judge the file from scratch.
+        lapsed = store.load_scope_records(scope, now=1100 + store.LAPSE_GRACE_SECONDS,
+                                         include_lapsed=True)
+        self.assertEqual(lapsed, {})
+
+    def test_a_lapsed_record_is_dropped_from_the_ledger_only_after_its_grace(self):
+        scope, file_hash = self._ids()
+        store.bind(scope, file_hash, "identity", now=1000)
+        inside = 1100 + store.LAPSE_GRACE_SECONDS / 2
+        store.bind(store.scope_key("other", "other", 1), store.file_key_hash("other", "other", 1),
+                   "identity", now=inside)
+        raw = json.loads(Path(self.path).read_text())
+        self.assertIn(file_hash, raw["scopes"][scope],
+                      "an active session's only trace of its order was pruned inside the grace period")
+        store.bind(store.scope_key("third", "third", 1), store.file_key_hash("third", "third", 1),
+                   "identity", now=1100 + store.LAPSE_GRACE_SECONDS + 1)
+        raw = json.loads(Path(self.path).read_text())
+        self.assertNotIn(scope, raw["scopes"],
+                         "a record outlived its grace period, so the ledger never shrinks")
+
+
+class TestRenewal(_Ledger):
+    """ttl38 blocker 2: a session that keeps reading must be able to outlive one binding lifetime."""
+
+    def test_renewal_is_due_only_in_the_last_half_of_a_lifetime(self):
+        with patch.dict(os.environ, {store.FLAG_BINDING_TTL: "100"}):
+            self.assertFalse(store.renewal_due(1100, 1000))
+            self.assertFalse(store.renewal_due(1100, 1050))
+            self.assertTrue(store.renewal_due(1100, 1051))
+            self.assertTrue(store.renewal_due(1100, 1100))
+        # The ratio is of the configured lifetime, so a short TTL renews proportionally as often and a
+        # long one stays rare: the ceiling on writes is (1 - ratio) * TTL of continued playback.
+        with patch.dict(os.environ, {store.FLAG_BINDING_TTL: "1000"}):
+            self.assertFalse(store.renewal_due(2000, 1500))
+            self.assertTrue(store.renewal_due(2000, 1501))
+
+    def test_a_comfortably_live_record_is_left_alone_and_a_due_one_is_extended(self):
+        scope, file_hash = self._ids()
+        store.bind(scope, file_hash, "0123456789abcdef", now=1000)
+        self.assertIsNone(store.renew(scope, file_hash, "0123456789abcdef", now=1040),
+                          "a renewal was paid for on every request instead of once per half-lifetime")
+        self.assertEqual(store.load_scope_records(scope, now=1050),
+                         {file_hash: ("0123456789abcdef", 1100.0)})
+        self.assertEqual(store.renew(scope, file_hash, "0123456789abcdef", now=1060), 1160.0)
+        self.assertEqual(store.load_scope_records(scope, now=1150),
+                         {file_hash: ("0123456789abcdef", 1160.0)})
+
+    def test_an_active_session_survives_the_horizon_it_was_bound_to(self):
+        scope, file_hash = self._ids()
+        store.bind(scope, file_hash, "0123456789abcdef", now=1000)
+        for moment in (1060, 1120, 1180):
+            store.renew(scope, file_hash, "0123456789abcdef", now=moment)
+        self.assertEqual(store.load_scope(scope, now=1230), {file_hash: "0123456789abcdef"},
+                         "a continuously reading session fell out of its own binding")
+
+    def test_a_missing_record_is_installed_but_a_contradicting_one_is_not_touched(self):
+        scope, file_hash = self._ids()
+        self.assertEqual(store.renew(scope, file_hash, "0123456789abcdef", now=1000), 1100.0)
+        # The ledger says identity, a renewal asks for a view: arbitrating that is the caller's binding
+        # rule, never a side effect of a refresh, or a refresh could move a viewer onto other bytes.
+        self.assertIsNone(store.renew(scope, file_hash, "identity", now=1060))
+        self.assertEqual(store.load_scope_records(scope, now=1099),
+                         {file_hash: ("0123456789abcdef", 1100.0)})
+
+    def test_a_lapsed_record_of_the_same_representation_is_installed_afresh(self):
+        scope, file_hash = self._ids()
+        store.bind(scope, file_hash, "identity", now=1000)
+        self.assertEqual(store.renew(scope, file_hash, "identity", now=1150), 1250.0)
+        self.assertEqual(store.load_scope(scope, now=1240), {file_hash: "identity"})
+
+    def test_an_invalid_renewal_representation_is_refused(self):
+        scope, file_hash = self._ids()
+        with self.assertRaises(store.BindingStoreError):
+            store.renew(scope, file_hash, "not-a-digest", now=1000)
+        self.assertFalse(os.path.exists(self.path))
+
+    def test_an_unwritable_location_fails_closed_on_renewal(self):
+        scope, file_hash = self._ids()
+        blocker = os.path.join(self.tmp, "not-a-directory")
+        Path(blocker).write_text("x")
+        with patch.dict(os.environ, {store.FLAG_BINDING_PATH: os.path.join(blocker, "b.json")}):
+            with self.assertRaises(store.BindingStoreError):
+                store.renew(scope, file_hash, "identity", now=1000)
+
+    def test_a_renewal_leaves_no_temporary_file_behind(self):
+        scope, file_hash = self._ids()
+        store.bind(scope, file_hash, "identity", now=1000)
+        store.renew(scope, file_hash, "identity", now=1060)
+        self.assertEqual(sorted(os.listdir(self.tmp)), ["bindings.json", "bindings.json.lock"])
 
     def test_entries_are_capped_and_oldest_expiry_is_evicted(self):
         scope, _ = self._ids()
