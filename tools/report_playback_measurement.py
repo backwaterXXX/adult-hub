@@ -23,6 +23,8 @@ Guarantees:
   ``row_counts.truncated`` rather than as a total;
 * the payload is aggregates only -- the producer already refuses an ip, a user agent, a
   device, a session or a video identifier, and a self-check here refuses to print one;
+* the window's linkage is published per kind, so the viewer's own delivery and prewarm traffic
+  are two measurements, and the blended figure is labelled an artefact instead of a criterion;
 * nothing is prefetched, nothing is written, no flag or retention rule is touched.
 
 Exit codes: 0 a report, 2 a refused or malformed request, 3 a database that could not be
@@ -167,6 +169,58 @@ def write_report(payload: dict[str, Any], destination: Path) -> Path:
     return destination
 
 
+#: The two kinds a session window is read over, published apart.  The manual baseline cut
+#: quoted one linkage figure for both together (``cancel-result.md`` §5): 89.3 % over 178 rows
+#: that were really 161 playback + 17 prewarm, which left an honest *interval* of 88.2-98.8 %
+#: instead of a measurement.  Two exact numbers per kind retire that interval.
+_LINKAGE_KINDS = ("playback", "prewarm")
+
+
+def playback_prewarm_view(report: dict[str, Any]) -> dict[str, Any]:
+    """The same window's linkage split by kind, folded from rows this read already took.
+
+    No second query: every number here comes out of ``background.kinds``, which the report
+    builds from one bounded read plus one per-kind aggregate.  The blended figure stays
+    published but is labelled as the artefact it is, so nobody can quote it as the criterion.
+    """
+    kinds = (report.get("background") or {}).get("kinds") or {}
+    per_kind: dict[str, Any] = {}
+    blended_events = blended_stated = 0
+    for kind in _LINKAGE_KINDS:
+        bucket = kinds.get(kind) or {}
+        events = int(bucket.get("events") or 0)
+        stated = int(bucket.get("session_id_stated") or 0)
+        blended_events += events
+        blended_stated += stated
+        per_kind[kind] = {
+            "events": events,
+            "bytes": int(bucket.get("bytes") or 0),
+            "session_id_stated": stated,
+            # None stays None: a kind this window did not serve measured nothing.
+            "session_id_coverage": bucket.get("session_id_coverage"),
+            "overload_requests": int(bucket.get("overload_requests") or 0),
+            "cancelled_requests": int(bucket.get("cancelled_requests") or 0),
+        }
+    return {
+        "kinds": per_kind,
+        "blended": {
+            "events": blended_events,
+            "session_id_stated": blended_stated,
+            "session_id_coverage": (measure._coverage(blended_stated, blended_events)
+                                    if blended_events else None),
+            "usable_as_criterion": False,
+            "why": ("blends the viewer's own delivery with prewarm traffic; the per-kind "
+                    "coverages above are the answer"),
+        },
+        "queue_dimension": {
+            "measured_here": False,
+            "where": ("the session read path folds the event-time queue token into "
+                      "server_queue_at_event; this report's usage read selects no detail "
+                      "column, so it states nothing about the governor's queue"),
+        },
+    }
+
+
 def build(db_url: str, *, window_start: str | None, window_end: str | None,
           cutover: str | None, hours: int, limit: int,
           statement_timeout_ms: int) -> dict[str, Any]:
@@ -192,6 +246,9 @@ def build(db_url: str, *, window_start: str | None, window_end: str | None,
             "statement_timeout_ms": ceiling,
             "statements": len(conn.statements),
         }
+        # Derived from the read above, inside the same read-only transaction: the window's
+        # linkage asked per kind, so a blended percentage is never the criterion number.
+        report["playback_vs_prewarm"] = playback_prewarm_view(report)
         conn.rollback()
         return report
     except Exception:

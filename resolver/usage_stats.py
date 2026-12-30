@@ -349,8 +349,9 @@ def read_playback_progress_summary(conn, *, minutes: int = 60) -> dict:
 
 def _event_load_detail(kind, status, detail):
     """Annotate a *successful* playback/prewarm event with the server load available
-    at event time.  Kept additive and non-personal, on an existing column, so no
-    migration is needed and error-reason aggregation (status>=400) is untouched.
+    at event time, plus the governor's queue dimension when it named any group.  Kept
+    additive and non-personal, on an existing column, so no migration is needed and
+    error-reason aggregation (status>=400) is untouched.
     """
     try:
         if kind not in (KIND_PLAYBACK, KIND_PREWARM):
@@ -361,6 +362,7 @@ def _event_load_detail(kind, status, detail):
         from resolver.playback_session_diagnostics import (
             _EVENT_LOAD_MARKER,
             build_event_load_token,
+            build_event_queue_token,
         )
         if detail and _EVENT_LOAD_MARKER in str(detail):
             # Already annotated - a streamed response samples the load when its body
@@ -378,8 +380,16 @@ def _event_load_detail(kind, status, detail):
         # (below) and a fixed base budget would slice the token's own timestamp off.
         if len(token) > _DETAIL_COLUMN_LIMIT:
             return detail
-        base = str(detail)[:_DETAIL_COLUMN_LIMIT - len(token)] if detail else ""
-        return base + token
+        queue_token = build_event_queue_token(
+            {k: snap.get(k) for k in ("level", "deferred_groups")}
+        )
+        if len(queue_token) > _DETAIL_COLUMN_LIMIT - len(token):
+            # The load record is the one every reader already parses: a queue token that
+            # cannot fit beside it is dropped rather than shortening it.
+            queue_token = ""
+        # Written ahead of the load token so the published `srv1:` shape keeps ending the row.
+        base = str(detail)[:_DETAIL_COLUMN_LIMIT - len(token) - len(queue_token)] if detail else ""
+        return base + queue_token + token
     except Exception:
         # Diagnostics must never break the request it belongs to.
         return detail
