@@ -717,3 +717,28 @@ class TestMetricsSavingsGrossNet(unittest.TestCase):
         self.assertTrue(block["measured"], block.get("reason"))
         self.assertEqual((block["shared_fetch_saved_bytes"],
                           block["pct_of_would_be_provider_traffic"]), (0, 0.0))
+
+    def test_a_prewarm_handoff_leaves_the_summed_share_measured(self):
+        # The release's own flag path: background prewarm pays for read-ahead it never
+        # demands and hands the cached blocks to playback, so `background` ends the window
+        # with more payload than delivered bytes and nothing booked (14 336 B saved over
+        # 14 joins, 2 048 B of background payload left in cache). A role that booked no
+        # saving has no booking to contradict, so it cannot disqualify the summed figure,
+        # while its own line still refuses with the raw counters visible.
+        block = self.savings(self.line(
+            1, self.window(joins=14, saved=14 * self.BLOCK, cross=14 * self.BLOCK,
+                           paid=18 * self.BLOCK, hits=4 * self.BLOCK, delivered=16 * self.BLOCK),
+            playback=self.window(joins=14, saved=14 * self.BLOCK, cross=14 * self.BLOCK,
+                                 paid=14 * self.BLOCK, hits=4 * self.BLOCK),
+            background=self.window(paid=4 * self.BLOCK, delivered=2 * self.BLOCK)))
+        self.assertTrue(block["measured"], block.get("reason"))
+        self.assertEqual((block["shared_fetch_saved_bytes"], block["provider_payload_bytes"],
+                          block["denominator_bytes"],
+                          block["pct_of_would_be_provider_traffic"]),
+                         (14_336, 18_432, 32_768, 43.75))
+        self.assertTrue(block["roles"]["playback"]["measured"])
+        self.assertEqual(block["roles"]["playback"]["pct_of_would_be_provider_traffic"], 50.0)
+        self.assertFalse(block["roles"]["background"]["measured"])
+        self.assertEqual((block["roles"]["background"]["shared_fetch_saved_bytes"],
+                          block["roles"]["background"]["provider_payload_bytes"],
+                          block["roles"]["background"]["client_bytes"]), (0, 4_096, 2_048))

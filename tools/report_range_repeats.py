@@ -40,7 +40,9 @@ material - the ledger is role-wide and has no material key.
 The bound is applied to ``playback`` and ``background`` with each role's own counters, and
 a role whose own traffic contradicts its booking refuses the summed figure too: an ordinary
 cache hit in one role never rescues a contradiction in the other, because the two roles pay
-for their traffic independently.
+for their traffic independently. A role that booked no saving is not such a contradiction -
+nothing was booked to contradict - so it refuses only its own line even when it paid more
+than it delivered, which is what a prewarm handing its read-ahead to playback looks like.
 
 The four cost layers stay separate and are never summed together: budget
 reservations (usage.json mirror of the pre-charge), local cache reads (disk
@@ -369,7 +371,11 @@ def _role_savings(ordered: list[dict]) -> tuple[dict, list[str]]:
         reason = _gross_net_refusal(total)
         if reason:
             roles[role] = _no_data(reason, **raw)
-            contradicting.append(role)
+            # Only a role that booked something can contradict the sum: a role that booked
+            # nothing has no booking to contradict, and its paid-but-undelivered payload is
+            # the read-ahead the other role delivered (prewarm -> playback hand-off).
+            if total["saved"] > 0:
+                contradicting.append(role)
             continue
         roles[role] = _share(total)
     return roles, contradicting
