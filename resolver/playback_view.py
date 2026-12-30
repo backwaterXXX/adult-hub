@@ -397,10 +397,15 @@ class _Binding:
     it promised are still the bytes on hand.
     """
 
-    __slots__ = ("value",)
+    __slots__ = ("value", "representation")
 
     def __init__(self, value: Any) -> None:
         self.value: Any = value
+        # The representation this record was written under, which is not always the one its value carries
+        # now: a pending claim is installed with no representation and the same object is later published
+        # as a layout.  The ledger write of that digest is keyed on this field, not on the value, so a
+        # decision that only became a fact after the claim cannot be mistaken for one already recorded.
+        self.representation: Optional[str] = _representation_of(value)
 
 
 class _Registry:
@@ -557,7 +562,8 @@ class _Registry:
         representation becomes a fact for this viewer: before the first byte leaves, not after.  Named
         sessions also persist that fact for the lifetime of their playback session, atomically on the
         data volume; a failed write therefore refuses a new view binding (the caller serves stored bytes)
-        rather than promising an order a restart could not reproduce.  A stored binding is final for the
+        rather than promising an order a restart could not reproduce, and the claim that refusal was
+        written under is dropped with it, so nothing survives that the ledger cannot reproduce.  A stored binding is final for the
         viewer: once its bytes went out untransformed, a decision settling afterwards may publish a view
         for *other* viewers but never move this one.
 
@@ -573,12 +579,13 @@ class _Registry:
                 if current.value == _IDENTITY and value != _IDENTITY:
                     self._bindings.move_to_end(bucket_key)   # as fresh as the viewer reading it, unchanged
                     return False
-                if _representation_of(current.value) == representation:
+                if current.representation == representation:
                     # Same fact already installed: no ledger I/O on the hot path of every Range request.
                     # A view already bound keeps serving the same bytes even if the ledger later turns
                     # unwritable; identity still checks/refreshes the durable record so a stored viewer
-                    # is not left one restart away from being moved onto a view.  The pending decision
-                    # is the one value whose representation is not a fact yet, so it never takes this path.
+                    # is not left one restart away from being moved onto a view.  The comparison is with
+                    # the representation this record was written under, not with the value's current one:
+                    # a pending claim carries no fact yet, so the digest it settles on is written below.
                     if (representation is None or representation != _IDENTITY
                             or self._durable_same_locked(bucket_key, representation)):
                         current.value = value
@@ -589,6 +596,7 @@ class _Registry:
             durable_ok = self._persist(bucket_key, representation)
             if not durable_ok:
                 if representation != _IDENTITY:
+                    self._refuse_unbacked(bucket_key)
                     return False
                 raise ViewBindingError(
                     f"durable MP4 view identity unwritable for {bucket_key[1]}")
@@ -602,9 +610,22 @@ class _Registry:
                 self._variants.setdefault(_variant_key(bucket_key), []).append(bucket_key)
             else:
                 current.value = value
+                current.representation = representation
             self._bindings.move_to_end(bucket_key)
             self._trim_bindings()
         return durable_ok
+
+    def _refuse_unbacked(self, bucket_key: tuple) -> None:
+        """Drop a record the ledger never held, so a refused pin leaves nothing behind.
+
+        The claim installed before the decision was made is not a fact a restart could reproduce, and the
+        request that just failed sent no bytes: keeping it would hand the next one a binding no ledger
+        backs, which is the record :meth:`pin` exists to refuse (ledger38 B).
+        """
+        with self._lock:
+            current = self._bindings.get(bucket_key)
+            if current is not None and current.representation is None:
+                self._forget(bucket_key)
 
     def session_digest(self, *, session_id: str, ref: str, total: int) -> Optional[str]:
         """The view digest every binding of this ``(session, ref, total)`` agrees on, else None.
