@@ -284,16 +284,39 @@ def _studio_prefixed_names(conn, limit: int) -> dict:
 
 
 def _known_names(conn) -> set[str]:
+    """Names some active profile claims, keyed the way the reader compares them.
+
+    A credit is claimed when ``_performers_lateral_sql`` in
+    :mod:`resolver.client_catalog` would bind it: ``lower(pc.name)`` of an ``active``
+    catalogue row, or ``lower(a.alias)`` of an ``approved`` alias whose owner is
+    ``active``. Both keys are asked of those two tables rather than inferred from a
+    nightly snapshot, because ``performer_stats`` only describes films that were
+    publishable while it was built - so a cast written after it, or a profile holding
+    no published film of its own, reads here as damage while the live page shows the
+    credit under a real profile id. The snapshot branches stay: they are the only
+    claim on synthetic and catalogue-less rows. The alias branch used to read
+    ``performer_catalog_aliases.normalized``, which is ``normalize_name(alias)`` -
+    letters and digits, spaces removed - so it could never equal a multi-word credit:
+    for exactly the aliases a person approved by hand it claimed nothing.
+    """
     known: set[str] = set()
     for name, search_names in conn.execute(
             "SELECT canonical_name, search_names FROM performer_stats").fetchall():
         known.add((name or "").strip().lower())
         for alias in search_names or ():
             known.add(alias.strip().lower())
-    for (normalized,) in conn.execute(
-            "SELECT normalized FROM performer_catalog_aliases").fetchall():
-        if normalized:
-            known.add(normalized.strip().lower())
+    if table_exists(conn, "performer_catalog"):
+        for (key,) in conn.execute(
+                "SELECT lower(name) FROM performer_catalog WHERE active").fetchall():
+            if key:
+                known.add(key)
+        if table_exists(conn, "performer_catalog_aliases"):
+            for (key,) in conn.execute(
+                    "SELECT lower(a.alias) FROM performer_catalog_aliases a"
+                    " JOIN performer_catalog pc ON pc.id = a.performer_id"
+                    " WHERE a.approved AND pc.active").fetchall():
+                if key:
+                    known.add(key)
     return known
 
 

@@ -603,6 +603,220 @@ class TestUnresolvedCreditsPublishing(CatalogAuditCase):
         self.assertIn(f"{self.INACTIVE}=1", summary_line(report))
 
 
+class TestUnresolvedCreditsClaimSpace(CatalogAuditCase):
+    """Who claims a credit, asked of the path that resolves it.
+
+    ``resolver.client_catalog._performers_lateral_sql`` binds a credit to a profile
+    with ``lower(pc.name) = lower(raw_name)`` on an ``active`` catalogue row, or
+    ``lower(a.alias) = lower(raw_name)`` on an ``approved`` alias of an ``active``
+    owner. ``performer_stats`` is instead a snapshot of published films, rewritten by
+    the sync, so a credit written after it - or a profile holding no published film of
+    its own - is absent there while every reader resolves it to a real page. Counting
+    that as lost damage reports a gap no operator can close by adding a profile.
+    """
+
+    INACTIVE = "unresolved_credits_inactive"
+
+    def _catalog(self, performer_id, name, *, active=True):
+        with self.conn:
+            self.conn.execute(
+                "INSERT INTO performer_catalog (id, source, source_id, name, active)"
+                " VALUES (%s,%s,%s,%s,%s)",
+                (performer_id, provider_of(performer_id),
+                 performer_id.split(":", 1)[1], name, active))
+
+    def _alias(self, performer_id, alias, *, approved=True, origin="stashdb"):
+        with self.conn:
+            self.conn.execute(
+                "INSERT INTO performer_catalog_aliases (performer_id, alias, normalized,"
+                " origin, approved) VALUES (%s,%s,%s,%s,%s)",
+                (performer_id, alias, normalize_name(alias), origin, approved))
+
+    def _credits(self):
+        checks = _checks(build_report(self.conn))
+        return checks["unresolved_credits"], checks[self.INACTIVE]
+
+    def test_active_profile_absent_from_the_snapshot_is_not_a_lost_credit(self):
+        self._catalog("stashdb:aaa", "Rhyheim Shabazz")
+        self._credit("v1", "Rhyheim Shabazz")
+        warning, inactive = self._credits()
+        self.assertEqual(warning["count"], 0)
+        self.assertEqual(warning["details"], [])
+        self.assertEqual(inactive["count"], 0)
+
+    def test_a_credit_spelling_the_reader_folds_is_not_a_lost_credit(self):
+        self._catalog("stashdb:aaa", "Rhyheim Shabazz")
+        self._credit("v1", "rhyheim shabazz")
+        self.assertEqual(self._credits()[0]["count"], 0)
+
+    def test_approved_multi_word_alias_resolves_the_credit(self):
+        self._catalog("stashdb:aaa", "Rhyheim Shabazz")
+        self._alias("stashdb:aaa", "Rhyheim Shabaz")
+        self._credit("v1", "Rhyheim Shabaz")
+        self.assertEqual(self._credits()[0]["count"], 0)
+
+    def test_the_binding_cares_about_approval_not_about_the_alias_origin(self):
+        """The lateral join filters ``approved`` and the owner's ``active``, nothing else.
+
+        ``load_confirmed_aliases`` additionally demands a ``reviewed``/``manual``
+        origin; that is the *correction* path, which may not narrow what a page
+        already resolves today.
+        """
+        self._catalog("stashdb:aaa", "Rhyheim Shabazz")
+        self._alias("stashdb:aaa", "Rhyheim Shabaz", origin="manual")
+        self._credit("v1", "Rhyheim Shabaz")
+        self.assertEqual(self._credits()[0]["count"], 0)
+
+    def test_a_claimed_name_on_an_unpublished_film_leaves_both_counters_empty(self):
+        self._catalog("stashdb:aaa", "Rhyheim Shabazz")
+        self._credit("v1", "Rhyheim Shabazz")
+        with self.conn:
+            self.conn.execute("UPDATE videos SET playable = 0 WHERE id = 'v1'")
+        warning, inactive = self._credits()
+        self.assertEqual((warning["count"], inactive["count"]), (0, 0))
+
+    def test_unapproved_alias_still_reports_the_credit(self):
+        self._catalog("stashdb:aaa", "Rhyheim Shabazz")
+        self._alias("stashdb:aaa", "Rhyheim Shabaz", approved=False)
+        self._credit("v1", "Rhyheim Shabaz")
+        warning, inactive = self._credits()
+        self.assertEqual(warning["count"], 1)
+        self.assertEqual(warning["details"], [{"name": "Rhyheim Shabaz", "videos": 1}])
+        self.assertEqual(inactive["count"], 0)
+
+    def test_alias_of_a_deactivated_profile_still_reports_the_credit(self):
+        self._catalog("stashdb:aaa", "Rhyheim Shabazz", active=False)
+        self._alias("stashdb:aaa", "Rhyheim Shabaz")
+        self._credit("v1", "Rhyheim Shabaz")
+        self.assertEqual(self._credits()[0]["count"], 1)
+
+    def test_deactivated_profile_name_still_reports_the_credit(self):
+        self._catalog("stashdb:aaa", "Rhyheim Shabazz", active=False)
+        self._credit("v1", "Rhyheim Shabazz")
+        self.assertEqual(self._credits()[0]["count"], 1)
+
+    def test_an_alias_row_cannot_outlive_the_profile_that_approved_it(self):
+        """The join's bound comes from the schema, so a removed profile claims nothing."""
+        self._catalog("stashdb:gone", "Rhyheim Shabazz")
+        self._alias("stashdb:gone", "Rhyheim Shabaz")
+        with self.conn:
+            self.conn.execute("DELETE FROM performer_catalog WHERE id = 'stashdb:gone'")
+            self.assertEqual(
+                int(self.conn.execute("SELECT count(*) FROM performer_catalog_aliases")
+                    .fetchone()[0]), 0)
+        self._credit("v1", "Rhyheim Shabaz")
+        self.assertEqual(self._credits()[0]["count"], 1)
+
+    def test_a_catalogue_name_the_reader_cannot_match_still_reports_the_credit(self):
+        """The counter may not be more permissive than the join it mirrors.
+
+        ``performer_catalog_sync`` stores stripped names, so this is the one spelling
+        the audit must not repair by trimming on its own side: a profile the resolver
+        cannot reach is a credit that really is on no page.
+        """
+        self._catalog("stashdb:aaa", "Twin Actor ")
+        self._credit("v1", "Twin Actor")
+        self.assertEqual(self._credits()[0]["count"], 1)
+
+    def test_a_snapshot_only_name_is_still_claimed(self):
+        self._performer("fansdb:aaa", "Synthetic Guy", search=["Synthetic"])
+        self._credit("v1", "Synthetic Guy")
+        self._credit("v2", "Synthetic")
+        warning, inactive = self._credits()
+        self.assertEqual((warning["count"], inactive["count"]), (0, 0))
+
+    def test_an_alias_two_active_profiles_claim_is_claimed_without_naming_its_owner(
+            self):
+        """The reader binds one page, so the credit is not lost - and nothing decides here.
+
+        The surviving signal for that alias is ``missing_photos``'s
+        ``identity_conflict`` (see
+        ``TestMissingPhotos.test_name_id_with_ambiguous_approved_alias_is_a_conflict``)
+        and the correction path, which still refuses to pick a winner.
+        """
+        self._catalog("stashdb:one", "Alias One")
+        self._catalog("stashdb:two", "Alias Two")
+        self._alias("stashdb:one", "Alias Actor")
+        self._alias("stashdb:two", "Alias Actor")
+        self._credit("v1", "Alias Actor")
+        warning, inactive = self._credits()
+        self.assertEqual((warning["count"], inactive["count"]), (0, 0))
+        self.assertNotIn(normalize_name("Alias Actor"), load_confirmed_aliases(self.conn))
+        self.assertEqual(_checks(build_report(self.conn))["duplicate_identities"]["count"], 0)
+
+    def test_a_split_keeps_failing_the_gate_when_its_credits_are_claimed(self):
+        """Closing a credit counter must never quiet an identity error beside it."""
+        self._performer("fansdb:aaa", "Twin Actor")
+        self._performer("stashdb:bbb", "Twin Actor")
+        self._meta(hours_old=0, row_count=2)
+        self._catalog("fansdb:aaa", "Twin Actor")
+        self._catalog("stashdb:bbb", "Twin Actor")
+        self._credit("v1", "Twin Actor")
+        self._credit("v2", "Unclaimed Nobody")
+        report = build_report(self.conn)
+        checks = _checks(report)
+        self.assertEqual(checks["duplicate_identities"]["count"], 1)
+        self.assertEqual(checks["duplicate_identities"]["severity"], "error")
+        self.assertEqual(checks["unresolved_credits"]["count"], 1)
+        self.assertEqual(checks["unresolved_credits"]["details"],
+                         [{"name": "Unclaimed Nobody", "videos": 1}])
+        self.assertEqual(report["failing"], 2)
+        self.assertIn("duplicate_identities=1", summary_line(report))
+        self.assertIn("unresolved_credits=1", summary_line(report))
+
+    def test_a_film_hidden_by_operator_configuration_is_still_counted_as_damage(self):
+        """Groups 5-7 stay out of ``_published_films``: a hidden film hides no claim.
+
+        An unclaimed credit on a withdrawn channel is still a WARNING, so no operator
+        setting can drop a real gap out of the gate.
+        """
+        with self.conn:
+            self.conn.execute("INSERT INTO telegram_channel_access (channel_id, status)"
+                              " VALUES ('1001','hidden')")
+        self._credit("telegram:1001:55", "Ghost Performer")
+        warning, inactive = self._credits()
+        self.assertEqual(warning["count"], 1)
+        self.assertEqual(inactive["count"], 0)
+
+    def test_the_claim_space_costs_the_same_whatever_the_credit_volume(self):
+        """Two catalogue reads per report: no per-film and no per-name lookup."""
+        def reads_for(credits):
+            with self.conn:
+                self.conn.execute("TRUNCATE videos, video_performers, performer_catalog,"
+                                  " performer_catalog_aliases RESTART IDENTITY CASCADE")
+                for index in range(credits):
+                    self.conn.execute("INSERT INTO videos (id) VALUES (%s)",
+                                      (f"film-{index}",))
+                    self.conn.execute(
+                        "INSERT INTO video_performers (video_id, performer_name, position)"
+                        " VALUES (%s,%s,0)", (f"film-{index}", f"Ghost Performer {index}"))
+                    self.conn.execute(
+                        "INSERT INTO performer_catalog (id, source, source_id, name, active)"
+                        " VALUES (%s,'stashdb',%s,%s,TRUE)",
+                        (f"stashdb:p{index}", f"p{index}", f"Claimed Person {index}"))
+                    self.conn.execute(
+                        "INSERT INTO performer_catalog_aliases (performer_id, alias,"
+                        " normalized, origin, approved) VALUES (%s,%s,%s,'stashdb',TRUE)",
+                        (f"stashdb:p{index}", f"Ghost Performer {index}",
+                         normalize_name(f"Ghost Performer {index}")))
+            seen = []
+
+            class Counting:
+                def __init__(self, conn):
+                    self.conn = conn
+
+                def execute(self, sql, *params):
+                    seen.append(sql)
+                    return self.conn.execute(sql, *params)
+
+            build_report(Counting(self.conn))
+            return len(seen)
+
+        three, thirty = reads_for(3), reads_for(30)
+        self.assertGreater(three, 0)
+        self.assertEqual(three, thirty)
+
+
 class TestMissingPhotos(CatalogAuditCase):
     def setUp(self):
         super().setUp()
