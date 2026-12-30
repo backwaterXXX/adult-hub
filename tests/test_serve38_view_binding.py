@@ -660,8 +660,16 @@ class TestAnActiveSessionKeepsItsOrder(_Base):
         with patch("time.time", return_value=horizon - ttl / 2):
             self.assertEqual(playback_view.bound_digest(ref=REF, file_key=FILE_KEY, total=self.total,
                                                        session_id=SESSION), digest)
-        self.assertEqual(store.load_scope_records(scope, now=horizon)[file_hash][1], horizon,
+        # A moment before its horizon the record is still there with its original expiry: an ordinary
+        # read of this session bought no durable write.  Reading exactly at the horizon would have hit
+        # the strict ``expires_at > now`` filter and reported the record as gone, so the read is one
+        # second early and the expiry itself is asserted separately below.
+        self.assertEqual(store.load_scope_records(scope, now=horizon - 1)[file_hash][1], horizon,
                          "a renewal was paid for while the record still had half its lifetime left")
+        # Separate expiry condition: with no renewal the record still dies on schedule, exactly at its
+        # horizon -- the strict filter drops it there, so an unrenewed binding was not silently extended.
+        self.assertNotIn(file_hash, store.load_scope_records(scope, now=horizon),
+                         "an unrenewed record outlived its own horizon")
 
         # Running down: the same read extends it, and the session is never moved off its own bytes.
         with patch("time.time", return_value=horizon - ttl / 4):
