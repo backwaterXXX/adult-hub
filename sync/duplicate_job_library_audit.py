@@ -126,6 +126,7 @@ class _AuditContext:
         self.checked = 0
         self.findings = 0
         self.missing_metadata_seen: set[str] = set()
+        self.open_orphan_findings: dict | None = None
 
 
 def _index_registered_rows(rows, media_dir: Path, media_root: Path, services) -> set:
@@ -197,15 +198,62 @@ def _audit_registered_row(ctx: _AuditContext, index: int, row, total: int) -> No
     _core._record_job_progress(ctx.conn, ctx.job_id, "auditing_library", completed=index, total=total)
 
 
+def _open_orphan_findings(conn) -> dict:
+    """Map every open orphan family to its newest finding row, keyed the way the sweep keys it.
+
+    An orphan family has no ``video_id``, so the partial unique index that keeps one open
+    row per catalog finding cannot cover it. Without this pointer a family that stays on
+    disk is written again by every pass and reads as a growing backlog: the library held
+    20 families while 160 open rows stood for them, one per retained pass.
+
+    A row of an audit that is still queued or processing is left out of the map: that pass
+    writes the row itself, and an operator plan may already name it by ``(job_id, id)``
+    (``common/admin_operation_orphan_previews._orphan_finding_state``), so taking it over
+    mid-flight would void that plan. A row whose job history has aged out is still adopted,
+    because nothing else would ever re-stamp it and the backlog would return.
+    """
+    rows = conn.execute(
+        "SELECT details->'files'->0->>'path',id FROM admin_audit_items WHERE kind='orphan_file' "
+        "AND status='open' AND NOT EXISTS (SELECT 1 FROM video_duplicate_jobs j "
+        "WHERE j.id=admin_audit_items.job_id AND j.state IN ('queued','processing')) ORDER BY id"
+    ).fetchall()
+    return {str(row[0]): int(row[1]) for row in rows if row[0]}
+
+
 def _store_orphan_findings(ctx: _AuditContext, orphan_families) -> None:
+    if ctx.open_orphan_findings is None:
+        ctx.open_orphan_findings = _open_orphan_findings(ctx.conn)
+    timestamp = int(time.time())
     for family in orphan_families:
+        files = family.get("files") if isinstance(family, dict) else None
+        key = str(files[0]["path"]) if files else ""
+        finding_id = ctx.open_orphan_findings.get(key)
         with ctx.conn:
-            ctx.conn.execute(
-                "INSERT INTO admin_audit_items (job_id,video_id,kind,status,evidence,details,checked_at) "
-                "VALUES (%s,NULL,'orphan_file','open',%s,%s,to_timestamp(%s))",
-                (ctx.job_id, "Unregistered artwork files share this basename family.",
-                 Jsonb(family), int(time.time())),
-            )
+            if finding_id is None:
+                ctx.conn.execute(
+                    "INSERT INTO admin_audit_items (job_id,video_id,kind,status,evidence,details,checked_at) "
+                    "VALUES (%s,NULL,'orphan_file','open',%s,%s,to_timestamp(%s))",
+                    (ctx.job_id, "Unregistered artwork files share this basename family.",
+                     Jsonb(family), timestamp),
+                )
+            else:
+                cursor = ctx.conn.execute(
+                    "UPDATE admin_audit_items SET job_id=%s,evidence=%s,details=%s,checked_at=to_timestamp(%s) "
+                    "WHERE id=%s AND status='open'",
+                    (ctx.job_id, "Unregistered artwork files share this basename family.",
+                     Jsonb(family), timestamp, finding_id),
+                )
+                if cursor.rowcount == 0:
+                    # The mapped row stopped being open between the read above and this
+                    # write - an operator decided the family in that window, or the row was
+                    # pruned. Re-stamping nothing would silently drop this pass's finding,
+                    # so the family is recorded again and the decided row is left alone.
+                    ctx.open_orphan_findings[key] = ctx.conn.execute(
+                        "INSERT INTO admin_audit_items (job_id,video_id,kind,status,evidence,details,checked_at) "
+                        "VALUES (%s,NULL,'orphan_file','open',%s,%s,to_timestamp(%s)) RETURNING id",
+                        (ctx.job_id, "Unregistered artwork files share this basename family.",
+                         Jsonb(family), timestamp),
+                    ).fetchone()[0]
         ctx.findings += 1
 
 
