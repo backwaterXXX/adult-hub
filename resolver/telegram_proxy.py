@@ -547,9 +547,11 @@ async def proxy_telegram_response(  # noqa: C901 - lease lifecycle and truthfuln
                 request.headers.get("if-range"), bound_etag):
             rng_raw = None
         # B5: with the feature on, one playback URL can carry either stored or view bytes per session, so
-        # its responses must not be cached or reused across sessions.  Flag off (or any non-playback
-        # role) leaves the response exactly as 0.8.37 produced it -- the helper adds nothing.
-        cache_invisible = role == "playback" and playback_view.view_enabled()
+        # its responses must not be cached or reused across sessions.  A HEAD names the same URL for the
+        # same session, so it says the same thing, and it does so without reading a byte.  Flag off (or
+        # any other role) leaves the response exactly as 0.8.37 produced it -- the helper adds nothing.
+        cache_invisible = playback_view.view_enabled() and (
+            role == "playback" or (is_head and playback_session_id is not None))
 
         rng = services.parse_range_request(rng_raw, total)
         if total is None:
@@ -616,10 +618,12 @@ async def proxy_telegram_response(  # noqa: C901 - lease lifecycle and truthfuln
             playback_handle = await _start_playback(services, ref, total)
 
         # The read below is what decides a view, so the validator is taken from the registry only now:
-        # the request that bound this session to a representation advertises that representation.
+        # the request that bound this session to a representation advertises that representation.  A
+        # response that is not stated to be session-private must not carry one: its reader could return
+        # the token on a later playback seek and be spliced onto bytes it never validated.
         view_etag = playback_view.session_etag(ref=ref, total=total,
                                                session_id=playback_session_id)
-        if partial_headers is not None and view_etag is not None:
+        if partial_headers is not None and cache_invisible and view_etag is not None:
             partial_headers["ETag"] = view_etag
 
         body = _tg_gen(

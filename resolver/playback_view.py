@@ -406,10 +406,16 @@ class _Registry:
         The session index that backs response validators is written only once the binding is a fact:
         pinning a decision that has not settled yet says nothing about the bytes, and recording it
         would later look like a second representation of the same file.
+
+        A stored binding is final for the session: once its bytes went out untransformed, a decision
+        settling afterwards may publish a view for *other* viewers but never move this one.
         """
         definite = value == _IDENTITY or (isinstance(value, FileView) and value.state != "pending")
         digest = value.digest if isinstance(value, FileView) and value.state == "layout" else None
         with self._lock:
+            if value != _IDENTITY and self._pins.get(pin_key) == _IDENTITY:
+                self._pins.move_to_end(pin_key)      # the binding stays as fresh as the session reading it
+                return
             self._pins[pin_key] = value
             self._pins.move_to_end(pin_key)
             while len(self._pins) > _max_pins():
@@ -722,6 +728,10 @@ async def select_view(*, ref: str, file_key: str, total: int, offset: int,
         return None
     if served is None or served.state != "layout":
         return None
+    if _REGISTRY.pinned(pin_key) == _IDENTITY:
+        # A second connection of this session was answered from the stored file while this one was
+        # waiting for the decision: those bytes went out first, so they are the representation.
+        return None
     _REGISTRY.pin(pin_key, served)  # the digest exists only now: record this view as the session's own
     return _stream_view(served, offset=offset, length=length, total=total_int, fetch=fetch,
                         manager=manager, file_key=file_key, stream_kwargs=stream_kwargs)
@@ -871,16 +881,18 @@ async def _decide(view: FileView, *, file_id: tuple, pin_key: tuple, ref: str, f
         _LOGGER.info("layout head read failed for %s: %s", ref, type(exc).__name__)
         _REGISTRY.release(file_id, view)
         raise
-    if view.veto:
-        # A connection of this very session gave up waiting, so stored bytes are already going out to
-        # it and the session keeps them.  That is a fact about one viewer's stall, not about the file:
-        # declining here would publish a file-wide "stored" verdict and deny the proved view to every
-        # other viewer until this entry aged out.  The binding is written first so no further
-        # connection of that session can slip into the view between the two statements.
+    # Either a connection of this very session gave up waiting, or an earlier read of it was already
+    # answered from the stored file, so this claimant keeps its own session on the bytes it is already
+    # delivering.  That is a fact about one viewer's stall, not about the file: declining here would
+    # publish a file-wide "stored" verdict and deny the proved view to every other viewer until this
+    # entry aged out.  The binding is written first so no further connection of that session can slip
+    # into the view between the two statements.
+    keep_stored = view.veto or _REGISTRY.pinned(pin_key) == _IDENTITY
+    if keep_stored:
         _REGISTRY.pin(pin_key, _IDENTITY)
     _REGISTRY.publish(file_id, view, state="layout", digest=digest, layout=layout,
                       header=layout.header, spans=runs)
-    return None if view.veto else view
+    return None if keep_stored else view
 
 
 def _decline(file_id: tuple, view: FileView, reason: str) -> None:
