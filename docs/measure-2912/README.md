@@ -94,8 +94,12 @@ na `(device_id, session_id)`, bez sklejania okresów i bez wierszy `synthetic`/`
 dociąga mix buildów (`client_versions`), definicje mianownika, `single_device_risk` i ile sesji
 odrzuciła reguła widza. Uprawnienie do kalibracji to co innego: `totals.calibratable_cohorts`
 wymienia wyłącznie kohorty, które same osiągnęły próg, bo 45 sesji rozłożonych 25/20 na dwa
-buildy to liczba, a nie jedna mierzalna wielkość. Reguła STOP z ROADMAP: kohorta poniżej 30
-sesji z mianownikiem nie kalibruje bufora i nie jest porównywana z inną.
+buildy to liczba, a nie jedna mierzalna wielkość. Trzeci warunek jest z tej samej przyczyny:
+kohorta musi nazywać jeden build. `unknown` to legalna odpowiedź protokołu (enum ingestu
+`desktop_api._PLAYBACK_QUALITY_PLATFORMS`, a `client_version_of` dla nagłówka czysto silnikowego
+lub z dwoma produktami), więc 30 takich sesji liczy widzów, ale nie opisuje żadnego wydanego
+klienta — pozostaje w `cohorts` i `platform_gate` jako opis, bez uprawnień. Reguła STOP z ROADMAP:
+kohorta poniżej 30 sesji z mianownikiem nie kalibruje bufora i nie jest porównywana z inną.
 
 ## Odczyt
 

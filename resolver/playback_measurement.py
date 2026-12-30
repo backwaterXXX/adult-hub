@@ -1253,7 +1253,11 @@ def build_report(
                               "is a count and not by itself a licence to calibrate, and which a "
                               "bounded read (row_counts.truncated) reports as a floor"),
             "calibration_rule": (f"a single cohort of >= {MIN_DENOMINATED_SESSIONS} denominated "
-                                 "sessions of one client build may calibrate the buffer; the sum of "
+                                 "sessions of one client build may calibrate the buffer; a cohort "
+                                 "whose client_platform or client_version is the protocol's "
+                                 "\"unknown\" names no build and is therefore not licensed even at "
+                                 "that count, and it stays visible in cohorts and platform_gate; "
+                                 "the sum of "
                                  "several cohorts may not, so totals.calibratable_cohorts stays "
                                  "cohort-shaped"),
             "stop_rule": (f"a client cohort under {MIN_DENOMINATED_SESSIONS} sessions with a "
@@ -1328,6 +1332,20 @@ def _platform_gate(sessions: Sequence[dict[str, Any]],
     return gate
 
 
+def _names_one_build(cohort: dict[str, Any]) -> bool:
+    """Whether the cohort states one client *and* one released build of that client.
+
+    ``unknown`` is the answer the released protocol gives when nothing was stated: the ingest
+    enum for ``client_platform`` (``desktop_api._PLAYBACK_QUALITY_PLATFORMS``) accepts it, and
+    ``client_version_of`` returns it for a header that names no build (a pure engine header, or
+    one naming two products). A cohort under either sentinel counts sessions but describes no
+    release, so thirty of them are not one measurable quantity to read a buffer parameter off.
+    Such cohorts stay published in ``cohorts`` and in ``totals.platform_gate`` as description.
+    """
+    return all(_lower(cohort.get(key)) not in ("", "unknown")
+               for key in ("client_platform", "client_version"))
+
+
 def _window_totals(sessions: Sequence[dict[str, Any]], cohorts: Sequence[dict[str, Any]],
                    quality_rows: Sequence[dict[str, Any]],
                    sample_rows: Sequence[dict[str, Any]],
@@ -1352,10 +1370,13 @@ def _window_totals(sessions: Sequence[dict[str, Any]], cohorts: Sequence[dict[st
         # cohort. Two different numbers on purpose: only the second one licenses a parameter.
         "platform_gate": _platform_gate(sessions, cutover_epoch),
         # Per cohort, per build, and only of real viewers: a harness that flooded one window with
-        # 300 sessions of a stated build would pass the count above and is refused here.
+        # 300 sessions of a stated build would pass the count above and is refused here.  The
+        # build has to be named: ``unknown`` is a protocol answer for "nothing was stated", so 30
+        # such sessions count real viewers without ever describing one released client.
         "calibratable_cohorts": sorted(_cohort_ref(cohort) for cohort in cohorts
                                        if cohort["denominated_sessions_at_least_min"]
-                                       and cohort["origin"] == "viewer"),
+                                       and cohort["origin"] == "viewer"
+                                       and _names_one_build(cohort)),
     }
 
 
