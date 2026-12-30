@@ -1839,6 +1839,7 @@ class ParallelTelegramStreamManager:
                 # 1. Early demand block scheduling MUST precede prefetch start
                 entry = self._attach_cached_locked(
                     key, cache_key, cur_blk, now, background=background,
+                    superseded=bool(getattr(consumer_token, "superseded", False)),
                 )
                 if entry is not None:
                     from_cache = True
@@ -1911,7 +1912,7 @@ class ParallelTelegramStreamManager:
 
     def _attach_cached_locked(
         self, key: str, cache_key: Tuple[str, int], cur_blk: int, now: float,
-        background: bool = False,
+        background: bool = False, superseded: bool = False,
     ) -> Optional[_CacheEntry]:
         """Pin a live cache entry for the reader. Returns None on a miss.
 
@@ -1923,6 +1924,10 @@ class ParallelTelegramStreamManager:
         e = self._cache.get(cache_key)
         if e is not None and e.expires_at > now:
             self._cache.move_to_end(cache_key)
+            if not background and not superseded:
+                # The TTL documents an *idle* chunk: anchoring it at the fetch made a
+                # rewind later than the TTL re-pay the provider for bytes we had.
+                e.expires_at = now + self.cache_ttl_seconds
             e.pinned_count += 1
             self.on_cache_hit(key, cur_blk)
             return e
