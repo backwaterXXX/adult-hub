@@ -21,7 +21,7 @@ def _print_details(entry: dict) -> None:
     for row in entry["details"]:
         if entry["key"] == "duplicate_identities":
             ids = ", ".join(f"{one['id']} ({one['videos']})" for one in row["identities"])
-            print(f"    {row['name']}: {ids}")
+            print(f"    {row['name']}: {ids} [{row['basis']}]")
         elif entry["key"] == "studio_prefixed_names":
             print(f"    {row['name']} -> {row['suggested']}")
         elif entry["key"] in {"missing_photos", "unresolved_credits",
