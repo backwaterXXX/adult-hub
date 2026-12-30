@@ -580,7 +580,7 @@ class _Registry:
             self._trim_bindings()
         return durable_ok
 
-    def session_digest(self, *, session_id: str, ref: str, total: int) -> Optional[str]:
+    def session_digest(self, *, session_id: str, ref: str, total: int) -> Optional[str]:  # noqa: C901 - durable and live bindings reconciled together
         """The view digest every binding of this ``(session, ref, total)`` agrees on, else None.
 
         None means "advertise no validator", which is the safe answer when the viewer was served the
@@ -983,7 +983,7 @@ class ViewBindingError(RuntimeError):
     """A durable view binding could not be reproduced; serving stored bytes would splice orders."""
 
 
-async def select_view(*, ref: str, file_key: str, total: int, offset: int,
+async def select_view(*, ref: str, file_key: str, total: int, offset: int,  # noqa: C901 - representation selection branches
                       length: Optional[int], fetch: Callable[[int, int], Awaitable[bytes]],
                       manager: Any,
                       stream_kwargs: Optional[dict] = None) -> Optional[AsyncIterator[bytes]]:
@@ -1058,7 +1058,7 @@ async def select_view(*, ref: str, file_key: str, total: int, offset: int,
                         manager=manager, file_key=file_key, stream_kwargs=stream_kwargs)
 
 
-async def _recover_bound_view(expected: str, *, session_id: str, file_id: tuple, pin_key: tuple,
+async def _recover_bound_view(expected: str, *, session_id: str, file_id: tuple, pin_key: tuple,  # noqa: C901 - claim/wait branches
                               ref: str, file_key: str, offset: int, length: Optional[int],
                               total: int, fetch, manager,
                               stream_kwargs: Optional[dict]) -> Optional[FileView]:

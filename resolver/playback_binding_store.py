@@ -119,7 +119,7 @@ def _release(fd: int) -> None:
         os.close(fd)
 
 
-def _read_locked(path: Path) -> dict:
+def _read_locked(path: Path) -> dict:  # noqa: C901 - structural validation kept inline
     try:
         raw = path.read_bytes()
     except FileNotFoundError:
