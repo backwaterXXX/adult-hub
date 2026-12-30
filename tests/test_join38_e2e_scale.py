@@ -292,16 +292,16 @@ class TestDeepSeekAtScale(_Scale):
         self.assertEqual(int(headers["content-length"]), length)
         self.assertEqual(body, self._view_bytes(begin, length),
                          "the served window is not the presentation order layout38 describes")
-        # Every run the layout says this window lives in was read, so both tracks of the instant are
-        # really there, and the total is bounded by that set: the 163 MiB of stored distance between
-        # the two tracks is a fact about the file, not a cost the viewer pays.
-        self.assertEqual([run for run in planned if run not in new], [],
-                         f"the seek skipped runs of its own window: {len(new)} reads for "
-                         f"{len(planned)} planned")
-        self.assertLessEqual(fetched, 2 * own_bytes,
-                             f"a window of {own_bytes} B of own runs cost {fetched} B from the source")
-        self.assertLessEqual(len(new), 2 * len(planned),
-                             f"a window of {len(planned)} runs cost {len(new)} provider reads")
+        # Every run the planner derives for the blocks this window lands on was read, and nothing
+        # else was: the 163 MiB of stored distance between the two tracks is a fact about the file,
+        # not a cost the viewer pays.  The bound is the plan itself rather than a multiple of it.
+        self.assertEqual(sorted(new), sorted(planned),
+                         f"the seek cost {len(new)} reads for {len(planned)} planned: "
+                         f"{sorted(set(new) ^ set(planned))[:4]}")
+        self.assertEqual(fetched, own_bytes,
+                         f"a window planned at {own_bytes} B cost {fetched} B from the source")
+        self.assertLessEqual(fetched, length + 2 * PROD_BLOCK,
+                             f"a {length} B window of {len(planned)} runs cost {fetched} B")
         self.assertLess(fetched * 20, self._stored_hull(chunk, PAIRS),
                          "the view costs no materially less than the stored span it replaces")
         self.assertLess(took, 3.0, f"the deep seek took {took:.2f}s")
@@ -390,6 +390,15 @@ class TestDeepSeekAtScale(_Scale):
         self.assertEqual(fresh, [], f"a re-read of cached bytes went to the source: {fresh}")
 
     async def test_successive_seeks_never_cost_more_than_the_first_one(self):
+        """Four seeks in one session: each pays for its own blocks, and the return trip pays least.
+
+        The number of reads a seek costs is not a constant: the transport works in whole 512 KiB
+        blocks, so a window that happens to straddle three of them needs more runs than one that fits
+        in two (measured: 26 runs across three blocks against 17 across two, for windows of the same
+        790 kB).  What the planner reports before the request is therefore the bound, and what must
+        not grow as the session goes on is the cost of a same-sized window: back at ten minutes after
+        a trip to an hour, the seek still pays one window's blocks and never the head again.
+        """
         await self._open_start()
         costs = []
         for seconds in (DEEP_SECONDS, 1200.0, 3600.0, 600.0):
@@ -403,19 +412,33 @@ class TestDeepSeekAtScale(_Scale):
             planned = self._planned_reads(begin, length)
             own_bytes = sum(count for _off, count in planned)
             fetched = sum(count for _off, count in new)
-            # The cost of a seek is the runs its own window lives in, so the ~163 MiB of stored
-            # distance between the two tracks never enters it, and no seek re-reads the head.
-            self.assertEqual([run for run in planned if run not in new], [],
-                             f"the seek to {seconds:.0f}s skipped runs of its own window")
-            self.assertLessEqual(fetched, 2 * own_bytes,
-                                 f"the seek to {seconds:.0f}s cost {fetched} B for {own_bytes} B of runs")
+            # The reads of a seek are exactly the runs of its own blocks: none of its plan missing,
+            # none beyond it, and no byte of the head.
+            self.assertEqual(sorted(new), sorted(planned),
+                             f"the seek to {seconds:.0f}s cost {len(new)} reads for "
+                             f"{len(planned)} planned: {sorted(set(new) ^ set(planned))[:4]}")
+            self.assertEqual(fetched, own_bytes,
+                             f"the seek to {seconds:.0f}s fetched {fetched} B for a plan of "
+                             f"{own_bytes} B")
+            self.assertLessEqual(fetched, length + 2 * PROD_BLOCK,
+                                 f"the seek to {seconds:.0f}s cost {fetched} B for a {length} B window")
             self.assertEqual([off for off, _c in new if off < len(self.head)], [],
                              f"the seek to {seconds:.0f}s re-read the head")
-            costs.append((len(new), fetched))
-        self.assertTrue(all(rows <= costs[0][0] + 2 for rows, _b in costs),
-                        f"a later seek cost more reads than the first: {costs}")
-        self.assertTrue(all(fetched <= costs[0][1] + 2 * PROD_BLOCK for _rows, fetched in costs),
+            costs.append((len(new), fetched, length))
+        first_rows, first_bytes, _first_length = costs[0]
+        self.assertTrue(all(fetched <= first_bytes + 2 * PROD_BLOCK
+                            for _r, fetched, _l in costs),
                         f"a later seek cost more bytes than the first: {costs}")
+        # The comparable pair is the first seek and the return to an earlier moment: two windows of
+        # the same ~790 kB, so their costs per served byte are comparable and the return must not pay
+        # for the round trip it just made.  The 1200 s seek is excluded on purpose -- its window
+        # straddles three blocks, which its exact plan above already says.
+        rate = [fetched * 1000 // window for (_r, fetched, window) in costs]
+        self.assertLessEqual(rate[3], rate[0] * 105 // 100,
+                             f"the seek back to 600 s pays more per served byte than the first: "
+                             f"milli-bytes per byte {rate} for {costs}")
+        self.assertLessEqual(costs[3][0], first_rows + 2,
+                             f"the seek back to 600 s costs more reads than the first: {costs}")
         self.assertEqual(self._stats()["states"], {"layout": 1},
                          "a second decision ran during one session")
 
