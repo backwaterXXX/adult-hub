@@ -30,7 +30,12 @@ The rules it exists to enforce, each one a gap named in ``webqa-result.md`` or
 * cohorts are split by client application version, by report format and by an optional
   release instant, because ``playback_duration_ms`` narrowed at Android 0.1.126 and
   ROADMAP forbids a stalls-per-hour comparison across that line without a version note;
-* synthetic traffic is kept out of the viewer baseline instead of averaged into it;
+* synthetic traffic is kept out of the viewer baseline instead of averaged into it, and it is
+  told apart by the header a client sent rather than by the free-text device name glued in front of
+  it - a viewer who named a screen "Roku test box" is a viewer;
+* the ROADMAP "Teraz 1" count and the calibration permission are two numbers: a platform reaches
+  30 real sessions by counting them, a cohort reaches them by measuring one build, and the first
+  never grants what the second withholds;
 * the payload carries no device id, session id, IP, user agent, film id or title.
 
 Correlation, platform inference and the stalls-per-hour definition are delegated to the
@@ -61,11 +66,18 @@ from resolver.playback_session_diagnostics import (
 #: ``report_format`` instead of a claimed v2, because ``counters_evidence`` and
 #: ``shared_identifier_sessions`` were added and because ``stalls_per_hour`` is ``None`` for a
 #: cohort nobody measured.
-REPORT_SHAPE = "playback-measurement/2"
+#: ``/3`` because ``duration_definition`` now follows the version it was derived from (a build
+#: retracted to ``unknown`` leaves no ``watched_only`` label behind), because the origin split reads
+#: the header frame rather than the free-text login label, and because the two gate questions are
+#: published apart: ``totals.clients_at_min`` became ``totals.calibratable_cohorts`` and the
+#: per-platform read of ROADMAP "Teraz 1" is the new ``totals.platform_gate``.
+REPORT_SHAPE = "playback-measurement/3"
 
 #: ROADMAP "Teraz 1": >=30 sessions with a non-NULL denominator per client, and the stop
 #: rule that follows from it ("jeśli w oknie nie uzbiera się >=30 sesji TV, nie kalibrować
-#: bufora").
+#: bufora"). One threshold, two questions: answered per platform in ``totals.platform_gate`` and
+#: per cohort in ``totals.calibratable_cohorts``, because a platform can only reach the count by
+#: adding builds that were never comparable.
 MIN_DENOMINATED_SESSIONS = 30
 #: ROADMAP "Następnie 2": >=90 % of playback events carry a session identifier.
 MIN_SESSION_ID_COVERAGE = 0.90
@@ -364,8 +376,15 @@ def origin_of(user_agent: Any) -> str:
     The user agent is the one provenance signal the released schema keeps, so it is the
     only basis for the split; anything that is neither a known client family nor a known
     harness stays ``unknown`` rather than being assumed real.
+
+    Only the header frame of that column is read, for the same reason a login label may not donate
+    a version or a platform (cross-result §5 B4): ``device_name`` is free text a person types at
+    login, and a viewer who named a screen "Roku test box" is a viewer. A harness is still
+    separated by its own transport - every automation in this repository posts ``python-requests``
+    or ``python-httpx``, which survives the split - and a label carried with no header at all
+    leaves nothing else to read, so it still classifies on its own wording.
     """
-    ua = _lower(user_agent)
+    ua = _stated_ua(user_agent)
     if not ua:
         return "unknown"
     if any(token in ua for token in SYNTHETIC_TOKENS):
@@ -682,9 +701,12 @@ def _recover_session_version(session: dict[str, Any],
         session["client_version"] = "unknown"
         session["version_source"] = "conflict"
     session["version_provenance"] = provenance
-    if session["client_version"] != "unknown":
-        session["duration_definition"] = duration_definition(
-            session["platform"], session["client_version"])
+    # Which quantity the denominator measures travels with the build it was read off, so it is
+    # recomputed here rather than kept from the label the version still had on entry: a session
+    # whose build was retracted to ``unknown`` may not publish ``watched_only``, because that
+    # definition is a claim about a release this cohort no longer attributes itself to.
+    session["duration_definition"] = duration_definition(
+        session["platform"], session["client_version"])
 
 
 def measurement_sessions(
@@ -1056,18 +1078,22 @@ def _cohort_block(sessions: list[dict[str, Any]], label: dict[str, Any]) -> dict
     }
 
 
+def _release_side(session: dict[str, Any], cutover_epoch: Optional[float]) -> Optional[str]:
+    """Which side of the release instant a session falls on, or ``None`` when none was named."""
+    if cutover_epoch is None or session.get("ts_epoch") is None:
+        return None
+    return "after" if session["ts_epoch"] >= cutover_epoch else "before"
+
+
 def _cohort_label(session: dict[str, Any], cutover_epoch: Optional[float]) -> dict[str, Any]:
-    label = {
+    return {
         "client_platform": session["platform"],
         "client_version": session["client_version"],
         "version_source": session["version_source"],
         "origin": session["origin"],
         "report_format": session["report_format"],
-        "release_side": None,
+        "release_side": _release_side(session, cutover_epoch),
     }
-    if cutover_epoch is not None and session.get("ts_epoch") is not None:
-        label["release_side"] = "after" if session["ts_epoch"] >= cutover_epoch else "before"
-    return label
 
 
 def _cohort_ref(cohort: dict[str, Any]) -> str:
@@ -1218,11 +1244,23 @@ def build_report(
             "min_denominated_sessions": MIN_DENOMINATED_SESSIONS,
             "min_session_id_coverage": MIN_SESSION_ID_COVERAGE,
             "max_single_device_share": MAX_DEVICE_SHARE,
+            # The two 30s in this report are two different questions, and one number cannot answer
+            # both: the roadmap counts a platform's sessions, a buffer parameter needs one
+            # comparable cohort. Each is published under its own name.
+            "platform_gate": (f"ROADMAP \"Teraz 1\": >= {MIN_DENOMINATED_SESSIONS} real (viewer) "
+                              "sessions with a non-NULL denominator per client platform inside one "
+                              "release side of this window; answered by totals.platform_gate, which "
+                              "is a count and not by itself a licence to calibrate, and which a "
+                              "bounded read (row_counts.truncated) reports as a floor"),
+            "calibration_rule": (f"a single cohort of >= {MIN_DENOMINATED_SESSIONS} denominated "
+                                 "sessions of one client build may calibrate the buffer; the sum of "
+                                 "several cohorts may not, so totals.calibratable_cohorts stays "
+                                 "cohort-shaped"),
             "stop_rule": (f"a client cohort under {MIN_DENOMINATED_SESSIONS} sessions with a "
                           "denominator may not calibrate the buffer or be compared to "
                           "another cohort"),
         },
-        "totals": _window_totals(inside, cohorts, quality_rows, sample_rows),
+        "totals": _window_totals(inside, cohorts, quality_rows, sample_rows, cutover_epoch),
         "background": context,
         "cohorts": cohorts,
         "comparability": _comparability(cohorts),
@@ -1235,9 +1273,65 @@ def build_report(
     }
 
 
+def _platform_gate(sessions: Sequence[dict[str, Any]],
+                   cutover_epoch: Optional[float]) -> list[dict[str, Any]]:
+    """The ROADMAP "Teraz 1" question, asked the way the roadmap writes it: per platform.
+
+    „≥30 sesji TV i ≥30 web z nie-NULL mianownikiem" counts the sessions of a platform, so a
+    platform that split 25/20 across two builds has met it. That is deliberately *not* the
+    calibration permission, which lives per cohort in ``totals.calibratable_cohorts``: 45 sessions
+    measured on two different quantities is a count, never one figure to read a buffer parameter
+    off, and adding cohorts is what would turn it into one.
+
+    Counted off the session rows rather than by summing cohort counters, deduplicated on the
+    released ``(device_id, session_id)`` key, held apart by release side so two periods of one
+    window are never glued, and restricted to ``viewer`` origin so neither harness traffic nor a
+    session whose carrier cannot be read contributes. What the filter dropped is published beside
+    the number it dropped.
+    """
+    grouped: dict[tuple[str, Optional[str]], list[dict[str, Any]]] = {}
+    for row in sessions:
+        grouped.setdefault((row["platform"], _release_side(row, cutover_epoch)), []).append(row)
+    gate = []
+    for (platform, side), rows in sorted(grouped.items(),
+                                         key=lambda item: (str(item[0][0]), str(item[0][1]))):
+        unique = {(_text(row["device_id"]), _text(row["session_id"])): row for row in rows}
+        denominated = {key: row for key, row in unique.items() if row.get("denominator_ms")}
+        real = {key: row for key, row in denominated.items() if row["origin"] == "viewer"}
+        devices: dict[str, int] = {}
+        for row in real.values():
+            devices[_text(row["device_id"])] = devices.get(_text(row["device_id"]), 0) + 1
+        share = _ratio(max(devices.values()) if devices else 0, len(real))
+        definitions = _distribution(row["duration_definition"] for row in real.values())
+        bases = _distribution(row["denominator_basis"] for row in real.values())
+        gate.append({
+            "client_platform": platform,
+            "release_side": side,
+            "sessions": len(unique),
+            "denominated_sessions": len(denominated),
+            "denominated_viewer_sessions": len(real),
+            "min_denominated_sessions": MIN_DENOMINATED_SESSIONS,
+            "at_least_min": len(real) >= MIN_DENOMINATED_SESSIONS,
+            # How much of the platform's denominator count the viewer rule refused, so a
+            # gate that does not pass can be told apart from a window nobody used.
+            "denominated_sessions_not_viewer": len(denominated) - len(real),
+            "devices": len(devices),
+            "largest_device_share": share,
+            "single_device_risk": None if share is None else share > MAX_DEVICE_SHARE,
+            # The build mix behind the count: the gate is per platform, the cohorts are not.
+            "client_versions": _distribution(row["client_version"] for row in real.values()),
+            "duration_definitions": definitions,
+            "denominator_bases": bases,
+            "single_duration_definition": len(definitions) == 1,
+            "single_denominator_basis": len(bases) == 1,
+        })
+    return gate
+
+
 def _window_totals(sessions: Sequence[dict[str, Any]], cohorts: Sequence[dict[str, Any]],
                    quality_rows: Sequence[dict[str, Any]],
-                   sample_rows: Sequence[dict[str, Any]]) -> dict[str, Any]:
+                   sample_rows: Sequence[dict[str, Any]],
+                   cutover_epoch: Optional[float]) -> dict[str, Any]:
     viewer = [row for row in sessions if row["origin"] != "synthetic"]
     denominator_ms = _sum_stated([row["denominator_ms"] for row in sessions
                                   if row.get("denominator_ms")])
@@ -1254,8 +1348,14 @@ def _window_totals(sessions: Sequence[dict[str, Any]], cohorts: Sequence[dict[st
         "denominated_sessions": sum(1 for row in sessions if row.get("denominator_ms")),
         "denominator_hours": round(denominator_ms / 3_600_000.0, 4) if denominator_ms else None,
         "cohorts": len(cohorts),
-        "clients_at_min": sorted({cohort["client_platform"] for cohort in cohorts
-                                  if cohort["denominated_sessions_at_least_min"]}),
+        # The roadmap gate, per platform and release side, and the calibration permission, per
+        # cohort. Two different numbers on purpose: only the second one licenses a parameter.
+        "platform_gate": _platform_gate(sessions, cutover_epoch),
+        # Per cohort, per build, and only of real viewers: a harness that flooded one window with
+        # 300 sessions of a stated build would pass the count above and is refused here.
+        "calibratable_cohorts": sorted(_cohort_ref(cohort) for cohort in cohorts
+                                       if cohort["denominated_sessions_at_least_min"]
+                                       and cohort["origin"] == "viewer"),
     }
 
 
