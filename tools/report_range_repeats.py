@@ -18,9 +18,29 @@ and how the repeats split between within-task retries and across-task overlap.
 the resolver's existing ``transfer_metrics {json}`` lines and prints the bytes sharing
 saved and their share of would-be provider traffic, per ``run_id``, from ``delta``. With
 no ledger counters in those lines (an older release), with a hole in ``seq``, with a
-mixed or empty window, or with savings that carry no task identity, it prints NO DATA
-and the reason instead of a number, and it never estimates a saving from
-``client_bytes - provider_payload_bytes``.
+mixed or empty window, with savings that carry no task identity, or with a booked total
+the delivered traffic cannot account for, it prints NO DATA and the reason instead of a
+number, and it never estimates a saving from ``client_bytes - provider_payload_bytes``.
+
+What that booked total really measures, because the two readings differ:
+``shared_fetch_saved_bytes`` is GROSS - one block per reader a paid trip served - and it
+counts every avoided request whether or not the run also paid for bytes nobody received.
+The NET reduction of provider traffic is bounded by ``client_bytes - provider_payload_bytes``
+(what arrived at a client minus what Telegram actually sent). When a window re-fetches a
+block after eviction, or reads ahead further than anybody demands, the gross figure is
+larger than the net one by exactly that payload, and the periodic log has nothing to say
+about whether the payload would have been fetched without sharing either. So a booked
+total above the delivered-minus-payload gap is refused rather than published, and a total
+at or below it is published unchanged (it is then conservative: an ordinary cache hit is
+delivered but never booked, which widens the gap without adding savings). What cannot be
+inferred from these lines in either case: that every booked block would really have been
+requested again without sharing, how much of the paid payload was waste, and anything per
+material - the ledger is role-wide and has no material key.
+
+The bound is applied to ``playback`` and ``background`` with each role's own counters, and
+a role whose own traffic contradicts its booking refuses the summed figure too: an ordinary
+cache hit in one role never rescues a contradiction in the other, because the two roles pay
+for their traffic independently.
 
 The four cost layers stay separate and are never summed together: budget
 reservations (usage.json mirror of the pre-charge), local cache reads (disk
@@ -136,13 +156,69 @@ def _savings_total(lines: list[dict], field: str) -> int:
 
 
 def _savings_of(delta: dict) -> Optional[dict]:
-    """``{saved, cross, paid, joins}`` from one window's delta, or None if unusable."""
+    """``{saved, cross, paid, joins, client, excess}`` from one window, or None if unusable."""
     if any(field not in delta for field in SAVINGS_FIELDS):
         return None
     return {"joins": int(delta["shared_fetch_joins"] or 0),
             "saved": int(delta["shared_fetch_saved_bytes"] or 0),
             "cross": int(delta["shared_fetch_cross_task_bytes"] or 0),
-            "paid": int(delta.get("provider_payload_bytes") or 0)}
+            "paid": int(delta.get("provider_payload_bytes") or 0),
+            "client": (None if "client_bytes" not in delta
+                       else int(delta["client_bytes"] or 0)),
+            # Payload the counters prove no client ever received, so it is the only part
+            # of a booked saving that provider traffic can blame on anything but sharing.
+            "excess": int(delta.get("evicted_unused_bytes") or 0)
+                      + int(delta.get("provider_dropped_bytes") or 0)}
+
+
+def _fold(blocks: list[dict]) -> dict:
+    """Sum per-window blocks, keeping an unknown ``client_bytes`` unknown."""
+    folded = {key: sum(block[key] for block in blocks)
+              for key in ("joins", "saved", "cross", "paid", "excess")}
+    folded["client"] = (None if any(block["client"] is None for block in blocks)
+                        else sum(block["client"] for block in blocks))
+    return folded
+
+
+def _raw_counters(total: dict) -> dict:
+    """The counters a refusal still publishes: NO DATA never hides what was booked."""
+    return {"shared_fetch_joins": total["joins"],
+            "shared_fetch_saved_bytes": total["saved"],
+            "shared_fetch_saved_bytes_gb": _gb(total["saved"]),
+            "shared_fetch_cross_task_bytes": total["cross"],
+            "provider_payload_bytes": total["paid"],
+            "client_bytes": total["client"],
+            "provider_payload_never_delivered_bytes": total["excess"],
+            "net_traffic_gap_bytes": (None if total["client"] is None
+                                      else total["client"] - total["paid"])}
+
+
+def _gross_net_refusal(total: dict) -> Optional[str]:
+    """Why these counters cannot carry a percentage, or ``None`` if they can.
+
+    Booked savings are GROSS (one block per reader a paid trip served) while the net
+    reduction of provider traffic is bounded by ``client - paid``; see the module
+    docstring. Above the bound the log cannot say which of the two the percentage would
+    be read against, and it is not a measured zero either, so the figure is refused -
+    never clamped, because a clamp would publish the bound as if it were a measurement.
+    """
+    client, saved, paid, excess = total["client"], total["saved"], total["paid"], total["excess"]
+    if client is None:
+        return ("a periodic window carried no client_bytes, so the booked savings cannot "
+                "be bounded by delivered traffic")
+    gap = saved - (client - paid)
+    if gap <= 0:
+        return None
+    booked = f"{saved} B booked over {total['joins']} joins against {client} B delivered " \
+             f"and {paid} B paid"
+    if excess >= gap:
+        return (f"{booked}: this run can be shown to have avoided at most {client - paid} B, "
+                f"and the {gap} B difference is provider payload no client received ({excess} B "
+                f"counted as re-fetched, unused or dropped), so the booked total is gross where "
+                f"the percentage claims net traffic - this window re-fetched shared blocks")
+    return (f"{booked}: {gap} B above the delivered-minus-payload bound, and {gap - excess} B of "
+            f"it beyond every payload these counters show nobody received, so this booking has "
+            f"no explanation at all")
 
 
 def _gb(value: int) -> float:
@@ -218,11 +294,18 @@ def _role_blocks(ordered: list[dict], role: str) -> Optional[list[dict]]:
         snapshot = line.get(role) or {}
         if any(field not in snapshot for field in SAVINGS_FIELDS):
             return None
+        if "client_bytes" not in snapshot:
+            return None  # without delivered traffic the bound below cannot be computed
         current = {key: int(snapshot[field] or 0) for key, field in
                    (("joins", "shared_fetch_joins"),
                     ("saved", "shared_fetch_saved_bytes"),
                     ("cross", "shared_fetch_cross_task_bytes"),
-                    ("paid", "provider_payload_bytes"))}
+                    ("paid", "provider_payload_bytes"),
+                    ("client", "client_bytes"))}
+        # Both excess fields ride on the same periodic record (the 0.8.8 counters predate
+        # the ledger), read leniently so a trimmed or hand-written line cannot crash a report.
+        current["excess"] = (int(snapshot.get("evicted_unused_bytes") or 0)
+                             + int(snapshot.get("provider_dropped_bytes") or 0))
         if any(value < 0 for value in current.values()) or (
                 previous is not None and any(current[k] < previous[k] for k in current)):
             return None  # counters went backwards inside one run: not a series
@@ -264,43 +347,64 @@ def _trustworthy_series(lines: list[dict]) -> tuple[list[int], list[dict], list[
     return seen, blocks, ordered, None
 
 
-def savings_from_series(lines: list[dict]) -> dict:
-    """Fold one ``run_id``'s periodic deltas into the sharing-savings statement.
+def _role_savings(ordered: list[dict]) -> tuple[dict, list[str]]:
+    """Per-role statements, and the roles whose own traffic contradicts their booking.
 
-    Only ``delta`` windows are summed (``cumulative`` is since process start, so adding
-    it across lines would multiply the same bytes) and ``client_bytes`` is never the
-    denominator, because it also counts cache hits.
+    A role is bounded by its own counters: background prewarm cannot borrow playback's
+    delivered bytes and a viewer cannot hide behind automation traffic, so roles that
+    never appear in these lines stay unmeasured instead of propping one another up.
     """
-    seen, blocks, ordered, refusal = _trustworthy_series(lines)
-    if refusal:
-        return _no_data(refusal)
-    total = {key: sum(block[key] for block in blocks)
-             for key in ("joins", "saved", "cross", "paid")}
-    raw = {"shared_fetch_joins": total["joins"],
-           "shared_fetch_saved_bytes": total["saved"],
-           "shared_fetch_cross_task_bytes": total["cross"],
-           "provider_payload_bytes": total["paid"]}
-    if total["cross"] > total["saved"]:
-        return _no_data("cross-task bytes exceed saved bytes: mixed or partial sources",
-                        **raw)
-    if total["paid"] + total["saved"] <= 0:
-        return _no_data("no provider payload and no booked saving in this window: "
-                        "there is nothing to divide", **raw)
-    out = _share(total)
-    out["lines"] = len(blocks)
-    out["seq"] = [seen[0], seen[-1]]
-    roles = {}
+    roles, contradicting = {}, []
     for role in SAVINGS_ROLES:
         buckets = _role_blocks(ordered, role)
         if buckets is None:
             roles[role] = _no_data("role counters absent or non-monotonic in these lines")
             continue
-        role_total = {k: sum(b[k] for b in buckets) for k in
-                      ("joins", "saved", "cross", "paid")}
-        if role_total["paid"] + role_total["saved"] <= 0:
-            roles[role] = _no_data("no provider payload and no booked saving for this role")
+        total = _fold(buckets)
+        raw = _raw_counters(total)
+        if total["paid"] + total["saved"] <= 0:
+            roles[role] = _no_data("no provider payload and no booked saving for this role",
+                                   **raw)
             continue
-        roles[role] = _share(role_total)
+        reason = _gross_net_refusal(total)
+        if reason:
+            roles[role] = _no_data(reason, **raw)
+            contradicting.append(role)
+            continue
+        roles[role] = _share(total)
+    return roles, contradicting
+
+
+def savings_from_series(lines: list[dict]) -> dict:
+    """Fold one ``run_id``'s periodic deltas into the sharing-savings statement.
+
+    Only ``delta`` windows are summed (``cumulative`` is since process start, so adding
+    it across lines would multiply the same bytes) and ``client_bytes`` is never the
+    denominator, because it also counts cache hits. It is the bound instead: the summed
+    series is published only while the booked total stays inside delivered traffic minus
+    paid traffic, which is the whole gross/net question of this report.
+    """
+    seen, blocks, ordered, refusal = _trustworthy_series(lines)
+    if refusal:
+        return _no_data(refusal)
+    total = _fold(blocks)
+    raw = _raw_counters(total)
+    roles, contradicting = _role_savings(ordered)
+    reason = _gross_net_refusal(total)
+    if reason is None and contradicting:
+        reason = ("role " + " and ".join(contradicting) + " books more than its own delivered "
+                  "bytes minus its own provider payload, and independent roles never "
+                  "compensate each other: the summed figure is not a measured percentage")
+    if reason is None and total["cross"] > total["saved"]:
+        reason = "cross-task bytes exceed saved bytes: mixed or partial sources"
+    if reason is None and total["paid"] + total["saved"] <= 0:
+        reason = ("no provider payload and no booked saving in this window: there is nothing "
+                  "to divide")
+    if reason:
+        return _no_data(reason, roles=roles, **raw)
+    out = _share(total)
+    out["lines"] = len(blocks)
+    out["seq"] = [seen[0], seen[-1]]
     out["roles"] = roles
     return out
 
