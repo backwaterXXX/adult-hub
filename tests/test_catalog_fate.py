@@ -41,10 +41,19 @@ class CatalogFateCase(PgTestCase):
                 " ON CONFLICT (canonical_id) DO NOTHING",
                 (canonical_id, name, list(search), videos))
 
-    def _credit(self, video_id, name, position=0):
+    def _credit(self, video_id, name, position=None):
+        """One credit on one film, at the next free slot.
+
+        ``video_performers_video_id_position_key`` is unique on ``(video_id, position)``,
+        so a fixed position would silently swallow a film's second credit.
+        """
         with self.conn:
             self.conn.execute("INSERT INTO videos (id) VALUES (%s) ON CONFLICT DO NOTHING",
                               (video_id,))
+            if position is None:
+                position = int(self.conn.execute(
+                    "SELECT COALESCE(max(position), -1) + 1 FROM video_performers"
+                    " WHERE video_id = %s", (video_id,)).fetchone()[0])
             self.conn.execute(
                 "INSERT INTO video_performers (video_id, performer_name, position)"
                 " VALUES (%s,%s,%s) ON CONFLICT DO NOTHING", (video_id, name, position))
@@ -247,13 +256,19 @@ class TestAFateRowPerFilmAndCause(CatalogFateCase):
             self.assertIn("add the profile or correct the credit", reason)
 
     def test_dry_run_plans_without_writing_a_row_or_a_cursor(self):
-        summary = file_catalog_fates(self.conn, report=self.report, dry_run=True)
+        """Films nobody filed yet, so the plan has something to plan."""
+        before = {cause: len(self._rows(cause)) for cause in CATALOG_FATE_RULE_IDS}
+        report = self._broken_catalog(splits=("fate38-31", "fate38-32"),
+                                      gaps=("fate38-33", "fate38-34", "fate38-35"))
+        with self.conn:
+            self.conn.execute("DELETE FROM meta WHERE key = %s", (CATALOG_FATE_CURSOR_KEY,))
+        summary = file_catalog_fates(self.conn, report=report, dry_run=True)
         self.assertEqual(summary["filed"], 0)
         self.assertEqual(summary["planned"], 5)
         self.assertTrue(summary["dry_run"])
-        for cause in CATALOG_FATE_RULE_IDS:
-            self.assertEqual(open_catalog_fate_rows(self.conn, cause=cause), 0)
-            self.assertEqual(catalog_fate_cursor(self.conn, cause), "")
+        self.assertEqual({cause: len(self._rows(cause)) for cause in CATALOG_FATE_RULE_IDS},
+                         before)
+        self.assertEqual(automation.catalog_fate_cursors(self.conn), {})
         self.assertIsNone(self.conn.execute("SELECT value FROM meta WHERE key = %s",
                                             (CATALOG_FATE_CURSOR_KEY,)).fetchone())
 
@@ -502,7 +517,8 @@ class TestTheLineEndsTheSilence(CatalogFateCase):
     def test_the_unresolved_view_flags_a_ceiling_as_somebody_elses_call(self):
         report = self._broken_catalog(splits=("fate38-01", "fate38-02"), gaps=("fate38-03",))
         file_catalog_fates(self.conn, report=report, max_open=2)
-        by_cause = {one["cause"]: one for one in unresolved_catalog_fates(self.conn)["causes"]}
+        by_cause = {one["cause"]: one for one in
+                    unresolved_catalog_fates(self.conn, max_open=2)["causes"]}
         self.assertTrue(by_cause["identity_split"]["needs_operator"])
         self.assertFalse(by_cause["credit_unclaimed"]["needs_operator"])
 
