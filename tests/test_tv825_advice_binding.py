@@ -423,7 +423,11 @@ class CapabilitiesRouteTest(unittest.TestCase):
         self.assertEqual(body["advice_scope"], "global")
         self.assertFalse(body["advice_bound"])
         self.assertIsNone(body["advice_item_id"])
-        self.assertEqual(len(body), 11, "8 governor fields plus the 3 binding keys")
+        # road31 T2: the fallback also publishes the byte/time geometry it can stand behind, so the
+        # answer is one consistent document -- 8 governor fields, 3 binding keys, 2 geometry units.
+        self.assertEqual(len(body), 13, "8 governor fields plus the 3 binding keys plus the 2 units")
+        self.assertIn("block_bytes", body)
+        self.assertIn("cache_idle_ttl_seconds", body)
 
 
 if __name__ == "__main__":
