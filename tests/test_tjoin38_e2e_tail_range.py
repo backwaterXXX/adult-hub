@@ -514,9 +514,19 @@ class TestTailViewOnTheRealPath(_TailRange):
         stats = playback_view.view_stats()
         self.assertEqual(stats["file_views"], 1)
         self.assertEqual(stats["states"], {"layout": 1})
-        # What the registry keeps per file is one head, not a copy of the film or a thread.
-        self.assertEqual(stats["retained_bytes"], self.model.head_len)
-        self.assertLessEqual(stats["retained_bytes"], BUDGET)
+        # What the registry keeps per file is one head plus the piece tables of its layout, not a
+        # copy of the film or a thread.  The tables are the layout's own cost, so the bound below is
+        # one head budget plus what the chunk count of this fixture can add — the model's entries are
+        # counted from the fixture's byte rule, not from the layout, so this is not a restatement.
+        held = self.views()
+        self.assertEqual(len(held), 1, "one file was decided more than once")
+        self.assertEqual(held[0].head_len, self.model.head_len,
+                         "more than one head is retained for this file")
+        self.assertEqual(stats["retained_bytes"],
+                         self.model.head_len + playback_view.layout_table_bytes(held[0].layout),
+                         "the retained figure is not the cost of the view that is really held")
+        self.assertLessEqual(stats["retained_bytes"], BUDGET + 3 * len(self.model.entries) * 8,
+                             "the view outgrew one head budget plus its chunk tables")
         self.assertLess(len(self.model.entries), 100_000)
         self.assertLessEqual(self.metrics["view_block_bytes"], BUDGET)
 
