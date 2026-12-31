@@ -24,9 +24,11 @@ This module answers that second question without touching the first one:
 Output is counts only: every bucket carries ``decisions`` and distinct ``films``, and no
 film id, job id, performer name, alias text, cast value, token or verification note is
 ever returned, so a report can be pasted into an incident thread without disclosing a
-person. The read is bounded twice over - by the cohort clamp and by a statement budget -
-and a walk that stopped early says so under ``truncated`` rather than passing a partial
-cohort off as the whole one.
+person. The read is bounded twice over - by the cohort clamp and by a statement budget that
+meters every statement the run sends, the reused dry-run's own included, charged before it
+leaves this module - and a walk that stopped early says so under ``truncated`` rather than
+passing a partial cohort off as the whole one. A section the ceiling refused is reported as
+unread, never as a zero.
 """
 
 from __future__ import annotations
@@ -148,16 +150,23 @@ class _Tally:
                                           key=lambda kv: (-kv[1], kv[0]))}
 
 
+class _BudgetStopped(BaseException):
+    """The ledger has no room left, so this statement was never sent.
+
+    A ``BaseException`` because the gate helpers this run re-uses report their own failures,
+    and a read that was refused is not a gate that was passed: folding one into the other
+    would turn a cost bound into a verdict. Only the owner of the ledger catches it.
+    """
+
+
 class _Budget:
-    """Counts the diagnostic's own reads, so cohort cost is a stated number and not a hope.
+    """Counts the statements the diagnostics send, so cohort cost is a stated number.
 
-    Approximate by design: one unit per grouped read, not one per statement the gate
-    helpers send internally. The exact statement total is the caller's job - the CLI
-    reports it from its read-only guard - because only the connection knows it.
-
-    A read is charged *before* it is issued and refused outright once the ceiling is gone,
-    so ``queries_used`` never overshoots ``max_queries`` and a stopped walk reports what it
-    actually cost rather than a number inflated by the reads it did not make.
+    One unit per statement the run really issues, booked *before* the statement is forwarded
+    and refused outright once the ceiling is gone, so ``queries_used`` is neither an estimate
+    of a larger cost nor a number a nested helper can underspend. A grouped step asks for
+    ``room`` first, which decides whether the step is worth starting at all: a row is walked
+    whole or reported as abandoned, never half-counted as a verdict.
     """
 
     def __init__(self, limit: int) -> None:
@@ -165,16 +174,57 @@ class _Budget:
         self.used = 0
         self.denied = 0
 
-    def spend(self, cost: int = 1) -> bool:
+    def room(self, cost: int = 1) -> bool:
+        """Whether a step needing ``cost`` reads can still be paid for; books nothing."""
         if self.used + cost > self.limit:
             self.denied += 1
             return False
-        self.used += cost
+        return True
+
+    def charge(self) -> bool:
+        """Book one real statement, refusing it before it reaches the database."""
+        if self.used + 1 > self.limit:
+            self.denied += 1
+            return False
+        self.used += 1
         return True
 
     @property
     def exhausted(self) -> bool:
         return self.denied > 0
+
+
+def _statement_head(sql: Any) -> str:
+    """The first word of a statement, the form the read-only guards count in.
+
+    Held instead of the statement itself: a query can carry a film id in its parameters and a
+    diagnostic that keeps what it sent around keeps it too, long after the report was printed.
+    """
+    return " ".join(str(sql).split())[:40].lower()
+
+
+class _MeteredConn:
+    """The only connection the diagnostics hand out, so no read escapes the ledger.
+
+    Every helper this module calls - the reused dry-run, the chain a walked row re-runs, the
+    consent and registry reads - gets this wrapper, so the ceiling binds the statements the
+    nested code issues and not only the ones this module counts by hand. A refused statement
+    is refused before it is forwarded: the run cannot spend a read it was denied.
+    """
+
+    def __init__(self, conn: Any, budget: _Budget) -> None:
+        self._conn = conn
+        self._budget = budget
+        self.statements: list[str] = []
+
+    def execute(self, sql: Any, params: Any = None) -> Any:
+        if not self._budget.charge():
+            raise _BudgetStopped
+        self.statements.append(_statement_head(sql))
+        return self._conn.execute(sql, params)
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._conn, name)
 
 
 def _gate_stage(reason: Any) -> int:
@@ -319,7 +369,7 @@ def _read_consent(conn: Any, *, performer_id: str, video_id: str, channel_name: 
     the earliest refusal is the one returned, so the co-occurring count grows while the
     first-refusal count stays the gate's own.
     """
-    if not budget.spend(3):
+    if not budget.room(3):
         return None
     keys = auto._candidate_channel_keys(str(video_id), channel_name)
     perf, mat, chan_rows = _consent_subjects(conn, performer_id=performer_id,
@@ -422,10 +472,30 @@ def _walk_row(conn: Any, row: tuple, *, budget: _Budget, identity_memo: dict[str
               gallery_memo: dict[tuple[str, str], str | None],
               films: dict[str, int], memoizable: bool, first: _Tally, causes: _Tally,
               stats: dict[str, int]) -> None:
+    """One walked decision, and the ledger's own say in whether it could finish.
+
+    The chain this row replays sends statements of its own, so the meter can refuse one of
+    them halfway through. A row that stopped part-way is booked as abandoned instead of judged
+    on the gates it did reach: a cause this run never read is not a finding about the film, and
+    an agreement computed from half a chain would be the budget's disagreement, not the data's.
+    """
+    try:
+        _walk_row_gates(conn, row, budget=budget, identity_memo=identity_memo,
+                        gallery_memo=gallery_memo, films=films, memoizable=memoizable,
+                        first=first, causes=causes, stats=stats)
+    except _BudgetStopped:
+        stats["walks_incomplete"] = stats.get("walks_incomplete", 0) + 1
+
+
+def _walk_row_gates(conn: Any, row: tuple, *, budget: _Budget,
+                    identity_memo: dict[str, dict[str, Any]],
+                    gallery_memo: dict[tuple[str, str], str | None],
+                    films: dict[str, int], memoizable: bool, first: _Tally, causes: _Tally,
+                    stats: dict[str, int]) -> None:
     """Every gate one stored decision would meet, counted without short-circuit."""
     job_id, video_id, model_version, level, performer_id, support, token = (
         str(row[0]), str(row[1]), row[2], str(row[3]), str(row[4]), row[5], row[6])
-    if not budget.spend(1):   # the film row the gate is judged on
+    if not budget.room(1):   # the film row the gate is judged on
         return
     vrow = conn.execute(_VIDEO_SELECT, (video_id,)).fetchone()
     if vrow is None:
@@ -445,7 +515,7 @@ def _walk_row(conn: Any, row: tuple, *, budget: _Budget, identity_memo: dict[str
                  "performer_resolution": vrow[8]}
     summary = {"level": level or "no_result", "performer_id": performer_id,
                "support": int(support or 0)}
-    if not budget.spend(7):   # the replay and the chain the walk re-runs
+    if not budget.room(7):   # the replay and the chain the walk re-runs
         stats["walks_incomplete"] = stats.get("walks_incomplete", 0) + 1
         return
     shadow = auto.evidence_replay(conn, job_id, model_version, run_token=token, video_id=video_id)
@@ -456,7 +526,7 @@ def _walk_row(conn: Any, row: tuple, *, budget: _Budget, identity_memo: dict[str
         lock=False)
     chain_reason = chain.get("reason")
     first.add(str(chain_reason or "would_apply"), film_key)
-    if not budget.spend(4):
+    if not budget.room(4):
         stats["walks_incomplete"] = stats.get("walks_incomplete", 0) + 1
         return
 
@@ -513,7 +583,7 @@ def _gallery_verdict(conn: Any, performer_id: str, model_version: str | None, *,
     whole-catalogue count by the cohort size for an answer that cannot move inside one
     read-only transaction. Memoizing it is a cost bound, not a different judgement.
     """
-    if not budget.spend(1):
+    if not budget.room(1):
         tally.add("gallery_unread", film_key)
         return None
     key = (str(performer_id), str(model_version or ""))
@@ -558,7 +628,7 @@ def _tally_consistency(chain_reason: Any, stages: list[Any], stats: dict[str, in
 def _veto_gates(conn: Any, *, video_id: str, performer_id: str, alias_keys: set[str],
                 budget: _Budget, tally: _Tally, film_key: int) -> list[str | None]:
     """The two late refusals a person caused: an override, and a claim already turned down."""
-    if not budget.spend(2):
+    if not budget.room(2):
         tally.add("late_gates_unread", film_key)
         return [None, None]
     reasons: list[str | None] = []
@@ -593,7 +663,7 @@ def _confirmation(conn: Any, *, video_row: dict[str, Any], performer_id: str,
     This is where a film is admitted, and the answer arrives as a provider label and a scene
     id that must not be printed - so the outcome is folded into ``confirmation_*`` families.
     """
-    if not budget.spend(3):
+    if not budget.room(3):
         tally.add("confirmation_unread", film_key)
         return None
     confirming_source, conf_err = auto._find_independent_confirmation(
@@ -724,17 +794,18 @@ def cohort_cause_diagnostics(
     The walk stops at the statement budget and reports how far it actually got.
     ``walk=False`` reports the real result alone, cheaply, and says in ``truncated`` that
     the cause numbers are empty because they were not asked for.
+
+    The budget is a ceiling on real reads, taken from the first statement of the run: the
+    connection handed to every helper is metered, so the reused dry-run, the chain a walked
+    row re-runs and the census read are all bound by it, and a step the caller did not pay
+    for is refused before it is issued. A half-read section is reported as unread rather than
+    as a zero, so ``limits.queries_used`` is the run's cost and nothing is a measurement that
+    was never taken.
     """
     window = auto._impact_window(hours)
     clamped = _clamp(limit, MAX_CAUSE_DECISIONS, "limit")
     budget = _Budget(_clamp(max_queries, MAX_QUERY_BUDGET, "max_queries"))
-    # First, and unchanged: what the auto path would really do on this cohort today.
-    actual = auto.dry_run_recent_qualifications(conn, limit=clamped, hours=window, source=source)
-    census = _window_census(conn, window=window, source=source)
-    # Every read this report stands on belongs to its ledger, including the dry-run it reuses:
-    # ``queries_used`` is what the run cost, not what the walk cost. These grouped charges are
-    # estimates of what each step reads, taken before it is issued, so the ceiling holds.
-    budget.spend(2)
+    metered = _MeteredConn(conn, budget)
     first, causes = _Tally(), _Tally()
     stats: dict[str, int] = {}
     films: dict[str, int] = {}
@@ -745,21 +816,45 @@ def cohort_cause_diagnostics(
     memoizable = not (identity.bound_alias_scope_enabled()
                       and identity.identity_link_evidence_enabled()
                       and auto.independent_metadata_evidence_enabled())
+    # First, and unchanged: what the auto path would really do on this cohort today. The step is
+    # planned before it is issued and every statement of it is metered, so a budget too small for
+    # the reused dry-run sends the part it paid for and reports the section as unread.
+    actual: dict[str, Any] = {}
+    census: dict[str, int] = {}
+    if budget.room(2):
+        try:
+            actual = auto.dry_run_recent_qualifications(
+                metered, limit=clamped, hours=window, source=source)
+        except _BudgetStopped:
+            actual = {}
+        if actual and budget.room(1):
+            try:
+                census = _window_census(metered, window=window, source=source)
+            except _BudgetStopped:
+                census = {}
     rows: list[tuple] = []
-    if walk and budget.spend(1):
-        rows = _walk_cohort(conn, window=window, source=source, clamped=clamped)
+    if walk and budget.room(1):
+        rows = _walk_cohort(metered, window=window, source=source, clamped=clamped)
     elif walk:
         stats["cohort_unread"] = 1
     for row in rows:
         if budget.exhausted:
             break
-        _walk_row(conn, row, budget=budget, identity_memo=identity_memo,
+        _walk_row(metered, row, budget=budget, identity_memo=identity_memo,
                   gallery_memo=gallery_memo, films=films, memoizable=memoizable,
                   first=first, causes=causes, stats=stats)
     # An unrequested walk is not a disagreement, so the cohort is only compared when both
     # sides actually ran; the registry census is skipped for the same reason.
-    cohort = _cohort_agreement(rows, list(actual.get("items") or [])) if walk else {}
-    registry = _registry_census(conn) if walk and budget.spend(5) else {}
+    cohort = (_cohort_agreement(rows, list(actual.get("items") or []))
+              if walk and actual else {})
+    registry: dict[str, Any] = {}
+    if walk and budget.room(5):
+        try:
+            registry = _registry_census(metered)
+        except _BudgetStopped:
+            # A registry cut in half would answer "how much proof exists" with the part of
+            # the question this run got to ask, which is not the same number at all.
+            registry = {}
     return _assemble(
         actual=actual, first=first, causes=causes, stats=stats, census=census,
         registry=registry, budget=budget, clamped=clamped, window=window, source=source,
@@ -816,24 +911,29 @@ def _assemble(*, actual: dict[str, Any], first: _Tally, causes: _Tally, stats: d
     evaluated = int(actual.get("evaluated") or 0)
     walked = stats.get("walked", 0)
     items = list(actual.get("items") or [])
+    # An empty section here means the meter refused it, not that the cohort is empty. Those
+    # two answers have to stay apart in the report: a zero an operator can act on is a
+    # measurement, and a zero this run never paid for is not one.
+    verdicts_read = bool(actual)
+    census_read = bool(census)
     return {
         "schema": REPORT_SCHEMA,
         "actual": {key: value for key, value in actual.items() if key != "items"},
         "chain_first_refusal": first.as_dict(),
         "co_occurring_causes": causes.as_dict(),
         "films": {
-            "decisions": evaluated,
+            "decisions": evaluated if verdicts_read else None,
             # The cohort's own films, from the reused dry-run's rows: a number about the data,
             # stable under ``--actual-only`` and under a budget that stopped the walk.
-            "distinct_in_cohort": _cohort_film_count(items),
+            "distinct_in_cohort": _cohort_film_count(items) if verdicts_read else None,
             "walked": walked,
             "distinct_walked": causes.distinct_films(),
-            "decisions_in_window": census["decisions"],
-            "films_in_window": census["films"],
+            "decisions_in_window": census["decisions"] if census_read else None,
+            "films_in_window": census["films"] if census_read else None,
         },
         "truncated": {
-            "cohort_clamped": census["decisions"] > clamped,
-            "decisions_not_walked": max(0, evaluated - walked),
+            "cohort_clamped": census["decisions"] > clamped if census_read else None,
+            "decisions_not_walked": max(0, evaluated - walked) if verdicts_read else None,
             "budget_exhausted": budget.exhausted,
             "rows_abandoned_mid_walk": stats.get("walks_incomplete", 0),
             "cohort_unread": bool(stats.get("cohort_unread", 0)),
@@ -857,6 +957,11 @@ def _assemble(*, actual: dict[str, Any], first: _Tally, causes: _Tally, stats: d
             # An empty registry means "not read" (no walk, or no budget left), never "no
             # proof exists": the two are different answers to an operator's question.
             "proof_registry_read": bool(registry),
+            # The same rule for the two reads the walk stands on. A refused cohort census is
+            # not a window without decisions, and a reused dry-run the meter stopped is not a
+            # cohort the auto path would leave alone.
+            "real_verdicts_read": verdicts_read,
+            "window_census_read": census_read,
             "rows_without_video": stats.get("rows_without_video", 0),
         },
         "writes": False,

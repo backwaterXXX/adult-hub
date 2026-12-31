@@ -19,11 +19,31 @@ from unittest.mock import patch
 
 from common import face_cast_auto as auto
 from common import face_cast_causes as causes
+from common import face_moment_gain as gain
 from pg_helper import PgTestCase, TEST_URL
 from tools import face_cast_dry_run as cli
 
 _STAMP = datetime(2026, 12, 20, tzinfo=timezone.utc)
 _CLEAN_ROW = (True, True, None, "admin", _STAMP)
+
+
+class _CountingConn:
+    """The real connection with a counter on it: what the server was actually asked.
+
+    Deliberately independent of the diagnostics' own ledger - a test that reads the ledger back
+    to itself proves nothing about the statements a nested helper sent.
+    """
+
+    def __init__(self, conn: Any) -> None:
+        self._conn = conn
+        self.heads: list[str] = []
+
+    def execute(self, sql: Any, params: Any = None):
+        self.heads.append(" ".join(str(sql).split())[:60].lower())
+        return self._conn.execute(sql, params)
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._conn, name)
 
 
 def _bucket(report: dict, section: str, code: str) -> dict[str, int]:
@@ -140,14 +160,40 @@ class CauseVocabularyTest(unittest.TestCase):
                          ["conflicting_metadata_sources", "no_independent_confirmation"])
 
     def test_a_budget_never_reports_more_reads_than_it_allowed(self):
+        """Two separate jobs: planning a step, and booking a statement that was really sent."""
         budget = causes._Budget(3)
-        self.assertTrue(budget.spend(2))
-        self.assertFalse(budget.spend(2), "the read is refused, not issued and then counted")
-        self.assertTrue(budget.spend(1))
-        self.assertEqual(budget.used, 3)
-        self.assertEqual(budget.denied, 1)
+        self.assertTrue(budget.room(2), "a step that fits the ceiling is planned")
+        self.assertFalse(budget.room(2), "a step past the ceiling is refused, not shrunk")
+        self.assertTrue(budget.charge())
+        self.assertEqual(budget.used, 1, "planning books nothing: a gate that never fired is free")
+        self.assertTrue(budget.room(2))
+        self.assertFalse(budget.room(3), "the last unit of the ceiling buys one statement")
+        self.assertEqual(budget.denied, 2)
         self.assertTrue(budget.exhausted, "a refused read is what stops a walk, not a full ledger")
         self.assertFalse(causes._Budget(1).exhausted)
+
+    def test_the_meter_charges_before_the_statement_reaches_the_database(self):
+        """The ceiling is a property of the connection, so no helper can hand-write past it."""
+        sent: list[str] = []
+
+        class Recorder:
+            marker = "passthrough"
+
+            def execute(self, sql, params=None):
+                sent.append(str(sql))
+                return "cursor"
+
+        budget = causes._Budget(2)
+        conn = causes._MeteredConn(Recorder(), budget)
+        self.assertEqual(conn.execute("SELECT 1"), "cursor")
+        self.assertEqual(conn.execute("WITH fresh AS (SELECT 1) SELECT 1"), "cursor")
+        with self.assertRaises(causes._BudgetStopped):
+            conn.execute("SELECT 3")
+        self.assertEqual(sent, ["SELECT 1", "WITH fresh AS (SELECT 1) SELECT 1"],
+                         "the refused statement never reached the server")
+        self.assertEqual(budget.used, 2, "the ledger is the count of statements that went out")
+        self.assertEqual(conn.statements, ["select 1", "with fresh as (select 1) select 1"])
+        self.assertEqual(conn.marker, "passthrough", "the meter only intercepts execute")
 
     def test_a_walk_that_stops_earlier_than_the_chain_is_a_divergence(self):
         stats: dict[str, int] = {}
@@ -652,6 +698,12 @@ class CauseWalkTest(PgTestCase):
                          {"decisions": 2, "films": 2})
         self.assertEqual(codes["cast_empty"], {"decisions": 2, "films": 2})
 
+    def _paid(self, **kw: Any) -> tuple[dict[str, Any], int]:
+        """The report, and the number of statements the server really saw."""
+        counter = _CountingConn(self.conn)
+        report = causes.cohort_cause_diagnostics(counter, **kw)
+        return report, len(counter.heads)
+
     def test_clamp_and_budget_are_reported_instead_of_hidden(self):
         self._two_films()
         tight = causes.cohort_cause_diagnostics(self.conn, limit=1)
@@ -661,32 +713,136 @@ class CauseWalkTest(PgTestCase):
         self.assertEqual(tight["films"]["decisions"], 1)
         self.assertEqual(tight["limits"]["max_decisions"], causes.MAX_CAUSE_DECISIONS)
 
-        starved = causes.cohort_cause_diagnostics(self.conn, limit=10, max_queries=3)
+        # A ceiling below the reused dry-run's own first two statements refuses the section
+        # before it selects: the run costs nothing and says it read nothing.
+        starved, sent = self._paid(limit=10, max_queries=1)
+        self.assertEqual(sent, 0)
+        self.assertEqual(starved["limits"]["queries_used"], 0)
+        self.assertEqual(starved["actual"], {})
         self.assertTrue(starved["truncated"]["budget_exhausted"])
+        self.assertTrue(starved["truncated"]["cohort_unread"])
         self.assertEqual(starved["films"]["walked"], 0)
-        self.assertEqual(starved["films"]["decisions"], 2)
-        self.assertGreaterEqual(starved["truncated"]["decisions_not_walked"], 1)
-        self.assertEqual(starved["data_availability"]["proof_registry"], {})
-        self.assertIs(starved["data_availability"]["proof_registry_read"], False)
-        self.assertFalse(starved["truncated"]["cohort_unread"])
-        # The ledger is a ceiling the run respects, not a count it may overshoot: every read
-        # is charged before it is issued, so ``queries_used`` can never exceed the budget the
-        # caller asked for and a report cannot hide a cost behind a rounding margin.
-        used = starved["limits"]["queries_used"]
-        self.assertLessEqual(used, starved["limits"]["max_queries"])
-        self.assertEqual(used, starved["limits"]["max_queries"])
 
-        # A budget that dies inside a row says which rows it abandoned, and refuses to compare
-        # a partial cause list against the chain - that disagreement would be the budget's.
-        midrow = causes.cohort_cause_diagnostics(self.conn, limit=10, max_queries=12)
-        self.assertTrue(midrow["truncated"]["budget_exhausted"])
-        self.assertEqual(midrow["films"]["walked"], 1)
-        self.assertEqual(midrow["truncated"]["rows_abandoned_mid_walk"], 1)
-        self.assertEqual(midrow["consistency"]["not_compared"], 1)
-        self.assertEqual(midrow["consistency"]["checked"], 0)
-        self.assertEqual(_decisions(midrow["chain_first_refusal"]), 1,
-                         "the chain answer the run paid for is still reported")
-        self.assertLessEqual(midrow["limits"]["queries_used"], midrow["limits"]["max_queries"])
+        # The numbers a starved run never measured are absent, not zero: an operator reading
+        # ``decisions: 0`` would conclude the cohort is empty, which this run does not know.
+        for key in ("decisions", "distinct_in_cohort", "decisions_in_window", "films_in_window"):
+            self.assertIsNone(starved["films"][key], key)
+        for key in ("cohort_clamped", "decisions_not_walked"):
+            self.assertIsNone(starved["truncated"][key], key)
+        for key in ("real_verdicts_read", "window_census_read", "proof_registry_read"):
+            self.assertIs(starved["data_availability"][key], False, key)
+        self.assertEqual(starved["chain_first_refusal"], {})
+        self.assertEqual(starved["co_occurring_causes"], {})
+        self.assertEqual(causes.report_violations(starved), [],
+                         "nulls and codes only: an unread section still passes the emission guard")
+
+    def test_the_ledger_is_the_number_of_statements_the_database_really_saw(self):
+        """budget53 F1: ``queries_used`` is the run's cost, measured at the server."""
+        self._two_films()
+        for ceiling in (1, 2, 3, 5, 9, 17, 33, 65, 200,
+                        causes.DEFAULT_QUERY_BUDGET, causes.MAX_QUERY_BUDGET):
+            with self.subTest(ceiling=ceiling):
+                report, sent = self._paid(limit=10, max_queries=ceiling)
+                self.assertEqual(report["limits"]["queries_used"], sent,
+                                 "the ledger counts the statements that went out, no more, no less")
+                self.assertLessEqual(sent, ceiling, "no ceiling may be overshot by one statement")
+                self.assertLessEqual(report["films"]["walked"], 2)
+                availability = report["data_availability"]
+                if not availability["real_verdicts_read"]:
+                    self.assertIsNone(report["films"]["decisions"])
+                    self.assertIsNone(report["truncated"]["decisions_not_walked"])
+                    self.assertEqual(report["actual"], {})
+                if not availability["window_census_read"]:
+                    self.assertIsNone(report["films"]["decisions_in_window"])
+                    self.assertIsNone(report["truncated"]["cohort_clamped"])
+                if not availability["proof_registry_read"]:
+                    self.assertEqual(availability["proof_registry"], {})
+                self.assertEqual(causes.report_violations(report), [])
+                self.assertFalse(report["writes"])
+
+        # The whole run at the largest allowed ceiling: it finishes, and its cost is a number of
+        # real statements rather than the grouped estimate the ledger used to keep.
+        full, total = self._paid(limit=10, max_queries=causes.MAX_QUERY_BUDGET)
+        self.assertFalse(full["truncated"]["budget_exhausted"])
+        self.assertEqual(full["films"]["walked"], 2)
+        self.assertEqual(full["consistency"]["checked"], 2)
+        self.assertLess(total, causes.MAX_QUERY_BUDGET)
+        self.assertEqual(total, full["limits"]["queries_used"])
+
+    def test_the_reused_dry_run_and_the_census_are_metered_from_their_first_select(self):
+        """Neither section is billed after the fact, and neither can outgrow the ceiling."""
+        self._two_films()
+        # The cheap shape: the reused dry-run plus its window census, no walk. Its statement
+        # count is the yardstick every following ceiling is derived from, because the number is
+        # a property of this schema and this cohort, not of the plan the diagnostics guess at.
+        plain, cheap = self._paid(limit=10, walk=False)
+        self.assertEqual(plain["limits"]["queries_used"], cheap)
+        self.assertFalse(plain["truncated"]["budget_exhausted"])
+        self.assertEqual(plain["films"]["decisions"], 2)
+        dry_run_cost = cheap - 1
+        self.assertGreater(dry_run_cost, 2,
+                           "the reused dry-run sends more than the two reads the old ledger billed")
+
+        # One statement short of the reused dry-run: the meter stops it mid-flight, so the
+        # section reads as unread even though the run did pay for statements.
+        report, sent = self._paid(limit=10, max_queries=dry_run_cost - 1)
+        self.assertEqual(sent, dry_run_cost - 1)
+        self.assertEqual(report["limits"]["queries_used"], sent)
+        self.assertFalse(report["data_availability"]["real_verdicts_read"])
+        self.assertIsNone(report["films"]["decisions"])
+        self.assertTrue(report["truncated"]["cohort_unread"])
+
+        # Exactly the dry-run and its census: both sections read, the walk refused before its
+        # first SELECT. The cohort list is the next statement, and this ceiling does not buy it.
+        report, sent = self._paid(limit=10, max_queries=cheap)
+        self.assertEqual(sent, cheap)
+        self.assertTrue(report["data_availability"]["real_verdicts_read"])
+        self.assertTrue(report["data_availability"]["window_census_read"])
+        self.assertTrue(report["truncated"]["cohort_unread"])
+        self.assertEqual(report["films"]["walked"], 0)
+        self.assertEqual(report["films"]["decisions"], 2)
+        self.assertEqual(report["truncated"]["decisions_not_walked"], 2)
+
+        # One more buys the cohort list and nothing after it: the rows are known, unjudged.
+        report, sent = self._paid(limit=10, max_queries=cheap + 1)
+        self.assertEqual(sent, cheap + 1)
+        self.assertEqual(report["films"]["walked"], 0)
+        self.assertEqual(report["truncated"]["rows_abandoned_mid_walk"], 0)
+        self.assertEqual(report["consistency"]["checked"], 0)
+
+    def test_a_walked_row_sends_more_statements_than_the_plan_reserved_for_it(self):
+        """The confirmed bypass: the chain a row replays reads nested helpers of its own."""
+        self._two_films()
+        _, cheap = self._paid(limit=1, walk=False)
+        #: what the grouped ledger priced as one step: the film row plus "the chain".
+        plan_for_a_row = 1 + 7
+        finished = None
+        for slack in range(1, 120):
+            report, sent = self._paid(limit=1, max_queries=cheap + 1 + slack)
+            self.assertEqual(sent, report["limits"]["queries_used"],
+                             "every statement of the chain is on the ledger")
+            self.assertLessEqual(sent, cheap + 1 + slack)
+            if not report["truncated"]["budget_exhausted"]:
+                finished = slack
+                break
+        self.assertIsNotNone(finished, "no ceiling under 120 statements finished the run")
+        self.assertGreater(finished, plan_for_a_row,
+                           "if a row fits the plan's reservation, the bypass this test pins is gone")
+
+        # Inside a row the ceiling still binds: the walk stops at a gate and books the row as
+        # abandoned rather than comparing half a chain against the gate's answer. The plan gate
+        # refuses the chain step *before* it sends, so those statements are never issued.
+        report, sent = self._paid(limit=1, max_queries=cheap + 5)
+        self.assertEqual(sent, cheap + 2, "the refused step sent nothing of itself")
+        self.assertEqual(report["films"]["walked"], 1)
+        self.assertEqual(report["truncated"]["rows_abandoned_mid_walk"], 1)
+        self.assertEqual(report["consistency"]["not_compared"], 1)
+        self.assertEqual(report["consistency"]["checked"], 0)
+        self.assertEqual(report["consistency"]["diverged"], 0)
+        self.assertEqual(report["chain_first_refusal"], {},
+                         "a row the meter stopped is not a row whose chain answer was measured")
+        self.assertEqual(report["films"]["decisions"], 1,
+                         "the cohort facts the run did pay for survive a ceiling cut in the walk")
 
     def test_an_unrequested_walk_says_it_was_not_asked_for(self):
         self._two_films()
@@ -744,6 +900,57 @@ class CauseWalkTest(PgTestCase):
                          f"only read heads may reach the database: {sorted(heads)}")
         self.assertEqual(payload["actual"]["by_reason"], {"mode_off": 2})
         self.assertEqual(before, self._counts())
+
+    def test_the_command_reports_the_same_cost_the_server_saw(self):
+        """The CLI end of the ceiling: ledger, guard and server agree on one number."""
+        self._two_films()
+        stream = io.StringIO()
+        with redirect_stdout(stream):
+            code = cli.main(["--limit", "10", "--budget", "3", "--db-url", TEST_URL])
+        payload = json.loads(stream.getvalue())
+        self.assertEqual(code, 0, stream.getvalue()[:400])
+        self.assertEqual(payload["limits"]["queries_used"], 3,
+                         "three statements were bought, three went out, no fourth")
+        self.assertEqual(payload["execution"]["statements_guarded"], 5,
+                         "the guard passed the metered reads plus SHOW and ROLLBACK")
+        self.assertIs(payload["data_availability"]["real_verdicts_read"], False)
+        self.assertIsNone(payload["films"]["decisions"])
+        self.assertTrue(payload["ok"], "a run that spent its ceiling is still a run that read")
+
+    def test_a_session_that_cannot_end_is_a_report_and_not_a_traceback(self):
+        """A ROLLBACK that raises may not turn the shipped command into a stack trace."""
+        self._two_films()
+        before = self._counts()
+        real_close = gain.close_session
+
+        def dying_close(conn: Any) -> None:
+            # The session is released first: what this stands for is the server or the socket
+            # going away on the way out, not a connection this test leaked.
+            real_close(conn)
+            raise RuntimeError("the session died while ending the transaction")
+
+        stream = io.StringIO()
+        with patch.object(gain, "close_session", dying_close), redirect_stdout(stream):
+            code = cli.main(["--limit", "10", "--db-url", TEST_URL])
+        printed = stream.getvalue()
+        self.assertNotIn("Traceback", printed)
+        payload = json.loads(printed)
+        self.assertEqual(code, 1, printed[:400])
+        self.assertEqual(payload["execution"]["rollback"], "failed")
+        self.assertEqual(payload["execution"]["rollback_error"], "runtime_error")
+        self.assertEqual(payload["error"], "rollback_runtime_error")
+        self.assertEqual(payload["error_origin"], "close_session")
+        self.assertIs(payload["ok"], False)
+        self.assertEqual(payload["mode"], "error")
+        self.assertIs(payload["read_only"], True,
+                      "the reads that ran were inside a session the server declared read only")
+        # The refused statement is on the guard's list and never reached the server, so the
+        # ledger stays one SHOW and one ROLLBACK short of it either way.
+        self.assertEqual(payload["execution"]["statement_heads"]["rollback"], 1)
+        self.assertEqual(payload["execution"]["statements_guarded"],
+                         payload["limits"]["queries_used"] + 2)
+        self.assertEqual(causes.report_violations(payload), [])
+        self.assertEqual(before, self._counts(), "a dying session still wrote nothing")
 
     def test_a_session_that_never_opened_does_not_claim_to_have_been_read_only(self):
         """A bad URL is a report, and an honest one: nothing was read, nothing was guarded."""

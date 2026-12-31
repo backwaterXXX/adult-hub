@@ -35,9 +35,12 @@ Guarantees:
 * no media is fetched, no frame is read, no queue row is filed, no flag or mode is touched,
   no file is written: redirect stdout if you want to keep a report;
 * cost is bounded by ``--limit`` (the cohort clamp the supported dry-run already uses) and
-  ``--budget`` (every read the run makes, the reused dry-run and the window census included; a
-  step is charged before it is issued, so the ledger never exceeds the ceiling). A run that
-  stopped early says so in ``truncated`` instead of presenting a fragment as a cohort.
+  ``--budget`` (every read the run makes, the reused dry-run and the window census included).
+  The ledger counts the statements this run really sends, each booked before it is issued, and
+  the connection the diagnostics read through is the meter - so a helper nested inside the
+  reused dry-run cannot spend a read the caller never granted. A run that stopped early says so
+  in ``truncated`` and marks the section it could not afford unread, rather than presenting a
+  fragment - or a zero it never measured - as a cohort.
 """
 
 from __future__ import annotations
@@ -108,6 +111,7 @@ def build(args) -> dict[str, Any]:
     prologue: list[str] = []
     guarded: ReadOnlyConn | None = None
     session_is_read_only = False
+    rollback_error: str | None = None
     try:
         # Inside the try on purpose. A URL that will not parse or a database that will not
         # answer is a finding the operator has to read as a report; printed as a traceback it
@@ -139,7 +143,14 @@ def build(args) -> dict[str, Any]:
                   "read_only": session_is_read_only}
     finally:
         if guarded is not None:
-            gain.close_session(guarded)
+            # Ending the transaction is the run's last read, and a connection that died during
+            # the diagnostics can refuse it. Left to propagate, that one failure would turn a
+            # report into a traceback - the thing this tool promises not to do - so it is
+            # recorded instead. The helper closes the session on its way out either way.
+            try:
+                gain.close_session(guarded)
+            except Exception as exc:
+                rollback_error = _error_code(exc)
     # Recorded after the rollback, so the statement list is the whole session and the
     # read-only transaction is shown ending rather than being assumed to have ended.
     statements = [*prologue, *(guarded.statements if guarded else [])]
@@ -148,6 +159,20 @@ def build(args) -> dict[str, Any]:
         "statements_guarded": len(guarded.statements) if guarded else 0,
         "statement_heads": _statement_heads(statements),
     }
+    if guarded is not None:
+        # Only a session that existed had an end to confirm; a run that never connected says
+        # nothing about one.
+        report["execution"]["rollback"] = "failed" if rollback_error else "confirmed"
+    if rollback_error:
+        report["execution"]["rollback_error"] = rollback_error
+        if report.get("ok") is True:
+            # The reads this run sent were inside a server-declared read-only transaction, but
+            # whether the server ever saw it end is no longer known, so the run stops calling
+            # itself a success. An earlier finding keeps its own error code.
+            report["ok"] = False
+            report["mode"] = "error"
+            report["error"] = f"rollback_{rollback_error}"
+            report["error_origin"] = "close_session"
     return report
 
 
