@@ -1061,6 +1061,29 @@ TRANSPORT_OFF = "off"
 TRANSPORT_IDENTITY = "identity"
 TRANSPORT_VIEW = "view"
 
+#: The answers the qualification gate gives, in the order it gives them.  An aggregate tally, so an
+#: operator can tell *why* a read was served the stored file without turning the switch on to guess.
+VIEW_QUALIFY_OUTCOMES = ("role", "no-session", "no-total", "no-file-id", "probe", "qualifies")
+
+#: Every reason this module can name for a qualified read that stayed on stored bytes.  The tally
+#: books only these names: a head read that died with a sentence of free text (``tail_view`` quotes
+#: a window length in its own abort messages) is booked as ``other``, so no identifier or byte
+#: count can ride into a log line through a counter.
+VIEW_RAW_REASONS = frozenset({
+    # Chosen before the file was judged: this viewer is already bound, or has no way to read a head.
+    "pinned-identity", "no-blocks", "probe", "registry-full", "pending-abandoned", "veto",
+    "pending-other", "pin-refused", "select-exception",
+    # The decision itself.  ``declined`` stands in for a stored verdict whose reason was never set.
+    "declined", "no-layout-module", "no-block-size", "build-busy",
+    # What the head read learned, or failed to learn.
+    "head-over-request", "head-unavailable", "head-beyond-eof", "head-over-budget", "head-shape",
+    "layout-error", "layout-none", "head-length-drift", "layout-invalid",
+    # The tail adapter's own refusals (``playback_view_tail``).
+    "tail-busy", "tail-error", "tail-refused", "tail-read", "tail-budget", "tail-timeout",
+    "tail-aborted", "tail-loop-closed", "tail-unverified", "tail-head-drift",
+    "other",
+})
+
 
 def _positive_total(total: Any) -> int:
     try:
@@ -1068,6 +1091,49 @@ def _positive_total(total: Any) -> int:
     except (TypeError, ValueError):
         return 0
     return value if value > 0 else 0
+
+
+def _book_qualify(outcome: str) -> None:
+    """Tally one qualification class.  A broken tally costs a number, never a response."""
+    try:
+        from resolver.transfer_metrics import get_transfer_metrics
+
+        get_transfer_metrics().note_mp4_view(outcome)
+    except Exception:  # pragma: no cover - telemetry cannot fail a read
+        _LOGGER.debug("mp4 view qualification tally unavailable", exc_info=True)
+
+
+def _book_raw(reason: str, *, fail_closed: bool = False) -> None:
+    """Tally why one read stayed on stored bytes.
+
+    ``fail_closed`` reads raise instead of serving stored bytes, so they book nothing: a durable
+    binding that could not be reproduced is an error the viewer sees, not a fallback to count.
+    """
+    if fail_closed or not reason:
+        return
+    try:
+        from resolver.transfer_metrics import get_transfer_metrics
+
+        get_transfer_metrics().note_mp4_view_raw(
+            reason if reason in VIEW_RAW_REASONS else "other")
+    except Exception:  # pragma: no cover - telemetry cannot fail a read
+        _LOGGER.debug("mp4 view fallback tally unavailable", exc_info=True)
+
+
+def _stored_reason(view: Optional[FileView], *, blocks: bool = True) -> str:
+    """The tally name for a read served stored bytes while a record of this file is at hand.
+
+    A ``none`` record carries its own verdict; a pending one is either this session's own vetoed or
+    abandoned wait, or a decision another session owns; and a caller without block machinery cannot
+    read a head at all, which is a fact about the caller rather than the file.
+    """
+    if view is None:
+        return "pending-abandoned"
+    if view.state == "none":
+        return view.reason or "declined"
+    if not blocks:
+        return "no-blocks"
+    return "veto" if view.veto else "pending-other"
 
 
 def _binding_keys(*, ref: str, file_key: str, total: Any,
@@ -1078,14 +1144,26 @@ def _binding_keys(*, ref: str, file_key: str, total: Any,
     — a probe role, a background scan, a session the caller never named, a file whose size the
     document does not state — is answered ``None`` and nothing is remembered about it, so the
     transport those reads use is exactly the one that shipped in 0.8.37.
+
+    The switch is read first and nothing is booked when it is off: with the mechanism off this module
+    learns nothing about a read either, so the tally reports an absent measurement rather than a zero
+    (see ``TransferMetrics.mp4_view_record``).  With it on, the reason a read was refused is booked.
     """
     if not view_enabled():
         return None
     session_id, role = _context()
     total_int = _positive_total(total)
-    if not session_id or role != "playback" or not total_int:
+    if role != "playback":
+        _book_qualify("role")
+        return None
+    if not session_id:
+        _book_qualify("no-session")
+        return None
+    if not total_int:
+        _book_qualify("no-total")
         return None
     if not ref or not file_key or int(offset or 0) < 0:
+        _book_qualify("no-file-id")
         return None
     return (session_id, file_identity(ref=ref, file_key=file_key, total=total_int),
             _pin_key(session_id, ref=ref, file_key=file_key, total=total_int), total_int)
@@ -1117,8 +1195,11 @@ def transport_choice(*, ref: str, file_key: str, total: Any, offset: int,
         # no second representation to splice into its playback.
         return TRANSPORT_OFF
     session_id, file_id, pin_key, total_int = keys
+    window = _window(offset, length, total_int)
+    _book_qualify("probe" if window <= SMALL_PROBE_BYTES else "qualifies")
     entry = _REGISTRY.pinned(pin_key, fail_closed=True)
     if entry == _IDENTITY:
+        _book_raw("pinned-identity")
         return TRANSPORT_IDENTITY
     if isinstance(entry, BoundView):
         return TRANSPORT_VIEW
@@ -1128,12 +1209,15 @@ def transport_choice(*, ref: str, file_key: str, total: Any, offset: int,
             return TRANSPORT_VIEW
         # Stored bytes are about to be delivered, so the session is bound here: a decision that
         # settles later must not change what this viewer is already watching.
+        raw_reason = _stored_reason(view, blocks=blocks)
         _REGISTRY.pin(pin_key, _IDENTITY)
+        _book_raw(raw_reason)
         return TRANSPORT_IDENTITY
     if not blocks:
         _REGISTRY.pin(pin_key, _IDENTITY)
+        _book_raw("no-blocks")
         return TRANSPORT_IDENTITY
-    if _window(offset, length, total_int) > SMALL_PROBE_BYTES:
+    if window > SMALL_PROBE_BYTES:
         # A seek into a file this process holds nothing about is not evidence that the viewer started in
         # the stored order: it may be the reconnection of a stream whose view was lost to a restart or an
         # eviction (gate38r B2).  Guessing stored there would splice two byte orders into one playback, so
@@ -1143,6 +1227,7 @@ def transport_choice(*, ref: str, file_key: str, total: Any, offset: int,
     # A probe is answered from the stored file without judging anything: bind the session now so no later
     # decision changes what it is watching.
     _REGISTRY.pin(pin_key, _IDENTITY)
+    _book_raw("probe")
     return TRANSPORT_IDENTITY
 
 
@@ -1229,15 +1314,19 @@ async def _stream_decided_binding(entry: Any, *, session_id: str, file_id: tuple
         _LOGGER.warning("view selection fell back to stored bytes for %s: %s", ref,
                         type(exc).__name__)
         _REGISTRY.pin(pin_key, _IDENTITY)
+        _book_raw("select-exception")
         return None
     if served is None or served.state != "layout":
+        # Every answer that got here already booked its own reason on the way to the decision.
         return None
     if _REGISTRY.pinned(pin_key, fail_closed=True) == _IDENTITY:
         # A second connection of this session was answered from the stored file while this one was
         # waiting for the decision: those bytes went out first, so they are the representation.
+        _book_raw("pinned-identity")
         return None
     if not _REGISTRY.pin(pin_key, served):
         _REGISTRY.pin(pin_key, _IDENTITY)
+        _book_raw("pin-refused")
         return None
     return _stream_view(served, offset=offset, length=length, total=total, fetch=fetch,
                         manager=manager, file_key=file_key, stream_kwargs=stream_kwargs)
@@ -1261,6 +1350,9 @@ async def select_view(*, ref: str, file_key: str, total: int, offset: int,
     session_id, file_id, pin_key, total_int = keys
     entry = _REGISTRY.pinned(pin_key, fail_closed=True)
     if entry == _IDENTITY:
+        # Bound to the stored file after ``transport_choice`` said otherwise: another connection of
+        # this session was answered from it in between, and those bytes are the representation.
+        _book_raw("pinned-identity")
         return None
     offset = int(offset or 0)
     if isinstance(entry, BoundView):
@@ -1346,7 +1438,9 @@ async def _resolved_view(view: Optional[FileView], *, session_id: str, file_id: 
         return view
     # Nothing viewable for this read, so stored bytes go out: bind the session before the first byte,
     # whether the decision is somebody else's business or an unresolved wait of our own.
+    raw_reason = _stored_reason(view)
     _REGISTRY.pin(pin_key, _IDENTITY)
+    _book_raw(raw_reason)
     return None
 
 
@@ -1377,10 +1471,12 @@ async def _decide_head(*, session_id: str, file_id: tuple, pin_key: tuple, ref: 
     # splice this is meant to close.
     if window <= SMALL_PROBE_BYTES:
         _REGISTRY.pin(pin_key, _IDENTITY)
+        _book_raw("probe")
         return None
     view, we_claim = _REGISTRY.claim(file_id, session_id)
     if view is None:
         _REGISTRY.pin(pin_key, _IDENTITY)
+        _book_raw("registry-full")
         return None
     # Bound before the first byte: another connection of this session now follows this decision
     # instead of racing it.
@@ -1428,7 +1524,7 @@ async def _resolve_layout(*, builder, buf: bytearray, status: str, payload_start
         layout, reason = await _ask_builder(builder, bytes(buf[:payload_start]), total, ref)
         if layout is None and reason == BUILD_BUSY:
             # Nothing was learned about the file: its claim goes back, so a later read can decide it.
-            return ("inconclusive", None, 0, "")
+            return ("inconclusive", None, 0, BUILD_BUSY)
         return ("layout", layout, payload_start, reason)
     if status == "rejected":
         layout, source_start, reason = await tail_view.tail_layout(
@@ -1438,7 +1534,7 @@ async def _resolve_layout(*, builder, buf: bytearray, status: str, payload_start
             reason = "head-shape"
         return ("layout", layout, source_start, reason)
     if status in _INCONCLUSIVE_HEAD:
-        return ("inconclusive", None, 0, "")
+        return ("inconclusive", None, 0, status)
     return ("decline", None, 0, status)
 
 
@@ -1467,8 +1563,10 @@ async def _decide(view: FileView, *, file_id: tuple, pin_key: tuple, ref: str, f
     configured = prefix_budget_bytes()
     budget = configured if (full_budget or int(offset or 0) > 0) else min(configured, window)
     if builder is None or block <= 0:
-        return _decline(file_id, view,
-                        "no-layout-module" if builder is None else "no-block-size")
+        reason = "no-layout-module" if builder is None else "no-block-size"
+        _decline(file_id, view, reason)
+        _book_raw(reason, fail_closed=fail_closed)
+        return None
     buf = bytearray()
     try:
         status, payload_start = await _head_prefix(
@@ -1482,12 +1580,18 @@ async def _decide(view: FileView, *, file_id: tuple, pin_key: tuple, ref: str, f
             if fail_closed:
                 _REGISTRY.release(file_id, view)
                 return None
-            return _inconclusive(file_id, view, pin_key)
+            _inconclusive(file_id, view, pin_key)
+            _book_raw(reason)
+            return None
         if outcome != "layout" or layout is None:
-            return _decline(file_id, view, reason)
+            _decline(file_id, view, reason)
+            _book_raw(reason, fail_closed=fail_closed)
+            return None
         proof, reason = await _proof(layout, total, budget, ref, source_start)
         if proof is None:
-            return _decline(file_id, view, reason)
+            _decline(file_id, view, reason)
+            _book_raw(reason, fail_closed=fail_closed)
+            return None
         digest, runs = proof
     except asyncio.CancelledError:
         _REGISTRY.release(file_id, view)
@@ -1509,6 +1613,7 @@ async def _decide(view: FileView, *, file_id: tuple, pin_key: tuple, ref: str, f
         raise ViewBindingError(f"durable view claim conflicted with stored bytes for {ref}")
     if keep_stored:
         _REGISTRY.pin(pin_key, _IDENTITY)
+        _book_raw("veto" if view.veto else "pinned-identity")
     _REGISTRY.publish(file_id, view, state="layout", digest=digest, layout=layout,
                       header=layout.header, spans=runs)
     return None if keep_stored else view

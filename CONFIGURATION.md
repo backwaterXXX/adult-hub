@@ -152,6 +152,17 @@ container.  Only the `resolver` service receives it — the view exists on the r
 alone, and background reads never qualify — and `resolver-standby`, where a stack defines one, inherits
 the value through `extends`.
 
+What the switch decides is published, in aggregate only, on the periodic `transfer_metrics` line as
+`mp4_view`: `qualify` counts reads by the answer the gate gave (`qualifies`, `probe`, `no-session`,
+`role`, `no-total`, `no-file-id`), `raw` counts the named reason a qualified read stayed on the stored
+file (`build-busy`, `registry-full`, `layout-none`, `tail-busy`, …), and `registry` carries the
+retained bytes, view and pin counts that say whether the 96 MiB ceiling or `MAX_BUILDS` is what bounded
+a window. Counts are names and totals — no ids, no file references, no per-request rows. While the
+switch is off nothing is booked and no registry gauge is published, so `mp4_view` is `null`: an absent
+measurement, never a zero. Read it as "this window never looked" rather than "no viewer qualified"; the
+qualification of real sessions with an off switch is what the playback session diagnostics answer
+(`tools/report_playback_measurement.py`), not this counter.
+
 #### Adaptive background resource policy
 
 #### Face analysis pace profile (off by default)
