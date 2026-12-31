@@ -10,6 +10,7 @@ import asyncio
 from collections import OrderedDict, defaultdict
 from dataclasses import dataclass
 import logging
+import math
 import time
 from typing import (
     Any,
@@ -23,6 +24,12 @@ from typing import (
 )
 
 from common.transfer_priority import transfer_role
+from resolver.buffer_evidence import (
+    SampleRecord,
+    SourceEvidence,
+    assess_source_evidence,
+    reserve_window,
+)
 from resolver.buffer_hysteresis import ReserveHysteresis
 from resolver.transfer_metrics import (
     begin_provider_attempt,
@@ -111,6 +118,16 @@ class _SupersededWindowStopped(Exception):
     """
 
 
+class _AttemptDied(Exception):
+    """Internal signal: the attempt a reader awaited was cancelled, not delayed.
+
+    A block retired by a seek has its provider call cancelled, and that attempt ends
+    cancelled for *every* reader waiting on it.  Whoever demanded the block afterwards
+    must not inherit that death, so the wait reports it and ``_acquire_block`` demands
+    the block again -- on a fresh attempt, or as a cleanly finished stream.
+    """
+
+
 class _Consumer:
     """Handle for one live reader of a stream window.
 
@@ -169,6 +186,7 @@ class _Job:
         "cause_booked_attempt",
         "pin_owned",
         "abandoned",
+        "cancel_ordered",
         "session_id",
         "shared_served",
         "shared_paid",
@@ -226,6 +244,9 @@ class _Job:
         # No reader wants this block anymore (seek or disconnect). A retry must
         # never start for an abandoned job; a fresh consumer clears the flag.
         self.abandoned: bool = False
+        # A cancellation was ordered for this attempt, so its future can only end
+        # cancelled.  Unlike ``abandoned``, this is not revivable: the transport is dying.
+        self.cancel_ordered: bool = False
         # The playback session whose window opened this block, which is what lets an
         # abandoned transfer be named rather than only totalled.  A block two sessions
         # share is fetched once, so it is booked to the one that opened it.
@@ -410,6 +431,12 @@ class ParallelTelegramStreamManager:
         self._closed: bool = False
         self._ewma_throughput_bps: Optional[float] = None
         self._key_throughput_bps: OrderedDict[str, float] = OrderedDict()
+        # How much delivery the transfer path actually observed, per film and for the process.
+        # The averages above say what the link was doing, these say how many blocks that claim
+        # rests on and when the last of them landed, so a window is not sized from an average
+        # nobody has renewed.  Written only where the averages are written.
+        self._key_rate_samples: OrderedDict[str, SampleRecord] = OrderedDict()
+        self._ewma_record: SampleRecord = SampleRecord()
         self._key_instability: OrderedDict[str, float] = OrderedDict()
         self._key_worker_limits: Dict[str, int] = {}
         self._active_streams_by_key: Dict[str, int] = defaultdict(int)
@@ -951,6 +978,21 @@ class ParallelTelegramStreamManager:
                 del self._fetches_by_block[(job.account_id, job.cache_key,
                                             job.block_index)]
 
+    def _deliverable_attempt_locked(self, job_map_key: Tuple[str, int]) -> Optional[_Job]:
+        """The queued attempt for this block, but only while it can still deliver.
+
+        Joining a live trip is the whole point of the shared transport, and a demand pin
+        legitimately revives a block whose earlier reader merely walked away.  An attempt
+        whose cancellation was already ordered is different: it ends cancelled and takes
+        the playback of whoever joins it down with it, so such a block needs its own trip.
+        """
+        job = self._jobs.get(job_map_key)
+        if job is None or job.cancel_ordered:
+            return None
+        if job.future.done() and job.future.cancelled():
+            return None
+        return job
+
     def _shared_fetch_locked(self, job_key: str, cur_blk: int, key: str,
                              account_id: Optional[str],
                              blk_len: int) -> Optional[_Job]:
@@ -1000,18 +1042,32 @@ class ParallelTelegramStreamManager:
     def _record_block_rate_locked(self, key: str, size: int, elapsed_s: float) -> None:
         if size <= 0:
             return
+        if not math.isfinite(float(elapsed_s)):
+            # A clock that returned nan or inf is not a measurement: divided into the block size
+            # it becomes the clamp rate below, which the policy would then have to believe.
+            return
         rate_bps = (float(size) * 8.0) / max(0.005, float(elapsed_s))
+        now = time.monotonic()
         if self._ewma_throughput_bps is None:
             self._ewma_throughput_bps = rate_bps
         else:
             self._ewma_throughput_bps = 0.35 * rate_bps + 0.65 * self._ewma_throughput_bps
+        self._ewma_record.note(rate_bps, now)
         prev = self._key_throughput_bps.get(key)
         self._key_throughput_bps[key] = (
             rate_bps if prev is None else (0.4 * rate_bps + 0.6 * prev)
         )
         self._key_throughput_bps.move_to_end(key)
+        record = self._key_rate_samples.get(key)
+        if record is None:
+            record = self._key_rate_samples[key] = SampleRecord()
+        record.note(rate_bps, now)
+        self._key_rate_samples.move_to_end(key)
         while len(self._key_throughput_bps) > 128:
-            self._key_throughput_bps.popitem(last=False)
+            evicted, _ = self._key_throughput_bps.popitem(last=False)
+            # A rate outlives its record only if the record is dropped with it: an average with no
+            # bookkeeping behind it is the uninstrumented case, which the policy believes.
+            self._key_rate_samples.pop(evicted, None)
         if key in self._key_instability:
             decayed = self._key_instability[key] * 0.8
             if decayed < 0.05:
@@ -1028,23 +1084,21 @@ class ParallelTelegramStreamManager:
         except Exception:
             return None
 
-    def _target_buffer_params(
-        self,
-        eff_bitrate: int,
-        tp_bps: Optional[float],
-        instability: float,
-    ) -> Tuple[float, int, str]:
-        if instability >= 0.8:
-            return 40.0, self.workers, "unstable_link"
-        if tp_bps is not None and tp_bps > 0:
-            headroom = tp_bps / float(eff_bitrate)
-            if headroom < 1.6:
-                return 36.0, self.workers, "low_headroom"
-            if headroom >= 4.0 and instability < 0.2:
-                return 12.0, min(self.workers, 1), "fast_stable_link"
-            if headroom >= 2.5 and instability < 0.4:
-                return 16.0, min(self.workers, 2), "stable_link"
-        return 20.0, self.workers, "balanced"
+    def _source_evidence(self, key: str, declared_bitrate_bps: Optional[int]) -> SourceEvidence:
+        """What this item's declared bitrate and this link's measured rate are currently worth.
+
+        Read outside the transfer lock on purpose, like the averages it qualifies: a torn reading
+        costs one refreshed plan, and the plan is recomputed on every fourth block anyway.
+        """
+        own = self._key_throughput_bps.get(key) if key else None
+        return assess_source_evidence(
+            declared_bitrate_bps=declared_bitrate_bps,
+            own_rate_bps=own,
+            own_record=(self._key_rate_samples.get(key) if (key and own is not None) else None),
+            process_rate_bps=self._ewma_throughput_bps,
+            process_record=self._ewma_record,
+            now=time.monotonic(),
+        )
 
     def compute_stream_buffer_plan(
         self,
@@ -1066,18 +1120,24 @@ class ParallelTelegramStreamManager:
             / float(max(1, self.max_cache_bytes))
         )
         instability = self._key_instability.get(key, 0.0) if key else 0.0
-        tp_bps = (self._key_throughput_bps.get(key) if key else None) or self._ewma_throughput_bps
+        evidence = self._source_evidence(key, bitrate_bps)
 
         high_mem = (mem_util is not None and mem_util >= 0.85) or cache_util >= 0.85
         medium_mem = (mem_util is not None and mem_util >= 0.65) or cache_util >= 0.65
 
         # Preserve exact defaults when no adaptive signals are present.
-        if bitrate_bps is None and not high_mem and not medium_mem and instability <= 0.2:
-            return StreamBufferPlan(16.0, default_blocks, self.workers, "default")
+        if (
+            evidence.bitrate_bps is None
+            and not high_mem
+            and not medium_mem
+            and instability <= 0.2
+        ):
+            return StreamBufferPlan(
+                16.0, default_blocks, self.workers, evidence.untrusted_bitrate_reason()
+            )
 
-        eff_bitrate = max(500_000, int(bitrate_bps or 4_000_000))
-        target_seconds, stream_workers, reason = self._target_buffer_params(
-            eff_bitrate, tp_bps, instability
+        target_seconds, stream_workers, reason = reserve_window(
+            evidence, instability=instability, workers=self.workers
         )
 
         if high_mem:
@@ -1093,7 +1153,7 @@ class ParallelTelegramStreamManager:
         else:
             max_blocks = default_blocks
 
-        target_bytes = int((float(eff_bitrate) / 8.0) * target_seconds)
+        target_bytes = int((evidence.sizing_bitrate_bps() / 8.0) * target_seconds)
         blocks = max(1, min(max_blocks, (target_bytes + self.block_size - 1) // self.block_size))
         return StreamBufferPlan(
             buffer_seconds=round(target_seconds, 1),
@@ -1693,6 +1753,26 @@ class ParallelTelegramStreamManager:
 
             await self._release_registered_jobs(registered_jobs, consumer_token)
 
+    def _retire_dead_attempt_locked(
+        self,
+        job: _Job,
+        consumer_token: object,
+        registered_jobs: Dict[Tuple[str, int], _Job],
+    ) -> None:
+        """Drop this reader from an attempt that died before delivering anything.
+
+        ``_retire_served_job_locked`` keys the unregistration off the block being
+        served, which is right for a delivery and wrong for a death: the same token can
+        sit under the read-ahead key the fetch was scheduled from, and a token left in
+        ``consumers`` of a cancelled attempt keeps the last-consumer guard false forever,
+        so the block nobody will ever read again still looks wanted.
+        """
+        for map_key, registered in list(registered_jobs.items()):
+            if registered is job:
+                registered_jobs.pop(map_key, None)
+                break
+        self._release_consumer_locked(job, consumer_token, reason="teardown")
+
     def _retire_served_job_locked(
         self,
         job: Optional[_Job],
@@ -1887,7 +1967,23 @@ class ParallelTelegramStreamManager:
                         f"{self.demand_wait_deadline_seconds}s"
                     )
                 try:
-                    await asyncio.wait_for(asyncio.shield(job.future), timeout=remaining)
+                    await self._await_job_readiness(job, consumer_token, remaining,
+                                                    background)
+                except _AttemptDied:
+                    # Nobody's fault but the attempt's: the loop attaches demand again
+                    # and the block is fetched once more, on a live trip this time.
+                    # The retry only has a future if there is something to retry into:
+                    # a manager that closed mid-wait cancelled this attempt precisely
+                    # because it will never serve again, so re-attaching would demand a
+                    # block no worker will ever start and hold the response for the whole
+                    # demand deadline instead of ending it here.
+                    async with self._lock:
+                        self._retire_dead_attempt_locked(job, consumer_token,
+                                                         registered_jobs)
+                    if self._closed:
+                        raise RuntimeError(
+                            "ParallelTelegramStreamManager is closed") from None
+                    continue
                 except asyncio.TimeoutError:
                     if job.future.done() and (
                         job.future.cancelled() or job.future.exception() is not None
@@ -1909,6 +2005,30 @@ class ParallelTelegramStreamManager:
                     # else: evicted before pinning; loop re-acquires.
 
         return entry, job, from_cache, owns_pin
+
+    @staticmethod
+    async def _await_job_readiness(
+        job: _Job, consumer_token: object, remaining: float, background: bool
+    ) -> None:
+        """Wait for one attempt, keeping a cancellation it ordered away from the reader.
+
+        ``shield`` is what lets several readers share one trip, so the CancelledError
+        that reaches here is either ours (the client went away, and that must stand) or
+        the attempt's own death.  The second is an outcome for this block, never a reason
+        to kill a response: a window its session left behind stops quietly, and anything
+        still wanted is demanded again.
+        """
+        task = asyncio.current_task()
+        requested = task.cancelling() if task is not None else 0
+        try:
+            await asyncio.wait_for(asyncio.shield(job.future), timeout=remaining)
+        except asyncio.CancelledError:
+            if (task is not None and task.cancelling() > requested) \
+                    or not job.future.cancelled():
+                raise
+            if not background and getattr(consumer_token, "superseded", False):
+                raise _SupersededWindowStopped from None
+            raise _AttemptDied from None
 
     def _attach_cached_locked(
         self, key: str, cache_key: Tuple[str, int], cur_blk: int, now: float,
@@ -1961,7 +2081,7 @@ class ParallelTelegramStreamManager:
         self.on_cache_miss(key, cur_blk)
         blk_off = cur_blk * self.block_size
         blk_len = min(self.block_size, total - blk_off)
-        job = self._jobs.get(job_map_key) or self._shared_fetch_locked(
+        job = self._deliverable_attempt_locked(job_map_key) or self._shared_fetch_locked(
             job_key, cur_blk, key, account_id, blk_len)
         if job is not None:
             job.consumers.add(consumer_token)
@@ -2045,8 +2165,8 @@ class ParallelTelegramStreamManager:
             return
 
         ahead_job_key = (job_key, ahead_blk)
-        existing_job = self._jobs.get(ahead_job_key) or self._shared_fetch_locked(
-            job_key, ahead_blk, key, account_id, blk_len)
+        existing_job = self._deliverable_attempt_locked(ahead_job_key) \
+            or self._shared_fetch_locked(job_key, ahead_blk, key, account_id, blk_len)
         if existing_job is not None:
             # Nothing is booked here: an ahead block this reader never reaches can be
             # retired before it fetches (a seek drops five such attempts), and a block
@@ -2108,6 +2228,7 @@ class ParallelTelegramStreamManager:
             elif not j.future.done() and j.fetch_task and not j.fetch_task.done():
                 # Reaching here means no other reader shares the block: a superseded
                 # window never interrupts a concurrent viewer or background task.
+                j.cancel_ordered = True
                 j.fetch_task.cancel()
             # The cancel above can land on an attempt that already timed out, in which
             # case it changes nothing. ``abandoned`` is what actually stops a resume,
@@ -2147,8 +2268,13 @@ class ParallelTelegramStreamManager:
                 t.cancel()
             for job in list(self._jobs.values()):
                 if job.fetch_task and not job.fetch_task.done():
+                    # A trip this manager killed is not resumable: without the mark a
+                    # parked reader treats the cancellation as an attempt dying on its own
+                    # and demands the block again, on a manager with no workers left.
+                    job.cancel_ordered = True
                     job.fetch_task.cancel()
                 if not job.future.done():
+                    job.cancel_ordered = True
                     job.future.cancel()
             self._mem_cond.notify_all()
             tasks_to_wait = list(self._worker_tasks)
@@ -2158,6 +2284,7 @@ class ParallelTelegramStreamManager:
         async with self._lock:
             for job in list(self._jobs.values()):
                 if not job.future.done():
+                    job.cancel_ordered = True
                     job.future.cancel()
             self._jobs.clear()
             self._fetches_by_block.clear()

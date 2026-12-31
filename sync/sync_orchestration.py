@@ -11,7 +11,8 @@ from types import SimpleNamespace
 
 from sync import sync as _core
 
-from common import adaptive_throttle, automation_schedule, schedule_stages
+from common import adaptive_throttle, automation_schedule, schedule_stages, transfer_priority
+from sync import scanner_playback_yield as scanner_yield
 
 _SYNC_SCHEDULE = "library-sync"
 _ACTIVE_RESOURCE_GOVERNOR = None
@@ -412,22 +413,74 @@ def _should_skip_channel_before_sync(sp: _SyncPass, ch) -> bool:
     return False
 
 
+def _crawl_channel_selected(sp: _SyncPass, telegram_channel_filter: Optional[str], ch) -> bool:
+    return not (sp.source_filter and sp.source_filter != "telegram"
+                and telegram_channel_filter != ch.id)
+
+
+def _telegram_crawl_plan(sp: _SyncPass, channels: list) -> tuple[list, Any]:
+    """Order this pass by crawl need and build its playback gate.
+
+    Returns the channel order plus the gate, or the untouched list and None when
+    playback priority is switched off.
+    """
+    ordered, gate = scanner_yield.plan_crawl(
+        channels,
+        conn=sp.conn,
+        playback_active=transfer_priority.playback_lease_active,
+        logger=_core.logger,
+        stop_requested=_core.stop_requested,
+        now=_core.time.time(),
+    )
+    if gate is not None and len(ordered) > 1 and ordered[0].id != channels[0].id:
+        _core.logger.info("Telegram crawl starts at %s; it has been waiting the longest.", ordered[0].id)
+    return ordered, gate
+
+
+def _defer_crawl_tail(sp: _SyncPass, channels: list, telegram_channel_filter: Optional[str],
+                      gate) -> None:
+    """Record the channels this pass will not reach.
+
+    A warning and not an error: each channel keeps its cursor, stays out of the
+    failure set, and is crawled first next time because it is now the oldest.
+    """
+    reason = "interrupted" if gate is not None and gate.stopped else scanner_yield.DEFERRAL_WARNING
+    deferred = 0
+    for ch in channels:
+        if not _crawl_channel_selected(sp, telegram_channel_filter, ch):
+            continue
+        source_key = f"telegram:{ch.id}"
+        if source_key in sp.source_warnings or source_key in sp.source_errors:
+            continue
+        sp.source_warnings[source_key] = [reason]
+        deferred += 1
+    _core.logger.warning(
+        "Telegram crawl yields to an active viewer: %s channel(s) move to the next pass (%s).",
+        deferred, reason)
+
+
 def _scan_configured_telegram_channels(sp: _SyncPass, tg_src, telegram_channel_filter, availability_active: bool) -> None:  # noqa: C901
     enabled_channels = [ch for ch in tg_src.channels if ch.enabled]
     _core.logger.info("Syncing Telegram (%s enabled channel(s))...", len(enabled_channels))
-    for ch in enabled_channels:
-        if sp.source_filter and sp.source_filter != "telegram" and telegram_channel_filter != ch.id:
+    ordered_channels, gate = _telegram_crawl_plan(sp, enabled_channels)
+    for index, ch in enumerate(ordered_channels):
+        if not _crawl_channel_selected(sp, telegram_channel_filter, ch):
             continue
         if _core.stop_requested():
             _core.logger.warning(
                 "Shutdown requested before Telegram channel %s: skipping the rest of this "
                 "pass so the channel already synced stays consistent.", ch.id)
             break
+        if gate is not None and not gate.may_crawl(ch.id):
+            _defer_crawl_tail(sp, ordered_channels[index:], telegram_channel_filter, gate)
+            break
         source_started = _core.time.monotonic()
         try:
             if _should_skip_channel_before_sync(sp, ch):
                 continue
             _sync_configured_channel(sp, ch, availability_active)
+            if gate is not None:
+                gate.note_crawled()
         except Exception as e:
             source_key = f"telegram:{ch.id}"
             _record_channel_failure(sp, source_key, ch.id, e)
@@ -460,6 +513,8 @@ def _scan_configured_telegram_channels(sp: _SyncPass, tg_src, telegram_channel_f
         finally:
             sp.source_durations[f"telegram:{ch.id}"] = round(_core.time.monotonic() - source_started, 3)
         _run_duplicate_jobs_checkpoint(sp.conn, sp.collected)
+    if gate is not None:
+        _core.logger.info("Telegram crawl playback yield: %s", gate.summary())
     try:
         from sync.telegram_unavailable import reconcile_channel_availability_files
         reconcile_channel_availability_files(
@@ -572,27 +627,51 @@ def _legacy_telegram_channel(channel_name: str) -> SimpleNamespace:
     )
 
 
+def _defer_legacy_crawl_tail(sp: _SyncPass, names: list, gate) -> None:
+    reason = "interrupted" if gate is not None and gate.stopped else scanner_yield.DEFERRAL_WARNING
+    deferred = 0
+    for channel_name in names:
+        source_key = f"telegram:{channel_name}"
+        if source_key in sp.source_warnings or source_key in sp.source_errors:
+            continue
+        sp.source_warnings[source_key] = [reason]
+        deferred += 1
+    _core.logger.warning(
+        "Legacy Telegram crawl yields to an active viewer: %s channel(s) move to the next pass (%s).",
+        deferred, reason)
+
+
 def _scan_legacy_telegram_channels(sp: _SyncPass) -> None:
     _core.logger.info(
         "Syncing Telegram (%s channel(s), %s page(s))...",
         len(_core.TELEGRAM_CHANNELS), _core.TELEGRAM_MAX_PAGES)
-    for channel in _core.TELEGRAM_CHANNELS:
-        channel_name = channel.strip()
-        if not channel_name:
-            continue
+    names = [channel.strip() for channel in _core.TELEGRAM_CHANNELS if channel.strip()]
+    # No durable per-channel freshness exists for legacy names, so only the yield
+    # applies here; the configured path additionally reorders by need.
+    crawl, gate = scanner_yield.plan_crawl(
+        names, playback_active=transfer_priority.playback_lease_active,
+        logger=_core.logger, stop_requested=_core.stop_requested, key=str)
+    for index, channel_name in enumerate(crawl):
         if _core.stop_requested():
             _core.logger.warning(
                 "Shutdown requested before Telegram channel %s: skipping the rest of this "
                 "pass so the channel already synced stays consistent.", channel_name)
             break
+        if gate is not None and not gate.may_crawl(channel_name):
+            _defer_legacy_crawl_tail(sp, crawl[index:], gate)
+            break
         source_started = _core.time.monotonic()
         try:
             _sync_legacy_channel(sp, channel_name)
+            if gate is not None:
+                gate.note_crawled()
         except Exception as e:
             _record_channel_failure(sp, f"telegram:{channel_name}", channel_name, e)
         finally:
             sp.source_durations[f"telegram:{channel_name}"] = round(_core.time.monotonic() - source_started, 3)
         _run_duplicate_jobs_checkpoint(sp.conn, sp.collected)
+    if gate is not None:
+        _core.logger.info("Legacy Telegram crawl playback yield: %s", gate.summary())
 
 
 def _sync_legacy_channel(sp: _SyncPass, channel_name: str) -> None:
