@@ -159,9 +159,12 @@ class TestSessionlessPlaybackKeepsTheRepresentation(_Transport):
         # It is served the stored file and owns no binding, so there is no representation for an
         # ``If-Range`` token to pin, and handing it one would promise an order it may not be given.
         await self._bound_view()
+        begin = self.head_len + 4 * CHUNK
         _status, headers, body, _elapsed, _reads = await self._get(self._window(4, 1),
                                                                   session_id=None)
-        self.assertEqual(body, self.file["bytes"][self.head_len:self.head_len + CHUNK])
+        self.assertEqual(body, self.file["bytes"][begin:begin + CHUNK],
+                         "an unattributed seek was answered from the view")
+        self.assertNotEqual(body, self.virtual()[begin:begin + CHUNK])
         self.assertIsNone(headers.get("etag"))
         self._assert_uncached(headers)
 

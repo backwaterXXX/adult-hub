@@ -367,10 +367,15 @@ class TestOneRecordPerViewer(_Fix):
         # the honest pair — the reader is served the stored file, which needs neither.
         await self._bound_view()
         before = playback_view.view_stats()["pins"]
+        # The stored comparison is the slice the request actually asked for — four chunks into the
+        # payload, where the view would hand out a different chunk than the file does.
+        begin = self.head_len + 4 * CHUNK
         _s, headers, body, _e, _r = await self._get(self._window(4, 1), session_id=None)
         self.assertIsNone(headers.get("etag"),
                           "a token was offered for an order the proxy cannot attribute to anybody")
-        self.assertEqual(body, self.file["bytes"][self.head_len:self.head_len + CHUNK])
+        self.assertEqual(body, self.file["bytes"][begin:begin + CHUNK])
+        self.assertNotEqual(body, self.virtual()[begin:begin + CHUNK],
+                            "an unattributed seek was handed view bytes at its own address")
         self.assertEqual(playback_view.view_stats()["pins"], before)
         self.assertNotIn(None, [bucket_key[0] for bucket_key in playback_view._REGISTRY._bindings])
 
