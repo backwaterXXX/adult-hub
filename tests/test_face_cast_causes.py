@@ -108,7 +108,7 @@ class CauseVocabularyTest(unittest.TestCase):
         # The chain stopped at an early gate the walk found open: a cause the walk missed.
         causes._tally_consistency("performer_not_opted_in", [None, None, None, None], stats)
         self.assertEqual(stats["missed_by_walk"], 1)
-        self.assertEqual(stats["diverged"], 0)
+        self.assertEqual(stats.get("diverged", 0), 0, "a missed gate is not also a divergence")
         # Past the early gates the chain names, an empty walk is the expected answer.
         causes._tally_consistency("gallery_not_ready", [None, None, None, None], stats)
         self.assertEqual(stats["agreed"], 2)
@@ -215,6 +215,10 @@ class _Fixture:
             "ON CONFLICT (video_id, algorithm) DO UPDATE SET fingerprint = EXCLUDED.fingerprint",
             (video_id, self.FP),
         )
+        self.phash_job(video_id, job_id)
+
+    def phash_job(self, video_id: str, job_id: str) -> None:
+        """A second analysis run on a film a synchronizer really could have filed."""
         self.conn.execute(
             "INSERT INTO video_phash_jobs (id, video_id, algorithm_version, decoder_profile, "
             "duration_us, submitted_by_user_id, state, fingerprint, job_kind, source_kind, run_id) "
@@ -227,6 +231,7 @@ class _Fixture:
                  *, level: str = "auto", support: int = 3) -> None:
         # ``video_face_decisions_run_token_ck`` only accepts 16-40 lowercase hex characters, so
         # a readable placeholder token would be refused by the schema itself.
+        self.phash_job(video_id, job_id)  # video_face_decisions.phash_job_id is a real foreign key
         self.conn.execute(
             "INSERT INTO video_face_decisions (job_id, phash_job_id, video_id, model_version, "
             "threshold, required_margin, level, reason, performer_id, score, support, frames_in, "
@@ -499,7 +504,10 @@ class CauseWalkTest(PgTestCase):
         # The server was asked, through the same guard, and the transaction was ended.
         self.assertEqual(heads.get("show"), 1)
         self.assertEqual(heads.get("rollback"), 1)
-        self.assertFalse([key for key in heads if key not in ("select", "show", "rollback")],
+        READ_HEADS = ("select", "show", "rollback", "with")
+        # ``with`` is not a slip: the lookalike freshness read the gate itself uses is a CTE,
+        # and the statement guard's allowlist accepts it as the read it is.
+        self.assertFalse([key for key in heads if key not in READ_HEADS],
                          f"only read heads may reach the database: {sorted(heads)}")
         self.assertEqual(payload["actual"]["by_reason"], {"mode_off": 2})
         self.assertEqual(before, self._counts())

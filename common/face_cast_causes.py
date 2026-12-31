@@ -239,6 +239,24 @@ def _first_cast_gap(mat: Any, chan_rows: list[Any], existing_cast: list[str],
     return None
 
 
+def _tally_subject(kind: str, row: Any, tally: _Tally, film_key: int) -> bool:
+    """One consent subject: every split it states, and whether it refuses the cast."""
+    blocked, codes = _subject_gaps(kind, row)
+    _present(kind, row, tally, film_key)
+    for code in codes:
+        tally.add(code, film_key)
+    return blocked
+
+
+def _tally_channels(keys: list[str], rows: list[Any], tally: _Tally, film_key: int) -> bool:
+    """The channel subject, whose several rows are one question: does the source allow it."""
+    blocked, codes = _channel_gaps(keys, rows)
+    _present("channel", rows, tally, film_key)
+    for code in codes:
+        tally.add(code, film_key)
+    return blocked
+
+
 def _read_consent(conn: Any, *, performer_id: str, video_id: str, channel_name: Any,
                   existing_cast: list[str], budget: _Budget, tally: _Tally,
                   film_key: int) -> str | None:
@@ -248,37 +266,32 @@ def _read_consent(conn: Any, *, performer_id: str, video_id: str, channel_name: 
     ``FOR SHARE`` because this is a preview: the writer keeps the lock that makes a
     concurrent revocation wait for it, and ``data_availability.consent_locks_held``
     records that this read deliberately held none.
+
+    The gate returns at its first refusal; the walk does not, because the question this module
+    exists to answer is what *else* is wrong with the film. Every subject is still tallied and
+    the earliest refusal is the one returned, so the co-occurring count grows while the
+    first-refusal count stays the gate's own.
     """
     if not budget.spend(3):
         return None
     keys = auto._candidate_channel_keys(str(video_id), channel_name)
     perf, mat, chan_rows = _consent_subjects(conn, performer_id=performer_id,
                                              video_id=video_id, keys=keys)
-
-    blocked, codes = _subject_gaps("performer", perf)
-    _present("performer", perf, tally, film_key)
-    for code in codes:
-        tally.add(code, film_key)
-    if blocked:
-        return "performer_not_opted_in"
-
-    blocked, codes = _subject_gaps("material", mat)
-    _present("material", mat, tally, film_key)
-    for code in codes:
-        tally.add(code, film_key)
-    if blocked:
-        return "material_not_opted_in"
-
-    blocked, codes = _channel_gaps(keys, chan_rows)
-    _present("channel", chan_rows, tally, film_key)
-    for code in codes:
-        tally.add(code, film_key)
-    if blocked:
-        return "source_not_opted_in"
-
-    reason = _first_cast_gap(mat, chan_rows, existing_cast, tally, film_key)
-    if reason:
-        return reason
+    reasons: list[str] = []
+    if _tally_subject("performer", perf, tally, film_key):
+        reasons.append("performer_not_opted_in")
+    if _tally_subject("material", mat, tally, film_key):
+        reasons.append("material_not_opted_in")
+    if _tally_channels(keys, chan_rows, tally, film_key):
+        reasons.append("source_not_opted_in")
+    if mat is not None:
+        # A film whose material row is missing cannot be asked whether its first name is
+        # allowed: the absent row above is the honest finding, not a second judgement.
+        gap = _first_cast_gap(mat, chan_rows, existing_cast, tally, film_key)
+        if gap:
+            reasons.append(gap)
+    if reasons:
+        return reasons[0]
     tally.add("consent_granted", film_key)
     return None
 

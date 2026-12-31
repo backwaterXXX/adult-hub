@@ -103,6 +103,12 @@ plus sufiks; dla pierwszych dwóch podmiotów sufiksy są te same:
   dopuszczenia źródła, a kod mówi, który podmiot go nie dał;
 * `consent_granted` — brama zgód ten film puściła.
 
+Odmowa jednego podmiotu nie znosi pozostałych odczytów: zapisująca brama zwraca pierwszą
+odmianę i staje, a przechadzka stanowiąca `co_occurring_causes` ocenia wszystkie trzy podmioty
+(oraz bramę pierwszego imienia, o ile wiersz materiału w ogóle istnieje). Dlatego
+`chain_first_refusal` odpowiada „co zatrzymało ten zapis”, a `co_occurring_causes` — „co jeszcze
+w tym filmie wymaga naprawy”.
+
 **Galeria** (`gallery_*`): `gallery_ready`, `gallery_not_ready`, `gallery_model_mismatch`,
 `gallery_stale_lookalike_audit`, `gallery_lookalike_excluded`, `gallery_unread` (ostatni to
 wyczerpany budżet odczytów, nie ocena galerii). Jedno czytanie na parę (wykonawca, model) w
@@ -146,8 +152,9 @@ Narzędzie niczego wtedy nie naprawia po cichu: to sygnał do zgłoszenia.
 
 * jedna sesja `BEGIN READ ONLY /* face-cast-dry-run */`, potwierdzona `SHOW transaction_read_only`,
   każde polecenie przechodzi przez strażnika heads (`ReadOnlyConn`), kończy się `ROLLBACK`;
-  `execution.statement_heads` pokazuje to w wyniku jako `{"rollback": 1, "select": N, "show": 1}`
-  (head `show` to ponowne zapytanie serwera o `transaction_read_only` na końcu sesji, a pole
+  `execution.statement_heads` pokazuje to w wyniku jako `{"rollback": 1, "select": N, "show": 1,
+  "with": N}` (head `with` to czytanie CTE, którego używa sama brama przy świeżości audytu;
+  head `show` to ponowne zapytanie o `transaction_read_only` na końcu sesji, a pole
   `read_only` w raporcie jest odpowiedzią serwera, nie deklaracją narzędzia);
 * **zero** danych osobowych w wyjściu: tylko kody zgodne z `^[a-z][a-z0-9._|/-]{0,63}$` i liczby.
   `report_violations` / `guard_report` odmawiają wydrukowania ładunku, w którym pojawił się
