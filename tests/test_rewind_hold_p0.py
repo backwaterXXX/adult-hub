@@ -147,7 +147,7 @@ class RewindHoldTest(unittest.IsolatedAsyncioTestCase):
                 before = self._totals()
                 got = await self._read(mgr, 0, BLOCK)
 
-                self.assertEqual(got, BLOCK)
+                self.assertEqual(len(got), BLOCK)
                 self.assertEqual(self._totals()["provider_payload_bytes"],
                                  before["provider_payload_bytes"])
                 self.assertEqual(mgr._cache[(KEY, 0)].expires_at, clock.t + TTL)
@@ -230,7 +230,7 @@ class RewindHoldTest(unittest.IsolatedAsyncioTestCase):
 
                 got = await self._read(mgr, 0, BLOCK, background=True)
 
-                self.assertEqual(got, BLOCK)
+                self.assertEqual(len(got), BLOCK)
                 self.assertEqual(self._totals()["provider_payload_bytes"],
                                  before["provider_payload_bytes"])
                 self.assertEqual(mgr._cache[(KEY, 0)].expires_at, fetched_at + TTL)
