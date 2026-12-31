@@ -181,19 +181,21 @@ class LogCapture:
     def _record(self, level, message, *args):
         self.entries.append((level, message % args if args else str(message)))
 
-    def debug(self, message, *args):
+    # Callers log failures with exc_info, like any real logger would accept; a double
+    # that rejected the keyword would turn a diagnostic line into a test error.
+    def debug(self, message, *args, **kwargs):
         self._record("debug", message, *args)
 
-    def info(self, message, *args):
+    def info(self, message, *args, **kwargs):
         self._record("info", message, *args)
 
-    def warning(self, message, *args):
+    def warning(self, message, *args, **kwargs):
         self._record("warning", message, *args)
 
-    def error(self, message, *args):
+    def error(self, message, *args, **kwargs):
         self._record("error", message, *args)
 
-    def critical(self, message, *args):
+    def critical(self, message, *args, **kwargs):
         self._record("critical", message, *args)
 
     def text(self, level=None):
