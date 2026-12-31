@@ -827,7 +827,7 @@ class CauseWalkTest(PgTestCase):
                 break
         self.assertIsNotNone(finished, "no ceiling under 120 statements finished the run")
         self.assertGreater(finished, plan_for_a_row,
-                           "if a row fits the plan's reservation, the bypass this test pins is gone")
+                           "if a row fits the plan's reservation, the pinned bypass is gone")
 
         # Inside a row the ceiling still binds: the walk stops at a gate and books the row as
         # abandoned rather than comparing half a chain against the gate's answer. The plan gate

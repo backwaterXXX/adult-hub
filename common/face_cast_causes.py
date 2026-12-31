@@ -35,7 +35,7 @@ from __future__ import annotations
 
 import re
 from datetime import datetime, timezone
-from typing import Any
+from typing import Any, Callable
 
 from common import face_cast_auto as auto
 from common import face_only_analysis as face_only
@@ -817,25 +817,21 @@ def cohort_cause_diagnostics(
                       and identity.identity_link_evidence_enabled()
                       and auto.independent_metadata_evidence_enabled())
     # First, and unchanged: what the auto path would really do on this cohort today. The step is
-    # planned before it is issued and every statement of it is metered, so a budget too small for
+    # planned before it is issued and metered statement by statement, so a budget too small for
     # the reused dry-run sends the part it paid for and reports the section as unread.
-    actual: dict[str, Any] = {}
-    census: dict[str, int] = {}
-    if budget.room(2):
-        try:
-            actual = auto.dry_run_recent_qualifications(
-                metered, limit=clamped, hours=window, source=source)
-        except _BudgetStopped:
-            actual = {}
-        if actual and budget.room(1):
-            try:
-                census = _window_census(metered, window=window, source=source)
-            except _BudgetStopped:
-                census = {}
-    rows: list[tuple] = []
-    if walk and budget.room(1):
-        rows = _walk_cohort(metered, window=window, source=source, clamped=clamped)
-    elif walk:
+    actual, _ = _grouped(
+        budget, 2,
+        lambda: auto.dry_run_recent_qualifications(
+            metered, limit=clamped, hours=window, source=source),
+        empty={})
+    census, _ = _grouped(budget, 1,
+                         lambda: _window_census(metered, window=window, source=source),
+                         wanted=bool(actual), empty={})
+    rows, cohort_refused = _grouped(
+        budget, 1,
+        lambda: _walk_cohort(metered, window=window, source=source, clamped=clamped),
+        wanted=walk, empty=[])
+    if walk and cohort_refused:
         stats["cohort_unread"] = 1
     for row in rows:
         if budget.exhausted:
@@ -844,22 +840,37 @@ def cohort_cause_diagnostics(
                   gallery_memo=gallery_memo, films=films, memoizable=memoizable,
                   first=first, causes=causes, stats=stats)
     # An unrequested walk is not a disagreement, so the cohort is only compared when both
-    # sides actually ran; the registry census is skipped for the same reason.
+    # sides actually ran; the registry census is skipped for the same reason. A registry cut in
+    # half would answer "how much proof exists" with the part of the question this run got to
+    # ask, which is not the same number at all.
     cohort = (_cohort_agreement(rows, list(actual.get("items") or []))
               if walk and actual else {})
-    registry: dict[str, Any] = {}
-    if walk and budget.room(5):
-        try:
-            registry = _registry_census(metered)
-        except _BudgetStopped:
-            # A registry cut in half would answer "how much proof exists" with the part of
-            # the question this run got to ask, which is not the same number at all.
-            registry = {}
+    registry, _ = _grouped(budget, 5, lambda: _registry_census(metered),
+                           wanted=walk, empty={})
     return _assemble(
         actual=actual, first=first, causes=causes, stats=stats, census=census,
         registry=registry, budget=budget, clamped=clamped, window=window, source=source,
         memoizable=memoizable, cohort=cohort, walk=walk,
     )
+
+
+def _grouped(budget: _Budget, cost: int, reader: Callable[[], Any], *,
+             wanted: bool = True, empty: Any = None) -> tuple[Any, bool]:
+    """One grouped read: planned before it starts, metered while it runs.
+
+    ``cost`` is the minimum the step needs to be worth beginning; the meter on the connection
+    still binds every statement it sends, so a helper that reads more than it was planned for is
+    stopped rather than passed. The second result says whether the ceiling refused the step,
+    which is the difference between "this cohort is empty" and "this run did not read it".
+    """
+    if not wanted:
+        return empty, False
+    if not budget.room(cost):
+        return empty, True
+    try:
+        return reader(), False
+    except _BudgetStopped:
+        return empty, True
 
 
 def _cohort_film_count(items: list[dict[str, Any]]) -> int:
