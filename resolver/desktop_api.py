@@ -2177,6 +2177,52 @@ async def post_playback_quality(request: Request) -> JSONResponse:
         return _api_response({"error": "Failed to store playback quality summary"}, status_code=500)
 
 
+def _playback_advice_geometry() -> dict[str, object]:
+    """The one byte/time geometry a capabilities answer should advertise.
+
+    The endpoint used to announce a fixed ``seek_alignment_bytes`` while the same body carried
+    ``reserve_budget.block_bytes`` read from the live transport config, so a client could neither
+    line a range request up with the block the resolver actually moves nor turn
+    ``target_buffer_seconds`` into a byte window.  Both numbers now come from the single place the
+    transport is configured: the running stream manager when there is one, otherwise the exact
+    config the manager will be built from, so a poll before the first stream is not a different
+    number than the next one.
+    """
+    block_bytes: "int | None" = None
+    idle_ttl: "float | None" = None
+    try:
+        from resolver.providers.telegram_download import _global_stream_manager
+        if _global_stream_manager is not None:
+            block_bytes = int(_global_stream_manager.block_size)
+            idle_ttl = float(_global_stream_manager.cache_ttl_seconds)
+    except Exception:
+        logger.debug("Stream manager geometry unavailable, using config", exc_info=True)
+        block_bytes = None
+        idle_ttl = None
+    if block_bytes is None or idle_ttl is None:
+        try:
+            from resolver.providers.telegram_download import _get_stream_manager_config
+            cfg = _get_stream_manager_config()
+        except Exception:
+            logger.debug("Stream manager config unavailable, using defaults", exc_info=True)
+            cfg = {}
+        block_bytes = int(cfg.get("block_size", 524288))
+        idle_ttl = float(cfg.get("cache_ttl_seconds", 120.0))
+    return {"block_bytes": block_bytes, "cache_idle_ttl_seconds": idle_ttl}
+
+
+def _apply_advice_geometry(capabilities: dict[str, Any], geometry: dict[str, object]) -> None:
+    """Publish the geometry inside ``adaptive_buffering`` so advice and transport agree on one number.
+
+    It is written after the advice branch, not inside it: a fallback answer from the governor (or a
+    ``reserve_budget`` the manager never filled in) still has to carry the block the client aligns to.
+    """
+    advice = capabilities.get("adaptive_buffering")
+    if isinstance(advice, dict):
+        advice["block_bytes"] = geometry["block_bytes"]
+        advice["cache_idle_ttl_seconds"] = geometry["cache_idle_ttl_seconds"]
+
+
 @router.get("/api/v1/playback/capabilities")
 async def get_playback_capabilities(request: Request) -> JSONResponse:
     """Discover playback engine streaming capabilities."""
@@ -2232,10 +2278,13 @@ async def get_playback_capabilities(request: Request) -> JSONResponse:
             cache_control="private, no-store",
         )
 
+    # One byte geometry for the whole document: the block the transport moves, not a literal the
+    # operator's TELEGRAM_DOWNLOAD_BLOCK_BYTES has long since left behind.
+    geometry = _playback_advice_geometry()
     capabilities = {
         "streaming_protocols": ["http_range_rfc7233"],
         "supported_containers": ["video/mp4", "video/webm", "video/x-matroska"],
-        "seek_alignment_bytes": 1048576,
+        "seek_alignment_bytes": geometry["block_bytes"],
         "pinned_representation_required": True,
         "supports_head_requests": True,
     }
@@ -2265,6 +2314,7 @@ async def get_playback_capabilities(request: Request) -> JSONResponse:
             }
     except Exception:
         logger.debug("Adaptive buffering advice unavailable", exc_info=True)
+    _apply_advice_geometry(capabilities, geometry)
     return _api_response(capabilities, status_code=200, cache_control="private, no-store")
 
 
