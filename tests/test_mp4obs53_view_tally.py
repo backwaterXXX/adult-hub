@@ -299,7 +299,9 @@ class ViewDecisionTally(unittest.IsolatedAsyncioTestCase):
     async def test_interrupted_source_falls_back_and_says_so(self):
         self.assertIsNone(await self._select(self._failing_source))
         qualify, raw = self._counts()
-        self.assertEqual(qualify, {"qualifies": 1})
+        # ``select_view`` is reached after ``transport_choice`` booked the window class for the request,
+        # so booking it here too would count one read twice; only the fallback reason appears.
+        self.assertEqual(qualify, {})
         self.assertEqual(raw, {"select-exception": 1})
         # The viewer is now bound to the stored file, so its next read cannot switch representation.
         self.assertEqual(playback_view.view_stats()["pins"], 1)
