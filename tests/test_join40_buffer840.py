@@ -347,9 +347,10 @@ async def settle(steps: int = 200) -> None:
         await asyncio.sleep(0)
 
 
-async def bounded(gen, out: list, count: int, timeout: float = 20.0) -> str:
+async def bounded(gen, out: list, count: int, timeout: float = 20.0,
+                  notes: list | None = None) -> str:
     """``drive`` under a wall-clock bound, so a stall is an outcome and not a hung job."""
-    task = asyncio.create_task(drive(gen, out, count))
+    task = asyncio.create_task(drive(gen, out, count, notes))
     done, pending = await asyncio.wait({task}, timeout=timeout)
     if pending:
         task.cancel()
@@ -358,7 +359,7 @@ async def bounded(gen, out: list, count: int, timeout: float = 20.0) -> str:
     return task.result()
 
 
-async def drive(gen, out: list, count: int) -> str:
+async def drive(gen, out: list, count: int, notes: list | None = None) -> str:
     """Pull ``count`` chunks, naming how the stream ended instead of re-raising.
 
     ``cancelled`` can only mean a CancelledError the manager itself produced: this test
@@ -372,9 +373,12 @@ async def drive(gen, out: list, count: int) -> str:
             return "ended"
         except asyncio.CancelledError:
             return "cancelled"
-        except Exception:
-            # A reader that ended in error is an observation, not a test crash.
-            # The assertion below says which ending was allowed.
+        except Exception as exc:
+            # A reader that ended in error is an observation, not a test crash. The
+            # assertion that allows the endings says which one it got, and keeps the
+            # exception text: a bare "error" would be a finding nobody can act on.
+            if notes is not None:
+                notes.append(f"{type(exc).__name__}: {exc}")
             return "error"
     return "ok"
 
@@ -603,36 +607,56 @@ class LongRunSoakTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_shared_blocks_survive_repeated_seek_cancellation(self):
         """Three readers advance together through 40 blocks while a fourth keeps jumping."""
-        self.mgr = make_manager(demand_wait_deadline_seconds=8.0)
+        # Margins chosen so that a stall here can only be the manager's: the cache is far
+        # larger than the resident set, so eviction pressure cannot be mistaken for a defect,
+        # and the demand deadline is longer than the test's own wall bound, which is what has
+        # to report a reader that stopped making progress.
+        self.mgr = make_manager(demand_wait_deadline_seconds=25.0, max_cache_bytes=BLOCK * 256)
         self.addAsyncCleanup(self.mgr.close)
         steady: list[list[bytes]] = [[], [], []]
         gens = [self.mgr.stream(KEY, 0, BLOCK * 40, TOTAL, self.fetch, job_key="acc1",
                                 account_id="acc1", playback_session_id=f"s{i}")
                 for i in range(3)]
         self.gens.extend(gens)
-        outcomes = []
+        outcomes: list[str] = []
+        jump_outcomes: list[str] = []
+        notes: list[str] = []
+        jump_notes: list[str] = []
+        margin = READ_AHEAD_BLOCKS + 5
+        # The window every reader opens on. Leaving block 0 closed, as an earlier draft of this
+        # test did, makes all three wait on a gate nobody opens: the run then measures nothing
+        # and reports it as a starved reader.
+        self.fetch.release(*range(0, margin))
+        await settle(20)
         for index, gen in enumerate(gens):
-            outcomes.append(await bounded(gen, steady[index], 1))
+            outcomes.append(await bounded(gen, steady[index], 1, notes=notes))
         for blk in range(1, 40):
-            # The gate opens one block at a time; a reader that cannot be served within
-            # its own demand deadline is a finding, and must be reported as one.
-            self.fetch.release(blk, blk + 1, blk + 2, blk + 3, blk + 4)
+            # Every block the readers may ask for next is open, including the whole read-ahead
+            # window; blocks past that stay closed, so the run remains demand-driven and the
+            # provider call count still means something.
+            self.fetch.release(*range(blk, blk + margin))
             await settle(60)
             for index, gen in enumerate(gens):
                 if len(steady[index]) <= blk:
-                    outcomes.append(await bounded(gen, steady[index], 1))
+                    outcomes.append(await bounded(gen, steady[index], 1, notes=notes))
             if blk % 5 == 0:  # a fourth session jumps past the shared window
                 jumper = self.mgr.stream(KEY, BLOCK * 200, BLOCK * 2, TOTAL, self.fetch,
                                          job_key="acc1", account_id="acc1",
                                          playback_session_id=f"jump{blk}")
-                self.fetch.release(200, 201, 202, 203, 204)
-                outcomes.append(await bounded(jumper, [], 1))
+                self.fetch.release(*range(200, 200 + margin))
+                jump_outcomes.append(await bounded(jumper, [], 1, notes=jump_notes))
                 await jumper.aclose()
                 await settle(40)
-        self.assertNotIn("timeout", outcomes,
-                         f"a reader never got its block: {outcomes.count('timeout')} stalls")
-        self.assertNotIn("cancelled", outcomes,
-                         "a shared reader died with another session's cancellation")
+        # Named endings, asserted as a set: "error" and "ended" are as fatal as "timeout", and
+        # silently tolerating them is what turned a first stalled reader into a vague complaint
+        # about a starved reader forty assertions later.
+        self.assertEqual(set(outcomes), {"ok"},
+                         f"a steady reader ended as {sorted(set(outcomes))}: {notes[:4]}; "
+                         f"provider saw blocks {self.fetch.blocks[:8]} of 40 pulled, "
+                         f"queue={len(self.mgr._jobs)}")
+        self.assertEqual(set(jump_outcomes), {"ok"},
+                         f"the jumping session ended as {sorted(set(jump_outcomes))}: "
+                         f"{jump_notes[:4]}")
         # One trip per block, plus exactly one for every attempt a seek cancelled on the way
         # to it. Counting provider calls alone conflated the two: three readers arriving for
         # one block still cost a single fetch, and only a dead attempt may make the same
@@ -642,7 +666,9 @@ class LongRunSoakTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(overpaid, {},
                          "a block was fetched again with no cancelled attempt to blame")
         for index, out in enumerate(steady):
-            self.assertGreaterEqual(len(out), 2, f"steady reader {index} starved")
+            # Not "made some progress": the shared range is 40 blocks, and three readers that
+            # never paid twice for one block must each receive all forty, in order, intact.
+            self.assertEqual(len(out), 40, f"steady reader {index} got {len(out)} of 40 chunks")
             self.assertEqual(data(0, BLOCK * len(out)), b"".join(out))
         self.assertLessEqual(self.mgr._current_cache_bytes, self.mgr.max_cache_bytes)
         self.assertTrue(math.isfinite(float(self.mgr._reserved_inflight_bytes)))
