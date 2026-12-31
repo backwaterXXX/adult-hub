@@ -250,11 +250,17 @@ class _Fixture:
                 "ON CONFLICT (performer_id) DO NOTHING",
                 (performer_id, self.MODEL, b"\x00" * 16),
             )
+        # The audit has to describe the catalogue it was computed on. A stored count that
+        # misses a ready gallery is a stale audit by the gate's own rule, and the chain stops
+        # there - so a fixture that seeded a second performer quietly stopped every test at the
+        # gallery gate before it could say anything about the gates behind it.
         self.conn.execute(
             "INSERT INTO performer_lookalike_audits (audit_key, computed_at, gallery_count, "
             "group_count, member_count, centroid_threshold, individual_threshold) "
-            "VALUES ('latest', now() - interval '1 hour', 1, 0, 0, 0.6, 0.45) "
-            "ON CONFLICT (audit_key) DO NOTHING",
+            "SELECT 'latest', now() - interval '1 hour', "
+            "count(*) FILTER (WHERE status = 'ready'), 0, 0, 0.6, 0.45 "
+            "FROM performer_reference_galleries "
+            "ON CONFLICT (audit_key) DO UPDATE SET gallery_count = EXCLUDED.gallery_count",
         )
 
     def film(self, video_id: str, *, job_id: str, channel: str = "channel-alpha",
