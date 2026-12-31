@@ -118,6 +118,10 @@ services:
       # Committed playback reserve (0.8.24); ships off, set true to hold the read-ahead
       # window against jittery samples instead of following every instantaneous plan.
       - PLAYBACK_BUFFER_HYSTERESIS_ENABLED=${PLAYBACK_BUFFER_HYSTERESIS_ENABLED:-false}
+      # Safe MP4 view (0.8.38); ships off, set true to let a qualified playback session be served
+      # the presentation-order view of an MP4 instead of its stored byte order. Read from the
+      # container environment per request, so either direction needs a resolver recreate.
+      - MP4_VIEW_ENABLED=${MP4_VIEW_ENABLED:-false}
       - TELEGRAM_DOWNLOAD_BLOCK_TIMEOUT_SECONDS=${TELEGRAM_DOWNLOAD_BLOCK_TIMEOUT_SECONDS:-45}
       # Playback-first transfer priority (0.8.4); set PLAYBACK_PRIORITY_ENABLED=false to roll back.
       - PLAYBACK_PRIORITY_ENABLED=${PLAYBACK_PRIORITY_ENABLED:-true}

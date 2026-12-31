@@ -35,7 +35,7 @@ services:
       start_period: 10s
 
   migration:
-    image: ${SYNC_IMAGE:-ghcr.io/backwaterxxx/adult-hub-sync:${APP_VERSION:-0.8.37}}
+    image: ${SYNC_IMAGE:-ghcr.io/backwaterxxx/adult-hub-sync:${APP_VERSION:-0.8.38}}
     build:
       context: .
       dockerfile: sync/Dockerfile
@@ -59,7 +59,7 @@ services:
       - ${STANDALONE_CONFIG_PATH:-./standalone/config.yaml}:/config/config.yaml:ro
 
   resolver:
-    image: ${RESOLVER_IMAGE:-ghcr.io/backwaterxxx/adult-hub-resolver:${APP_VERSION:-0.8.37}}
+    image: ${RESOLVER_IMAGE:-ghcr.io/backwaterxxx/adult-hub-resolver:${APP_VERSION:-0.8.38}}
     build:
       context: .
       dockerfile: resolver/Dockerfile
@@ -134,6 +134,10 @@ services:
       # Committed playback reserve (0.8.24); ships off, set true to hold the read-ahead
       # window against jittery samples instead of following every instantaneous plan.
       - PLAYBACK_BUFFER_HYSTERESIS_ENABLED=${PLAYBACK_BUFFER_HYSTERESIS_ENABLED:-false}
+      # Safe MP4 view (0.8.38); ships off, set true to let a qualified playback session be served
+      # the presentation-order view of an MP4 instead of its stored byte order. Read from the
+      # container environment per request, so either direction needs a resolver recreate.
+      - MP4_VIEW_ENABLED=${MP4_VIEW_ENABLED:-false}
       # Playback-first transfer priority (0.8.4); set PLAYBACK_PRIORITY_ENABLED=false to roll back.
       - PLAYBACK_PRIORITY_ENABLED=${PLAYBACK_PRIORITY_ENABLED:-true}
       - BACKGROUND_RESOURCE_OPTIMIZATION_ENABLED=${BACKGROUND_RESOURCE_OPTIMIZATION_ENABLED:-true}
@@ -215,7 +219,7 @@ services:
 
 
   sync:
-    image: ${SYNC_IMAGE:-ghcr.io/backwaterxxx/adult-hub-sync:${APP_VERSION:-0.8.37}}
+    image: ${SYNC_IMAGE:-ghcr.io/backwaterxxx/adult-hub-sync:${APP_VERSION:-0.8.38}}
     build:
       context: .
       dockerfile: sync/Dockerfile
@@ -349,7 +353,7 @@ services:
 
 
   telegram-auth:
-    image: ${RESOLVER_IMAGE:-ghcr.io/backwaterxxx/adult-hub-resolver:${APP_VERSION:-0.8.37}}
+    image: ${RESOLVER_IMAGE:-ghcr.io/backwaterxxx/adult-hub-resolver:${APP_VERSION:-0.8.38}}
     build:
       context: .
       dockerfile: resolver/Dockerfile

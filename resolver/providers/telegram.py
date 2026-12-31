@@ -53,6 +53,7 @@ import time
 from collections import OrderedDict
 from typing import Any, AsyncIterator, Awaitable, Callable, List, Optional, Tuple
 
+from resolver import playback_view
 from resolver.providers.base import BaseProvider, CategoryItem, VideoItem
 from resolver.providers.telegram_metadata import (
     _ALIAS_MAP_CACHE,  # noqa: F401 - compatibility export
@@ -1170,48 +1171,94 @@ class TelegramProvider(BaseProvider):
 
             # Small probes <= 128KiB stay sequential (no large prefetch)
             is_small_probe = (length is not None and length <= 131072)
+            parallel_enabled = _is_parallel_stream_enabled()
             use_parallel = (
-                _is_parallel_stream_enabled()
+                parallel_enabled
                 and total is not None
                 and total > 0
                 and not is_small_probe
             )
 
-            if not use_parallel:
+            stream = await self._range_stream(
+                client, download_target, ref=ref, channel_ref=channel_ref, message_id=message_id,
+                target_doc=target_doc, unique_id=unique_id, total=total, account_id=_account_id,
+                bitrate_bps=bitrate_bps, offset=offset or 0, length=length,
+                use_parallel=use_parallel, blocks=parallel_enabled,
+            )
+            if stream is None:
                 async for chunk in _stream_sequential_metered(
                     client, download_target, offset=offset or 0, length=length,
                     declared_size=total,
                 ):
                     yield chunk
                 return
-
-            manager = _get_global_stream_manager()
-
-            _fetch = _make_metered_fetch(client, download_target)
-
-            target_doc_id = getattr(target_doc, "id", None) or unique_id
-            canonical_cache_key = f"tg:{channel_ref}:{message_id}:{target_doc_id}:{int(total)}"
-            from common import transfer_priority
-
-            # SEEK75 R2: metrics role is derived from current_transfer_role()
-            # regardless of priority_enabled(). The priority flag controls
-            # scheduling only — it must not change metrics attribution.
-            # ``probe`` maps to background via TransferMetrics._bucket().
-            background = (
-                transfer_priority.current_transfer_role() != "playback"
-            )
-            stream_kwargs = self._build_parallel_stream_kwargs(
-                manager, _account_id, background, bitrate_bps
-            )
-            async for chunk in manager.stream(
-                key=canonical_cache_key,
-                offset=offset or 0,
-                length=length,
-                total=int(total),
-                fetch=_fetch,
-                **stream_kwargs,
-            ):
+            async for chunk in stream:
                 yield chunk
+
+    async def _range_stream(
+        self,
+        client: Any,
+        download_target: Any,
+        *,
+        ref: str,
+        channel_ref: str,
+        message_id: Any,
+        target_doc: Any,
+        unique_id: Any,
+        total: Optional[int],
+        account_id: str,
+        bitrate_bps: Optional[int],
+        offset: int,
+        length: Optional[int],
+        use_parallel: bool,
+        blocks: Optional[bool] = None,
+    ) -> Optional[AsyncIterator[bytes]]:
+        """The block-backed stream for one range read, or ``None`` for the sequential path.
+
+        serve38 adds the view decision here: the returned stream is either the byte-ordered
+        representation of this file (when this playback session is bound to one) or the stored file
+        as 0.8.37 served it. Building the manager costs no provider request — it is a lazy singleton
+        whose workers start on demand — so the ordinary parallel path is untouched.
+        """
+        total_int = int(total) if total is not None else 0
+        cache_key = ""
+        choice = playback_view.TRANSPORT_OFF
+        if total_int > 0:
+            target_doc_id = getattr(target_doc, "id", None) or unique_id
+            cache_key = f"tg:{channel_ref}:{message_id}:{target_doc_id}:{total_int}"
+            choice = playback_view.transport_choice(
+                ref=ref, file_key=cache_key, total=total_int, offset=offset, length=length,
+                blocks=use_parallel if blocks is None else blocks)
+        if choice != playback_view.TRANSPORT_VIEW and not use_parallel:
+            return None
+        manager = _get_global_stream_manager()
+        _fetch = _make_metered_fetch(client, download_target)
+        from common import transfer_priority
+
+        # SEEK75 R2: metrics role is derived from current_transfer_role()
+        # regardless of priority_enabled(). The priority flag controls
+        # scheduling only — it must not change metrics attribution.
+        # ``probe`` maps to background via TransferMetrics._bucket().
+        background = (
+            transfer_priority.current_transfer_role() != "playback"
+        )
+        stream_kwargs = self._build_parallel_stream_kwargs(
+            manager, account_id, background, bitrate_bps
+        )
+        if choice == playback_view.TRANSPORT_VIEW:
+            viewed = await playback_view.select_view(
+                ref=ref, file_key=cache_key, total=total_int, offset=offset, length=length,
+                fetch=_fetch, manager=manager, stream_kwargs=stream_kwargs)
+            if viewed is not None:
+                return viewed
+        return manager.stream(
+            key=cache_key,
+            offset=offset,
+            length=length,
+            total=total_int,
+            fetch=_fetch,
+            **stream_kwargs,
+        )
 
     @staticmethod
     def _build_parallel_stream_kwargs(

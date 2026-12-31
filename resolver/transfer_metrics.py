@@ -57,6 +57,24 @@ wrong both ways):
                               is saved / (provider_payload + saved); never against
                               client_bytes, which also counts cache hits.
 
+The background gateway's own ledger
+-----------------------------------
+``sync`` and the pHash workers pull the same aligned blocks through a gateway that gates
+one block so its concurrent consumers pay for it once. Both processes book that into the
+counters below, so one emitter answers for both:
+
+  sync_ranges.blocks_fetched   block trips that delivered a block over HTTP
+  sync_ranges.transfer_bytes   payload bytes the gateway actually received
+  sync_ranges.shared_joins     consumers served a block whose trip another consumer paid
+  sync_ranges.saved_bytes      the block length each of those consumers never requested
+
+``saved_bytes`` follows the ``shared_fetch_saved_bytes`` rule exactly: booked at the
+serve, once per consumer per block, only for a block this process paid for. It is an
+avoided-request counter, never traffic, and it never enters ``transfer_bytes``, a role
+bucket or ``totals`` — nothing a playback figure is computed from moves when the
+gateway books. A block that was already cached by an earlier job has no payer here, so
+it books nothing and the between-task figure is reported as unmeasured, never as zero.
+
 Periodic log semantics
 ----------------------
 Cumulative counters are **since process start** (never reset in production).
@@ -266,6 +284,33 @@ class RoleTransferCounters:
             "shared_fetch_joins": self.shared_fetch_joins,
             "shared_fetch_saved_bytes": self.shared_fetch_saved_bytes,
             "shared_fetch_cross_task_bytes": self.shared_fetch_cross_task_bytes,
+        }
+
+
+class SyncRangeCounters:
+    """The background gateway's two figures: what it paid for, what its gating saved.
+
+    Reached only through ``TransferMetrics`` under its lock, like every counter here.
+    Kept in its own group on purpose: ``totals`` folds the two roles, so a gateway
+    figure can never widen a playback or background sum, and an avoided download is not
+    traffic — ``saved_bytes`` is what a consumer never requested, the same rule
+    ``shared_fetch_saved_bytes`` follows.
+    """
+
+    __slots__ = ("blocks_fetched", "transfer_bytes", "shared_joins", "saved_bytes")
+
+    def __init__(self) -> None:
+        self.blocks_fetched = 0
+        self.transfer_bytes = 0
+        self.shared_joins = 0
+        self.saved_bytes = 0
+
+    def snapshot(self) -> Dict[str, int]:
+        return {
+            "blocks_fetched": self.blocks_fetched,
+            "transfer_bytes": self.transfer_bytes,
+            "shared_joins": self.shared_joins,
+            "saved_bytes": self.saved_bytes,
         }
 
 
@@ -500,6 +545,11 @@ class TransferMetrics:
         }
         self._source_window_started = self._started_monotonic
         self._source_windows_closed = 0
+        # The background gateway's ledger, and the sequence of the lines it emits where
+        # a transfer ends (that process has no event loop to run the periodic logger).
+        self._sync_ranges = SyncRangeCounters()
+        self._sync_seq = 0
+        self._last_sync_line: Optional[Dict[str, int]] = None
 
     @staticmethod
     def _bucket(role: str) -> str:
@@ -601,6 +651,42 @@ class TransferMetrics:
             bucket.shared_fetch_saved_bytes += n
             if cross_task:
                 bucket.shared_fetch_cross_task_bytes += n
+
+    def note_sync_range_response(self, n: int, delivered: bool = False) -> None:
+        """One range response the background gateway received.
+
+        ``n`` is what the wire actually carried, so a response cut short still books its
+        bytes: this is the transfer the provider really made, not the demand for it.
+        ``delivered`` marks the response that completed its block, which is the only one
+        counted as a fetched block.
+        """
+        if n <= 0 and not delivered:
+            return
+        with self._lock:
+            if n > 0:
+                self._sync_ranges.transfer_bytes += n
+            if delivered:
+                self._sync_ranges.blocks_fetched += 1
+
+    def add_sync_shared_serve(self, n: int) -> None:
+        """Book a gateway consumer that was served a block whose trip it did not pay for.
+
+        The gateway's mirror of ``add_shared_fetch``, with the same discipline: one trip
+        pays one block, so the consumer that paid absorbs it and every further consumer
+        of that block is one download that never happened. An avoided download must not
+        move ``transfer_bytes`` — the share of would-be traffic is
+        ``saved / (transfer + saved)``.
+        """
+        if n <= 0:
+            return
+        with self._lock:
+            self._sync_ranges.shared_joins += 1
+            self._sync_ranges.saved_bytes += n
+
+    def sync_ranges_snapshot(self) -> Dict[str, int]:
+        """The gateway's figures since process start, for a live consumer."""
+        with self._lock:
+            return self._sync_ranges.snapshot()
 
     def set_cache_resident_bytes(self, n: int) -> None:
         with self._lock:
@@ -843,6 +929,7 @@ class TransferMetrics:
                 "playback": self._roles["playback"].snapshot(),
                 "background": self._roles["background"].snapshot(),
                 "totals": self._totals_locked(),
+                "sync_ranges": self._sync_ranges.snapshot(),
                 "source": self._source_records_locked(),
             }
 
@@ -949,6 +1036,51 @@ class TransferMetrics:
             self._last_logged_totals = totals
             return record
 
+    def sync_ranges_record(self) -> Dict[str, object]:
+        """One bounded gateway record: cumulative since start plus the delta since the last one.
+
+        The sync worker has no event loop, so it cannot run the periodic logger the
+        resolver starts; it books a line where a transfer ends instead. The rules are the
+        periodic line's: ``run_id`` separates interleaved processes, and the first record's
+        ``delta`` equals its ``cumulative`` (SEEK75 R3), so summing ``delta`` per ``run_id``
+        is that process's total and nothing before the first line is lost. Concurrent
+        transfers only interleave at a line boundary — the whole record moves under one
+        lock — so a delta may cover more than one transfer, which changes the grouping and
+        never the sum.
+        """
+        with self._lock:
+            now = time.monotonic()
+            cumulative = self._sync_ranges.snapshot()
+            if self._last_sync_line is None:
+                delta = dict(cumulative)
+            else:
+                delta = self._delta(cumulative, self._last_sync_line)
+            self._sync_seq += 1
+            self._last_sync_line = cumulative
+            return {
+                "run_id": _RUN_ID,
+                "seq": self._sync_seq,
+                "logged_at": time.time(),
+                "uptime_s": round(now - self._started_monotonic, 3),
+                "cumulative": cumulative,
+                "delta": delta,
+            }
+
+    def sync_baseline(self) -> tuple[int, Optional[Dict[str, int]]]:
+        """The window the next ``sync_ranges_record`` closes, for an emitter that may undo it."""
+        with self._lock:
+            return self._sync_seq, self._last_sync_line
+
+    def restore_sync_baseline(self, baseline: tuple[int, Optional[Dict[str, int]]]) -> None:
+        """Undo a record that was never written, so the next delta covers its movement too.
+
+        Only the counters are untouched: they are the process's truth and a line that could
+        not be logged cannot un-download a block. Replaying the window is what keeps ``seq``
+        continuous, which is how the report tells a complete series from a truncated one.
+        """
+        with self._lock:
+            self._sync_seq, self._last_sync_line = baseline
+
     def reset(self) -> None:
         with self._lock:
             for role in _ROLES:
@@ -971,6 +1103,9 @@ class TransferMetrics:
             }
             self._source_window_started = self._started_monotonic
             self._source_windows_closed = 0
+            self._sync_ranges = SyncRangeCounters()
+            self._sync_seq = 0
+            self._last_sync_line = None
 
 
 _METRICS = TransferMetrics()
@@ -1000,6 +1135,44 @@ def format_period_log_line(record: Dict[str, object]) -> str:
     """Single-line, ID-free JSON payload for the periodic log entry."""
     # separators keep the line small; no indent.
     return json.dumps(record, separators=(",", ":"), sort_keys=True)
+
+
+#: Prefix of the record the background gateway writes where a transfer ends. It is not
+#: the periodic ``transfer_metrics`` line: a per-transfer record would show that reader a
+#: hole in ``seq`` for every finished job, and its role totals are zero by definition.
+SYNC_LINE_PREFIX = "sync_ranges"
+
+
+#: One record at a time: the sync worker runs transfers in threads, and a record whose
+#: baseline was taken must not be overtaken by a later one while it is being written.
+_SYNC_EMIT_LOCK = threading.Lock()
+
+
+def emit_sync_transfer_record() -> Optional[Dict[str, object]]:
+    """Write one background-gateway record, or say nothing when telemetry is switched off.
+
+    This is the sync process's emitter — the same counters, the same
+    ``TRANSFER_METRICS_LOG_ENABLED`` opt-out, no flag of its own — because that process
+    runs transfers in worker threads and has no event loop for the periodic task.
+    Telemetry must never fail the transfer it describes, so a record that cannot be
+    written is reported at debug level, its window is handed back to the next record
+    (``_periodic_log_loop`` rolls back the same way) and emissions are serialised, which
+    keeps ``seq`` continuous and the lines in order. The counters themselves never move
+    back: an unwritten line delays a figure, it does not cancel a download.
+    """
+    if not transfer_log_enabled():
+        return None
+    metrics = get_transfer_metrics()
+    with _SYNC_EMIT_LOCK:
+        baseline = metrics.sync_baseline()
+        try:
+            record = metrics.sync_ranges_record()
+            logger.info("%s %s", SYNC_LINE_PREFIX, format_period_log_line(record))
+        except Exception:
+            metrics.restore_sync_baseline(baseline)
+            logger.debug("sync_ranges record could not be written", exc_info=True)
+            return None
+        return record
 
 
 async def _periodic_log_loop(interval_s: float) -> None:

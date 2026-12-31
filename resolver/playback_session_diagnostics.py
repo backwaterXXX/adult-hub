@@ -13,6 +13,10 @@ VALID_ROOT_CAUSES = frozenset({
     "healthy",
     "source_delay",
     "server_overload",
+    # The governor held background work back inside the session's own window.  Kept apart
+    # from ``server_overload`` because a yield and a saturated box are two different
+    # failures with two different fixes.
+    "queue_backpressure",
     "network_issue",
     "decoding_issue",
     "unknown",
@@ -20,6 +24,13 @@ VALID_ROOT_CAUSES = frozenset({
 
 _UPSTREAM_FAILURE_STATUSES = frozenset({429, 502, 504})
 _SERVER_OVERLOAD_STATUSES = frozenset({425, 503})
+#: Utilisations at or above this are the machine running out, whatever the governor level says.
+_SATURATION_UTILIZATION = 0.85
+#: The governor's own level scale is 0..3 (``adaptive_throttle._set_level_locked``).
+_GOVERNOR_LEVEL_MAX = 3
+#: Kinds that are not the viewer's own delivery.  A refusal on one of them says the resolver
+#: turned *background* work away; it does not say the session's stream was refused.
+_BACKGROUND_EVENT_KINDS = frozenset({"prewarm", "scan", "probe"})
 
 # Compact, additive, event-time server-load record written into the existing
 # resolver_usage_events.detail column at the moment the event happens (no schema
@@ -32,6 +43,22 @@ _EVENT_LOAD_MARKER = " srv1:"
 _RECORDING_TS_RE = re.compile(
     r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:?\d{2})$"
 )
+
+# The queue dimension of the same instant: which background groups the governor was holding
+# back while this event was served.  A *separate* marker written ahead of ``srv1:``, because the
+# load record is pinned by its readers (shape, byte budget, "the token ends the row") and must
+# keep parsing byte-for-byte what it did before.
+_EVENT_QUEUE_MARKER = " q1:"
+#: A group is a short vocabulary token (``face``, ``phash``, ``sync``), never free text: the
+#: detail column also carries error reasons, and nothing readable-by-a-client rides along here.
+_QUEUE_GROUP_RE = re.compile(r"^[a-z][a-z0-9_-]{0,15}$")
+_QUEUE_GROUP_LIMIT = 4
+#: Both bounds together keep the token inside the 96 characters a load token is allowed, so a
+#: row can never grow past the column cap at the expense of the timestamp.
+_QUEUE_TOKEN_LIMIT = 96
+#: What a deferred background row says about itself (``deferred_playback_active``,
+#: ``source_unavailable``), matched case-insensitively inside ``detail``.
+_DEFERRAL_DETAIL_HINTS = ("defer", "source_unavailable")
 
 
 def _clean_scalar(value: Any, *, as_int: bool = False) -> Optional[float]:
@@ -150,6 +177,154 @@ def event_time_server_load(
     return best
 
 
+def _clean_deferred_groups(value: Any) -> list[str]:
+    """Governor group names, bounded to a short safe vocabulary; empty when nothing is named."""
+    if isinstance(value, str):
+        items: list[Any] = value.replace(",", "+").split("+")
+    elif isinstance(value, (list, tuple, set, frozenset)):
+        items = list(value)
+    else:
+        return []
+    out: list[str] = []
+    for item in items:
+        name = str(item).strip().lower()
+        if _QUEUE_GROUP_RE.match(name) and name not in out:
+            out.append(name)
+        if len(out) >= _QUEUE_GROUP_LIMIT:
+            break
+    return out
+
+
+def _compact_queue(snapshot: Optional[dict[str, Any]]) -> Optional[dict[str, Any]]:
+    """The queue part of a governor snapshot, or None when the snapshot names no group.
+
+    A level alone is not a queue: the same level caps one process's background and describes
+    an idle machine in another.  A *named* group is the governor saying it held that work back,
+    so an unnamed record is refused here rather than inferred later.
+    """
+    snap = snapshot or {}
+    groups = _clean_deferred_groups(snap.get("deferred_groups"))
+    if not groups:
+        return None
+    level = _clean_scalar(snap.get("level"), as_int=True)
+    return {
+        "level": max(0, min(_GOVERNOR_LEVEL_MAX, int(level))) if level is not None else 0,
+        "deferred_groups": groups,
+    }
+
+
+def build_event_queue_token(snapshot: Optional[dict[str, Any]]) -> str:
+    """Serialize the groups held back at event time; '' when the governor named none.
+
+    No timestamp of its own: it is written in the same breath as the load token, which
+    carries the instant, and two dates on one event could disagree about which one it was.
+    """
+    queue = _compact_queue(snapshot)
+    if queue is None:
+        return ""
+    head = f"{_EVENT_QUEUE_MARKER}lvl={queue['level']},grp="
+    groups: list[str] = []
+    for name in queue["deferred_groups"]:
+        if len(head) + len("+".join(groups + [name])) > _QUEUE_TOKEN_LIMIT:
+            break
+        groups.append(name)
+    return head + "+".join(groups) if groups else ""
+
+
+def _apply_queue_field(out: dict[str, Any], key: str, raw: str) -> None:
+    if key == "lvl":
+        level = _clean_scalar(raw, as_int=True)
+        if level is not None:
+            out["level"] = max(0, min(_GOVERNOR_LEVEL_MAX, level))
+    elif key == "grp":
+        groups = _clean_deferred_groups(raw)
+        if groups:
+            out["deferred_groups"] = groups
+
+
+def parse_event_queue(detail: Any) -> Optional[dict[str, Any]]:
+    """Recover an event-time queue record from a usage-event detail, if present."""
+    if not detail:
+        return None
+    text = str(detail)
+    idx = text.rfind(_EVENT_QUEUE_MARKER)
+    if idx < 0:
+        return None
+    # The record ends at the first space: on a row written by both publishers the load token
+    # follows the queue token, and those fields belong to ``parse_event_load``, not here.
+    tail = text[idx + len(_EVENT_QUEUE_MARKER):].split(" ", 1)[0]
+    out: dict[str, Any] = {}
+    for part in tail.split(","):
+        if "=" not in part:
+            continue
+        key, raw = part.split("=", 1)
+        _apply_queue_field(out, key.strip(), raw.strip())
+    return out or None
+
+
+def event_time_server_queue(
+    server_events: list[dict[str, Any]],
+    server_snapshot: Optional[dict[str, Any]] = None,
+) -> Optional[dict[str, Any]]:
+    """Worst-case queue evidence *during the session*, never at read time.
+
+    The level is the highest a record names and the groups are their union: a group held back
+    at any instant inside the window is a fact about that window.  No instant is published,
+    for the same reason the load aggregate gives up its timestamp when maxima are gathered
+    from different rows.
+    """
+    if server_snapshot:
+        direct = _compact_queue(server_snapshot)
+        records = [direct] if direct else []
+    else:
+        records = [
+            parsed for parsed in (parse_event_queue(ev.get("detail")) for ev in server_events)
+            if parsed
+        ]
+    groups: list[str] = []
+    for record in records:
+        for name in record.get("deferred_groups") or ():
+            if name not in groups:
+                groups.append(name)
+    if not groups:
+        return None
+    return {
+        "level": max(int(record.get("level") or 0) for record in records),
+        "deferred_groups": sorted(groups),
+    }
+
+
+def event_is_viewer_delivery(row: Mapping[str, Any]) -> bool:
+    """Whether one usage row is the viewer's own stream rather than traffic kept apart.
+
+    A row that states no kind stays with the viewer: the released session read always labels
+    its rows, and a row that cannot be shown to be background must not lose the attribution it
+    already carries.
+    """
+    return str(row.get("kind") or "").strip().lower() not in _BACKGROUND_EVENT_KINDS
+
+
+def background_deferred_in_window(server_events: list[dict[str, Any]]) -> bool:
+    """Whether the window shows the resolver turning *background* work away, by name.
+
+    The status alone is not enough: a 425 on prewarm traffic is the yielding policy, and its
+    ``detail`` is the only place the resolver records which gate fired.
+    """
+    return any(
+        not event_is_viewer_delivery(ev)
+        and int(ev.get("status") or 0) in _SERVER_OVERLOAD_STATUSES
+        and any(hint in str(ev.get("detail") or "").lower() for hint in _DEFERRAL_DETAIL_HINTS)
+        for ev in server_events
+    )
+
+
+def _queue_backpressure_reason(queue: dict[str, Any]) -> str:
+    """The cause sentence: it has to name the level and the groups the evidence states."""
+    groups = ", ".join(queue["deferred_groups"])
+    return (f"Resolver held background work back during the session "
+            f"(governor level {int(queue.get('level') or 0)}; deferred: {groups})")
+
+
 def infer_client_platform(explicit: Optional[str], user_agent: Optional[str]) -> str:
     """Normalize client platform from explicit tag or User-Agent without exposing IPs."""
     clean = str(explicit or "").strip().lower()
@@ -211,30 +386,53 @@ def classify_session_root_cause(
     # admin panel reads it.  When no reliable event-time load exists this stays
     # unknown and only hard statuses (425/503) can assert server_overload.
     load = event_time_server_load(server_events, server_snapshot) or {}
+    queue = event_time_server_queue(server_events, server_snapshot)
     gov_level = int(load.get("level") or 0)
     cpu_util = load.get("cpu_utilization")
     mem_util = load.get("memory_utilization")
-    server_saturated = (
-        gov_level >= 2
-        or (cpu_util is not None and float(cpu_util) >= 0.85)
-        or (mem_util is not None and float(mem_util) >= 0.85)
-        or any(s in _SERVER_OVERLOAD_STATUSES for s in statuses)
+    saturated = (
+        (cpu_util is not None and float(cpu_util) >= _SATURATION_UTILIZATION)
+        or (mem_util is not None and float(mem_util) >= _SATURATION_UTILIZATION)
+    )
+    # A refusal of this stream is the viewer's own problem; the same status on prewarm or scan
+    # traffic is the yielding policy working, and must not be read as this session overloading.
+    viewer_refused = any(
+        int(ev.get("status") or 0) in _SERVER_OVERLOAD_STATUSES
+        for ev in server_events if event_is_viewer_delivery(ev)
+    )
+    strained = bool(
+        not started or rebuffer_count > 0 or retry_count > 0 or (max_start_ms or 0) >= 1500
     )
 
     # 1. Client decoding failure or heavy frame drops without upstream/server stall
     if error_cat == "decoder" or (dropped_frames >= 30 and rebuffer_count == 0 and retry_count == 0):
         return "decoding_issue", "Client decoder error or excessive dropped frames"
 
-    # 2. Server overload (CPU/RAM saturation or 425/503 throttling)
-    if server_saturated and (not started or rebuffer_count > 0 or retry_count > 0 or (max_start_ms or 0) >= 1500):
+    # 2. Queue backpressure: the governor named groups it was holding back at event time while
+    #    this session was strained, and the machine was not itself out of CPU/RAM nor this
+    #    stream refused.  Ahead of the overload rule on purpose - a level raised by yielding has
+    #    to stay readable as yielding, which is the dimension the panel could not see before.
+    if queue and strained and not (saturated or viewer_refused):
+        return "queue_backpressure", _queue_backpressure_reason(queue)
+
+    # 3. Server overload (CPU/RAM saturation, a load level raised by it, or 425/503 on this
+    #    viewer's own requests)
+    server_saturated = saturated or gov_level >= 2 or viewer_refused
+    if server_saturated and strained:
         return "server_overload", "Resolver CPU/memory saturation or 425/503 throttling during session"
 
-    # 3. Upstream source delay (502/504/429 or slow upstream TTFB)
+    # 4. Upstream source delay (502/504/429 or slow upstream TTFB)
     upstream_fail = any(s in _UPSTREAM_FAILURE_STATUSES for s in statuses)
     if upstream_fail or (max_start_ms is not None and max_start_ms >= 2500):
         return "source_delay", "Upstream Telegram latency, timeout, or FloodWait during session"
 
-    # 4. Network delivery issue between resolver and client
+    # 5. A window whose only server-side deferral is background traffic says nothing about this
+    #    stream, so it is named as unexplained rather than blamed on the client's network.
+    if background_deferred_in_window(server_events) and strained:
+        return "unknown", ("Background traffic was deferred during the session without "
+                           "event-time governor state for this stream")
+
+    # 6. Network delivery issue between resolver and client
     has_degradation = (
         rebuffer_count > 0
         or retry_count > 0
@@ -247,7 +445,7 @@ def classify_session_root_cause(
             return "network_issue", "Client rebuffering, retries, or network error while server delivery was healthy"
         return "unknown", "Stalls or retries occurred without correlated server delivery telemetry"
 
-    # 5. Clean started session
+    # 7. Clean started session
     if started and first_frame_ms is not None:
         return "healthy", "Playback started cleanly with no stalls or upstream errors"
 
@@ -527,6 +725,12 @@ def read_playback_sessions(
         # Expose the event-time server state used for attribution, with its own
         # timestamp; None means no reliable load was recorded for this session.
         event_load = event_time_server_load(matched_server, None)
+        event_queue = event_time_server_queue(matched_server, None)
+        # The viewer's own delivery and the traffic kept apart from it are two counts, because
+        # one blended count is what let a prewarm refusal be read as a session overload.
+        viewer_rows = [ev for ev in matched_server if event_is_viewer_delivery(ev)]
+        prewarm_rows = [ev for ev in matched_server
+                        if str(ev.get("kind") or "").strip().lower() == "prewarm"]
         session_dict.update({
             "root_cause": cause,
             "root_cause_reason": reason,
@@ -536,6 +740,9 @@ def read_playback_sessions(
             "server_ttfb_max_ms": max(server_start_ms) if server_start_ms else None,
             "server_statuses": sorted({ev["status"] for ev in matched_server if ev["status"] >= 400}),
             "server_load_at_event": event_load,
+            "server_queue_at_event": event_queue,
+            "server_events_viewer": len(viewer_rows),
+            "server_events_prewarm": len(prewarm_rows),
         })
         cause_counts[cause] = cause_counts.get(cause, 0) + 1
         enriched.append(session_dict)
