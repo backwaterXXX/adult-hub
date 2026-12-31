@@ -1524,7 +1524,7 @@ async def _resolve_layout(*, builder, buf: bytearray, status: str, payload_start
         layout, reason = await _ask_builder(builder, bytes(buf[:payload_start]), total, ref)
         if layout is None and reason == BUILD_BUSY:
             # Nothing was learned about the file: its claim goes back, so a later read can decide it.
-            return ("inconclusive", None, 0, BUILD_BUSY)
+            return ("inconclusive", None, 0, "")
         return ("layout", layout, payload_start, reason)
     if status == "rejected":
         layout, source_start, reason = await tail_view.tail_layout(
@@ -1581,7 +1581,9 @@ async def _decide(view: FileView, *, file_id: tuple, pin_key: tuple, ref: str, f
                 _REGISTRY.release(file_id, view)
                 return None
             _inconclusive(file_id, view, pin_key)
-            _book_raw(reason)
+            # An inconclusive read that named nothing was deferred by the build ceiling: the only
+            # inconclusive answer with no name of its own, the head refusals all carry their status.
+            _book_raw(reason or BUILD_BUSY)
             return None
         if outcome != "layout" or layout is None:
             _decline(file_id, view, reason)

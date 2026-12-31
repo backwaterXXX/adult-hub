@@ -14,6 +14,8 @@ import asyncio
 import concurrent.futures
 import json
 import os
+import shutil
+import tempfile
 import unittest
 from contextlib import contextmanager
 from unittest.mock import patch
@@ -54,6 +56,8 @@ class _TallyBase(unittest.TestCase):
     def setUp(self) -> None:
         playback_view.reset_state()
         self.addCleanup(playback_view.reset_state)
+        self.ledger = tempfile.mkdtemp(prefix="mp4obs53-tally-")
+        self.addCleanup(shutil.rmtree, self.ledger, True)
         metrics = get_transfer_metrics()
         metrics.reset()
         self.addCleanup(metrics.reset)
@@ -61,10 +65,12 @@ class _TallyBase(unittest.TestCase):
     def switch(self, *, on: bool) -> None:
         """Place ``MP4_VIEW_ENABLED`` for this test only, leaving every other variable alone."""
         env = dict(os.environ)
+        env[playback_view.binding_store.FLAG_BINDING_PATH] = os.path.join(
+            self.ledger, "bindings.json")
         if on:
-            env["MP4_VIEW_ENABLED"] = "true"
+            env[playback_view.FLAG_ENABLED] = "true"
         else:
-            env.pop("MP4_VIEW_ENABLED", None)
+            env.pop(playback_view.FLAG_ENABLED, None)
         patcher = patch.dict(os.environ, env, clear=True)
         patcher.start()
         self.addCleanup(patcher.stop)
@@ -259,7 +265,14 @@ class ViewDecisionTally(unittest.IsolatedAsyncioTestCase):
         metrics = get_transfer_metrics()
         metrics.reset()
         self.addCleanup(metrics.reset)
-        patcher = patch.dict(os.environ, {**os.environ, "MP4_VIEW_ENABLED": "true"}, clear=True)
+        # A pinned session writes a durable binding, and the production default path belongs to the
+        # resolver's container: the case names its own, exactly as the binding tests do.
+        ledger = tempfile.mkdtemp(prefix="mp4obs53-decide-")
+        self.addCleanup(shutil.rmtree, ledger, True)
+        env = {**os.environ,
+               playback_view.FLAG_ENABLED: "true",
+               playback_view.binding_store.FLAG_BINDING_PATH: os.path.join(ledger, "bindings.json")}
+        patcher = patch.dict(os.environ, env, clear=True)
         patcher.start()
         self.addCleanup(patcher.stop)
         # Which layout module imports is not what these cases are about, and a missing one short-circuits
