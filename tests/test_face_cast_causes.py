@@ -218,13 +218,20 @@ class _Fixture:
         self.phash_job(video_id, job_id)
 
     def phash_job(self, video_id: str, job_id: str) -> None:
-        """A second analysis run on a film a synchronizer really could have filed."""
+        """A fingerprint run on a film, one row per run.
+
+        ``video_phash_jobs_identity_kind_idx`` is unique on ``(video_id,
+        algorithm_version, decoder_profile, job_kind)``, so a film holds a second run only
+        as a different algorithm revision - how a re-stash actually arrives.
+        ``video_face_decisions_parent_job_ck`` forces ``job_id`` to equal the parent id, so
+        further decisions on one film are further runs, not more links to the same run.
+        """
         self.conn.execute(
             "INSERT INTO video_phash_jobs (id, video_id, algorithm_version, decoder_profile, "
             "duration_us, submitted_by_user_id, state, fingerprint, job_kind, source_kind, run_id) "
-            "VALUES (%s, %s, 'stash-v2', 'ffmpeg-v2', 900000000, 'phash-generation', 'done', %s, "
+            "VALUES (%s, %s, %s, 'ffmpeg-v2', 900000000, 'phash-generation', 'done', %s, "
             "'phash', 'phash-generation', 'run-1') ON CONFLICT (id) DO NOTHING",
-            (job_id, video_id, self.FP),
+            (job_id, video_id, f"stash-v2.{job_id}", self.FP),
         )
 
     def decision(self, video_id: str, job_id: str, performer_id: str,
