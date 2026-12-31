@@ -16,9 +16,12 @@ import io
 import json
 import os
 import tempfile
+import threading
 import unittest
 from pathlib import Path
+from unittest import mock
 
+from resolver import transfer_metrics
 from resolver.transfer_metrics import (
     SYNC_LINE_PREFIX,
     emit_sync_transfer_record,
@@ -217,6 +220,99 @@ class TestTheLedgerLine(SyncRangeSharing):
             self.assertIsNone(emit_sync_transfer_record())
         self.assertEqual(figures()["blocks_fetched"], 1)
 
+
+
+class TestARefusedLine(SyncRangeSharing):
+    """A line the log destination refused is handed back, not burned (gate31 G31-1).
+
+    ``sync_ranges_record`` closes a window as it returns it, so an emitter that loses the line
+    would leave a hole in ``seq`` behind. The report fails closed on a hole, which is the right
+    answer for a truncated log and the wrong answer for a writer that only stumbled: the whole
+    run's figure is what a single refused line would cost.
+    """
+
+    def refusing(self):
+        return mock.patch.object(transfer_metrics.logger, "info",
+                                 side_effect=RuntimeError("the destination refused the line"))
+
+    def second_block(self):
+        results, errors = self.race(self.budget(), PREFETCH, PREFETCH + 31, readers=CONSUMERS)
+        self.assertEqual(errors, {})
+        return results
+
+    def test_a_refused_line_hands_its_window_to_the_next_one(self):
+        self.three_on_one_block()
+        with self.refusing():
+            self.assertIsNone(emit_sync_transfer_record())
+
+        self.second_block()
+        record, _line = self.emitted()
+
+        self.assertEqual(record["seq"], 1, "the refused line burned a sequence number")
+        self.assertEqual(record["delta"], figures(),
+                         "the movement of the refused window sits in no delta at all")
+        self.assertEqual(record["cumulative"], figures())
+
+    def test_the_run_stays_measured_after_a_refused_line(self):
+        self.three_on_one_block()
+        with self.refusing():
+            emit_sync_transfer_record()
+        self.second_block()
+
+        _record, line = self.emitted()
+        run = next(iter(self.report_of(line + "\n")["runs"].values()))
+
+        self.assertTrue(run["measured"], run.get("reason"))
+        self.assertEqual(run["counters"], {
+            "blocks_fetched": 2, "transfer_bytes": 2 * PREFETCH,
+            "shared_joins": 2 * (CONSUMERS - 1),
+            "saved_bytes": 2 * (CONSUMERS - 1) * PREFETCH},
+            "a refused line cut its own movement out of the figure")
+
+    def test_a_refused_line_still_leaves_the_counters_alone(self):
+        self.three_on_one_block()
+
+        with self.refusing():
+            emit_sync_transfer_record()
+
+        self.assertEqual(figures(), {
+            "blocks_fetched": 1, "transfer_bytes": PREFETCH,
+            "shared_joins": CONSUMERS - 1, "saved_bytes": (CONSUMERS - 1) * PREFETCH},
+            "a log that could not be written moved the ledger it describes")
+
+    def test_concurrent_emitters_book_every_window_exactly_once(self):
+        emitters = 6
+        self.resolver.gate.set()
+        budget = self.budget()
+        errors: list[BaseException] = []
+
+        def run(index: int) -> None:
+            try:
+                budget.fetch(0, 31)
+                emit_sync_transfer_record()
+            except BaseException as exc:
+                errors.append(exc)
+
+        with self.assertLogs("resolver.transfer_metrics", level="INFO") as captured:
+            threads = [threading.Thread(target=run, args=(index,), daemon=True)
+                       for index in range(emitters)]
+            for thread in threads:
+                thread.start()
+            for thread in threads:
+                thread.join(10.0)
+
+        self.assertEqual(errors, [])
+        self.assertEqual([thread for thread in threads if thread.is_alive()], [],
+                         "an emitter was left waiting")
+        lines = [json.loads(output.split(SYNC_LINE_PREFIX, 1)[1].lstrip())
+                 for output in captured.output]
+        self.assertEqual([line["seq"] for line in lines], list(range(1, emitters + 1)),
+                         "parallel emissions lost a window or booked one twice")
+        self.assertEqual({name: sum(line["delta"][name] for line in lines) for name in ZEROED},
+                         figures(), "the written deltas do not add up to the ledger")
+        run = next(iter(self.report_of("".join(line + "\n"
+                                               for line in captured.output))["runs"].values()))
+        self.assertTrue(run["measured"], run.get("reason"))
 
 class TestTheReport(SyncRangeSharing):
     def line(self, seq: int, **counters) -> str:

@@ -1066,6 +1066,21 @@ class TransferMetrics:
                 "delta": delta,
             }
 
+    def sync_baseline(self) -> tuple[int, Optional[Dict[str, int]]]:
+        """The window the next ``sync_ranges_record`` closes, for an emitter that may undo it."""
+        with self._lock:
+            return self._sync_seq, self._last_sync_line
+
+    def restore_sync_baseline(self, baseline: tuple[int, Optional[Dict[str, int]]]) -> None:
+        """Undo a record that was never written, so the next delta covers its movement too.
+
+        Only the counters are untouched: they are the process's truth and a line that could
+        not be logged cannot un-download a block. Replaying the window is what keeps ``seq``
+        continuous, which is how the report tells a complete series from a truncated one.
+        """
+        with self._lock:
+            self._sync_seq, self._last_sync_line = baseline
+
     def reset(self) -> None:
         with self._lock:
             for role in _ROLES:
@@ -1128,6 +1143,11 @@ def format_period_log_line(record: Dict[str, object]) -> str:
 SYNC_LINE_PREFIX = "sync_ranges"
 
 
+#: One record at a time: the sync worker runs transfers in threads, and a record whose
+#: baseline was taken must not be overtaken by a later one while it is being written.
+_SYNC_EMIT_LOCK = threading.Lock()
+
+
 def emit_sync_transfer_record() -> Optional[Dict[str, object]]:
     """Write one background-gateway record, or say nothing when telemetry is switched off.
 
@@ -1135,18 +1155,24 @@ def emit_sync_transfer_record() -> Optional[Dict[str, object]]:
     ``TRANSFER_METRICS_LOG_ENABLED`` opt-out, no flag of its own — because that process
     runs transfers in worker threads and has no event loop for the periodic task.
     Telemetry must never fail the transfer it describes, so a record that cannot be
-    written is reported at debug level and its counters stay in the process, where the
-    next record's delta still covers them.
+    written is reported at debug level, its window is handed back to the next record
+    (``_periodic_log_loop`` rolls back the same way) and emissions are serialised, which
+    keeps ``seq`` continuous and the lines in order. The counters themselves never move
+    back: an unwritten line delays a figure, it does not cancel a download.
     """
     if not transfer_log_enabled():
         return None
-    try:
-        record = get_transfer_metrics().sync_ranges_record()
-        logger.info("%s %s", SYNC_LINE_PREFIX, format_period_log_line(record))
-    except Exception:
-        logger.debug("sync_ranges record could not be written", exc_info=True)
-        return None
-    return record
+    metrics = get_transfer_metrics()
+    with _SYNC_EMIT_LOCK:
+        baseline = metrics.sync_baseline()
+        try:
+            record = metrics.sync_ranges_record()
+            logger.info("%s %s", SYNC_LINE_PREFIX, format_period_log_line(record))
+        except Exception:
+            metrics.restore_sync_baseline(baseline)
+            logger.debug("sync_ranges record could not be written", exc_info=True)
+            return None
+        return record
 
 
 async def _periodic_log_loop(interval_s: float) -> None:
