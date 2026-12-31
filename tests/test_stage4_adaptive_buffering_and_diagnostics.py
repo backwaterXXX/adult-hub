@@ -257,9 +257,15 @@ class TestStage4DiagnosticsAndCapabilities(unittest.TestCase):
         resp = asyncio.run(run())
         self.assertEqual(resp.status_code, 200)
         body = json.loads(resp.body)
-        self.assertEqual(body["seek_alignment_bytes"], 1048576)
         self.assertIn("adaptive_buffering", body)
         self.assertIn("target_buffer_seconds", body["adaptive_buffering"])
+        # road31 T2: ``seek_alignment_bytes`` is derived from the transport block, no longer the
+        # fixed 1048576 that drifted from TELEGRAM_DOWNLOAD_BLOCK_BYTES, and the same unit rides in
+        # ``adaptive_buffering`` so the two figures cannot disagree (the answer here is the governor
+        # fallback -- no live manager -- so the unit still has to be published).
+        self.assertNotEqual(body["seek_alignment_bytes"], 1048576)
+        self.assertEqual(body["seek_alignment_bytes"], body["adaptive_buffering"]["block_bytes"])
+        self.assertIn("cache_idle_ttl_seconds", body["adaptive_buffering"])
 
 
 if __name__ == "__main__":

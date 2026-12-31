@@ -814,5 +814,60 @@ class TestCrossAccountBlockDeduplication(unittest.IsolatedAsyncioTestCase):
 
 
 
+class TestCacheIdleHoldContract(unittest.IsolatedAsyncioTestCase):
+    """The playback TTL ages from the last reader, not from the provider trip.
+
+    ``resolver/telegram_stream.py``: a repeat playback read must move
+    ``expires_at``, while a background/prewarm reuse and a reader whose session
+    seeked away must not -- otherwise the documented "cache lifetime for idle
+    playback stream chunks" costs the provider for bytes already resident.
+    """
+
+    async def _mgr(self):
+        _require_stream(self)
+        return ParallelTelegramStreamManager(
+            workers=2, global_workers=2, block_size=1024,
+            read_ahead_bytes=0, max_cache_bytes=1 << 20,
+            cache_ttl_seconds=120)
+
+    async def test_playback_hit_moves_the_deadline(self):
+        from resolver.telegram_stream import _CacheEntry
+        mgr = await self._mgr()
+        try:
+            entry = _CacheEntry(data=b"x" * 1024, expires_at=220.0)   # anchor 100 + ttl
+            mgr._cache[("k", 0)] = entry
+
+            self.assertIs(mgr._attach_cached_locked("k", ("k", 0), 0, 150.0), entry)
+            self.assertEqual(entry.expires_at, 270.0)                 # 150 + ttl
+            self.assertEqual(entry.pinned_count, 1)
+
+            self.assertIs(mgr._attach_cached_locked("k", ("k", 0), 0, 200.0), entry)
+            self.assertEqual(entry.expires_at, 320.0)                 # 200 + ttl
+            self.assertEqual(entry.pinned_count, 2)
+        finally:
+            await mgr.close()
+
+    async def test_non_viewer_reads_keep_the_fetch_anchor(self):
+        from resolver.telegram_stream import _CacheEntry
+        mgr = await self._mgr()
+        try:
+            entry = _CacheEntry(data=b"y" * 1024, expires_at=220.0)
+            mgr._cache[("k", 1)] = entry
+
+            # A deadline that has passed is a miss, not a revival.
+            self.assertIsNone(mgr._attach_cached_locked("k", ("k", 1), 1, 220.0))
+            self.assertEqual(entry.pinned_count, 0)
+
+            self.assertIs(mgr._attach_cached_locked(
+                "k", ("k", 1), 1, 200.0, background=True), entry)
+            self.assertEqual(entry.expires_at, 220.0)
+
+            self.assertIs(mgr._attach_cached_locked(
+                "k", ("k", 1), 1, 200.0, superseded=True), entry)
+            self.assertEqual(entry.expires_at, 220.0)
+        finally:
+            await mgr.close()
+
+
 if __name__ == "__main__":
     unittest.main()
