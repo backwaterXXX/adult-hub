@@ -77,10 +77,10 @@ class Registry(unittest.TestCase):
     def retained(self) -> int:
         return playback_view.view_stats()["retained_bytes"]
 
-    def decided(self, index: int, pieces: int, *,
-                session: str = SESSION) -> playback_view.FileView:
+    def decided(self, index: int, pieces: int, *, session: str = SESSION,
+                head_len: int = 1024) -> playback_view.FileView:
         """One settled view, installed the way ``_decide`` installs it: claim, then publish."""
-        layout = make_layout(pieces)
+        layout = make_layout(pieces, head_len=head_len)
         view, we_claim = self.registry.claim(file_id(index), session)
         self.assertIsNotNone(view)
         self.assertTrue(we_claim, "a fresh file was not claimable")
@@ -185,17 +185,24 @@ class TestTheCeilingHolds(Registry):
             self.assertIs(self.registry.view(file_id(0)), held)
 
     def test_the_real_ceiling_is_a_bound_and_not_a_decoration(self):
-        # 96 MiB with the worst accepted layout (4 MiB head, 300k pieces) is fewer than eight files;
-        # the registry must stop admitting decisions long before it holds nine such views.
-        with budget(retained=playback_view._MAX_RETAINED_BYTES, head=4 * 1024 * 1024, files=64):
+        # The worst layout the module accepts: a head at the contract ceiling and the span ceiling in
+        # piece tables.  Twelve of them cost more than 96 MiB, so it has to be the ceiling — and not
+        # the file cap, set to 64 here — that decides how many the process keeps.
+        cost = playback_view.CONTRACT_PREFIX_CEILING + 3 * 300_000 * 8
+        with budget(retained=playback_view._MAX_RETAINED_BYTES,
+                    head=playback_view.CONTRACT_PREFIX_CEILING, files=64):
             for index in range(12):
-                self.decided(index, 300_000)
+                self.decided(index, 300_000, head_len=playback_view.CONTRACT_PREFIX_CEILING)
 
-            self.assertLessEqual(self.retained(), playback_view._MAX_RETAINED_BYTES,
+            stats = playback_view.view_stats()
+            held = list(self.registry._views.values())
+            self.assertEqual(stats["retained_bytes"], cost * len(held),
+                             "the figure the ceiling guards is not the memory the held views carry")
+            self.assertLessEqual(stats["retained_bytes"], playback_view._MAX_RETAINED_BYTES,
                                  "the ceiling was advertised while the tables behind it went uncounted")
-            self.assertLessEqual(playback_view.view_stats()["file_views"],
-                                 playback_view._MAX_RETAINED_BYTES // (4 * 1024 * 1024
-                                                                       + 3 * 300_000 * 8) + 1)
+            self.assertLessEqual(stats["file_views"],
+                                 playback_view._MAX_RETAINED_BYTES // cost + 1,
+                                 "twelve worst-case layouts fit into a process that pays for nine")
 
     def test_parallel_claims_cannot_outrun_the_ceiling_between_them(self):
         with budget(retained=3 * 8192):
