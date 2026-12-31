@@ -869,5 +869,301 @@ class TestCacheIdleHoldContract(unittest.IsolatedAsyncioTestCase):
             await mgr.close()
 
 
+class TestRetireDeadAttemptAndSharedRaces(unittest.IsolatedAsyncioTestCase):
+    """Deterministic regressions for dead-attempt retirement and shared-fetch races."""
+
+    async def _mgr(self, **kw):
+        _require_stream(self)
+        kw.setdefault("workers", 2)
+        kw.setdefault("global_workers", 2)
+        kw.setdefault("block_size", 1024)
+        kw.setdefault("read_ahead_bytes", 0)
+        kw.setdefault("max_cache_bytes", 16 * 1024)
+        kw.setdefault("cache_ttl_seconds", 120)
+        return ParallelTelegramStreamManager(**kw)
+
+    async def test_retire_dead_attempt_locked_clears_all_aliases_and_preserves_peer(self):
+        from resolver.telegram_stream import _Consumer, _Job
+
+        mgr = await self._mgr()
+        try:
+            async def noop(offset, length):
+                return b"x" * length
+
+            tok_a = _Consumer("s1")
+            tok_b = _Consumer("s2")
+            job = _Job(
+                "k::acc", 0, 0, 1024, noop, priority=0, cache_key="k", account_id="acc",
+            )
+            other = _Job(
+                "k::acc", 1, 1024, 1024, noop, priority=1, cache_key="k", account_id="acc",
+            )
+            job.consumers.update((tok_a, tok_b))
+            job.demand_consumers.update((tok_a, tok_b))
+            mgr._jobs[("k::acc", 0)] = job
+            mgr._fetches_by_block[("acc", "k", 0)] = job
+            registered = {
+                ("k::acc", 0): job,
+                ("k::alias", 0): job,
+                ("k::acc", 1): other,
+            }
+
+            async with mgr._lock:
+                mgr._retire_dead_attempt_locked(job, tok_a, registered)
+
+            self.assertNotIn(("k::acc", 0), registered)
+            self.assertNotIn(("k::alias", 0), registered)
+            self.assertIs(registered[("k::acc", 1)], other)
+            self.assertNotIn(tok_a, job.consumers)
+            self.assertNotIn(tok_a, job.demand_consumers)
+            self.assertIn(tok_b, job.consumers)
+            self.assertFalse(job.abandoned)
+            self.assertIs(mgr._jobs[("k::acc", 0)], job)
+
+            async with mgr._lock:
+                mgr._retire_dead_attempt_locked(job, tok_b, registered)
+
+            self.assertEqual(job.consumers, set())
+            self.assertEqual(job.demand_consumers, set())
+            self.assertTrue(job.abandoned)
+            self.assertTrue(job.future.cancelled())
+            self.assertNotIn(("k::acc", 0), mgr._jobs)
+            self.assertNotIn(("acc", "k", 0), mgr._fetches_by_block)
+        finally:
+            await mgr.close()
+
+    async def test_retire_dead_attempt_locked_preserves_seek_cancel_reason(self):
+        from resolver.telegram_stream import _Consumer, _Job
+
+        mgr = await self._mgr()
+        try:
+            async def noop(offset, length):
+                return b"x" * length
+
+            tok = _Consumer("s1")
+            job = _Job(
+                "k::acc", 0, 0, 1024, noop, priority=0, cache_key="k", account_id="acc",
+            )
+            job.consumers.add(tok)
+            job.cancel_reason = "seek"
+            registered = {("k::acc", 0): job}
+
+            async with mgr._lock:
+                mgr._retire_dead_attempt_locked(job, tok, registered)
+
+            self.assertEqual(job.cancel_reason, "seek")
+            self.assertTrue(job.abandoned)
+            self.assertTrue(job.future.cancelled())
+        finally:
+            await mgr.close()
+
+    async def test_shared_fetch_supersession_cancel_last_and_rejoin(self):
+        mgr = await self._mgr(workers=2, global_workers=2, block_size=1024, read_ahead_bytes=0)
+        try:
+            blk0 = b"A" * 1024
+            blk2 = b"B" * 1024
+            fetch1_started = asyncio.Event()
+            fetch1_gate = asyncio.Event()
+            fetch1_cancelled = asyncio.Event()
+            calls_blk0 = 0
+
+            async def fetch(offset, length):
+                nonlocal calls_blk0
+                if offset == 0:
+                    calls_blk0 += 1
+                    if calls_blk0 == 1:
+                        fetch1_started.set()
+                        try:
+                            await fetch1_gate.wait()
+                        except asyncio.CancelledError:
+                            fetch1_cancelled.set()
+                            raise
+                    return blk0
+                return blk2
+
+            reader_a = asyncio.create_task(collect(mgr.stream(
+                "k", 0, 1024, 3072, fetch,
+                job_key="acc", account_id="acc", playback_session_id="s1",
+            )))
+            await asyncio.wait_for(fetch1_started.wait(), timeout=5.0)
+            job1 = mgr._jobs[("k::acc", 0)]
+            tok_a = next(iter(job1.consumers))
+
+            reader_b = asyncio.create_task(collect(mgr.stream(
+                "k", 0, 1024, 3072, fetch,
+                job_key="acc", account_id="acc", playback_session_id="s2",
+            )))
+            for _ in range(50):
+                if len(job1.consumers) == 2:
+                    break
+                await asyncio.sleep(0)
+            self.assertEqual(len(job1.consumers), 2)
+
+            # Supersede s1 by seeking to block 2 (beyond old_end + 1): job1 stays alive for s2.
+            reader_a2 = asyncio.create_task(collect(mgr.stream(
+                "k", 2048, 1024, 3072, fetch,
+                job_key="acc", account_id="acc", playback_session_id="s1",
+            )))
+            got_a2 = await asyncio.wait_for(reader_a2, timeout=5.0)
+            self.assertEqual(got_a2, blk2)
+            self.assertTrue(tok_a.superseded)
+            self.assertNotIn(tok_a, job1.consumers)
+            self.assertEqual(len(job1.consumers), 1)
+            self.assertFalse(job1.abandoned)
+            self.assertFalse(job1.cancel_ordered)
+
+            # Cancel the last live consumer (s2): job1 must cancel cleanly.
+            reader_b.cancel()
+            with self.assertRaises(asyncio.CancelledError):
+                await asyncio.wait_for(reader_b, timeout=5.0)
+            await asyncio.wait_for(fetch1_cancelled.wait(), timeout=5.0)
+            got_a = await asyncio.wait_for(reader_a, timeout=5.0)
+            self.assertEqual(got_a, b"")
+
+            # A fresh reader must not inherit the dead attempt and must get exact bytes.
+            got_c = await asyncio.wait_for(collect(mgr.stream(
+                "k", 0, 1024, 3072, fetch,
+                job_key="acc", account_id="acc", playback_session_id="s3",
+            )), timeout=5.0)
+            self.assertEqual(got_c, blk0)
+            self.assertEqual(calls_blk0, 2)
+            self.assertEqual(mgr._jobs, {})
+        finally:
+            fetch1_gate.set()
+            await mgr.close()
+
+    async def test_abandoned_job_before_first_attempt_skips_fetch_and_forgets_job(self):
+        from resolver.telegram_stream import _Job
+
+        mgr = await self._mgr(workers=1, global_workers=1)
+        try:
+            calls = 0
+
+            async def fetch(offset, length):
+                nonlocal calls
+                calls += 1
+                return b"z" * length
+
+            job = _Job(
+                "k::acc", 0, 0, 1024, fetch, priority=0, cache_key="k", account_id="acc",
+            )
+            job.abandoned = True
+            job.started = True
+            job.reserved_bytes = 1024
+            mgr._jobs[("k::acc", 0)] = job
+            mgr._fetches_by_block[("acc", "k", 0)] = job
+            mgr._running_jobs_by_key["k::acc"] = 1
+            mgr._running_jobs_by_account["acc"] = 1
+            mgr._reserved_inflight_bytes = 1024
+
+            await mgr._execute_job(job)
+
+            self.assertEqual(calls, 0)
+            self.assertTrue(job.future.cancelled())
+            self.assertNotIn(("k::acc", 0), mgr._jobs)
+            self.assertNotIn(("acc", "k", 0), mgr._fetches_by_block)
+            self.assertEqual(mgr._reserved_inflight_bytes, 0)
+        finally:
+            await mgr.close()
+
+    async def test_abandoned_job_between_block_still_wanted_and_finally_not_rejoined(self):
+        from resolver.telegram_stream import _Consumer, _Job
+
+        mgr = await self._mgr(
+            workers=1, global_workers=1, error_retries=1, download_timeout_seconds=5.0,
+        )
+        try:
+            tok_old = _Consumer("s1")
+            tok_new = _Consumer("s2")
+            registered_new = {}
+            attached = None
+
+            async def failing_fetch(offset, length):
+                job.consumers.discard(tok_old)
+                raise ConnectionResetError("transient")
+
+            async def fresh_fetch(offset, length):
+                return b"N" * length
+
+            job = _Job(
+                "k::acc", 0, 0, 1024, failing_fetch,
+                priority=0, cache_key="k", account_id="acc",
+            )
+            job.consumers.add(tok_old)
+            job.started = True
+            job.reserved_bytes = 1024
+            mgr._jobs[("k::acc", 0)] = job
+            mgr._fetches_by_block[("acc", "k", 0)] = job
+            mgr._running_jobs_by_key["k::acc"] = 1
+            mgr._running_jobs_by_account["acc"] = 1
+            mgr._reserved_inflight_bytes = 1024
+
+            real_check = mgr._block_still_wanted
+
+            async def check_then_rejoin(j):
+                nonlocal attached
+                wanted = await real_check(j)
+                if not wanted and attached is None:
+                    # Simulate a newcomer acquiring the lock before finally runs.
+                    async with mgr._lock:
+                        attached = mgr._attach_demand_locked(
+                            "k", "k::acc", 0, 1024, fresh_fetch,
+                            tok_new, registered_new, account_id="acc",
+                        )
+                return wanted
+
+            mgr._block_still_wanted = check_then_rejoin
+            await mgr._execute_job(job)
+
+            self.assertIsNotNone(attached)
+            self.assertIsNot(attached, job)
+            self.assertIsInstance(job.future.exception(), ConnectionResetError)
+            await asyncio.wait_for(asyncio.shield(attached.future), timeout=5.0)
+            self.assertEqual(mgr._cache[("k", 0)].data, b"N" * 1024)
+        finally:
+            await mgr.close()
+
+    async def test_cache_hit_from_other_account_releases_stale_prefetch_consumer(self):
+        import time
+        from resolver.telegram_stream import _CacheEntry, _Consumer, _Job
+
+        mgr = await self._mgr(workers=2, global_workers=2, read_ahead_bytes=1024)
+        try:
+            async def unused_fetch(offset, length):
+                return b"u" * length
+
+            consumer = _Consumer("s1")
+            job_pref = _Job(
+                "k::acc1", 1, 1024, 1024, unused_fetch,
+                priority=1, cache_key="k", account_id="acc1",
+            )
+            job_pref.consumers.add(consumer)
+            job_pref.started = True
+            job_pref.stored_at = None
+            mgr._jobs[("k::acc1", 1)] = job_pref
+            mgr._fetches_by_block[("acc1", "k", 1)] = job_pref
+            registered = {("k::acc1", 1): job_pref}
+
+            now = time.monotonic()
+            cached = _CacheEntry(data=b"C" * 1024, expires_at=now + 60.0, stored_at=now)
+            mgr._cache[("k", 1)] = cached
+
+            entry, job, from_cache, owns_pin = await mgr._acquire_block(
+                "k", "k::acc1", 1, 2048, unused_fetch, consumer,
+                registered, last_block=1, read_ahead_blocks=0, account_id="acc1",
+            )
+
+            self.assertIs(entry, cached)
+            self.assertIsNone(job)
+            self.assertTrue(from_cache)
+            self.assertTrue(owns_pin)
+            self.assertNotIn(consumer, job_pref.consumers)
+            self.assertNotIn(("k::acc1", 1), registered)
+            self.assertTrue(job_pref.abandoned)
+            self.assertEqual(cached.pinned_count, 1)
+        finally:
+            await mgr.close()
+
+
 if __name__ == "__main__":
     unittest.main()

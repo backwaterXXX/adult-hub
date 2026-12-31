@@ -10,7 +10,8 @@ Three questions, in the order the predecessor work left them:
 * does an oscillating bitrate signal make the committed reserve oscillate with it, and does
   the retreat still happen once the signal settles (sticky must not mean stuck);
 * do the mode boundaries themselves hold: the headroom/instability gates of
-  ``_target_buffer_params``, and the ``fast_start``/``standard``/``large`` edges of the advice
+  ``buffer_evidence.reserve_window`` (``_target_buffer_params`` until adapt40 moved the ladder),
+  and the ``fast_start``/``standard``/``large`` edges of the advice
   profile, which is the number a client sizes its own buffer from;
 * does one file's hold survive the workload a short-clip catalogue actually produces, i.e.
   hundreds of distinct stream keys in a session against a registry bounded at 128.

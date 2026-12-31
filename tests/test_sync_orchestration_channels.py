@@ -61,8 +61,12 @@ class TestConfiguredTelegramChannels(SyncPassHarness):
 
         self.sync()
 
-        self.assertEqual(self.rows()["telegram:chan-one"]["duration_seconds"], 0.123)
-        self.assertEqual(self.rows()["telegram:chan-two"]["duration_seconds"], 0.123)
+        # The playback gate is built on the clock the pass measures with, so a crawled
+        # channel spans the tick that restarts its hold window as well as its own end
+        # read. Two ticks per channel is the exact expectation, not a drifting one.
+        expected = round(2 * self.core.time.step, 3)
+        self.assertEqual(self.rows()["telegram:chan-one"]["duration_seconds"], expected)
+        self.assertEqual(self.rows()["telegram:chan-two"]["duration_seconds"], expected)
 
     def test_a_channel_filter_reaches_only_that_channel(self):
         self.sync(source_filter="telegram:chan-two")
