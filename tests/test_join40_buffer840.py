@@ -633,8 +633,14 @@ class LongRunSoakTests(unittest.IsolatedAsyncioTestCase):
                          f"a reader never got its block: {outcomes.count('timeout')} stalls")
         self.assertNotIn("cancelled", outcomes,
                          "a shared reader died with another session's cancellation")
-        worst = max(self.fetch.count(b) for b in range(1, 40))
-        self.assertLessEqual(worst, 2, f"three readers of one block paid for {worst} trips")
+        # One trip per block, plus exactly one for every attempt a seek cancelled on the way
+        # to it. Counting provider calls alone conflated the two: three readers arriving for
+        # one block still cost a single fetch, and only a dead attempt may make the same
+        # block be asked for again.
+        overpaid = {blk: self.fetch.count(blk) for blk in range(1, 40)
+                    if self.fetch.count(blk) > 1 + self.fetch.cancelled.count(blk)}
+        self.assertEqual(overpaid, {},
+                         "a block was fetched again with no cancelled attempt to blame")
         for index, out in enumerate(steady):
             self.assertGreaterEqual(len(out), 2, f"steady reader {index} starved")
             self.assertEqual(data(0, BLOCK * len(out)), b"".join(out))
@@ -663,8 +669,9 @@ class LongRunSoakTests(unittest.IsolatedAsyncioTestCase):
         self.assertLessEqual(self.mgr._reserved_inflight_bytes, self.mgr.max_cache_bytes)
         self.assertLessEqual(len(self.mgr._fetches_by_block), TOTAL_BLOCKS)
 
-    async def test_evidence_only_relaxes_on_a_fresh_own_reading(self):
-        """The manager, not just the policy: an inherited average may size but not deepen."""
+    async def test_manager_evidence_relaxes_until_the_link_swings(self):
+        """The manager's own bookkeeping: it believes a fresh reading of its film, doubts a
+        swinging one, and has nothing to say about a stale reading or an unfetched film."""
         self.mgr = make_manager()
         self.addAsyncCleanup(self.mgr.close)
         with patch.object(telegram_stream, "time", self.clock):
@@ -672,14 +679,25 @@ class LongRunSoakTests(unittest.IsolatedAsyncioTestCase):
             own = self.mgr._source_evidence("film-a", 2_400_000)
             self.assertEqual(own.rate_state, "own")
             self.assertEqual(own.samples, 1)
-            self.assertFalse(own.can_relax, "one block is not a settled link")
+            # One fresh reading of delivered bytes is the released belief, which adapt40 pins
+            # directly (test_a_single_sample_is_not_enough_to_call_a_bitrate_a_fault); the
+            # manager must not smuggle in a stricter gate than the policy it delegates to.
+            self.assertTrue(own.can_relax, "the manager disbelieved its own fresh measurement")
+            # The next block barely moved. The average it leaves behind still says "fast", so
+            # only the spread can catch it, and a caught swing keeps the depth.
+            self.mgr._record_block_rate_locked("film-a", BLOCK, 0.5)
+            swung = self.mgr._source_evidence("film-a", 2_400_000)
+            self.assertEqual((swung.rate_state, swung.samples), ("own", 2))
+            self.assertFalse(swung.can_relax, "a swinging link is not a settled one")
             self.clock.offset += 10_000.0
             aged = self.mgr._source_evidence("film-a", 2_400_000)
             self.assertEqual(aged.rate_state, "none",
                              "a reading from long ago describes a link nobody fetched on")
+            self.assertFalse(aged.can_relax)
             other = self.mgr._source_evidence("film-b", 2_400_000)
             self.assertEqual(other.rate_state, "none", "an unfetched film has no link")
             self.assertEqual(other.samples, 0)
+            self.assertFalse(other.can_relax)
 
 
 # --------------------------------------------------------------------------

@@ -448,8 +448,14 @@ class TestMilestoneDStreaming(unittest.IsolatedAsyncioTestCase):
         # Close while fetch is running
         await mgr.close()
 
-        with self.assertRaises(asyncio.CancelledError):
+        # The reader reports the manager that stopped it, not a bare cancellation. The
+        # awaited trip was cancelled because it could never serve again, and a task that
+        # ends with CancelledError without anyone having cancelled *it* reads as client
+        # disconnect to the loop and to every handler above it: the response loses the
+        # reason it stopped. Same closed-manager error stream() raises on between blocks.
+        with self.assertRaises(RuntimeError) as ctx:
             await task
+        self.assertIn("closed", str(ctx.exception))
 
         # Ensure close intentionality and no lingering worker tasks
         self.assertTrue(mgr._closed)
