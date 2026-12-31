@@ -316,8 +316,9 @@ supported dry-run's result **verbatim** (`actual`) and, beside it, aggregate cau
 same existing predicates run outside the short-circuit: `chain_first_refusal` (the stage the chain
 stopped at) and `co_occurring_causes` (everything else standing in the way — a real name/alias
 collision versus a string a synchronizer copied, a refused consent versus a consent row that was
-never written, an absent identity confirmation, a source or performer grant, proof age, unreadable
-data). Every bucket carries `decisions` and distinct `films`, so seven decisions about one film are
+never written, an identity confirmation that is absent versus one the film's own metadata
+contradicts, a source or performer grant, proof age, unreadable data). Every bucket carries
+`decisions` and distinct `films`, so seven decisions about one film are
 never read as seven films, and `consistency` states whether the diagnostic agreed with the gate
 rather than asking to be trusted.
 

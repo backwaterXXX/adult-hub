@@ -35,8 +35,9 @@ Guarantees:
 * no media is fetched, no frame is read, no queue row is filed, no flag or mode is touched,
   no file is written: redirect stdout if you want to keep a report;
 * cost is bounded by ``--limit`` (the cohort clamp the supported dry-run already uses) and
-  ``--budget`` (the diagnostic's own reads). A run that stopped early says so in ``truncated``
-  instead of presenting a fragment as a cohort.
+  ``--budget`` (every read the run makes, the reused dry-run and the window census included; a
+  step is charged before it is issued, so the ledger never exceeds the ceiling). A run that
+  stopped early says so in ``truncated`` instead of presenting a fragment as a cohort.
 """
 
 from __future__ import annotations
@@ -104,9 +105,18 @@ def _error_origin(exc: BaseException) -> str:
 
 def build(args) -> dict[str, Any]:
     """One read-only session, one report, and the proof that the session stayed read only."""
-    conn = gain.read_only_session(db, _db_url(args.db_url), purpose=PURPOSE)
-    guarded = ReadOnlyConn(conn)
+    prologue: list[str] = []
+    guarded: ReadOnlyConn | None = None
+    session_is_read_only = False
     try:
+        # Inside the try on purpose. A URL that will not parse or a database that will not
+        # answer is a finding the operator has to read as a report; printed as a traceback it
+        # is prose, and this tool's own rule is that nothing but codes leaves the process.
+        conn = gain.read_only_session(db, _db_url(args.db_url), purpose=PURPOSE,
+                                      on_statement=prologue.append)
+        guarded = ReadOnlyConn(conn)
+        # Only true once the helper returned, which is only once the server said "on".
+        session_is_read_only = True
         report = causes.cohort_cause_diagnostics(
             guarded, limit=args.limit, hours=args.hours, source=args.source,
             max_queries=args.budget, walk=not args.actual_only,
@@ -114,21 +124,29 @@ def build(args) -> dict[str, Any]:
         # Asked while the session is still open: after the finally ends it, the server has
         # no transaction left to declare anything about.
         report["read_only"] = _server_declares_read_only(guarded) == "on"
-        report["ok"] = True
+        # The server's answer is the run's verdict: a session that turned out not to be
+        # read-only fails the command instead of reporting itself as a success.
+        report["ok"] = report["read_only"]
     except Exception as exc:
         # Class name and frame only: see ``_error_origin``. ``reads_completed`` says how far
         # the run got, which is the difference between a bad connection and a bad report.
         report = {"schema": causes.REPORT_SCHEMA, "ok": False, "mode": "error",
                   "error": _error_code(exc), "error_origin": _error_origin(exc),
-                  "reads_completed": len(guarded.statements), "writes": False,
-                  "read_only": True}
+                  "reads_completed": len(guarded.statements) if guarded else 0,
+                  "writes": False,
+                  # A run that never opened a session never had a read-only transaction to
+                  # claim; only a refused *report* inside a live session keeps the promise.
+                  "read_only": session_is_read_only}
     finally:
-        gain.close_session(guarded)
+        if guarded is not None:
+            gain.close_session(guarded)
     # Recorded after the rollback, so the statement list is the whole session and the
     # read-only transaction is shown ending rather than being assumed to have ended.
+    statements = [*prologue, *(guarded.statements if guarded else [])]
     report["execution"] = {
-        "statements_guarded": len(guarded.statements),
-        "statement_heads": _statement_heads(guarded.statements),
+        "statements_total": len(statements),
+        "statements_guarded": len(guarded.statements) if guarded else 0,
+        "statement_heads": _statement_heads(statements),
     }
     return report
 

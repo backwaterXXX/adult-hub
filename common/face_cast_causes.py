@@ -11,11 +11,13 @@ This module answers that second question without touching the first one:
   calls the supported dry-run (``face_cast_auto.dry_run_recent_qualifications``) and
   copies its aggregates, so ``auto_mode=off`` still reads ``mode_off`` for every row;
 * the cause walk runs the **existing predicates** (``performer_identity_conflicts``, the
-  temporal, gallery, content and human-will checks) per decision *outside* the chain, so
-  co-occurring gaps become visible instead of hiding behind the first refusal;
-* the walk is **checked against the chain** rather than trusted: the earliest cause it
-  finds must be the very stage the chain stopped at, and any divergence is counted in
-  ``consistency`` instead of being quietly averaged away;
+  temporal, gallery, content, human-will and independent-confirmation checks) per decision
+  *outside* the chain, so co-occurring gaps become visible instead of hiding behind the first
+  refusal, and it runs them on the **same film row** the writer judges - including
+  ``performer_resolution``, the column the confirmation gate weighs;
+* the walk is **checked against the chain** rather than trusted: the earliest cause it finds
+  must be the very stage the chain stopped at, across the whole chain, and any divergence is
+  counted in ``consistency`` instead of being quietly averaged away;
 * it **decides nothing** and creates nothing: no consent, no identity link, no flag, no
   mode change, no audit row.
 
@@ -50,17 +52,38 @@ MAX_CAUSE_DECISIONS = 200
 MAX_QUERY_BUDGET = 8000
 DEFAULT_QUERY_BUDGET = 4000
 
-#: The chain's own precedence up to the consent gate. A reason missing from this list
-#: means the chain walked past all four of these stages, so the walk must not have
-#: found a cause there - which is what makes ``consistency`` a real assertion.
-EARLY_GATE_ORDER = (
+#: The chain's own precedence, gate for gate, read off ``_collect_block_reason`` and
+#: ``evaluate_cast_qualification``. A reason outside this list is one the chain never
+#: returns - the walk ran past every gate it names, which is ``would_apply``.
+#:
+#: The late half is in here on purpose. Comparing only the early gates would make
+#: ``consistency`` blind to the very stages where a film is admitted - ``already_in_cast``
+#: and the two confirmation outcomes - so a diagnostic that lost a gate could still report
+#: a cohort as agreed.
+GATE_ORDER = (
+    "decision_not_auto",
     "phash_job_not_done", "phash_revision_mismatch",
     "ambiguous_performer_alias", "performer_inactive_or_missing", "performer_name_missing",
     "insufficient_support", "insufficient_temporal_gap", "evidence_moments_absent",
     "evidence_run_unattributed", "evidence_film_mismatch",
     "performer_not_opted_in", "material_not_opted_in", "source_not_opted_in",
     "source_requires_existing_cast",
+    "gallery_not_ready", "gallery_model_mismatch", "stale_lookalike_audit", "lookalike_excluded",
+    "promo_or_compilation_excluded", "manual_override_present", "rejected_or_skipped_claim",
+    "already_in_cast", "no_independent_confirmation", "conflicting_metadata_sources",
 )
+
+#: Which of the gate's independent proofs confirmed a film, named by family only. The
+#: confirming string the chain returns is ``scene_match:<provider>:<scene id>`` or
+#: ``proposal:<provider>`` - a provider label and a record id - so it is folded into one of
+#: these codes and never reaches the report.
+CONFIRMATION_FAMILIES = ("scene_match", "metadata_review", "cast_proposal", "proposal")
+
+#: The two ways the confirmation gate refuses, spelled as buckets rather than as the chain's
+#: own reason: "nothing independent confirmed this" and "the metadata contradicts it" are
+#: different things for an operator, and only the first one is answered by writing a proof.
+CONFIRMATION_REFUSALS = {"no_independent_confirmation": "confirmation_missing",
+                         "conflicting_metadata_sources": "confirmation_contradicted"}
 
 #: A blocking hit whose text a person claimed, versus one a synchronizer copied.
 #: ``alias_self_name_mirror`` is in neither set on purpose: it explains nothing alone.
@@ -70,6 +93,11 @@ COLLISION_KINDS = (
 )
 OVERLAP_KINDS = (identity.KIND_ALIAS_NORMALIZED_ONLY, identity.KIND_ALIAS_UNBOUND)
 
+#: The two ways the identity predicate abstains without ever searching the catalogue
+#: (``performer_identity_conflicts.evaluate_identity_conflicts`` returns them as ``err``
+#: with an empty hit set). They are refusals of a different kind than a collision.
+IDENTITY_ABSTENTION_ERRORS = ("performer_inactive_or_missing", "performer_name_missing")
+
 #: How long a confirmation has stood unchallenged. ``.40`` has no expiry column and no
 #: recheck loop (``eligibility50`` E5), so this census is the only honest age signal.
 PROOF_AGE_BUCKETS = (("under_30d", 0, 30), ("30_to_90d", 30, 90),
@@ -78,11 +106,13 @@ PROOF_AGE_BUCKETS = (("under_30d", 0, 30), ("30_to_90d", 30, 90),
 _CONSENT_SELECT = "opt_in_enabled, adult_verified, revoked_at, verified_by, verified_at"
 _MATERIAL_SELECT = f"{_CONSENT_SELECT}, allow_without_existing_cast"
 
-#: Enough of the film row to run the content gate and derive the channel keys. The
-#: current cast always comes from the chain's own gate inputs, never from a second read.
+#: Every film column a gate in the chain reads, so the walk and the writer judge the same row.
+#: ``performer_resolution`` belongs here: the confirmation gate weighs it (a scene credit, a
+#: conflicting resolution) and a film that carries one is admitted for a reason the diagnostic
+#: would otherwise invent. The current cast always comes from the chain's own gate inputs.
 _VIDEO_SELECT = (
     "SELECT id, title, channel_name, performers, scene_match_source, scene_match_external_id, "
-    "source_text, source_filename FROM videos WHERE id = %s"
+    "source_text, source_filename, performer_resolution FROM videos WHERE id = %s"
 )
 
 _COHORT_SELECT = (
@@ -124,25 +154,33 @@ class _Budget:
     Approximate by design: one unit per grouped read, not one per statement the gate
     helpers send internally. The exact statement total is the caller's job - the CLI
     reports it from its read-only guard - because only the connection knows it.
+
+    A read is charged *before* it is issued and refused outright once the ceiling is gone,
+    so ``queries_used`` never overshoots ``max_queries`` and a stopped walk reports what it
+    actually cost rather than a number inflated by the reads it did not make.
     """
 
     def __init__(self, limit: int) -> None:
         self.limit = int(limit)
         self.used = 0
+        self.denied = 0
 
     def spend(self, cost: int = 1) -> bool:
+        if self.used + cost > self.limit:
+            self.denied += 1
+            return False
         self.used += cost
-        return self.used <= self.limit
+        return True
 
     @property
     def exhausted(self) -> bool:
-        return self.used > self.limit
+        return self.denied > 0
 
 
 def _gate_stage(reason: Any) -> int:
-    """Where a reason sits in the chain: its own stage, or past all early gates."""
+    """Where a reason sits in the chain: its own stage, or past every gate the chain names."""
     key = str(reason or "")
-    return EARLY_GATE_ORDER.index(key) if key in EARLY_GATE_ORDER else len(EARLY_GATE_ORDER)
+    return GATE_ORDER.index(key) if key in GATE_ORDER else len(GATE_ORDER)
 
 
 def _earliest(stages: list[Any]) -> Any:
@@ -198,8 +236,15 @@ def _channel_gaps(keys: list[str], rows: list[tuple]) -> tuple[bool, list[str]]:
     return bool(not active or revoked), codes
 
 
-def _present(kind: str, value: Any, tally: _Tally, film_key: int) -> None:
-    """Whether the consent row exists at all - a different fact from what it says."""
+def _present(kind: str, value: Any, tally: _Tally, film_key: int, *, asked: bool = True) -> None:
+    """Whether the consent row exists at all - a different fact from what it says.
+
+    ``asked`` keeps the two kinds of silence apart. A subject nobody queried (no channel key
+    to look up, no material row to ask about) has no row to be absent, and saying so would
+    point an operator at a missing grant that was never the question.
+    """
+    if not asked:
+        return
     tally.add(f"consent_{kind}_row_{'present' if value else 'absent'}", film_key)
 
 
@@ -251,7 +296,9 @@ def _tally_subject(kind: str, row: Any, tally: _Tally, film_key: int) -> bool:
 def _tally_channels(keys: list[str], rows: list[Any], tally: _Tally, film_key: int) -> bool:
     """The channel subject, whose several rows are one question: does the source allow it."""
     blocked, codes = _channel_gaps(keys, rows)
-    _present("channel", rows, tally, film_key)
+    # With no key there was no row to look for, so the presence fact is not owed here;
+    # ``consent_channel_keys_unavailable`` already says what is actually unknown.
+    _present("channel", rows, tally, film_key, asked=bool(keys))
     for code in codes:
         tally.add(code, film_key)
     return blocked
@@ -320,6 +367,10 @@ def _attribute_identity(report: dict[str, Any], tally: _Tally, film_key: int) ->
     elif explained:
         # An overlap that exists and is accounted for: not a block, and not a clean row.
         tally.add("identity_explained_only", film_key)
+    elif str(report.get("err") or "") in IDENTITY_ABSTENTION_ERRORS:
+        # The predicate gave up before searching: no active catalogue row, or no name to
+        # search by. An empty hit set here is an unexamined identity, not a clean one.
+        tally.add("identity_unexamined", film_key)
     else:
         # The absence of a collision is a measured fact here, not an empty bucket, so a
         # cohort of clean rows reads differently from a cohort that was never examined.
@@ -374,7 +425,7 @@ def _walk_row(conn: Any, row: tuple, *, budget: _Budget, identity_memo: dict[str
     """Every gate one stored decision would meet, counted without short-circuit."""
     job_id, video_id, model_version, level, performer_id, support, token = (
         str(row[0]), str(row[1]), row[2], str(row[3]), str(row[4]), row[5], row[6])
-    if not budget.spend(2):
+    if not budget.spend(1):   # the film row the gate is judged on
         return
     vrow = conn.execute(_VIDEO_SELECT, (video_id,)).fetchone()
     if vrow is None:
@@ -384,13 +435,20 @@ def _walk_row(conn: Any, row: tuple, *, budget: _Budget, identity_memo: dict[str
         return
     film_key = films.setdefault(video_id, len(films) + 1)
     stats["walked"] = stats.get("walked", 0) + 1
+    # The gate's own film row, column for column: what ``dry_run_cast_qualification`` hands
+    # ``evaluate_cast_qualification`` is what this walk hands it, including the provider
+    # resolution the confirmation gate weighs. A narrower row would make the walk judge a
+    # different film than the writer does.
     video_row = {"id": video_id, "title": vrow[1], "channel_name": vrow[2], "performers": vrow[3],
                  "scene_match_source": vrow[4], "scene_match_external_id": vrow[5],
-                 "source_text": vrow[6], "source_filename": vrow[7]}
+                 "source_text": vrow[6], "source_filename": vrow[7],
+                 "performer_resolution": vrow[8]}
     summary = {"level": level or "no_result", "performer_id": performer_id,
                "support": int(support or 0)}
+    if not budget.spend(7):   # the replay and the chain the walk re-runs
+        stats["walks_incomplete"] = stats.get("walks_incomplete", 0) + 1
+        return
     shadow = auto.evidence_replay(conn, job_id, model_version, run_token=token, video_id=video_id)
-    budget.spend(4)
 
     # The chain's first refusal, taken from the chain itself: the walk never invents one.
     chain = auto.evaluate_cast_qualification(
@@ -398,7 +456,9 @@ def _walk_row(conn: Any, row: tuple, *, budget: _Budget, identity_memo: dict[str
         lock=False)
     chain_reason = chain.get("reason")
     first.add(str(chain_reason or "would_apply"), film_key)
-    budget.spend(3)
+    if not budget.spend(4):
+        stats["walks_incomplete"] = stats.get("walks_incomplete", 0) + 1
+        return
 
     if memoizable and performer_id in identity_memo:
         report = identity_memo[performer_id]
@@ -406,26 +466,47 @@ def _walk_row(conn: Any, row: tuple, *, budget: _Budget, identity_memo: dict[str
         report = auto._video_identity(conn, video_row, performer_id)
         if memoizable:
             identity_memo[performer_id] = report
-    budget.spend(4)
     _attribute_identity(report, causes, film_key)
     temporal = auto._check_temporal_support(summary, shadow)
     causes.add(f"temporal_{temporal or 'supported'}", film_key)
-    _gallery_verdict(conn, performer_id, str(shadow.get("model_version") or "").strip() or None,
-                     memo=gallery_memo, budget=budget, tally=causes, film_key=film_key)
+    gallery = _gallery_verdict(
+        conn, performer_id, str(shadow.get("model_version") or "").strip() or None,
+        memo=gallery_memo, budget=budget, tally=causes, film_key=film_key)
     consent = _read_consent(conn, performer_id=performer_id, video_id=video_id,
                             channel_name=vrow[2], existing_cast=chain["current_cast"],
                             budget=budget, tally=causes, film_key=film_key)
-    _tally_consistency(chain_reason, [chain.get("job_err"), report.get("err"), temporal, consent],
-                       stats)
-    _walk_late_gates(conn, video_row=video_row, performer_id=performer_id,
-                     alias_keys=report["alias_keys"], chain=chain, level=level,
-                     performer_present=bool(performer_id), budget=budget, tally=causes,
-                     film_key=film_key)
+    late = _walk_late_gates(conn, video_row=video_row, performer_id=performer_id,
+                            alias_keys=report["alias_keys"], chain=chain, level=level,
+                            performer_present=bool(performer_id), budget=budget, tally=causes,
+                            film_key=film_key)
+    if budget.exhausted:
+        # A gate this row never reached is not a gate the walk found open: comparing the
+        # partial list against the chain would book a disagreement the budget caused.
+        stats["walks_incomplete"] = stats.get("walks_incomplete", 0) + 1
+        return
+    # Every gate the chain runs, in the chain's own order, from the walk's own reads.
+    _tally_consistency(chain_reason, [
+        None if (level == "auto" and performer_id) else "decision_not_auto",
+        chain.get("job_err"), report.get("err"), temporal, consent, gallery, *late], stats)
+
+
+def _confirmation_code(confirming_source: Any) -> str:
+    """Which proof admitted this film, as a family. The chain's own string is never echoed.
+
+    ``scene_match:stashdb:42`` names a provider and one of its records, and a report that
+    printed it would be a per-film record after all - so only the route head survives, and
+    only when it is one the gate can actually return.
+    """
+    if not confirming_source:
+        return "confirmation_none"
+    route = str(confirming_source).split(":", 1)[0].casefold()
+    return (f"confirmation_{route}" if route in CONFIRMATION_FAMILIES
+            else "confirmation_unclassified")
 
 
 def _gallery_verdict(conn: Any, performer_id: str, model_version: str | None, *,
                      memo: dict[tuple[str, str], str | None], budget: _Budget,
-                     tally: _Tally, film_key: int) -> None:
+                     tally: _Tally, film_key: int) -> str | None:
     """Gallery and lookalike freshness, once per (performer, model) inside one snapshot.
 
     ``audit_freshness`` is a global read, so re-running it per decision would multiply a
@@ -434,7 +515,7 @@ def _gallery_verdict(conn: Any, performer_id: str, model_version: str | None, *,
     """
     if not budget.spend(1):
         tally.add("gallery_unread", film_key)
-        return
+        return None
     key = (str(performer_id), str(model_version or ""))
     if key not in memo:
         memo[key] = auto._check_gallery_and_audit(conn, performer_id, model_version)
@@ -442,6 +523,7 @@ def _gallery_verdict(conn: Any, performer_id: str, model_version: str | None, *,
     # ``_check_gallery_and_audit`` already names gallery findings with the family prefix, so
     # the code is the verdict with that prefix folded away: one ``gallery_``, never two.
     tally.add(f"gallery_{(verdict or 'ready').removeprefix('gallery_')}", film_key)
+    return verdict
 
 
 def _tally_consistency(chain_reason: Any, stages: list[Any], stats: dict[str, int]) -> None:
@@ -449,13 +531,20 @@ def _tally_consistency(chain_reason: Any, stages: list[Any], stats: dict[str, in
 
     The chain short-circuits, so an earlier stage can hide every later one. The walk sees
     all of them, and its *earliest* must still be the stage the chain named - otherwise
-    the diagnostic has drifted away from the gate it claims to explain.
+    the diagnostic has drifted away from the gate it claims to explain. The list spans the
+    whole chain, so a film admitted by a scene credit and a film refused by a contradictory
+    one cannot both land on "past the early gates".
     """
     stats["checked"] = stats.get("checked", 0) + 1
     expected = _earliest(stages)
     chain_stage = _gate_stage(chain_reason)
+    if chain_reason and chain_stage >= len(GATE_ORDER):
+        # A reason the writer can return that this table does not name: agreement would be
+        # a guess, so the row is reported as uncomparable rather than counted as agreed.
+        stats["chain_stage_unmapped"] = stats.get("chain_stage_unmapped", 0) + 1
+        return
     if expected is None:
-        if chain_stage < len(EARLY_GATE_ORDER):
+        if chain_stage < len(GATE_ORDER):
             stats["missed_by_walk"] = stats.get("missed_by_walk", 0) + 1
         else:
             stats["agreed"] = stats.get("agreed", 0) + 1
@@ -466,35 +555,90 @@ def _tally_consistency(chain_reason: Any, stages: list[Any], stats: dict[str, in
         stats["diverged"] = stats.get("diverged", 0) + 1
 
 
+def _veto_gates(conn: Any, *, video_id: str, performer_id: str, alias_keys: set[str],
+                budget: _Budget, tally: _Tally, film_key: int) -> list[str | None]:
+    """The two late refusals a person caused: an override, and a claim already turned down."""
+    if not budget.spend(2):
+        tally.add("late_gates_unread", film_key)
+        return [None, None]
+    reasons: list[str | None] = []
+    if auto._has_manual_override(conn, video_id):
+        tally.add("manual_override_present", film_key)
+        reasons.append("manual_override_present")
+    else:
+        reasons.append(None)
+    if auto._has_rejected_claim(conn, video_id, performer_id, alias_keys):
+        tally.add("rejected_or_skipped_claim", film_key)
+        reasons.append("rejected_or_skipped_claim")
+    else:
+        reasons.append(None)
+    return reasons
+
+
+def _cast_state(current_cast: list[str], alias_keys: set[str],
+                tally: _Tally, film_key: int) -> str | None:
+    """What the film's cast already looks like next to this candidate. Costs no read."""
+    if auto._in_current_cast(current_cast, alias_keys):
+        tally.add("already_in_cast", film_key)
+        return "already_in_cast"
+    tally.add("cast_empty" if not current_cast else "cast_nonempty_candidate_absent", film_key)
+    return None
+
+
+def _confirmation(conn: Any, *, video_row: dict[str, Any], performer_id: str,
+                  alias_keys: set[str], budget: _Budget, tally: _Tally,
+                  film_key: int) -> str | None:
+    """The independent-confirmation gate, re-run on the same row the gate sees.
+
+    This is where a film is admitted, and the answer arrives as a provider label and a scene
+    id that must not be printed - so the outcome is folded into ``confirmation_*`` families.
+    """
+    if not budget.spend(3):
+        tally.add("confirmation_unread", film_key)
+        return None
+    confirming_source, conf_err = auto._find_independent_confirmation(
+        conn, video_row, performer_id, alias_keys)
+    tally.add(CONFIRMATION_REFUSALS[conf_err] if conf_err in CONFIRMATION_REFUSALS
+              else _confirmation_code(confirming_source), film_key)
+    return conf_err
+
+
 def _walk_late_gates(conn: Any, *, video_row: dict[str, Any], performer_id: str,
                      alias_keys: set[str], chain: dict[str, Any], level: str,
                      performer_present: bool, budget: _Budget, tally: _Tally,
-                     film_key: int) -> None:
-    """The gates that outlive a mode switch: fingerprint, content, and a human's veto."""
+                     film_key: int) -> list[str | None]:
+    """The gates that outlive a mode switch, and their refusals in the chain's own order.
+
+    Every one of them is counted, because the point of the walk is what *else* is wrong with
+    the film. The reads are short-circuited only where the chain itself would not have paid
+    for them, so ``consistency`` compares the whole chain - including the confirmation gate,
+    where a film is admitted or refused for a reason the early stages say nothing about.
+    """
     video_id = str(video_row["id"])
     tally.add(f"job_{chain.get('job_err') or 'ok'}", film_key)
     if not chain.get("phash_fp"):
         tally.add("job_fingerprint_absent", film_key)
     combined = " ".join(str(video_row.get(key) or "")
                         for key in ("title", "source_text", "source_filename"))
-    tally.add("content_promo_or_compilation" if auto._PROMO_OR_COMPILATION_RE.search(combined)
-              else "content_plain", film_key)
+    promo = bool(auto._PROMO_OR_COMPILATION_RE.search(combined))
+    tally.add("content_promo_or_compilation" if promo else "content_plain", film_key)
+    reasons: list[str | None] = ["promo_or_compilation_excluded" if promo else None]
     if level != "auto" or not performer_present:
         tally.add("decision_not_auto", film_key)
-        return
-    if not budget.spend(5):
-        return
-    if auto._has_manual_override(conn, video_id):
-        tally.add("manual_override_present", film_key)
-    if auto._has_rejected_claim(conn, video_id, performer_id, alias_keys):
-        tally.add("rejected_or_skipped_claim", film_key)
-    current_cast = chain["current_cast"]
-    if auto._in_current_cast(current_cast, alias_keys):
-        tally.add("already_in_cast", film_key)
-    elif not current_cast:
-        tally.add("cast_empty", film_key)
-    else:
-        tally.add("cast_nonempty_candidate_absent", film_key)
+        return reasons + [None, None, None, None]
+    reasons.extend(_veto_gates(conn, video_id=video_id, performer_id=performer_id,
+                               alias_keys=alias_keys, budget=budget, tally=tally,
+                               film_key=film_key))
+    reasons.append(_cast_state(chain["current_cast"], alias_keys, tally, film_key))
+    if any(reasons):
+        # The chain stops before the confirmation gate on any of these, and a refusal the
+        # writer never reaches is not a cause worth a second read here.
+        reasons.append(None)
+        return reasons
+    reasons.append(_confirmation(conn, video_row=video_row, performer_id=performer_id,
+                                 alias_keys=alias_keys, budget=budget, tally=tally,
+                                 film_key=film_key))
+    return reasons
 
 
 # ---------------------------------------------------------------------------
@@ -587,8 +731,9 @@ def cohort_cause_diagnostics(
     # First, and unchanged: what the auto path would really do on this cohort today.
     actual = auto.dry_run_recent_qualifications(conn, limit=clamped, hours=window, source=source)
     census = _window_census(conn, window=window, source=source)
-    # The census and the cohort selection are reads of this module, so they belong
-    # in its ledger even before the walk starts.
+    # Every read this report stands on belongs to its ledger, including the dry-run it reuses:
+    # ``queries_used`` is what the run cost, not what the walk cost. These grouped charges are
+    # estimates of what each step reads, taken before it is issued, so the ceiling holds.
     budget.spend(2)
     first, causes = _Tally(), _Tally()
     stats: dict[str, int] = {}
@@ -600,7 +745,11 @@ def cohort_cause_diagnostics(
     memoizable = not (identity.bound_alias_scope_enabled()
                       and identity.identity_link_evidence_enabled()
                       and auto.independent_metadata_evidence_enabled())
-    rows = _walk_cohort(conn, window=window, source=source, clamped=clamped) if walk else []
+    rows: list[tuple] = []
+    if walk and budget.spend(1):
+        rows = _walk_cohort(conn, window=window, source=source, clamped=clamped)
+    elif walk:
+        stats["cohort_unread"] = 1
     for row in rows:
         if budget.exhausted:
             break
@@ -610,12 +759,22 @@ def cohort_cause_diagnostics(
     # An unrequested walk is not a disagreement, so the cohort is only compared when both
     # sides actually ran; the registry census is skipped for the same reason.
     cohort = _cohort_agreement(rows, list(actual.get("items") or [])) if walk else {}
-    registry = _registry_census(conn) if walk and not budget.exhausted else {}
+    registry = _registry_census(conn) if walk and budget.spend(5) else {}
     return _assemble(
-        actual=actual, first=first, causes=causes, stats=stats, films=films, census=census,
+        actual=actual, first=first, causes=causes, stats=stats, census=census,
         registry=registry, budget=budget, clamped=clamped, window=window, source=source,
         memoizable=memoizable, cohort=cohort, walk=walk,
     )
+
+
+def _cohort_film_count(items: list[dict[str, Any]]) -> int:
+    """Distinct films in the cohort, from the real dry-run's own rows.
+
+    Counting the walked films instead would make ``--actual-only`` report zero films for a
+    cohort with decisions in it, and would quietly shrink whenever the statement budget ran
+    out - a number that moves with the diagnostic's own cost is not a fact about the data.
+    """
+    return len({str(item.get("video_id") or "") for item in items if item.get("video_id")})
 
 
 def _cohort_agreement(rows: list[tuple], items: list[dict[str, Any]]) -> dict[str, int]:
@@ -639,16 +798,24 @@ def _consistency_stats(stats: dict[str, int], cohort: dict[str, int]) -> dict[st
         "agreed": stats.get("agreed", 0),
         "diverged": stats.get("diverged", 0),
         "missed_by_walk": stats.get("missed_by_walk", 0),
+        # Rows whose walk stopped short of the last gate: comparing their partial cause list
+        # against the chain would book a disagreement the statement budget caused, so they are
+        # counted here instead of inside ``checked``.
+        "not_compared": stats.get("walks_incomplete", 0),
+        # A writer reason this module's table does not name: the row is reported rather than
+        # silently agreed, because an unknown gate is exactly what this check exists to catch.
+        "chain_stage_unmapped": stats.get("chain_stage_unmapped", 0),
         **cohort,
     }
 
 
 def _assemble(*, actual: dict[str, Any], first: _Tally, causes: _Tally, stats: dict[str, int],
-              films: dict[str, int], census: dict[str, int], registry: dict[str, Any],
+              census: dict[str, int], registry: dict[str, Any],
               budget: _Budget, clamped: int, window: int | None, source: str | None,
               memoizable: bool, cohort: dict[str, int], walk: bool) -> dict[str, Any]:
     evaluated = int(actual.get("evaluated") or 0)
     walked = stats.get("walked", 0)
+    items = list(actual.get("items") or [])
     return {
         "schema": REPORT_SCHEMA,
         "actual": {key: value for key, value in actual.items() if key != "items"},
@@ -656,7 +823,9 @@ def _assemble(*, actual: dict[str, Any], first: _Tally, causes: _Tally, stats: d
         "co_occurring_causes": causes.as_dict(),
         "films": {
             "decisions": evaluated,
-            "distinct_in_cohort": len(films),
+            # The cohort's own films, from the reused dry-run's rows: a number about the data,
+            # stable under ``--actual-only`` and under a budget that stopped the walk.
+            "distinct_in_cohort": _cohort_film_count(items),
             "walked": walked,
             "distinct_walked": causes.distinct_films(),
             "decisions_in_window": census["decisions"],
@@ -666,6 +835,8 @@ def _assemble(*, actual: dict[str, Any], first: _Tally, causes: _Tally, stats: d
             "cohort_clamped": census["decisions"] > clamped,
             "decisions_not_walked": max(0, evaluated - walked),
             "budget_exhausted": budget.exhausted,
+            "rows_abandoned_mid_walk": stats.get("walks_incomplete", 0),
+            "cohort_unread": bool(stats.get("cohort_unread", 0)),
             "walk_skipped": not walk,
             "limit": clamped,
         },
@@ -683,6 +854,9 @@ def _assemble(*, actual: dict[str, Any], first: _Tally, causes: _Tally, stats: d
             "identity_reads_memoized_by_performer": bool(memoizable),
             "consent_locks_held": False,
             "proof_registry": registry,
+            # An empty registry means "not read" (no walk, or no budget left), never "no
+            # proof exists": the two are different answers to an operator's question.
+            "proof_registry_read": bool(registry),
             "rows_without_video": stats.get("rows_without_video", 0),
         },
         "writes": False,
@@ -790,4 +964,3 @@ def guard_report(payload: dict[str, Any]) -> dict[str, Any]:
             "reason": "report_shape_rejected", "violations": len(violations),
             "violation_kinds": kinds, "violation_paths": paths,
             "writes": False, "read_only": True}
-

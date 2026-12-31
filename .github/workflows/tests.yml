@@ -116,6 +116,11 @@ jobs:
           grep -q '"ok": true' dry-run-full.json
           grep -q '"walk_skipped": false' dry-run-full.json
           grep -q '"diverged": 0' dry-run-full.json
+          # The aggregate half really ran here, not only the cheap one: the proof census was
+          # read through the guard, so the image holds the walk's code and its budget ledger.
+          grep -q '"proof_registry_read": true' dry-run-full.json
+          grep -Eq '"statements_guarded": [1-9][0-9]*' dry-run-full.json
+          grep -Eq '"statements_total": [1-9][0-9]*' dry-run-full.json
       - name: The stop switch writes, reports and clears the real database state
         run: |
           set -euo pipefail

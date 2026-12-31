@@ -283,21 +283,32 @@ def _decision_rows(conn, video_ids: list[str], *, limit: int) -> list[dict[str, 
     return [dict(zip(columns, record)) for record in cursor.fetchall()]
 
 
-def read_only_session(db, db_url: str | None, purpose: str = "moments-gain"):
+def read_only_session(db, db_url: str | None, purpose: str = "moments-gain",
+                      on_statement=None):
     """A connection the server itself declares read only, or no connection at all.
 
     Autocommit is switched on before the ``BEGIN`` so that the explicit read-only clause
     is the transaction PostgreSQL starts; the driver would otherwise have opened a plain
     one and the clause would only warn. The flag is then confirmed, not trusted.
+
+    ``on_statement`` (optional) is handed the head of every statement this helper sends
+    itself, so a caller can account for the whole session rather than only the reads it
+    made after the connection was handed over. Same head form the statement guards use.
     """
     conn = db.connect(db_url)
+
+    def send(sql, params=None):
+        if on_statement is not None:
+            on_statement(" ".join(str(sql).split())[:40].lower())
+        return conn.execute(sql, params)
+
     try:
         conn.autocommit = True
-        conn.execute(f"BEGIN READ ONLY /* {purpose} */")
-        if str(conn.execute("SHOW transaction_read_only").fetchone()[0]) != "on":
+        send(f"BEGIN READ ONLY /* {purpose} */")
+        if str(send("SHOW transaction_read_only").fetchone()[0]) != "on":
             raise RuntimeError(f"The {purpose} session is not read only")
-        conn.execute("SELECT set_config('statement_timeout', %s, true)", ("60s",))
-        conn.execute("SELECT set_config('lock_timeout', %s, true)", ("1s",))
+        send("SELECT set_config('statement_timeout', %s, true)", ("60s",))
+        send("SELECT set_config('lock_timeout', %s, true)", ("1s",))
     except Exception:
         conn.close()
         raise

@@ -14,6 +14,7 @@ import json
 import unittest
 from contextlib import redirect_stdout
 from datetime import datetime, timedelta, timezone
+from typing import Any
 from unittest.mock import patch
 
 from common import face_cast_auto as auto
@@ -71,6 +72,16 @@ class CauseVocabularyTest(unittest.TestCase):
         for got_keys, rows, expected in cases:
             with self.subTest(keys=got_keys, rows=rows):
                 self.assertEqual(causes._channel_gaps(got_keys, rows), expected)
+        # A subject nobody queried has no row that could be absent: ``keys_unavailable`` is
+        # the whole finding, so an operator is not sent to look for a grant that was never the
+        # question. With a key to ask about, the missing row is named.
+        tally = causes._Tally()
+        causes._tally_channels([], [], tally, 1)
+        self.assertEqual(sorted(tally.as_dict()), ["consent_channel_keys_unavailable"])
+        tally = causes._Tally()
+        causes._tally_channels(keys, [], tally, 1)
+        self.assertEqual(sorted(tally.as_dict()),
+                         ["consent_channel_absent", "consent_channel_row_absent"])
 
     def test_counts_separate_decisions_from_films(self):
         tally = causes._Tally()
@@ -92,30 +103,76 @@ class CauseVocabularyTest(unittest.TestCase):
     def test_chain_precedence_is_the_writer_precedence(self):
         self.assertLess(causes._gate_stage("ambiguous_performer_alias"),
                         causes._gate_stage("performer_not_opted_in"))
-        for past in ("mode_off", "gallery_not_ready", "would_apply", "manual_override_present"):
-            with self.subTest(reason=past):
-                self.assertEqual(causes._gate_stage(past), len(causes.EARLY_GATE_ORDER))
+        # The gates that decide whether a film is admitted are in the table too, in the
+        # writer's own order. Comparing only the early ones made a lost late gate invisible.
+        for earlier, later in (
+            ("performer_not_opted_in", "gallery_not_ready"),
+            ("gallery_not_ready", "promo_or_compilation_excluded"),
+            ("manual_override_present", "rejected_or_skipped_claim"),
+            ("rejected_or_skipped_claim", "already_in_cast"),
+            ("already_in_cast", "no_independent_confirmation"),
+            ("no_independent_confirmation", "conflicting_metadata_sources"),
+        ):
+            with self.subTest(pair=(earlier, later)):
+                self.assertLess(causes._gate_stage(earlier), causes._gate_stage(later))
+        # A reason the chain can return that is not one of its gates has no stage, and is
+        # reported as unmapped rather than folded into "the walk ran past every gate".
+        for unmapped in ("mode_off", "would_apply", "kill_switch_off", "", None):
+            with self.subTest(reason=unmapped):
+                self.assertEqual(causes._gate_stage(unmapped), len(causes.GATE_ORDER))
+        self.assertEqual(len(set(causes.GATE_ORDER)), len(causes.GATE_ORDER),
+                         "a gate cannot hold two stages")
         self.assertEqual(causes._earliest(["performer_not_opted_in", "ambiguous_performer_alias"]),
                          causes._gate_stage("ambiguous_performer_alias"))
         self.assertIsNone(causes._earliest([None, None]))
 
+    def test_a_confirming_source_is_named_by_its_family_only(self):
+        """The gate's confirmation string carries a provider and a record id."""
+        self.assertEqual(causes._confirmation_code("scene_match:stashdb:42"),
+                         "confirmation_scene_match")
+        self.assertEqual(causes._confirmation_code("proposal:catalog"), "confirmation_proposal")
+        self.assertEqual(causes._confirmation_code("telegram:-100:20:1"),
+                         "confirmation_unclassified")
+        self.assertEqual(causes._confirmation_code(None), "confirmation_none")
+        self.assertEqual(sorted(causes.CONFIRMATION_REFUSALS.values()),
+                         ["confirmation_contradicted", "confirmation_missing"])
+        self.assertEqual(sorted(causes.CONFIRMATION_REFUSALS),
+                         ["conflicting_metadata_sources", "no_independent_confirmation"])
+
+    def test_a_budget_never_reports_more_reads_than_it_allowed(self):
+        budget = causes._Budget(3)
+        self.assertTrue(budget.spend(2))
+        self.assertFalse(budget.spend(2), "the read is refused, not issued and then counted")
+        self.assertTrue(budget.spend(1))
+        self.assertEqual(budget.used, 3)
+        self.assertEqual(budget.denied, 1)
+        self.assertTrue(budget.exhausted, "a refused read is what stops a walk, not a full ledger")
+        self.assertFalse(causes._Budget(1).exhausted)
+
     def test_a_walk_that_stops_earlier_than_the_chain_is_a_divergence(self):
         stats: dict[str, int] = {}
+        # Agreement on an early gate, with the later ones the walk ran anyway.
         causes._tally_consistency("ambiguous_performer_alias",
-                                  [None, "ambiguous_performer_alias", None,
+                                  [None, None, "ambiguous_performer_alias",
                                    "performer_not_opted_in"], stats)
         self.assertEqual(stats["agreed"], 1)
-        # The chain stopped at an early gate the walk found open: a cause the walk missed.
-        causes._tally_consistency("performer_not_opted_in", [None, None, None, None], stats)
+        # The chain stopped at a gate the walk found open: a cause the walk missed.
+        causes._tally_consistency("no_independent_confirmation", [None] * 11, stats)
         self.assertEqual(stats["missed_by_walk"], 1)
         self.assertEqual(stats.get("diverged", 0), 0, "a missed gate is not also a divergence")
-        # Past the early gates the chain names, an empty walk is the expected answer.
-        causes._tally_consistency("gallery_not_ready", [None, None, None, None], stats)
-        self.assertEqual(stats["agreed"], 2)
-        # A cause earlier than the chain's own stop is a disagreement, not a missed gate.
-        causes._tally_consistency("manual_override_present", [None, "insufficient_support"], stats)
+        # A late gate the walk answered differently is a divergence, not "past the early
+        # gates, therefore agreed": an override and a cast hit are different stages.
+        causes._tally_consistency("already_in_cast",
+                                  [None] * 10 + ["manual_override_present"], stats)
         self.assertEqual(stats["diverged"], 1)
-        self.assertEqual(stats["missed_by_walk"], 1)
+        causes._tally_consistency("conflicting_metadata_sources",
+                                  [None] * 10 + ["conflicting_metadata_sources"], stats)
+        self.assertEqual(stats["agreed"], 2)
+        # A writer reason this table does not name is reported, never guessed at.
+        causes._tally_consistency("pilot_apply_cap_reached", [None] * 11, stats)
+        self.assertEqual(stats["chain_stage_unmapped"], 1)
+        self.assertEqual(stats["agreed"], 2, "an unmapped reason is not an agreement")
+        self.assertEqual(stats["checked"], 5)
 
     def test_clamps_are_stated_not_silent(self):
         self.assertEqual(causes._clamp(9999, causes.MAX_CAUSE_DECISIONS, "limit"),
@@ -201,13 +258,24 @@ class _Fixture:
         )
 
     def film(self, video_id: str, *, job_id: str, channel: str = "channel-alpha",
-             cast: list[str] | None = None, title: str = "Clean Studio Scene") -> None:
+             cast: list[str] | None = None, title: str = "Clean Studio Scene",
+             scene_source: str | None = None, scene_external_id: str | None = None,
+             resolution: dict | None = None) -> None:
+        """A film row as a synchronizer leaves it, independent metadata included.
+
+        ``scene_match_source``/``performer_resolution`` are the columns the confirmation gate
+        weighs, so a fixture that never set them could not tell "no proof was written" from
+        "a proof is sitting in the row the diagnostic refused to read".
+        """
         self.conn.execute(
             "INSERT INTO videos (id, provider, title, channel_name, duration, performers, "
-            "categories, tags, source_text, source_filename) "
-            "VALUES (%s, 'telegram', %s, %s, 900, %s::jsonb, '[]'::jsonb, '[]'::jsonb, %s, %s) "
-            "ON CONFLICT (id) DO NOTHING",
-            (video_id, title, channel, json.dumps(list(cast or [])), title, f"{job_id}.mp4"),
+            "categories, tags, source_text, source_filename, scene_match_source, "
+            "scene_match_external_id, performer_resolution) "
+            "VALUES (%s, 'telegram', %s, %s, 900, %s::jsonb, '[]'::jsonb, '[]'::jsonb, %s, %s, "
+            "%s, %s, %s::jsonb) ON CONFLICT (id) DO NOTHING",
+            (video_id, title, channel, json.dumps(list(cast or [])), title, f"{job_id}.mp4",
+             scene_source, scene_external_id,
+             json.dumps(resolution) if resolution is not None else None),
         )
         self.conn.execute(
             "INSERT INTO video_fingerprints (video_id, algorithm, fingerprint) "
@@ -216,6 +284,23 @@ class _Fixture:
             (video_id, self.FP),
         )
         self.phash_job(video_id, job_id)
+
+    def scene_credit(self, video_id: str, *, names: list[str], provider: str = "stashdb",
+                     scene_id: str = "sc-9", status: str | None = None) -> None:
+        """The independent metadata a trusted provider leaves on a film row.
+
+        This is what the confirmation gate reads when it decides a cast is not the model's
+        guess alone, so it is also what a diagnostic must not be blind to.
+        """
+        resolution: dict[str, Any] = {"performers": names, "source": provider,
+                                      "method": "scene_credit"}
+        if status:
+            resolution["status"] = status
+        self.conn.execute(
+            "UPDATE videos SET scene_match_source = %s, scene_match_external_id = %s, "
+            "performer_resolution = %s::jsonb WHERE id = %s",
+            (provider, scene_id, json.dumps(resolution), video_id),
+        )
 
     def phash_job(self, video_id: str, job_id: str) -> None:
         """A fingerprint run on a film, one row per run.
@@ -283,6 +368,7 @@ class CauseWalkTest(PgTestCase):
 
     VIDEO_A = "telegram:-100:20:1"
     VIDEO_B = "telegram:-100:20:2"
+    VIDEO_C = "telegram:-100:20:3"
     ALICE = "stashdb:alice"
     BOB = "stashdb:robert"
 
@@ -292,6 +378,10 @@ class CauseWalkTest(PgTestCase):
         patcher = patch.dict("os.environ", {
             "FACE_CAST_AUTO_MODE": "off", "FACE_CAST_AUTO_APPLY_ENABLED": "false",
             "ADULT_HUB_BIOMETRIC_ENABLED": "true", "PHASH_FACE_SHADOW_ENABLED": "true",
+            # The confirmation gate has two branches and the release ships the default one;
+            # pinning it here means an environment that set the flag could not turn these
+            # fixtures into a verdict about a branch nobody is running.
+            "FACE_CAST_INDEPENDENT_METADATA_EVIDENCE": "false",
         })
         patcher.start()
         self.addCleanup(patcher.stop)
@@ -307,6 +397,21 @@ class CauseWalkTest(PgTestCase):
         self.seed.film(self.VIDEO_B, job_id="job-b")
         self.seed.decision(self.VIDEO_B, "job-b", self.BOB)
         self.conn.commit()
+
+    def _granted(self, *, first_cast_allowed: bool = True) -> None:
+        """Every consent the gate asks for, so the chain can reach its last gate.
+
+        The confirmation gate is the chain's final one, so a test that wants to say anything
+        about it has to walk past the three consent subjects first - and the first name in an
+        empty cast needs its own grant.
+        """
+        for performer in (self.ALICE, self.BOB):
+            self.seed.performer_consent(performer)
+        for video in (self.VIDEO_A, self.VIDEO_B):
+            self.seed.source_consent(f"video:{video}", "video", video,
+                                     allow=first_cast_allowed)
+        self.seed.source_consent("channel:channel-alpha", "channel", "channel-alpha",
+                                 allow=first_cast_allowed)
 
     def _counts(self) -> dict[str, int]:
         return {table: int(self.conn.execute(f"SELECT count(*) FROM {table}").fetchone()[0])
@@ -386,6 +491,90 @@ class CauseWalkTest(PgTestCase):
                          {"decisions": 1, "films": 1})
         self.assertEqual(report["consistency"]["agreed"], 2)
         self.assertEqual(report["consistency"]["diverged"], 0)
+
+    def test_a_scene_credit_confirms_and_the_walk_judges_the_row_the_gate_judges(self):
+        """The film row may not be narrower than the one the writer judges.
+
+        ``performer_resolution`` is what the confirmation gate weighs. Left out of the walk's
+        read, this same cohort reported ``no_independent_confirmation`` where the chain says
+        ``would_apply``, never named the confirming family, and still called itself agreed.
+        """
+        self._two_films()
+        self._granted()
+        self.seed.scene_credit(self.VIDEO_A, names=["Alice Able"])
+        self.conn.commit()
+        with self.no_temporal:
+            report = causes.cohort_cause_diagnostics(self.conn, limit=10)
+        self.assertEqual(report["chain_first_refusal"]["would_apply"],
+                         {"decisions": 1, "films": 1})
+        self.assertEqual(report["chain_first_refusal"]["no_independent_confirmation"],
+                         {"decisions": 1, "films": 1}, "the film with no proof stays unproved")
+        codes = report["co_occurring_causes"]
+        self.assertEqual(codes["confirmation_scene_match"], {"decisions": 1, "films": 1})
+        self.assertEqual(codes["confirmation_missing"], {"decisions": 1, "films": 1})
+        self.assertNotIn("confirmation_contradicted", codes)
+        self.assertEqual(report["consistency"]["agreed"], 2)
+        self.assertEqual(report["consistency"]["diverged"], 0)
+        self.assertEqual(report["consistency"]["missed_by_walk"], 0)
+        # The confirming string carries a provider and a scene id, so it is a family here only.
+        dumped = json.dumps(report, sort_keys=True, default=str).lower()
+        for secret in ("sc-9", "alice", "stashdb", self.VIDEO_A.lower()):
+            self.assertNotIn(secret, dumped)
+
+    def test_a_resolution_that_names_somebody_else_is_a_conflict_not_an_absent_proof(self):
+        """The two confirmation refusals are different answers to an operator's question."""
+        self._two_films()
+        self._granted()
+        self.seed.scene_credit(self.VIDEO_A, names=["Someone Else"])
+        self.conn.commit()
+        with self.no_temporal:
+            report = causes.cohort_cause_diagnostics(self.conn, limit=10)
+        self.assertEqual(report["chain_first_refusal"]["conflicting_metadata_sources"],
+                         {"decisions": 1, "films": 1})
+        codes = report["co_occurring_causes"]
+        self.assertEqual(codes["confirmation_contradicted"], {"decisions": 1, "films": 1})
+        self.assertEqual(codes["confirmation_missing"], {"decisions": 1, "films": 1})
+        self.assertNotIn("confirmation_scene_match", codes)
+        self.assertEqual(report["consistency"]["agreed"], 2)
+        self.assertEqual(report["consistency"]["missed_by_walk"], 0)
+
+    def test_a_late_gate_the_walk_answers_differently_is_not_reported_as_agreement(self):
+        """A cast that already holds the name is refused for that reason, not for none."""
+        self._two_films()
+        self._granted()
+        # One film already carries the candidate, the other carries somebody else, so the
+        # two non-empty cast states are told apart rather than both called "already cast".
+        for video, cast in ((self.VIDEO_A, ["Alice Able"]), (self.VIDEO_B, ["Cara Gamma"])):
+            self.conn.execute("UPDATE videos SET performers = %s::jsonb WHERE id = %s",
+                              (json.dumps(cast), video))
+        self.conn.commit()
+        with self.no_temporal:
+            report = causes.cohort_cause_diagnostics(self.conn, limit=10)
+        self.assertEqual(report["chain_first_refusal"]["already_in_cast"],
+                         {"decisions": 1, "films": 1})
+        self.assertEqual(report["chain_first_refusal"]["no_independent_confirmation"],
+                         {"decisions": 1, "films": 1})
+        codes = report["co_occurring_causes"]
+        self.assertEqual(codes["already_in_cast"], {"decisions": 1, "films": 1})
+        self.assertEqual(codes["cast_nonempty_candidate_absent"], {"decisions": 1, "films": 1})
+        self.assertNotIn("cast_empty", codes)
+        self.assertEqual(report["consistency"]["agreed"], 2)
+        self.assertEqual(report["consistency"]["diverged"], 0)
+
+    def test_a_decision_the_catalogue_cannot_answer_is_not_a_measured_clean_identity(self):
+        """An abstaining predicate leaves an empty hit set; calling that "clear" is a lie."""
+        self._two_films()
+        self.seed.film(self.VIDEO_C, job_id="job-c")
+        self.seed.decision(self.VIDEO_C, "job-c", "stashdb:nobody")
+        self.conn.commit()
+        report = causes.cohort_cause_diagnostics(self.conn, limit=10)
+        codes = report["co_occurring_causes"]
+        self.assertEqual(codes["identity_unexamined"], {"decisions": 1, "films": 1})
+        self.assertEqual(codes["identity_clear"], {"decisions": 2, "films": 2})
+        self.assertEqual(report["chain_first_refusal"]["performer_inactive_or_missing"],
+                         {"decisions": 1, "films": 1})
+        self.assertEqual(report["consistency"]["agreed"], 3,
+                         "the abstention is a stage of its own, so it can be compared")
 
     def test_consent_refusal_is_the_gate_reason_once_the_chain_reaches_it(self):
         self._two_films()
@@ -472,8 +661,26 @@ class CauseWalkTest(PgTestCase):
         self.assertEqual(starved["films"]["decisions"], 2)
         self.assertGreaterEqual(starved["truncated"]["decisions_not_walked"], 1)
         self.assertEqual(starved["data_availability"]["proof_registry"], {})
+        self.assertIs(starved["data_availability"]["proof_registry_read"], False)
+        self.assertFalse(starved["truncated"]["cohort_unread"])
+        # The ledger is a ceiling the run respects, not a count it may overshoot: every read
+        # is charged before it is issued, so ``queries_used`` can never exceed the budget the
+        # caller asked for and a report cannot hide a cost behind a rounding margin.
         used = starved["limits"]["queries_used"]
-        self.assertLessEqual(used, starved["limits"]["max_queries"] + 2)
+        self.assertLessEqual(used, starved["limits"]["max_queries"])
+        self.assertEqual(used, starved["limits"]["max_queries"])
+
+        # A budget that dies inside a row says which rows it abandoned, and refuses to compare
+        # a partial cause list against the chain - that disagreement would be the budget's.
+        midrow = causes.cohort_cause_diagnostics(self.conn, limit=10, max_queries=12)
+        self.assertTrue(midrow["truncated"]["budget_exhausted"])
+        self.assertEqual(midrow["films"]["walked"], 1)
+        self.assertEqual(midrow["truncated"]["rows_abandoned_mid_walk"], 1)
+        self.assertEqual(midrow["consistency"]["not_compared"], 1)
+        self.assertEqual(midrow["consistency"]["checked"], 0)
+        self.assertEqual(_decisions(midrow["chain_first_refusal"]), 1,
+                         "the chain answer the run paid for is still reported")
+        self.assertLessEqual(midrow["limits"]["queries_used"], midrow["limits"]["max_queries"])
 
     def test_an_unrequested_walk_says_it_was_not_asked_for(self):
         self._two_films()
@@ -482,7 +689,15 @@ class CauseWalkTest(PgTestCase):
         self.assertEqual(actual_only["chain_first_refusal"], {})
         self.assertEqual(actual_only["actual"]["by_reason"], {"mode_off": 2})
         self.assertEqual(actual_only["consistency"]["checked"], 0)
+        self.assertEqual(actual_only["consistency"]["not_compared"], 0)
         self.assertNotIn("real_only", actual_only["consistency"])
+        # The cohort's own facts come from the reused dry-run, so they do not depend on a walk
+        # that was skipped: a number about the data must not move with the diagnostic's cost.
+        self.assertEqual(actual_only["films"]["distinct_in_cohort"], 2)
+        self.assertEqual(actual_only["films"]["decisions"], 2)
+        self.assertEqual(actual_only["films"]["decisions_in_window"], 2)
+        self.assertEqual(actual_only["data_availability"]["proof_registry"], {})
+        self.assertIs(actual_only["data_availability"]["proof_registry_read"], False)
 
     def test_no_write_and_no_identifier_leaves_the_process(self):
         self._two_films()
@@ -507,17 +722,43 @@ class CauseWalkTest(PgTestCase):
         self.assertIs(payload["ok"], True)
         self.assertIs(payload["read_only"], True)
         self.assertEqual(causes.report_violations(payload), [])
-        heads = payload["execution"]["statement_heads"]
-        # The server was asked, through the same guard, and the transaction was ended.
-        self.assertEqual(heads.get("show"), 1)
+        execution = payload["execution"]
+        heads = execution["statement_heads"]
+        # The whole session is accounted, the helper's own prologue included: the transaction
+        # is shown beginning, being asked, and being ended - not assumed to have been.
+        self.assertEqual(heads.get("begin"), 1, heads)
+        self.assertEqual(heads.get("show"), 2, "the prologue's check and the run's verdict")
         self.assertEqual(heads.get("rollback"), 1)
-        READ_HEADS = ("select", "show", "rollback", "with")
+        self.assertEqual(execution["statements_total"],
+                         execution["statements_guarded"] + 4, sorted(heads))
+        READ_HEADS = ("select", "show", "begin", "rollback", "with")
         # ``with`` is not a slip: the lookalike freshness read the gate itself uses is a CTE,
         # and the statement guard's allowlist accepts it as the read it is.
         self.assertFalse([key for key in heads if key not in READ_HEADS],
                          f"only read heads may reach the database: {sorted(heads)}")
         self.assertEqual(payload["actual"]["by_reason"], {"mode_off": 2})
         self.assertEqual(before, self._counts())
+
+    def test_a_session_that_never_opened_does_not_claim_to_have_been_read_only(self):
+        """A bad URL is a report, and an honest one: nothing was read, nothing was guarded."""
+        stream = io.StringIO()
+        with redirect_stdout(stream):
+            code = cli.main(["--limit", "2", "--db-url", "mysql://not-a-postgres-url"])
+        printed = stream.getvalue()
+        self.assertNotIn("Traceback", printed)
+        payload = json.loads(printed)
+        self.assertEqual(code, 1)
+        self.assertEqual(payload["mode"], "error")
+        self.assertEqual(payload["error"], "value_error")
+        self.assertEqual(payload["error_origin"], "connect")
+        self.assertIs(payload["ok"], False)
+        # The old report said ``read_only: true`` about a run that never had a transaction.
+        self.assertIs(payload["read_only"], False)
+        self.assertEqual(payload["reads_completed"], 0)
+        self.assertEqual(payload["execution"]["statements_total"], 0)
+        self.assertEqual(payload["execution"]["statements_guarded"], 0)
+        self.assertEqual(causes.report_violations(payload), [])
+        self.assertEqual(len(printed.strip().splitlines()), 1, "one JSON line, no prose")
 
     def test_the_command_reports_a_refused_run_without_a_traceback(self):
         self._two_films()
@@ -535,6 +776,10 @@ class CauseWalkTest(PgTestCase):
         self.assertIs(payload["read_only"], True)
         self.assertEqual(causes.report_violations(payload), [])
         self.assertEqual(payload["execution"]["statement_heads"].get("rollback"), 1)
+        # A session that opened and was refused before its first guarded read is visible as
+        # exactly that: the four prologue statements, then only the rollback that ended it.
+        self.assertEqual(payload["execution"]["statements_total"], 5)
+        self.assertEqual(payload["execution"]["statements_guarded"], 1)
         self.assertEqual(before, self._counts())
 
     def test_an_unknown_source_never_reaches_the_database(self):
