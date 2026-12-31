@@ -356,33 +356,36 @@ def _enqueue_unconfirmed_backup_checks(conn, channel_id: str) -> int:
         return 0
 
 
-def _should_skip_channel_before_sync(sp: _SyncPass, ch) -> bool:
+def _pre_gate_channel_access_check(sp: _SyncPass, ch) -> tuple[bool, Any]:
+    """Skip excluded or cooling-down channels locally before parking at the playback gate.
+
+    Never opens the channel via the resolver here; an expired ``hidden`` retry
+    window still needs a resolver probe, which stays behind ``gate.may_crawl``.
+    """
     source_key = f"telegram:{ch.id}"
     if _core.stop_requested():
         sp.source_warnings[source_key] = ["interrupted"]
-        return True
+        return True, None
     try:
         row = _channel_access_row(sp.conn, ch.id)
     except Exception as exc:
-        source_key = f"telegram:{ch.id}"
         sp.source_warnings[source_key] = ["access_state_unavailable"]
         sp.source_error_details[source_key] = f"Access state unavailable ({type(exc).__name__}); source skipped"
         _core.logger.warning(
             "Skipping Telegram channel %s because its access state could not be read (%s)",
             ch.id, type(exc).__name__,
         )
-        return True
+        return True, None
     if not row:
-        return False
+        return False, None
     status, reason_code, reason_detail, next_retry_at, _withdrawn_at = row
-    source_key = f"telegram:{ch.id}"
     if status in {"withdrawn", "disabled"}:
         reason = reason_code or ("channel_restricted" if status == "withdrawn" else "channel_disabled")
         sp.source_warnings[source_key] = [f"{status}:{reason}"]
         sp.source_error_details[source_key] = f"{status.capitalize()} ({reason}): {reason_detail or reason}"
         _core.logger.info("Skipping %s Telegram channel %s (%s)", status, ch.id, reason)
         _enqueue_unconfirmed_backup_checks(sp.conn, ch.id)
-        return True
+        return True, row
 
     now_ts = _core.time.time()
     retry_ts = parse_access_timestamp(next_retry_at)
@@ -396,21 +399,34 @@ def _should_skip_channel_before_sync(sp: _SyncPass, ch) -> bool:
         _core.logger.info("Deferring Telegram channel %s until retry window (%s: %s)", ch.id, status, reason)
         if status == "hidden":
             _enqueue_unconfirmed_backup_checks(sp.conn, ch.id)
-        return True
+        return True, row
+    return False, row
 
-    if status == "hidden":
-        if _core.stop_requested():
-            sp.source_warnings[source_key] = ["interrupted"]
-            return True
-        probe = _probe_channel_via_resolver(ch.id)
-        if probe and probe.get("channel_status") == "accessible":
-            return False
-        reason = (probe or {}).get("reason_code") or reason_code or "channel_private_unknown"
-        sp.source_warnings[source_key] = [f"{(probe or {}).get('channel_status', 'hidden')}:{reason}"]
-        sp.source_error_details[source_key] = f"Unavailable ({reason}): {(probe or {}).get('message', reason_detail)}"
-        _enqueue_unconfirmed_backup_checks(sp.conn, ch.id)
+
+def _skip_hidden_channel_via_probe(sp: _SyncPass, ch, row: Any) -> bool:
+    """Probe a hidden channel whose retry window elapsed; runs after the playback gate."""
+    source_key = f"telegram:{ch.id}"
+    if _core.stop_requested():
+        sp.source_warnings[source_key] = ["interrupted"]
         return True
-    return False
+    if not row or str(row[0] or "") != "hidden":
+        return False
+    _status, reason_code, reason_detail, _next_retry_at, _withdrawn_at = row
+    probe = _probe_channel_via_resolver(ch.id)
+    if probe and probe.get("channel_status") == "accessible":
+        return False
+    reason = (probe or {}).get("reason_code") or reason_code or "channel_private_unknown"
+    sp.source_warnings[source_key] = [f"{(probe or {}).get('channel_status', 'hidden')}:{reason}"]
+    sp.source_error_details[source_key] = f"Unavailable ({reason}): {(probe or {}).get('message', reason_detail)}"
+    _enqueue_unconfirmed_backup_checks(sp.conn, ch.id)
+    return True
+
+
+def _should_skip_channel_before_sync(sp: _SyncPass, ch) -> bool:
+    skip, row = _pre_gate_channel_access_check(sp, ch)
+    if skip:
+        return True
+    return _skip_hidden_channel_via_probe(sp, ch, row)
 
 
 def _crawl_channel_selected(sp: _SyncPass, telegram_channel_filter: Optional[str], ch) -> bool:
@@ -430,6 +446,8 @@ def _telegram_crawl_plan(sp: _SyncPass, channels: list) -> tuple[list, Any]:
         playback_active=transfer_priority.playback_lease_active,
         logger=_core.logger,
         stop_requested=_core.stop_requested,
+        clock=getattr(_core.time, "monotonic", None),
+        sleep=getattr(_core.time, "sleep", None),
         now=_core.time.time(),
     )
     if gate is not None and len(ordered) > 1 and ordered[0].id != channels[0].id:
@@ -462,21 +480,28 @@ def _defer_crawl_tail(sp: _SyncPass, channels: list, telegram_channel_filter: Op
 def _scan_configured_telegram_channels(sp: _SyncPass, tg_src, telegram_channel_filter, availability_active: bool) -> None:  # noqa: C901
     enabled_channels = [ch for ch in tg_src.channels if ch.enabled]
     _core.logger.info("Syncing Telegram (%s enabled channel(s))...", len(enabled_channels))
-    ordered_channels, gate = _telegram_crawl_plan(sp, enabled_channels)
+    selected_channels = [
+        ch for ch in enabled_channels
+        if _crawl_channel_selected(sp, telegram_channel_filter, ch)
+    ]
+    ordered_channels, gate = _telegram_crawl_plan(sp, selected_channels)
     for index, ch in enumerate(ordered_channels):
-        if not _crawl_channel_selected(sp, telegram_channel_filter, ch):
-            continue
         if _core.stop_requested():
             _core.logger.warning(
                 "Shutdown requested before Telegram channel %s: skipping the rest of this "
                 "pass so the channel already synced stays consistent.", ch.id)
             break
+        pre_started = _core.time.monotonic()
+        skip, access_row = _pre_gate_channel_access_check(sp, ch)
+        if skip:
+            sp.source_durations[f"telegram:{ch.id}"] = round(_core.time.monotonic() - pre_started, 3)
+            continue
         if gate is not None and not gate.may_crawl(ch.id):
             _defer_crawl_tail(sp, ordered_channels[index:], telegram_channel_filter, gate)
             break
         source_started = _core.time.monotonic()
         try:
-            if _should_skip_channel_before_sync(sp, ch):
+            if _skip_hidden_channel_via_probe(sp, ch, access_row):
                 continue
             _sync_configured_channel(sp, ch, availability_active)
             if gate is not None:
@@ -650,7 +675,10 @@ def _scan_legacy_telegram_channels(sp: _SyncPass) -> None:
     # applies here; the configured path additionally reorders by need.
     crawl, gate = scanner_yield.plan_crawl(
         names, playback_active=transfer_priority.playback_lease_active,
-        logger=_core.logger, stop_requested=_core.stop_requested, key=str)
+        logger=_core.logger, stop_requested=_core.stop_requested, key=str,
+        clock=getattr(_core.time, "monotonic", None),
+        sleep=getattr(_core.time, "sleep", None),
+    )
     for index, channel_name in enumerate(crawl):
         if _core.stop_requested():
             _core.logger.warning(

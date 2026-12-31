@@ -515,7 +515,12 @@ class CrawlWiringTests(unittest.TestCase):
         patches = [
             patch.object(orchestration._core, "stop_requested", lambda: False),
             patch.object(orchestration._core, "logger", MagicMock()),
-            patch.object(orchestration, "_should_skip_channel_before_sync", lambda sp, ch: False),
+            # The access read now runs before the gate, so the wiring test stubs both
+            # halves: nothing here is about access state, only about what the gate admits.
+            patch.object(orchestration, "_pre_gate_channel_access_check",
+                         lambda sp, ch: (False, None)),
+            patch.object(orchestration, "_skip_hidden_channel_via_probe",
+                         lambda sp, ch, row: False),
             patch.object(orchestration, "_sync_configured_channel",
                          lambda sp, ch, availability_active: self.synced.append(ch.id)),
             patch.object(orchestration, "_run_duplicate_jobs_checkpoint", lambda *a, **k: None),

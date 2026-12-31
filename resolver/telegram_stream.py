@@ -648,6 +648,9 @@ class ParallelTelegramStreamManager:
         metrics = get_transfer_metrics()
         role = job.metrics_role
         try:
+            if not await self._block_still_wanted(job):
+                exc = asyncio.CancelledError()
+                return
             while True:
                 data, exc, dropped, attempt = await self._run_fetch_attempt(job, deadline)
                 if dropped > 0:
@@ -703,7 +706,7 @@ class ParallelTelegramStreamManager:
                 # The backoff sleep is exactly where a seek or a client disconnect
                 # lands, and it can arrive with no fetch in flight to cancel. The
                 # abandon flag, not the cancellation, is what ends the block here.
-                if job.abandoned:
+                if not await self._block_still_wanted(job):
                     break
                 if job.preempted:
                     preempted = True
@@ -810,6 +813,7 @@ class ParallelTelegramStreamManager:
         async with self._lock:
             if self._closed or job.abandoned or not job.consumers:
                 job.abandoned = True
+                self._forget_job_locked(job)
                 return False
             return True
 
@@ -1007,7 +1011,10 @@ class ParallelTelegramStreamManager:
         if not account_id:
             return None
         job = self._fetches_by_block.get((account_id, key, cur_blk))
-        if job is None or job.key == job_key or job.future.done() or job.abandoned:
+        if (
+            job is None or job.key == job_key or job.future.done()
+            or job.abandoned or job.cancel_ordered
+        ):
             return None
         if job.length != blk_len:
             return None
@@ -1930,11 +1937,19 @@ class ParallelTelegramStreamManager:
                     # belongs to that trip; stored_at rejects ordinary cache hits and a
                     # block replaced by another fetch.
                     joined = registered_jobs.get((job_key, cur_blk))
-                    if (joined is not None and joined.stored_at == entry.stored_at
-                            and joined.future.done()
-                            and not joined.future.cancelled()
-                            and joined.future.exception() is None):
-                        job = joined
+                    if joined is not None:
+                        if (joined.stored_at == entry.stored_at
+                                and joined.future.done()
+                                and not joined.future.cancelled()
+                                and joined.future.exception() is None):
+                            job = joined
+                        else:
+                            # Cache was satisfied by a different fetch (e.g., another
+                            # account): drop this reader from the stale registered job
+                            # so closing/seeking does not orphan its consumer token.
+                            self._retire_dead_attempt_locked(
+                                joined, consumer_token, registered_jobs,
+                            )
                 else:
                     if not background and getattr(consumer_token, "superseded", False):
                         raise _SupersededWindowStopped
