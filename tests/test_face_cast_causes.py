@@ -163,14 +163,20 @@ class CauseVocabularyTest(unittest.TestCase):
         """Two separate jobs: planning a step, and booking a statement that was really sent."""
         budget = causes._Budget(3)
         self.assertTrue(budget.room(2), "a step that fits the ceiling is planned")
-        self.assertFalse(budget.room(2), "a step past the ceiling is refused, not shrunk")
-        self.assertTrue(budget.charge())
+        self.assertTrue(budget.room(2), "asking is not spending: the same plan passes twice")
+        self.assertEqual(budget.denied, 0, "a plan that was granted never counts as a refusal")
+        self.assertTrue(budget.charge(), "a statement going out is booked")
         self.assertEqual(budget.used, 1, "planning books nothing: a gate that never fired is free")
-        self.assertTrue(budget.room(2))
+        self.assertTrue(budget.room(2), "two of three units still fit after one was spent")
         self.assertFalse(budget.room(3), "the last unit of the ceiling buys one statement")
-        self.assertEqual(budget.denied, 2)
+        self.assertEqual(budget.denied, 1, "a planned step refused is a refusal the run must say")
         self.assertTrue(budget.exhausted, "a refused read is what stops a walk, not a full ledger")
-        self.assertFalse(causes._Budget(1).exhausted)
+        self.assertTrue(budget.charge())
+        self.assertTrue(budget.charge())
+        self.assertEqual(budget.used, 3)
+        self.assertFalse(budget.charge(), "the ceiling holds even with nothing ever refused")
+        self.assertEqual(budget.used, 3, "a booking refused at the meter sends nothing")
+        self.assertFalse(causes._Budget(1).exhausted, "an untouched ledger was denied nothing")
 
     def test_the_meter_charges_before_the_statement_reaches_the_database(self):
         """The ceiling is a property of the connection, so no helper can hand-write past it."""

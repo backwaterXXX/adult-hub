@@ -827,11 +827,14 @@ def cohort_cause_diagnostics(
     census, _ = _grouped(budget, 1,
                          lambda: _window_census(metered, window=window, source=source),
                          wanted=bool(actual), empty={})
+    # A cohort nobody can walk is a read spent on a list this run will not use: the ceiling that
+    # already refused another step refuses this one too, and the section reports as unread.
+    cohort_wanted = walk and not budget.exhausted
     rows, cohort_refused = _grouped(
         budget, 1,
         lambda: _walk_cohort(metered, window=window, source=source, clamped=clamped),
-        wanted=walk, empty=[])
-    if walk and cohort_refused:
+        wanted=cohort_wanted, empty=[])
+    if walk and (cohort_refused or not cohort_wanted):
         stats["cohort_unread"] = 1
     for row in rows:
         if budget.exhausted:

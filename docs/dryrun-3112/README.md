@@ -189,7 +189,9 @@ prologu sesji.
 wtedy, gdy przechadzka przeszła całą próbę, a zabrakło budżetu na rejestr dowodów
 (`decisions_not_walked` wtedy `0`, a `proof_registry_read` `false`).
 `rows_abandoned_mid_walk` to wiersze, w których przechadzka zaczęła, ale nie doszła do ostatniej
-bramy; `cohort_unread` — że nie doczytała nawet listy decyzji. Liczby, których run nie zmierzył,
+bramy; `cohort_unread` — że nie doczytała nawet listy decyzji. Listy run nie kupuje, skoro nie ma
+za co jej czytać: sufit, który odmówił już wcześniejszego kroku, odmawia i tego, więc `--budget 1`
+kosztuje zero poleceń SQL, a nie jedno bez celu. Liczby, których run nie zmierzył,
 są `null`, nie zerem: `films.decisions`, `distinct_in_cohort`, `decisions_in_window`,
 `films_in_window`, `truncated.cohort_clamped` i `decisions_not_walked` znikają razem z sekcją,
 której nie stać było na odczyt.
