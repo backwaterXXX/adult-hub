@@ -40,8 +40,11 @@ docker compose exec -T resolver python3 tools/face_cast_dry_run.py --budget 1200
 | `--actual-only` | off | — | Pomija przechadzkę po przyczynach: tylko prawdziwy wynik (tanie, np. w każdym biegu nadzoru). |
 | `--db-url` | `DATABASE_URL` | — | Nadpisuje adres bazy (przydatne do izolowanej migawki). |
 
-Kod wyjścia: `0` gdy raport jest pełny, `1` gdy przebieg odmówił (`"mode": "error"` z samą nazwą
-klasy wyjątku) albo gdy kształt raportu nie przeszedł straży (`"mode": "refused"`).
+Kod wyjścia: `0` gdy raport jest pełny, `1` gdy przebieg odmówił (`"mode": "error"` albo
+`"mode": "refused"`). Błąd nie jest śladem stosu: raport podaje `error` (klasa wyjątku w alfabecie
+kodów, np. `value_error`), `error_origin` (nazwa funkcji, w której runięło) i `reads_completed`
+(ile odczytów zdążyło przejść — zero znaczy „nie doszło do bazy”), a odmowa kształtu dokłada
+`violation_paths`, czyli gdzie w raporcie pojawił się zakazany wpis.
 
 ## Trzy odczyty tej samej próby — nie wolno ich mieszać
 
@@ -143,11 +146,14 @@ Narzędzie niczego wtedy nie naprawia po cichu: to sygnał do zgłoszenia.
 
 * jedna sesja `BEGIN READ ONLY /* face-cast-dry-run */`, potwierdzona `SHOW transaction_read_only`,
   każde polecenie przechodzi przez strażnika heads (`ReadOnlyConn`), kończy się `ROLLBACK`;
-  `execution.statement_heads` i `execution.session_idle_after_run` pozwalają to sprawdzić w wyniku;
+  `execution.statement_heads` pokazuje to w wyniku jako `{"rollback": 1, "select": N, "show": 1}`
+  (head `show` to ponowne zapytanie serwera o `transaction_read_only` na końcu sesji, a pole
+  `read_only` w raporcie jest odpowiedzią serwera, nie deklaracją narzędzia);
 * **zero** danych osobowych w wyjściu: tylko kody zgodne z `^[a-z][a-z0-9._|/-]{0,63}$` i liczby.
   `report_violations` / `guard_report` odmawiają wydrukowania ładunku, w którym pojawił się
   identyfikator, tekst swobodny, sekwencja albo zagnieżdżenie ponad 4 poziomy — raport się wtedy
-  nie drukuje zamiast ciec;
+  nie drukuje zamiast ciec; `violation_paths` wskazuje miejsce (same ścieżki, również czyszczone),
+  więc odmowa nadaje się do naprawienia, a nie tylko do zacytowania;
 * brak mediów, klatek, pobrań, kolejek, plików i endpointów: wynik idzie na `stdout`, więc
   zatrzymanie kopii to przekierowanie;
 * żadna flaga, tryb, zgoda, tożsamość ani `videos.performers` nie są dotykane — narzędzie nie ma

@@ -105,11 +105,16 @@ class CauseVocabularyTest(unittest.TestCase):
                                   [None, "ambiguous_performer_alias", None,
                                    "performer_not_opted_in"], stats)
         self.assertEqual(stats["agreed"], 1)
+        # The chain stopped at an early gate the walk found open: a cause the walk missed.
         causes._tally_consistency("performer_not_opted_in", [None, None, None, None], stats)
-        self.assertEqual(stats["diverged"], 1)
+        self.assertEqual(stats["missed_by_walk"], 1)
+        self.assertEqual(stats["diverged"], 0)
+        # Past the early gates the chain names, an empty walk is the expected answer.
         causes._tally_consistency("gallery_not_ready", [None, None, None, None], stats)
         self.assertEqual(stats["agreed"], 2)
+        # A cause earlier than the chain's own stop is a disagreement, not a missed gate.
         causes._tally_consistency("manual_override_present", [None, "insufficient_support"], stats)
+        self.assertEqual(stats["diverged"], 1)
         self.assertEqual(stats["missed_by_walk"], 1)
 
     def test_clamps_are_stated_not_silent(self):
@@ -154,6 +159,11 @@ class CauseVocabularyTest(unittest.TestCase):
                 self.assertNotIn("Alice", json.dumps(refused))
                 self.assertNotIn("/data", json.dumps(refused))
                 self.assertEqual(causes.report_violations(refused), [])
+                # A refusal that only counts its complaints cannot be acted on, and it still
+                # has to be printable under the rules it just applied.
+                self.assertTrue(refused["violation_paths"],
+                                json.dumps(refused)[:200])
+                self.assertEqual(sum(refused["violation_kinds"].values()), refused["violations"])
 
 
 class _Fixture:
@@ -215,13 +225,15 @@ class _Fixture:
 
     def decision(self, video_id: str, job_id: str, performer_id: str,
                  *, level: str = "auto", support: int = 3) -> None:
+        # ``video_face_decisions_run_token_ck`` only accepts 16-40 lowercase hex characters, so
+        # a readable placeholder token would be refused by the schema itself.
         self.conn.execute(
             "INSERT INTO video_face_decisions (job_id, phash_job_id, video_id, model_version, "
             "threshold, required_margin, level, reason, performer_id, score, support, frames_in, "
             "frames_without_face, frames_multiple_faces, frames_small_face, frames_invalid, "
             "faces_usable, run_token) "
             "VALUES (%s, %s, %s, %s, 0.7, 0.1, %s, 'auto_match', %s, 0.91, %s, 30, 2, 1, 0, 0, "
-            "27, 'run-a1b2c3d4e5f6') ON CONFLICT (job_id) DO NOTHING",
+            "27, 'a1b2c3d4e5f60708') ON CONFLICT (job_id) DO NOTHING",
             (job_id, job_id, video_id, self.MODEL, level, performer_id, support),
         )
 
@@ -468,7 +480,7 @@ class CauseWalkTest(PgTestCase):
         self.assertEqual(before, self._counts())
         self.assertEqual(causes.report_violations(report), [], dumped[:400])
         for secret in (self.VIDEO_A, self.VIDEO_B, "alice", "Alice", "stashdb", "robert",
-                       _Fixture.FP, "channel-alpha", "run-a1b2c3d4e5f6", "impostor"):
+                       _Fixture.FP, "channel-alpha", "a1b2c3d4e5f60708", "impostor"):
             with self.subTest(secret=secret):
                 self.assertNotIn(secret.lower(), dumped.lower())
 
@@ -483,8 +495,12 @@ class CauseWalkTest(PgTestCase):
         self.assertIs(payload["ok"], True)
         self.assertIs(payload["read_only"], True)
         self.assertEqual(causes.report_violations(payload), [])
-        self.assertEqual(payload["execution"]["statement_heads"].get("rollback"), 1)
-        self.assertIs(payload["execution"]["session_idle_after_run"], True)
+        heads = payload["execution"]["statement_heads"]
+        # The server was asked, through the same guard, and the transaction was ended.
+        self.assertEqual(heads.get("show"), 1)
+        self.assertEqual(heads.get("rollback"), 1)
+        self.assertFalse([key for key in heads if key not in ("select", "show", "rollback")],
+                         f"only read heads may reach the database: {sorted(heads)}")
         self.assertEqual(payload["actual"]["by_reason"], {"mode_off": 2})
         self.assertEqual(before, self._counts())
 
@@ -497,9 +513,13 @@ class CauseWalkTest(PgTestCase):
         payload = json.loads(stream.getvalue())
         self.assertEqual(code, 1)
         self.assertEqual(payload["mode"], "error")
-        self.assertEqual(payload["error"], "ValueError")
+        # Codes, not a class name or a traceback: the printed report obeys its own guard.
+        self.assertEqual(payload["error"], "value_error")
+        self.assertEqual(payload["error_origin"], "impact_window")
+        self.assertEqual(payload["reads_completed"], 0, "a bad window must not reach the database")
         self.assertIs(payload["read_only"], True)
-        self.assertNotIn("execution", payload)
+        self.assertEqual(causes.report_violations(payload), [])
+        self.assertEqual(payload["execution"]["statement_heads"].get("rollback"), 1)
         self.assertEqual(before, self._counts())
 
     def test_an_unknown_source_never_reaches_the_database(self):

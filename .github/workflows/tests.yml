@@ -106,6 +106,7 @@ jobs:
             grep -q '"ok": true' dry-run.json
             grep -q '"read_only": true' dry-run.json
             grep -q '"consent_locks_held": false' dry-run.json
+            grep -q '"rollback": 1' dry-run.json
           done
           # The cause walk too, on the schema the release actually ships: an empty cohort
           # must still come back agreed rather than empty-handed.

@@ -491,7 +491,12 @@ def _walk_late_gates(conn: Any, *, video_row: dict[str, Any], performer_id: str,
 def _proof_age_bucket(verified_at: Any, now: datetime) -> str:
     if verified_at is None:
         return "absent"
-    stamp = verified_at if verified_at.tzinfo else verified_at.replace(tzinfo=timezone.utc)
+    if isinstance(verified_at, (int, float)) and not isinstance(verified_at, bool):
+        # The shared connection facade hands every timestamp column back as epoch seconds,
+        # so a bucket that only understood datetime objects would read a real proof as none.
+        stamp = datetime.fromtimestamp(float(verified_at), tz=timezone.utc)
+    else:
+        stamp = verified_at if verified_at.tzinfo else verified_at.replace(tzinfo=timezone.utc)
     days = max(0, int((now - stamp).total_seconds() // 86_400))
     for name, low, high in PROOF_AGE_BUCKETS:
         if days >= low and (high is None or days < high):
@@ -596,7 +601,7 @@ def cohort_cause_diagnostics(
     return _assemble(
         actual=actual, first=first, causes=causes, stats=stats, films=films, census=census,
         registry=registry, budget=budget, clamped=clamped, window=window, source=source,
-        memoizable=memoizable, cohort=cohort,
+        memoizable=memoizable, cohort=cohort, walk=walk,
     )
 
 
@@ -692,14 +697,25 @@ MAX_REPORT_DEPTH = 4
 MAX_REPORT_VIOLATIONS = 12
 
 
+def _leaks(text: str) -> bool:
+    return any(pattern.search(text) for pattern in LEAK_PATTERNS)
+
+
 def _safe_path(segments: list[str]) -> str:
-    """A location in the payload, with any offending segment replaced by a marker."""
-    return "$." + ".".join(seg if CODE_PATTERN.match(seg) else "<rejected>" for seg in segments)
+    """Where a breach sits, spelled in the report's own alphabet.
+
+    A refusal is printed under the same rules as a report, so the location of an offence has
+    to be as safe as the report claims to be: a segment that is not a code, or that looks like
+    an identifier, becomes a marker instead of being echoed back.
+    """
+    parts = [segment if CODE_PATTERN.match(segment) and not _leaks(segment) else "rejected"
+             for segment in ["report", *segments]]
+    return (".".join(parts)[-64:].lstrip("._-")) or "report"
 
 
 def _string_violation(text: str, trail: list[str]) -> str | None:
     """Why a string may not be printed: it names something, or it is prose."""
-    if any(pattern.search(text) for pattern in LEAK_PATTERNS):
+    if _leaks(text):
         return f"identifier:{_safe_path(trail)}"
     if not CODE_PATTERN.match(text):
         return f"free_text:{_safe_path(trail)}"
@@ -752,10 +768,13 @@ def guard_report(payload: dict[str, Any]) -> dict[str, Any]:
     if not violations:
         return payload
     kinds: dict[str, int] = {}
+    paths: dict[str, str] = {}
     for item in violations:
-        kind = item.split(":", 1)[0]
+        kind, _, where = item.partition(":")
         kinds[kind] = kinds.get(kind, 0) + 1
+        paths[where] = kind
     return {"schema": REPORT_SCHEMA, "ok": False, "mode": "refused",
             "reason": "report_shape_rejected", "violations": len(violations),
-            "violation_kinds": kinds, "writes": False, "read_only": True}
+            "violation_kinds": kinds, "violation_paths": paths,
+            "writes": False, "read_only": True}
 

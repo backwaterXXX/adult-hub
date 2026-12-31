@@ -44,7 +44,9 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import re
 import sys
+import traceback
 from pathlib import Path
 from typing import Any
 
@@ -77,10 +79,27 @@ def _statement_heads(heads: list[str]) -> dict[str, int]:
     return out
 
 
-def _idle(conn: Any) -> bool:
-    """Whether the session really left no transaction behind, read before it closes."""
-    status = str(getattr(getattr(conn, "info", None), "transaction_status", "")).lower()
-    return status.endswith("idle")
+def _server_declares_read_only(conn: Any) -> str:
+    """Ask the server, through the same guard the whole run went through."""
+    return str(conn.execute("SHOW transaction_read_only").fetchone()[0] or "").lower()
+
+
+def _error_code(exc: BaseException) -> str:
+    """The exception class as a code: a report carries codes, never prose."""
+    return re.sub(r"(?<!^)(?=[A-Z])", "_", type(exc).__name__).lower().strip("_")
+
+
+def _error_origin(exc: BaseException) -> str:
+    """The innermost function that was running, so a refused run is still locatable.
+
+    Python identifiers only - a driver message can quote the statement it failed on, and a
+    statement can name a film, so the frame is the half that is safe to print.
+    """
+    for frame in reversed(traceback.extract_tb(exc.__traceback__) if exc.__traceback__ else []):
+        name = re.sub(r"[^a-z0-9_]+", "_", str(frame.name).lower()).strip("_")
+        if name:
+            return name[:64]
+    return "unknown"
 
 
 def build(args) -> dict[str, Any]:
@@ -92,21 +111,25 @@ def build(args) -> dict[str, Any]:
             guarded, limit=args.limit, hours=args.hours, source=args.source,
             max_queries=args.budget, walk=not args.actual_only,
         )
-        # Read while the session is still open: after the finally closes it, even
-        # ``conn.info`` is an error, and an error here would hide a good report.
-        report["execution"] = {
-            "statements_guarded": len(guarded.statements),
-            "statement_heads": _statement_heads(guarded.statements),
-            "session_idle_after_run": _idle(conn),
-        }
+        # Asked while the session is still open: after the finally ends it, the server has
+        # no transaction left to declare anything about.
+        report["read_only"] = _server_declares_read_only(guarded) == "on"
         report["ok"] = True
     except Exception as exc:
-        # A class name only: driver errors quote the statement they failed on, and a
-        # statement can carry a film id.
+        # Class name and frame only: see ``_error_origin``. ``reads_completed`` says how far
+        # the run got, which is the difference between a bad connection and a bad report.
         report = {"schema": causes.REPORT_SCHEMA, "ok": False, "mode": "error",
-                  "error": type(exc).__name__, "writes": False, "read_only": True}
+                  "error": _error_code(exc), "error_origin": _error_origin(exc),
+                  "reads_completed": len(guarded.statements), "writes": False,
+                  "read_only": True}
     finally:
         gain.close_session(guarded)
+    # Recorded after the rollback, so the statement list is the whole session and the
+    # read-only transaction is shown ending rather than being assumed to have ended.
+    report["execution"] = {
+        "statements_guarded": len(guarded.statements),
+        "statement_heads": _statement_heads(guarded.statements),
+    }
     return report
 
 
