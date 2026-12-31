@@ -284,6 +284,7 @@ class TestARefusedLine(SyncRangeSharing):
         emitters = 6
         self.resolver.gate.set()
         budget = self.budget()
+        budget.load_size()
         errors: list[BaseException] = []
 
         def run(index: int) -> None:
@@ -313,6 +314,7 @@ class TestARefusedLine(SyncRangeSharing):
         run = next(iter(self.report_of("".join(line + "\n"
                                                for line in captured.output))["runs"].values()))
         self.assertTrue(run["measured"], run.get("reason"))
+
 
 class TestTheReport(SyncRangeSharing):
     def line(self, seq: int, **counters) -> str:
