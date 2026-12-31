@@ -107,6 +107,19 @@ class Layout:
         """First virtual byte of the payload area, i.e. the original mdat payload."""
         return len(self.header)
 
+    @property
+    def arrays_bytes(self) -> int:
+        """Bytes the piece tables hold for as long as this layout is retained.
+
+        The three tables carry one entry per piece and are the whole retained cost besides
+        ``header``: ``metrics`` is scalar aggregates (counts, medians, four gain rows, one
+        entry per track), so it stays in the same order as the piece count it reports and
+        never grows with the payload.  Whoever budgets a view has to count these, because
+        at the accepted span ceiling they cost more than the head they describe.
+        """
+        return sum(len(table) * table.itemsize
+                   for table in (self._virt, self._phys, self._run))
+
     def iter_spans(self, start: int, end: int) -> Iterator[tuple[int, int]]:
         """Source ranges holding virtual bytes ``[start, end)``, in virtual order.
 

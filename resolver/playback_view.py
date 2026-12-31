@@ -55,6 +55,9 @@ _MAX_RUN_BYTES = 8 * 1024 * 1024
 #: reads without paying for a jump across the file.
 _MERGE_GAP = 64 * 1024
 #: RAM ceiling for retained heads+layouts across files (a view is never evicted while bound).
+#: One entry costs its head plus the piece tables its layout tiles (``Layout.arrays_bytes``), and a
+#: claim is charged its head budget before the first byte arrives, so the figure this ceiling guards
+#: is the one the process holds.  ``MAX_BUILDS`` bounds what a decision costs before it is a view.
 _MAX_RETAINED_BYTES = 96 * 1024 * 1024
 
 FLAG_ENABLED = "MP4_VIEW_ENABLED"
@@ -99,6 +102,11 @@ def prefix_budget_bytes() -> int:
     return min(CONTRACT_PREFIX_CEILING,
                _bounded_int(FLAG_PREFIX_BUDGET, CONTRACT_PREFIX_CEILING, 8192,
                             CONTRACT_PREFIX_CEILING))
+
+
+def view_head_bytes() -> int:
+    """The head bytes one undecided claim holds out of ``_MAX_RETAINED_BYTES``."""
+    return prefix_budget_bytes()
 
 
 def decide_wait_seconds() -> float:
@@ -319,7 +327,7 @@ class FileView:
     """One file's decision, shared by every session that plays it in this process."""
 
     __slots__ = ("state", "claimant", "digest", "layout", "header", "reason", "decided_at",
-                 "spans", "retries", "veto")
+                 "spans", "retries", "veto", "reserved")
 
     def __init__(self, claimant: str) -> None:
         self.state = "pending"
@@ -334,6 +342,9 @@ class FileView:
         self.decided_at = 0.0
         self.spans = 0
         self.retries = 0
+        #: Head bytes this undecided entry will need if it is read, held out of the ceiling the
+        #: moment the claim is granted rather than after the bytes arrive.
+        self.reserved = 0
 
     @property
     def head_len(self) -> int:
@@ -341,7 +352,11 @@ class FileView:
 
     @property
     def retained_bytes(self) -> int:
-        return self.head_len if self.state == "layout" else 0
+        if self.state != "layout":
+            return 0
+        # ``publish`` stores the layout's own header object, so the head is counted once; the piece
+        # tables are what a layout adds on top of it, up to more than the head itself.
+        return self.head_len + layout_table_bytes(self.layout)
 
     def virtual_key(self, base_key: str) -> str:
         return f"{base_key}|v38:{self.digest}"
@@ -354,6 +369,22 @@ class BoundView:
 
     def __init__(self, digest: str) -> None:
         self.digest = digest
+
+
+#: Layout builds in flight per process.  One build holds a worker thread, the head it was handed and
+#: the tables it is tiling, none of which are inside the retained ceiling until the layout is
+#: published; the tail adapter bounds its own decisions the same way (``playback_view_tail``).
+MAX_BUILDS = 2
+_build_slots = threading.BoundedSemaphore(MAX_BUILDS)
+#: Reason a build never started because the slots were full.  A fact about this instant, not about
+#: the file, so the claim is handed back instead of recording a stored verdict for every later viewer.
+BUILD_BUSY = "build-busy"
+
+
+def layout_table_bytes(layout: Any) -> int:
+    """Retained bytes a layout adds beyond its head, or 0 when there is nothing to measure."""
+    tables = getattr(layout, "arrays_bytes", None)
+    return int(tables) if isinstance(tables, int) and tables > 0 else 0
 
 
 def _representation_of(value: Any) -> Optional[str]:
@@ -429,15 +460,22 @@ class _Registry:
     def claim(self, file_id: tuple, session_id: str) -> tuple[Optional[FileView], bool]:
         """``(view, we_claim_it)``: only one caller ever gets ``True`` for an undecided file.
 
-        ``(None, False)`` means the retained-head budget is already spent: nothing is remembered and
-        the caller stays on the original representation without waiting.
+        ``(None, False)`` means this file cannot be decided inside the ceiling: nothing is remembered
+        and the caller stays on the original representation without waiting.  A new entry is charged
+        its whole head budget here, before a byte is read, and is admitted only while the file-view
+        cap leaves room, so neither figure is one the registry discovers after the fact.
         """
         with self._lock:
             view = self._views.get(file_id)
             if view is None:
-                if self._retained + prefix_budget_bytes() > _MAX_RETAINED_BYTES:
-                    return None, False
+                budget = view_head_bytes()
+                if self._retained + budget > _MAX_RETAINED_BYTES \
+                        or len(self._views) >= _max_file_views():
+                    if not self._retire_one_locked():
+                        return None, False
                 view = FileView(session_id)
+                view.reserved = budget
+                self._retained += budget
                 self._views[file_id] = view
                 return view, True
             self._views.move_to_end(file_id)
@@ -453,11 +491,38 @@ class _Registry:
         with self._lock:
             return self._views.get(file_id)
 
+    def _drop_view_locked(self, file_id: tuple) -> None:
+        """Forget one entry and every byte charged to it, reservation included."""
+        view = self._views.pop(file_id, None)
+        if view is not None:
+            self._retained -= view.retained_bytes + view.reserved
+            view.header = None
+            view.layout = None
+            view.reserved = 0
+
+    def _bound_views_locked(self) -> set:
+        """The entries a viewer is being served under right now: never eviction candidates."""
+        return {id(binding.value) for binding in self._bindings.values()
+                if isinstance(binding.value, FileView)}
+
+    def _retire_one_locked(self) -> bool:
+        """Free the room of one entry nobody is bound to, oldest first.  False when all are bound.
+
+        Dropping a bound view would take a representation away from a viewer mid-stream, which is the
+        mixing fault every other rule in this module exists to prevent.
+        """
+        pinned = self._bound_views_locked()
+        for file_id, view in list(self._views.items()):
+            if id(view) not in pinned:
+                self._drop_view_locked(file_id)
+                return True
+        return False
+
     def publish(self, file_id: tuple, view: FileView, *, state: str, digest: Optional[str] = None,
                 layout: Any = None, header: Optional[bytes] = None, reason: str = "",
                 spans: int = 0) -> None:
         with self._lock:
-            was_retained = view.retained_bytes
+            was_retained = view.retained_bytes + view.reserved
             view.state = state
             view.digest = digest
             view.layout = layout
@@ -466,10 +531,13 @@ class _Registry:
             view.spans = spans
             view.claimant = None
             view.decided_at = time.monotonic()
+            # The reservation paid for a head that might still arrive. The decision says whether it
+            # did, so the ceiling carries the head and tables that are really here, never both.
+            view.reserved = 0
             self._retained += view.retained_bytes - was_retained
             self._views[file_id] = view
             self._views.move_to_end(file_id)
-            self._trim_views()
+            self._trim_views(keep={id(view), id(layout)})
 
     def release(self, file_id: tuple, view: FileView) -> None:
         """Retire an undecided claim: a failed head read is not evidence about the file."""
@@ -478,7 +546,7 @@ class _Registry:
             view.claimant = None
             view.retries += 1
             if view.retries > 3:
-                self._views.pop(file_id, None)
+                self._drop_view_locked(file_id)
 
     def _remember_scope_locked(self, scope: str, records: dict[str, tuple[str, float]],
                                loaded_at: float) -> None:
@@ -874,21 +942,27 @@ class _Registry:
                 return
             self._forget(oldest)
 
-    def _trim_views(self) -> None:
+    def _trim_views(self, keep: Optional[set] = None) -> None:
+        """Bring the entries back inside their count, their age and the retained ceiling.
+
+        Oldest first, and never a view a session is bound to: an eviction that changed the bytes a
+        running viewer is served is the fault this registry exists to prevent.  So a process whose
+        views are all bound keeps what it holds and lets ``claim`` refuse the next decision instead.
+        """
         limit = _max_file_views()
         ttl = 6 * 3600.0
         now = time.monotonic()
-        pinned = {id(b.value) for b in self._bindings.values() if isinstance(b.value, FileView)}
-        while len(self._views) > limit or any(
+        pinned = self._bound_views_locked() | set(keep or ())
+        while len(self._views) > limit or self._retained > _MAX_RETAINED_BYTES or any(
                 v.state != "pending" and now - v.decided_at > ttl for v in self._views.values()):
             for file_id, view in list(self._views.items()):
-                expired = view.state != "pending" and now - view.decided_at > ttl
-                if id(view) in pinned or not (expired or len(self._views) > limit):
+                if id(view) in pinned:
                     continue
-                self._retained -= view.retained_bytes
-                view.header = None
-                view.layout = None
-                self._views.pop(file_id, None)
+                expired = view.state != "pending" and now - view.decided_at > ttl
+                if not (expired or len(self._views) > limit
+                        or self._retained > _MAX_RETAINED_BYTES):
+                    continue
+                self._drop_view_locked(file_id)
                 break
             else:
                 break
@@ -1350,6 +1424,9 @@ async def _resolve_layout(*, builder, buf: bytearray, status: str, payload_start
     """
     if status == "ready":
         layout, reason = await _ask_builder(builder, bytes(buf[:payload_start]), total, ref)
+        if layout is None and reason == BUILD_BUSY:
+            # Nothing was learned about the file: its claim goes back, so a later read can decide it.
+            return ("inconclusive", None, 0, "")
         return ("layout", layout, payload_start, reason)
     if status == "rejected":
         layout, source_start, reason = await tail_view.tail_layout(
@@ -1481,14 +1558,42 @@ async def _head_prefix(buf: bytearray, *, manager, file_key: str, total: int, fe
             return ("head-unavailable", 0)
 
 
+async def _build_slot(ref: str) -> bool:
+    """Take a build slot, waiting at most ``decide_wait_seconds()`` for one.
+
+    A queue is the cheaper answer by far: a build that waits a moment still decides the file, while a
+    refusal sends this viewer to the stored bytes and leaves the file for somebody else to judge.
+    Polled rather than awaited on an Event, for the same reason ``_await_decision`` is.
+    """
+    deadline = time.monotonic() + decide_wait_seconds()
+    while True:
+        if _build_slots.acquire(blocking=False):
+            return True
+        if time.monotonic() >= deadline:
+            _LOGGER.info("mp4_layout slot wait exhausted for %s", ref)
+            return False
+        await asyncio.sleep(0.02)
+
+
 async def _ask_builder(builder: Callable[..., Any], prefix: bytes, total: int,
                        ref: str) -> tuple[Any, str]:
-    """``(layout, reason)`` — one of the two is set.  Off the event loop, over untrusted head bytes."""
+    """``(layout, reason)`` — one of the two is set.  Off the event loop, over untrusted head bytes.
+
+    At most ``MAX_BUILDS`` builds run at once, because a build holds a head and the tables it is
+    tiling while neither is a decided view yet: unbudgeted parallel builds of untrusted MP4s would
+    cost more than every layout the ceiling already carries.  A caller that finds the slots still
+    full after the bounded wait is handed ``BUILD_BUSY``, which says nothing about the file.
+    """
+    if not await _build_slot(ref):
+        _LOGGER.info("mp4_layout build deferred for %s: %d already in flight", ref, MAX_BUILDS)
+        return None, BUILD_BUSY
     try:
         layout = await asyncio.to_thread(builder, prefix, total)
     except Exception as exc:
         _LOGGER.info("mp4_layout failed for %s: %s", ref, type(exc).__name__)
         return None, "layout-error"
+    finally:
+        _build_slots.release()
     if layout is None:
         return None, "layout-none"
     if len(getattr(layout, "header", b"") or b"") != len(prefix):

@@ -550,8 +550,14 @@ class TestContinuityOfRepresentation(_Scale):
     async def test_the_registry_bounds_what_a_long_session_can_hold(self):
         await self._open_start()
         stats = self._stats()
-        self.assertLessEqual(stats["retained_bytes"], playback_view.CONTRACT_PREFIX_CEILING,
+        held = list(playback_view._REGISTRY._views.values())
+        self.assertEqual(len(held), 1, "one file was decided more than once")
+        self.assertLessEqual(held[0].head_len, playback_view.CONTRACT_PREFIX_CEILING,
                              "more than one head is retained for one file")
+        # The head is not the whole entry: what the layout keeps on top of it belongs to the same
+        # decision, so the registry's figure is that sum and nothing else.
+        self.assertEqual(stats["retained_bytes"], held[0].retained_bytes,
+                         "the retained figure is not the cost of the view that is really held")
         self.assertEqual(stats["file_views"], 1)
         self.assertLessEqual(stats["pins"], 2)
         self.assertEqual(stats["states"], {"layout": 1})
@@ -742,8 +748,13 @@ class TestBudgetIsKept(_Scale):
         # index: a window is ~1.5 MiB of media, so anything past a few blocks is retention.
         growth = _resident_bytes() - resident
         self.assertLess(growth, 32 * MiB, f"one window of playback kept {growth // MiB} MiB")
-        self.assertLessEqual(self._stats()["retained_bytes"], playback_view.CONTRACT_PREFIX_CEILING,
+        held = list(playback_view._REGISTRY._views.values())
+        self.assertEqual(len(held), 1, "one window decided more than one file")
+        self.assertLessEqual(held[0].head_len, playback_view.CONTRACT_PREFIX_CEILING,
                              "the registry holds more than the head budget it was given")
+        self.assertLessEqual(self._stats()["retained_bytes"],
+                             held[0].head_len + playback_view.layout_table_bytes(held[0].layout),
+                             "the registry holds more than the one view it decided")
 
 
 if __name__ == "__main__":
