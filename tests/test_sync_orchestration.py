@@ -41,6 +41,11 @@ class _Connection:
         # instead of letting the old stand-in's missing method skip every channel.
         if "FROM telegram_channel_access" in sql:
             return SimpleNamespace(fetchone=lambda: None)
+        if "FROM telegram_channel_state" in sql:
+            # The crawl ages its pass from this table, and this harness has no catalog:
+            # answer it as an install that has not crawled yet, which is a real state,
+            # rather than tripping the guard below.
+            return SimpleNamespace(fetchall=lambda: [])
         raise AssertionError(f"Unexpected SQL in orchestration harness: {sql}")
 
 
@@ -296,6 +301,10 @@ class SyncPassHarness(unittest.TestCase):
         self.addCleanup(self.stack.close)
         self.stack.enter_context(
             patch.object(sync_orchestration, "snapshot_host_rate_limit_stats", self.limiter))
+        # The crawl asks the shared ledger before it touches a channel; a harness has
+        # no /data ledger to read, so an idle viewer is modelled explicitly.
+        self.stack.enter_context(patch.object(
+            sync_orchestration.transfer_priority, "playback_lease_active", lambda: False))
         # The catalog cache refresh talks to the database; a pass harness has none.
         self.stack.enter_context(
             patch.object(sync_orchestration, "_refresh_catalog_caches", lambda conn: None))

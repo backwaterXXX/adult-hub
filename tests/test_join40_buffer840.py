@@ -707,6 +707,7 @@ class LeaseScanCompetitionTests(unittest.TestCase):
             "SYNC_SCAN_PLAYBACK_MAX_HOLD_SECONDS": "120",
         }
         self.clock = _Clock(0.0)
+        self._open: list[str] = []
 
     def _context(self, **extra):
         env = dict(self.env)
@@ -716,7 +717,14 @@ class LeaseScanCompetitionTests(unittest.TestCase):
     def _run(self, body, **extra):
         first, second = self._context(**extra)
         with first, second:
-            body()
+            try:
+                body()
+            finally:
+                # Released while the ledger path is still this test's: a cleanup that
+                # runs after the env is restored would write to the shipped default.
+                for handle in self._open:
+                    activity.end_playback(handle)
+                self._open.clear()
 
     def test_the_crawl_waits_for_a_live_session_then_walks_the_rest_of_the_pass(self):
         def body():
@@ -753,7 +761,7 @@ class LeaseScanCompetitionTests(unittest.TestCase):
     def test_an_unreadable_state_read_never_buys_work_while_a_session_is_live(self):
         def body():
             handle = activity.begin_playback()
-            self.addCleanup(activity.end_playback, handle)
+            self._open.append(handle)
             ordered, gate = scan_yield.plan_crawl(
                 [_Channel(f"ch{i}") for i in range(12)],
                 conn=_StateConn({}, error=RuntimeError("state table unreachable")),
@@ -771,7 +779,7 @@ class LeaseScanCompetitionTests(unittest.TestCase):
     def test_the_switch_off_restores_the_crawl_exactly(self):
         def body():
             handle = activity.begin_playback()
-            self.addCleanup(activity.end_playback, handle)
+            self._open.append(handle)
             ordered, gate = scan_yield.plan_crawl(
                 [_Channel(f"ch{i}") for i in range(3)], conn=_StateConn({}),
                 playback_active=activity.has_active_playback,

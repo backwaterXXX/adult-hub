@@ -87,6 +87,9 @@ class _Logger:
 class _Channel:
     def __init__(self, channel_id: str) -> None:
         self.id = channel_id
+        # The crawl loop selects enabled channels; an enabled stub is what the
+        # pass was handed, not a convenience of the double.
+        self.enabled = True
 
 
 class _StateConn:

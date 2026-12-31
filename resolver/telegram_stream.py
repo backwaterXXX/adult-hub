@@ -1136,8 +1136,9 @@ class ParallelTelegramStreamManager:
                 16.0, default_blocks, self.workers, evidence.untrusted_bitrate_reason()
             )
 
-        target_seconds, stream_workers, reason = reserve_window(
-            evidence, instability=instability, workers=self.workers
+        window = reserve_window(evidence, instability=instability, workers=self.workers)
+        target_seconds, stream_workers, reason = (
+            window.buffer_seconds, window.stream_workers, window.reason
         )
 
         if high_mem:
@@ -1762,15 +1763,16 @@ class ParallelTelegramStreamManager:
         """Drop this reader from an attempt that died before delivering anything.
 
         ``_retire_served_job_locked`` keys the unregistration off the block being
-        served, which is right for a delivery and wrong for a death: the same token can
-        sit under the read-ahead key the fetch was scheduled from, and a token left in
-        ``consumers`` of a cancelled attempt keeps the last-consumer guard false forever,
-        so the block nobody will ever read again still looks wanted.
+        served, which is right for a delivery and wrong for a death: the attempt can be
+        registered under more than one key (the block it was demanded for and the
+        read-ahead it was scheduled from), and a death leaves none of them with a future
+        reader.  A token left in ``consumers`` of a cancelled attempt keeps the
+        last-consumer guard false forever, so the block nobody will ever read again
+        still looks wanted.
         """
         for map_key, registered in list(registered_jobs.items()):
             if registered is job:
                 registered_jobs.pop(map_key, None)
-                break
         self._release_consumer_locked(job, consumer_token, reason="teardown")
 
     def _retire_served_job_locked(
