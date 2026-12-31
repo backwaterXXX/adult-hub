@@ -537,7 +537,7 @@ class _Registry:
             self._retained += view.retained_bytes - was_retained
             self._views[file_id] = view
             self._views.move_to_end(file_id)
-            self._trim_views(keep={id(view), id(layout)})
+            self._trim_views({id(view)})
 
     def release(self, file_id: tuple, view: FileView) -> None:
         """Retire an undecided claim: a failed head read is not evidence about the file."""
@@ -942,17 +942,19 @@ class _Registry:
                 return
             self._forget(oldest)
 
-    def _trim_views(self, keep: Optional[set] = None) -> None:
+    def _trim_views(self, keep: set) -> None:
         """Bring the entries back inside their count, their age and the retained ceiling.
 
         Oldest first, and never a view a session is bound to: an eviction that changed the bytes a
         running viewer is served is the fault this registry exists to prevent.  So a process whose
         views are all bound keeps what it holds and lets ``claim`` refuse the next decision instead.
+        ``keep`` is the entry the caller just decided: making room by forgetting it would undo the
+        verdict this publish exists to record.
         """
         limit = _max_file_views()
         ttl = 6 * 3600.0
         now = time.monotonic()
-        pinned = self._bound_views_locked() | set(keep or ())
+        pinned = self._bound_views_locked() | set(keep)
         while len(self._views) > limit or self._retained > _MAX_RETAINED_BYTES or any(
                 v.state != "pending" and now - v.decided_at > ttl for v in self._views.values()):
             for file_id, view in list(self._views.items()):
