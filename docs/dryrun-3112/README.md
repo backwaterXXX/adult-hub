@@ -2,7 +2,7 @@
 
 Moduł: `common/face_cast_causes.py`, odczyt: `tools/face_cast_dry_run.py` (tylko `SELECT`,
 jedna transakcja `READ ONLY` zakończona `ROLLBACK`), testy: `tests/test_face_cast_causes.py`
-(25 przypadków, w tym trzynaście na prawdziwej bazie), dostępność w obrazie:
+(25 przypadków, w tym czternaście na prawdziwej bazie), dostępność w obrazie:
 `tests/test_release_images_085.py` (`OPERATOR_TOOLS`) i krok „The dry-run diagnostic answers
 from the image, in a read-only session” w `.github/workflows/tests.yml`.
 
