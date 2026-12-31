@@ -262,6 +262,12 @@ class ViewDecisionTally(unittest.IsolatedAsyncioTestCase):
         patcher = patch.dict(os.environ, {**os.environ, "MP4_VIEW_ENABLED": "true"}, clear=True)
         patcher.start()
         self.addCleanup(patcher.stop)
+        # Which layout module imports is not what these cases are about, and a missing one short-circuits
+        # the head read: every case states the builder it wants, so no reason depends on the environment.
+        builder = patch.object(playback_view, "_builder_state",
+                               {"tried": True, "builder": lambda *_args: None})
+        builder.start()
+        self.addCleanup(builder.stop)
 
     @staticmethod
     async def _failing_source(offset: int, length: int) -> bytes:
@@ -303,7 +309,11 @@ class ViewDecisionTally(unittest.IsolatedAsyncioTestCase):
             await self._select(self._cancelled_source)
         _qualify, raw = self._counts()
         self.assertEqual(raw, {})
-        self.assertEqual(playback_view.view_stats()["file_views"], 0)
+        # A reader giving up says nothing about the file, so the claim goes back rather than being
+        # published as a verdict: the entry stays undecided for a later read, unblessed and undeclined.
+        stats = playback_view.view_stats()
+        self.assertEqual(stats["states"], {"pending": 1})
+        self.assertEqual(stats["pins"], 1)
 
     async def test_build_slots_full_is_booked_as_build_busy(self):
         # MAX_BUILDS is a ceiling on the decision, not on the file: the claim goes back and the
