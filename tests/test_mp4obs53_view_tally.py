@@ -340,6 +340,10 @@ class ViewDecisionTally(unittest.IsolatedAsyncioTestCase):
 class ViewMetricsRecord(unittest.TestCase):
     def setUp(self) -> None:
         self.metrics = TransferMetrics()
+        # The gauges come from the real registry, so the case states the registry it expects rather
+        # than inheriting whatever an earlier module left pinned.
+        playback_view.reset_state()
+        self.addCleanup(playback_view.reset_state)
         get_transfer_metrics().reset()
         self.addCleanup(get_transfer_metrics().reset)
 
