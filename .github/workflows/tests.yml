@@ -83,7 +83,7 @@ jobs:
                         scene_credit_claims \
                         face_only_analysis plan_phash_backfill cover_priority_exec \
                         cover_useful_hint report_face_moment_gain \
-                        verify_shadow_trial report_playback_measurement; do
+                        verify_shadow_trial report_playback_measurement face_cast_dry_run; do
               echo "checking ${tool} inside ${image}"
               docker run --rm --network host -e DATABASE_URL="${OPERATOR_DB_URL}" \
                 "${image}" python3 "tools/${tool}.py" --help > /dev/null
@@ -93,6 +93,28 @@ jobs:
             docker run --rm --network host -e DATABASE_URL="${OPERATOR_DB_URL}" \
               "${image}" python3 tools/catalog_automation.py --policy-summary > /dev/null
           done
+      - name: The dry-run diagnostic answers from the image, in a read-only session
+        run: |
+          set -euo pipefail
+          for image in "${RESOLVER_IMAGE}" "${SYNC_IMAGE}"; do
+            echo "running face_cast_dry_run inside ${image}"
+            docker run --rm --network host -e DATABASE_URL="${OPERATOR_DB_URL}" \
+              "${image}" python3 tools/face_cast_dry_run.py --limit 5 --actual-only \
+              | tee dry-run.json
+            # Not a help screen: the command has to reach the database, hold a server
+            # declared read-only transaction, end it, and print a count-only report.
+            grep -q '"ok": true' dry-run.json
+            grep -q '"read_only": true' dry-run.json
+            grep -q '"consent_locks_held": false' dry-run.json
+          done
+          # The cause walk too, on the schema the release actually ships: an empty cohort
+          # must still come back agreed rather than empty-handed.
+          docker run --rm --network host -e DATABASE_URL="${OPERATOR_DB_URL}" \
+            "${RESOLVER_IMAGE}" python3 tools/face_cast_dry_run.py --limit 5 \
+            | tee dry-run-full.json
+          grep -q '"ok": true' dry-run-full.json
+          grep -q '"walk_skipped": false' dry-run-full.json
+          grep -q '"diverged": 0' dry-run-full.json
       - name: The stop switch writes, reports and clears the real database state
         run: |
           set -euo pipefail

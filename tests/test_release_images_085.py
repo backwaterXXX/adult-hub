@@ -37,6 +37,9 @@ OPERATOR_TOOLS = (
     # The measurement baseline is the ROADMAP "Teraz 1" read, and a cut is frozen by its
     # own instant, so the operator has to be able to re-read it from the resolver host.
     "tools/report_playback_measurement.py",
+    # "Why is AUTO casting nothing" has to be answerable from the image: a dry-run that
+    # only exists in a checkout, or only behind the admin endpoint, is not a diagnostic.
+    "tools/face_cast_dry_run.py",
 )
 
 

@@ -1,0 +1,512 @@
+"""Synthetic regressions for the fix841 face-cast cause diagnostics.
+
+Two halves, on purpose. The vocabulary half needs no database and pins the promises the
+report makes about its own shape; the walk half runs the real predicates on synthetic rows
+and pins the promises about the *data*: the real verdict stays the real verdict, a collision
+is not the same bucket as a missing proof, decisions are not films, a cohort that was cut
+short says so, and nothing that names a person can leave the process.
+"""
+
+from __future__ import annotations
+
+import io
+import json
+import unittest
+from contextlib import redirect_stdout
+from datetime import datetime, timedelta, timezone
+from unittest.mock import patch
+
+from common import face_cast_auto as auto
+from common import face_cast_causes as causes
+from pg_helper import PgTestCase, TEST_URL
+from tools import face_cast_dry_run as cli
+
+_STAMP = datetime(2026, 12, 20, tzinfo=timezone.utc)
+_CLEAN_ROW = (True, True, None, "admin", _STAMP)
+
+
+def _bucket(report: dict, section: str, code: str) -> dict[str, int]:
+    return report[section][code]
+
+
+def _decisions(tally: dict[str, dict[str, int]]) -> int:
+    return sum(value["decisions"] for value in tally.values())
+
+
+class CauseVocabularyTest(unittest.TestCase):
+    """The gate truth table, the bucket arithmetic, and the emission guard."""
+
+    def test_consent_subject_truth_table(self):
+        cases = [
+            (None, True, ["consent_performer_absent"]),
+            ((False, True, None, "admin", _STAMP), True, ["consent_performer_disabled"]),
+            ((True, True, _STAMP, "admin", _STAMP), True,
+             ["consent_performer_invariant_revoked", "consent_performer_revoked"]),
+            ((True, False, None, "admin", _STAMP), True,
+             ["consent_performer_invariant_age_unconfirmed", "consent_performer_age_unconfirmed"]),
+            ((True, True, None, None, None), False, ["consent_performer_proof_metadata_absent"]),
+            (_CLEAN_ROW, False, []),
+        ]
+        for row, blocks, codes in cases:
+            with self.subTest(row=row):
+                self.assertEqual(causes._subject_gaps("performer", row), (blocks, codes))
+
+    def test_a_blocked_subject_is_a_refusal_however_it_got_there(self):
+        """The gate's condition restated: a diagnostic that disagrees about consent is wrong."""
+        for row in (None, (False, True, None, "a", _STAMP), (True, True, _STAMP, "a", _STAMP),
+                    (True, False, None, "a", _STAMP), _CLEAN_ROW):
+            gate = row is None or not bool(row[0]) or not bool(row[1]) or row[2] is not None
+            with self.subTest(row=row):
+                self.assertEqual(causes._subject_gaps("material", row)[0], gate)
+
+    def test_channel_gap_separates_nothing_to_ask_from_a_refusal(self):
+        keys = ["channel:alpha"]
+        cases = [
+            ([], [], (False, ["consent_channel_keys_unavailable"])),
+            (keys, [], (True, ["consent_channel_absent"])),
+            (keys, [(True, True, _STAMP, "admin", _STAMP, True)],
+             (True, ["consent_channel_revoked", "consent_channel_unproven"])),
+            (keys, [(True, True, None, "admin", _STAMP, True)], (False, [])),
+        ]
+        for got_keys, rows, expected in cases:
+            with self.subTest(keys=got_keys, rows=rows):
+                self.assertEqual(causes._channel_gaps(got_keys, rows), expected)
+
+    def test_counts_separate_decisions_from_films(self):
+        tally = causes._Tally()
+        for film in (1, 1, 2):
+            tally.add("identity_blocking", film)
+        tally.add("consent_granted", 1)
+        self.assertEqual(tally.as_dict(), {
+            "identity_blocking": {"decisions": 3, "films": 2},
+            "consent_granted": {"decisions": 1, "films": 1},
+        })
+        self.assertEqual(tally.distinct_films(), 2)
+
+    def test_an_empty_code_is_not_a_bucket(self):
+        tally = causes._Tally()
+        tally.add("", 1)
+        tally.add(None, 1)
+        self.assertEqual(tally.as_dict(), {})
+
+    def test_chain_precedence_is_the_writer_precedence(self):
+        self.assertLess(causes._gate_stage("ambiguous_performer_alias"),
+                        causes._gate_stage("performer_not_opted_in"))
+        for past in ("mode_off", "gallery_not_ready", "would_apply", "manual_override_present"):
+            with self.subTest(reason=past):
+                self.assertEqual(causes._gate_stage(past), len(causes.EARLY_GATE_ORDER))
+        self.assertEqual(causes._earliest(["performer_not_opted_in", "ambiguous_performer_alias"]),
+                         causes._gate_stage("ambiguous_performer_alias"))
+        self.assertIsNone(causes._earliest([None, None]))
+
+    def test_a_walk_that_stops_earlier_than_the_chain_is_a_divergence(self):
+        stats: dict[str, int] = {}
+        causes._tally_consistency("ambiguous_performer_alias",
+                                  [None, "ambiguous_performer_alias", None,
+                                   "performer_not_opted_in"], stats)
+        self.assertEqual(stats["agreed"], 1)
+        causes._tally_consistency("performer_not_opted_in", [None, None, None, None], stats)
+        self.assertEqual(stats["diverged"], 1)
+        causes._tally_consistency("gallery_not_ready", [None, None, None, None], stats)
+        self.assertEqual(stats["agreed"], 2)
+        causes._tally_consistency("manual_override_present", [None, "insufficient_support"], stats)
+        self.assertEqual(stats["missed_by_walk"], 1)
+
+    def test_clamps_are_stated_not_silent(self):
+        self.assertEqual(causes._clamp(9999, causes.MAX_CAUSE_DECISIONS, "limit"),
+                         causes.MAX_CAUSE_DECISIONS)
+        self.assertEqual(causes._clamp(0, causes.MAX_CAUSE_DECISIONS, "limit"), 1)
+        with self.assertRaises(ValueError):
+            causes._clamp("x", 10, "budget")
+
+    def test_proof_age_buckets_and_absence(self):
+        now = datetime(2026, 12, 29, tzinfo=timezone.utc)
+        self.assertEqual(causes._proof_age_bucket(None, now), "absent")
+        self.assertEqual(causes._proof_age_bucket(now - timedelta(days=3), now), "under_30d")
+        self.assertEqual(causes._proof_age_bucket(now - timedelta(days=400), now), "over_365d")
+
+    def test_guard_accepts_a_count_only_report(self):
+        clean = {"schema": causes.REPORT_SCHEMA, "actual": {"by_reason": {"mode_off": 76}},
+                 "films": {"decisions": 76, "distinct_in_cohort": 76},
+                 "data_availability": {"proof_registry": {"identity_links_table": 1}},
+                 "limits": {"source": "phash-generation"},
+                 "writes": False, "read_only": True}
+        self.assertEqual(causes.report_violations(clean), [])
+        self.assertIs(causes.guard_report(clean), clean)
+
+    def test_guard_refuses_every_way_a_report_could_name_a_person(self):
+        cases = {
+            "film id": {"video_id": "telegram:-100:20:1"},
+            "identifier under a safe key": {"limits": {"source": "telegram:-100:20:1"}},
+            "prose": {"limits": {"note": "performer was blocked after review"}},
+            "fingerprint": {"limits": {"hash": "0123456789abcdef"}},
+            "path": {"limits": {"where": "/data/media/x.jpg"}},
+            "a list of things": {"items": ["stashdb:alice"]},
+            "a name in a code slot": {"limits": {"source": "Alice Able"}},
+            "nesting past the contract": {"a": {"b": {"c": {"d": {"e": 1}}}}},
+        }
+        for what, payload in cases.items():
+            with self.subTest(case=what):
+                self.assertTrue(causes.report_violations(payload))
+                refused = causes.guard_report(payload)
+                self.assertEqual(refused["mode"], "refused")
+                self.assertEqual(refused["reason"], "report_shape_rejected")
+                self.assertNotIn("Alice", json.dumps(refused))
+                self.assertNotIn("/data", json.dumps(refused))
+                self.assertEqual(causes.report_violations(refused), [])
+
+
+class _Fixture:
+    """Rows a synchronizer could really have left behind, with no real person in them."""
+
+    MODEL = "buffalo_l"
+    FP = "0123456789abcdef"
+
+    def __init__(self, conn) -> None:
+        self.conn = conn
+
+    def performer(self, performer_id: str, name: str, *, gallery: bool = True) -> None:
+        self.conn.execute(
+            "INSERT INTO performer_catalog (id, source, source_id, name, active) "
+            "VALUES (%s, 'stashdb', %s, %s, true) ON CONFLICT (id) DO NOTHING",
+            (performer_id, performer_id.split(":")[-1], name),
+        )
+        if gallery:
+            self.conn.execute(
+                "INSERT INTO performer_reference_galleries (performer_id, model_version, status, "
+                "centroid, embedding_dimensions, reference_image_count, unique_image_count, "
+                "single_face_count, accepted_reference_count, excluded_reference_count, "
+                "consensus_threshold, minimum_support, minimum_coverage, "
+                "reference_set_updated_at, built_at) "
+                "VALUES (%s, %s, 'ready', %s, 4, 5, 5, 5, 4, 1, 0.6, 2, 0.8, "
+                "now() - interval '2 hours', now() - interval '2 hours') "
+                "ON CONFLICT (performer_id) DO NOTHING",
+                (performer_id, self.MODEL, b"\x00" * 16),
+            )
+        self.conn.execute(
+            "INSERT INTO performer_lookalike_audits (audit_key, computed_at, gallery_count, "
+            "group_count, member_count, centroid_threshold, individual_threshold) "
+            "VALUES ('latest', now() - interval '1 hour', 1, 0, 0, 0.6, 0.45) "
+            "ON CONFLICT (audit_key) DO NOTHING",
+        )
+
+    def film(self, video_id: str, *, job_id: str, channel: str = "channel-alpha",
+             cast: list[str] | None = None, title: str = "Clean Studio Scene") -> None:
+        self.conn.execute(
+            "INSERT INTO videos (id, provider, title, channel_name, duration, performers, "
+            "categories, tags, source_text, source_filename) "
+            "VALUES (%s, 'telegram', %s, %s, 900, %s::jsonb, '[]'::jsonb, '[]'::jsonb, %s, %s) "
+            "ON CONFLICT (id) DO NOTHING",
+            (video_id, title, channel, json.dumps(list(cast or [])), title, f"{job_id}.mp4"),
+        )
+        self.conn.execute(
+            "INSERT INTO video_fingerprints (video_id, algorithm, fingerprint) "
+            "VALUES (%s, 'PHASH', %s) "
+            "ON CONFLICT (video_id, algorithm) DO UPDATE SET fingerprint = EXCLUDED.fingerprint",
+            (video_id, self.FP),
+        )
+        self.conn.execute(
+            "INSERT INTO video_phash_jobs (id, video_id, algorithm_version, decoder_profile, "
+            "duration_us, submitted_by_user_id, state, fingerprint, job_kind, source_kind, run_id) "
+            "VALUES (%s, %s, 'stash-v2', 'ffmpeg-v2', 900000000, 'phash-generation', 'done', %s, "
+            "'phash', 'phash-generation', 'run-1') ON CONFLICT (id) DO NOTHING",
+            (job_id, video_id, self.FP),
+        )
+
+    def decision(self, video_id: str, job_id: str, performer_id: str,
+                 *, level: str = "auto", support: int = 3) -> None:
+        self.conn.execute(
+            "INSERT INTO video_face_decisions (job_id, phash_job_id, video_id, model_version, "
+            "threshold, required_margin, level, reason, performer_id, score, support, frames_in, "
+            "frames_without_face, frames_multiple_faces, frames_small_face, frames_invalid, "
+            "faces_usable, run_token) "
+            "VALUES (%s, %s, %s, %s, 0.7, 0.1, %s, 'auto_match', %s, 0.91, %s, 30, 2, 1, 0, 0, "
+            "27, 'run-a1b2c3d4e5f6') ON CONFLICT (job_id) DO NOTHING",
+            (job_id, job_id, video_id, self.MODEL, level, performer_id, support),
+        )
+
+    def source_consent(self, key: str, kind: str, value: str, *, enabled: bool = True,
+                       adult: bool = True, revoked: bool = False, allow: bool = False) -> None:
+        self.conn.execute(
+            "INSERT INTO face_cast_eligible_sources (source_key, source_kind, source_value, "
+            "opt_in_enabled, adult_verified, verified_by, verified_at, revoked_at, "
+            "allow_without_existing_cast) "
+            "VALUES (%s, %s, %s, %s, %s, 'admin', CURRENT_TIMESTAMP, %s, %s) "
+            "ON CONFLICT (source_key) DO NOTHING",
+            (key, kind, value, enabled, adult, _STAMP if revoked else None, allow),
+        )
+
+    def performer_consent(self, performer_id: str, *, enabled: bool = True, adult: bool = True,
+                          revoked: bool = False) -> None:
+        self.conn.execute(
+            "INSERT INTO face_cast_eligible_performers (performer_id, opt_in_enabled, "
+            "adult_verified, verified_by, verified_at, revoked_at) "
+            "VALUES (%s, %s, %s, 'admin', CURRENT_TIMESTAMP, %s) "
+            "ON CONFLICT (performer_id) DO NOTHING",
+            (performer_id, enabled, adult, _STAMP if revoked else None),
+        )
+
+
+_TABLES = ("videos", "video_phash_jobs", "video_fingerprints", "video_face_decisions",
+           "performer_catalog", "performer_reference_galleries",
+           "performer_lookalike_audits", "face_cast_eligible_performers",
+           "face_cast_eligible_sources", "face_cast_decisions_audit",
+           "face_cast_rejection_counters", "video_face_evidence")
+
+
+class CauseWalkTest(PgTestCase):
+    """The predicates, on rows this database actually holds."""
+
+    VIDEO_A = "telegram:-100:20:1"
+    VIDEO_B = "telegram:-100:20:2"
+    ALICE = "stashdb:alice"
+    BOB = "stashdb:robert"
+
+    def setUp(self) -> None:
+        super().setUp()
+        self.seed = _Fixture(self.conn)
+        patcher = patch.dict("os.environ", {
+            "FACE_CAST_AUTO_MODE": "off", "FACE_CAST_AUTO_APPLY_ENABLED": "false",
+            "ADULT_HUB_BIOMETRIC_ENABLED": "true", "PHASH_FACE_SHADOW_ENABLED": "true",
+        })
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        # Every temporal gate in these fixtures is a refusal, so a test that wants the
+        # chain to reach consent says so in one place instead of faking a crop ledger.
+        self.no_temporal = patch.object(auto, "_check_temporal_support", lambda *_a, **_k: None)
+
+    def _two_films(self) -> None:
+        self.seed.performer(self.ALICE, "Alice Able")
+        self.seed.film(self.VIDEO_A, job_id="job-a")
+        self.seed.decision(self.VIDEO_A, "job-a", self.ALICE)
+        self.seed.performer(self.BOB, "Bob Beta")
+        self.seed.film(self.VIDEO_B, job_id="job-b")
+        self.seed.decision(self.VIDEO_B, "job-b", self.BOB)
+        self.conn.commit()
+
+    def _counts(self) -> dict[str, int]:
+        return {table: int(self.conn.execute(f"SELECT count(*) FROM {table}").fetchone()[0])
+                for table in _TABLES}
+
+    def test_mode_off_keeps_the_real_answer_and_still_reports_causes(self):
+        self._two_films()
+        report = causes.cohort_cause_diagnostics(self.conn, limit=10)
+        self.assertEqual(report["actual"]["evaluated"], 2)
+        self.assertEqual(report["actual"]["by_reason"], {"mode_off": 2})
+        self.assertEqual(report["actual"]["by_verdict"], {"blocked": 2})
+        self.assertNotIn("items", report["actual"])
+        # The causes are the gate's own, and the mode switch is not one of them.
+        self.assertNotIn("mode_off", report["chain_first_refusal"])
+        self.assertEqual(_decisions(report["chain_first_refusal"]), 2)
+        codes = report["co_occurring_causes"]
+        self.assertEqual(codes["consent_performer_absent"], {"decisions": 2, "films": 2})
+        self.assertEqual(codes["identity_clear"], {"decisions": 2, "films": 2})
+        self.assertEqual(codes["job_ok"], {"decisions": 2, "films": 2})
+        self.assertEqual(codes["content_plain"], {"decisions": 2, "films": 2})
+        temporal = {key: value for key, value in codes.items() if key.startswith("temporal_")}
+        self.assertEqual(_decisions(temporal), 2)
+        self.assertNotIn("temporal_supported", temporal)
+        gallery = {key: value for key, value in codes.items() if key.startswith("gallery_")}
+        self.assertEqual(_decisions(gallery), 2, "every walked film states its gallery gate")
+        self.assertFalse([key for key in gallery if key.startswith("gallery_gallery")],
+                         "a family prefix folded into a gate's own code must appear once")
+        self.assertEqual(report["films"]["decisions"], 2)
+        self.assertEqual(report["films"]["distinct_in_cohort"], 2)
+        self.assertFalse(report["truncated"]["cohort_clamped"])
+        self.assertFalse(report["truncated"]["budget_exhausted"])
+        self.assertEqual(report["consistency"]["agreed"], 2)
+        self.assertEqual(report["consistency"]["diverged"], 0)
+        self.assertEqual(report["consistency"]["missed_by_walk"], 0)
+        self.assertEqual(report["consistency"]["real_only"], 0)
+        self.assertEqual(report["consistency"]["walked_only"], 0)
+        self.assertEqual(report["data_availability"]["consent_locks_held"], False)
+        self.assertEqual(report["writes"], False)
+
+    def test_a_claimed_name_is_a_collision_and_an_absent_proof_is_not_one(self):
+        self._two_films()
+        self.seed.performer("stashdb:impostor", "Alice Able", gallery=False)
+        self.conn.commit()
+        report = causes.cohort_cause_diagnostics(self.conn, limit=10)
+        codes = report["co_occurring_causes"]
+        self.assertEqual(_bucket(report, "co_occurring_causes",
+                                 "identity_collision_name_duplicate"),
+                         {"decisions": 1, "films": 1})
+        self.assertEqual(codes["identity_blocking"], {"decisions": 1, "films": 1})
+        # Nothing explains the hit, and that is a separate fact from the hit itself.
+        self.assertEqual(codes["identity_confirmation_absent"], {"decisions": 1, "films": 1})
+        self.assertEqual(codes["identity_clear"], {"decisions": 1, "films": 1})
+        self.assertNotIn("identity_overlap_name_duplicate", codes)
+        self.assertNotIn("identity_explained_only", codes)
+        self.assertEqual(report["chain_first_refusal"]["ambiguous_performer_alias"],
+                         {"decisions": 1, "films": 1})
+        registry = report["data_availability"]["proof_registry"]
+        self.assertIn("identity_links_table", registry)
+        self.assertIn("performer_rows", registry)
+
+    def test_first_refusal_and_co_occurring_causes_are_not_the_same_count(self):
+        self._two_films()
+        self.seed.performer("stashdb:impostor", "Alice Able", gallery=False)
+        self.seed.performer_consent(self.BOB)
+        self.seed.source_consent(f"video:{self.VIDEO_B}", "video", self.VIDEO_B, allow=True)
+        self.seed.source_consent("channel:channel-alpha", "channel", "channel-alpha", allow=True)
+        self.conn.commit()
+        report = causes.cohort_cause_diagnostics(self.conn, limit=10)
+        # Alice's film stops at the identity gate, so her missing consent never becomes a
+        # first refusal - and it is still counted where an operator can see it.
+        self.assertEqual(report["chain_first_refusal"]["ambiguous_performer_alias"],
+                         {"decisions": 1, "films": 1})
+        self.assertNotIn("performer_not_opted_in", report["chain_first_refusal"])
+        self.assertEqual(report["co_occurring_causes"]["consent_performer_absent"],
+                         {"decisions": 1, "films": 1})
+        self.assertEqual(report["co_occurring_causes"]["consent_granted"],
+                         {"decisions": 1, "films": 1})
+        self.assertEqual(report["consistency"]["agreed"], 2)
+        self.assertEqual(report["consistency"]["diverged"], 0)
+
+    def test_consent_refusal_is_the_gate_reason_once_the_chain_reaches_it(self):
+        self._two_films()
+        with self.no_temporal:
+            report = causes.cohort_cause_diagnostics(self.conn, limit=10)
+        self.assertEqual(report["chain_first_refusal"],
+                         {"performer_not_opted_in": {"decisions": 2, "films": 2}})
+        self.assertEqual(report["consistency"]["agreed"], 2)
+
+    def test_revocation_a_disabled_row_and_no_row_at_all_are_told_apart(self):
+        self._two_films()
+        self.seed.performer_consent(self.ALICE, revoked=True)
+        self.seed.performer_consent(self.BOB, enabled=False)
+        with self.no_temporal:
+            report = causes.cohort_cause_diagnostics(self.conn, limit=10)
+        codes = report["co_occurring_causes"]
+        self.assertEqual(codes["consent_performer_revoked"], {"decisions": 1, "films": 1})
+        self.assertEqual(codes["consent_performer_invariant_revoked"], {"decisions": 1, "films": 1})
+        self.assertEqual(codes["consent_performer_disabled"], {"decisions": 1, "films": 1})
+        self.assertNotIn("consent_performer_absent", codes)
+        self.assertEqual(_decisions(report["chain_first_refusal"]), 2)
+        registry = report["data_availability"]["proof_registry"]
+        self.assertEqual(registry["performer_revoked"], 1)
+        self.assertEqual(registry["performer_opt_in_while_revoked"], 1)
+
+    def test_a_source_that_never_granted_and_a_channel_that_revoked_are_apart(self):
+        self._two_films()
+        self.seed.performer_consent(self.ALICE)
+        self.seed.performer_consent(self.BOB)
+        self.seed.source_consent(f"video:{self.VIDEO_A}", "video", self.VIDEO_A)
+        self.seed.source_consent("channel:channel-alpha", "channel", "channel-alpha",
+                                 revoked=True)
+        with self.no_temporal:
+            report = causes.cohort_cause_diagnostics(self.conn, limit=10)
+        codes = report["co_occurring_causes"]
+        self.assertEqual(codes["consent_material_absent"], {"decisions": 1, "films": 1})
+        self.assertEqual(codes["consent_channel_revoked"], {"decisions": 2, "films": 2})
+        self.assertEqual(report["chain_first_refusal"]["material_not_opted_in"]["decisions"], 1)
+        self.assertEqual(report["chain_first_refusal"]["source_not_opted_in"]["decisions"], 1)
+
+    def test_two_decisions_on_one_film_are_still_one_film(self):
+        self._two_films()
+        self.seed.decision(self.VIDEO_A, "job-a2", self.ALICE)
+        self.conn.commit()
+        report = causes.cohort_cause_diagnostics(self.conn, limit=10)
+        self.assertEqual(report["films"]["decisions"], 3)
+        self.assertEqual(report["films"]["distinct_in_cohort"], 2)
+        self.assertEqual(report["films"]["walked"], 3)
+        self.assertEqual(report["films"]["distinct_walked"], 2)
+        self.assertEqual(_decisions(report["chain_first_refusal"]), 3)
+        self.assertEqual(report["co_occurring_causes"]["consent_performer_absent"],
+                         {"decisions": 3, "films": 2})
+
+    def test_a_first_cast_needs_its_own_grant_and_says_which_subject_withheld_it(self):
+        self._two_films()
+        self.seed.performer_consent(self.ALICE)
+        self.seed.performer_consent(self.BOB)
+        for video in (self.VIDEO_A, self.VIDEO_B):
+            self.seed.source_consent(f"video:{video}", "video", video)
+        self.seed.source_consent("channel:channel-alpha", "channel", "channel-alpha")
+        with self.no_temporal:
+            report = causes.cohort_cause_diagnostics(self.conn, limit=10)
+        codes = report["co_occurring_causes"]
+        # Both films have an empty cast and no grant allows the first name.
+        self.assertEqual(codes["consent_first_cast_gate_applies"], {"decisions": 2, "films": 2})
+        self.assertEqual(codes["consent_first_cast_not_allowed_material"],
+                         {"decisions": 2, "films": 2})
+        self.assertEqual(report["chain_first_refusal"]["source_requires_existing_cast"],
+                         {"decisions": 2, "films": 2})
+        self.assertEqual(codes["cast_empty"], {"decisions": 2, "films": 2})
+
+    def test_clamp_and_budget_are_reported_instead_of_hidden(self):
+        self._two_films()
+        tight = causes.cohort_cause_diagnostics(self.conn, limit=1)
+        self.assertTrue(tight["truncated"]["cohort_clamped"])
+        self.assertEqual(tight["films"]["decisions_in_window"], 2)
+        self.assertEqual(tight["films"]["films_in_window"], 2)
+        self.assertEqual(tight["films"]["decisions"], 1)
+        self.assertEqual(tight["limits"]["max_decisions"], causes.MAX_CAUSE_DECISIONS)
+
+        starved = causes.cohort_cause_diagnostics(self.conn, limit=10, max_queries=3)
+        self.assertTrue(starved["truncated"]["budget_exhausted"])
+        self.assertEqual(starved["films"]["walked"], 0)
+        self.assertEqual(starved["films"]["decisions"], 2)
+        self.assertGreaterEqual(starved["truncated"]["decisions_not_walked"], 1)
+        self.assertEqual(starved["data_availability"]["proof_registry"], {})
+        used = starved["limits"]["queries_used"]
+        self.assertLessEqual(used, starved["limits"]["max_queries"] + 2)
+
+    def test_an_unrequested_walk_says_it_was_not_asked_for(self):
+        self._two_films()
+        actual_only = causes.cohort_cause_diagnostics(self.conn, limit=10, walk=False)
+        self.assertTrue(actual_only["truncated"]["walk_skipped"])
+        self.assertEqual(actual_only["chain_first_refusal"], {})
+        self.assertEqual(actual_only["actual"]["by_reason"], {"mode_off": 2})
+        self.assertEqual(actual_only["consistency"]["checked"], 0)
+        self.assertNotIn("real_only", actual_only["consistency"])
+
+    def test_no_write_and_no_identifier_leaves_the_process(self):
+        self._two_films()
+        before = self._counts()
+        report = causes.cohort_cause_diagnostics(self.conn, limit=10)
+        dumped = json.dumps(report, sort_keys=True, default=str)
+        self.assertEqual(before, self._counts())
+        self.assertEqual(causes.report_violations(report), [], dumped[:400])
+        for secret in (self.VIDEO_A, self.VIDEO_B, "alice", "Alice", "stashdb", "robert",
+                       _Fixture.FP, "channel-alpha", "run-a1b2c3d4e5f6", "impostor"):
+            with self.subTest(secret=secret):
+                self.assertNotIn(secret.lower(), dumped.lower())
+
+    def test_the_shipped_command_reports_from_the_image_entry_point(self):
+        self._two_films()
+        before = self._counts()
+        stream = io.StringIO()
+        with redirect_stdout(stream):
+            code = cli.main(["--limit", "10", "--db-url", TEST_URL])
+        payload = json.loads(stream.getvalue())
+        self.assertEqual(code, 0, stream.getvalue()[:400])
+        self.assertIs(payload["ok"], True)
+        self.assertIs(payload["read_only"], True)
+        self.assertEqual(causes.report_violations(payload), [])
+        self.assertEqual(payload["execution"]["statement_heads"].get("rollback"), 1)
+        self.assertIs(payload["execution"]["session_idle_after_run"], True)
+        self.assertEqual(payload["actual"]["by_reason"], {"mode_off": 2})
+        self.assertEqual(before, self._counts())
+
+    def test_the_command_reports_a_refused_run_without_a_traceback(self):
+        self._two_films()
+        before = self._counts()
+        stream = io.StringIO()
+        with redirect_stdout(stream):
+            code = cli.main(["--hours", "0", "--db-url", TEST_URL])
+        payload = json.loads(stream.getvalue())
+        self.assertEqual(code, 1)
+        self.assertEqual(payload["mode"], "error")
+        self.assertEqual(payload["error"], "ValueError")
+        self.assertIs(payload["read_only"], True)
+        self.assertNotIn("execution", payload)
+        self.assertEqual(before, self._counts())
+
+    def test_an_unknown_source_never_reaches_the_database(self):
+        self._two_films()
+        with self.assertRaises(SystemExit):
+            cli.main(["--source", "telegram", "--db-url", TEST_URL])
+
+
+if __name__ == "__main__":
+    unittest.main()
