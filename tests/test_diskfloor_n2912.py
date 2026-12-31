@@ -534,8 +534,16 @@ class WiringTests(unittest.TestCase):
         manager = ParallelTelegramStreamManager(global_workers=8, workers=4,
                                                 resource_governor=self.governor())
         self.assertEqual(manager._background_limit_locked(), 6)
-        without = ParallelTelegramStreamManager(global_workers=4)
-        self.assertEqual(without._background_limit_locked(), 2)
+        # A manager with no governor of its own is decided by the process-wide floor, so the floor
+        # is stood in with the quiet sampler this file already uses: read off the shared singleton,
+        # the answer tracked the suite's own history, because only a *second* real sample made the
+        # patched ``cpu_utilization`` see a product ``ResourceSnapshot``, which has no ``cpu`` field
+        # (ship31-ci-flake.md).  The real gate still decides: a roomy disk read as blocked is red.
+        quiet_default = AdaptiveResourceGovernor(sampler=QuietSampler(),
+                                                 playback_active=lambda: False)
+        with patch.object(adaptive_throttle, "get_default_governor", return_value=quiet_default):
+            without = ParallelTelegramStreamManager(global_workers=4)
+            self.assertEqual(without._background_limit_locked(), 2)
 
 
 _UNSET = object()
