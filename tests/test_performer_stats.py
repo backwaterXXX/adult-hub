@@ -502,28 +502,41 @@ class TestDisplayNameSharedByTwoIdentities(PerformerStatsTestCase):
                 "('fansdb:anna-shadow', 'fansdb', 'anna-2', 'Anna Alpha', true)"
             )
         self.assertEqual(refresh_performer_stats(self.conn), 2)
-        # The production shape: the second identity owns no video of its own, so only one row of the
-        # shared name is materialised and the refresh itself cannot see the collision.
-        self.assertEqual(
-            self.conn.execute(
-                "SELECT count(*) FROM performer_stats WHERE lower(canonical_name) = 'anna alpha'"
-            ).fetchone()[0],
-            1,
-        )
+        # The production shape: one row carries the shared name, keyed by whichever identity the
+        # videos are attributed to, so the second catalog row never reaches the materialised rows
+        # and the refresh cannot count it.  ``has_photo`` stays true on top of that.
+        shared = self.conn.execute(
+            "SELECT canonical_id, video_count, has_photo FROM performer_stats "
+            "WHERE lower(canonical_name) = 'anna alpha'"
+        ).fetchall()
+        self.assertEqual(len(shared), 1, "the shared name is materialised exactly once")
+        self.shared_id, self.shared_videos, self.shared_has_photo = shared[0]
+        self.assertGreaterEqual(self.shared_videos, 1, "the row is a listed performer, not a blank")
+        self.assertTrue(self.shared_has_photo, "the flag only speaks about the indexed file")
+
+    def photo_urls(self) -> dict[str, str | None]:
+        return {
+            item.name: item.photo_url
+            for item in query_catalog_performers(self.conn, limit=50).items
+        }
 
     def test_route_refuses_the_shared_name_and_the_list_stops_offering_it(self):
-        rows = {
-            row[0]: bool(row[1])
-            for row in self.conn.execute("SELECT canonical_id, has_photo FROM performer_stats")
-        }
-        self.assertTrue(rows["perf-anna"], "the materialised flag still sees the indexed file")
-        self.assertIsNone(desktop_artwork._resolve_performer_artwork(self.conn, "perf-anna", self.media_root))
-        self.assertIsNone(desktop_artwork._locate_artwork_file(self.conn, "performer", "perf-anna", "photo"))
-        self.assertIsNone(client_catalog.query_catalog_performer_detail(self.conn, "perf-anna").photo_url)
+        for performer_id in ("perf-anna", "fansdb:anna-shadow"):
+            self.assertIsNone(
+                desktop_artwork._resolve_performer_artwork(self.conn, performer_id, self.media_root),
+                "neither identity may serve a photo the name cannot be attributed to",
+            )
+            self.assertIsNone(
+                desktop_artwork._locate_artwork_file(self.conn, "performer", performer_id, "photo")
+            )
+        detail = client_catalog.query_catalog_performer_detail(self.conn, self.shared_id)
+        self.assertIsNotNone(detail)
+        self.assertIsNone(detail.photo_url)
 
-        page = query_catalog_performers(self.conn, limit=50)
-        by_id = {item.id: item.photo_url for item in page.items}
-        self.assertIsNone(by_id["perf-anna"])
+        # The inconsistency this fixes: the table says there is a photo (pinned in ``setUp``), the
+        # route refuses it, so the list has to withhold the URL instead of sending the client after
+        # a guaranteed 404.
+        self.assertIsNone(self.photo_urls()["Anna Alpha"])
 
     def test_a_name_one_identity_holds_keeps_its_artwork_url(self):
         with self.conn:
@@ -540,10 +553,9 @@ class TestDisplayNameSharedByTwoIdentities(PerformerStatsTestCase):
             )
         refresh_performer_stats(self.conn)
 
-        page = query_catalog_performers(self.conn, limit=50)
-        by_id = {item.id: item.photo_url for item in page.items}
-        self.assertEqual(by_id["perf-carla"], "/api/v1/artwork/performer/perf-carla")
-        self.assertIsNone(by_id["perf-anna"])
+        urls = self.photo_urls()
+        self.assertEqual(urls["Carla Solo"], "/api/v1/artwork/performer/perf-carla")
+        self.assertIsNone(urls["Anna Alpha"])
 
 
 if __name__ == "__main__":
