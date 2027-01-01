@@ -351,9 +351,15 @@ class RandomContractRealSqlTest(PgTestCase):
                 expected = {str(row[0]) for row in rows}
                 self.assertTrue(0 < len(expected) < self.ELIGIBLE, where_sql)
                 for seed in draw_seeds(3, namespace="filters"):
-                    result = self.draw(seed=seed, limit=200, **kwargs)
-                    self.assertEqual({item.id for item in result.items}, expected, str(kwargs))
-                    self.assertEqual(result.total_count, len(expected), str(kwargs))
+                    # A filtered pool can exceed one 200-row page (the exclude case has 240
+                    # rows), so page the whole seeded order instead of comparing a single
+                    # capped page. This keeps the control exact and still proves the filter
+                    # runs before the shuffle: the union of all pages equals the SQL rows.
+                    order = self.full_order(seed, **kwargs)
+                    self.assertEqual(set(order), expected, str(kwargs))
+                    self.assertEqual(len(order), len(set(order)), f"filtered draw repeated a row: {kwargs}")
+                    self.assertEqual(
+                        self.draw(seed=seed, limit=200, **kwargs).total_count, len(expected), str(kwargs))
 
     def test_ineligible_causes_stay_out_across_every_draw(self):
         seen = set()

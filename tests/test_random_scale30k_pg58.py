@@ -198,8 +198,10 @@ class RandomScale30kRealSqlTest(PgTestCase):
     def test_every_page_equals_the_seeded_ranking_slice(self):
         """LIMIT/OFFSET pages equal the ORDER BY ranking: the sort really runs on the whole pool."""
         seed = "rndpg58-walk"
+        # Parameters are bound, so psycopg3 requires every literal percent in the LIKE patterns
+        # to be doubled; a bare '%' collides with the %s placeholder syntax.
         rows = self.conn.execute(
-            "SELECT id FROM videos WHERE id LIKE 'telegram:-100%' AND id NOT LIKE 'telegram:-1009:%' "
+            "SELECT id FROM videos WHERE id LIKE 'telegram:-100%%' AND id NOT LIKE 'telegram:-1009:%%' "
             "ORDER BY md5(id || %s), id ASC",
             (seed,),
         ).fetchall()
