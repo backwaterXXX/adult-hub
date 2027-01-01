@@ -434,7 +434,9 @@ class ParallelTelegramStreamManager:
         # How much delivery the transfer path actually observed, per film and for the process.
         # The averages above say what the link was doing, these say how many blocks that claim
         # rests on and when the last of them landed, so a window is not sized from an average
-        # nobody has renewed.  Written only where the averages are written.
+        # nobody has renewed.  Written only where the averages are written.  Each per-film record
+        # also carries the block its samples were taken at, so a demand from elsewhere in the file
+        # can be recognised as the seek it is and stop inheriting that window.
         self._key_rate_samples: OrderedDict[str, SampleRecord] = OrderedDict()
         self._ewma_record: SampleRecord = SampleRecord()
         self._key_instability: OrderedDict[str, float] = OrderedDict()
@@ -1046,7 +1048,9 @@ class ParallelTelegramStreamManager:
         while len(self._key_instability) > 128:
             self._key_instability.popitem(last=False)
 
-    def _record_block_rate_locked(self, key: str, size: int, elapsed_s: float) -> None:
+    def _record_block_rate_locked(
+        self, key: str, size: int, elapsed_s: float, block_index: Optional[int] = None
+    ) -> None:
         if size <= 0:
             return
         if not math.isfinite(float(elapsed_s)):
@@ -1068,7 +1072,7 @@ class ParallelTelegramStreamManager:
         record = self._key_rate_samples.get(key)
         if record is None:
             record = self._key_rate_samples[key] = SampleRecord()
-        record.note(rate_bps, now)
+        record.note(rate_bps, now, block_index)
         self._key_rate_samples.move_to_end(key)
         while len(self._key_throughput_bps) > 128:
             evicted, _ = self._key_throughput_bps.popitem(last=False)
@@ -1090,6 +1094,33 @@ class ParallelTelegramStreamManager:
             return snap if isinstance(snap, dict) else None
         except Exception:
             return None
+
+    def note_position_change(self, key: str, block_index: int) -> bool:
+        """Start a new position generation for ``key`` when this demand leaves the prefetched one.
+
+        Called before the plan for a fresh reader is computed, because the plan is the thing that
+        has to know: a reader that lands where nothing has been delivered is sized from the blocks
+        delivered where the *last* reader sat.  The distance is the window this manager keeps bytes
+        for -- the same line ``_cancel_superseded_session_locked`` draws when it decides a
+        session's old window is gone -- so a resume, a step back inside the cushion or a reconnect
+        one block on keeps its evidence, and a seek to another region of the file does not.
+
+        Nothing is dropped: :class:`~resolver.buffer_evidence.SampleRecord` keeps the readings as
+        the link estimate and begins a position series at the new place, which is what
+        :func:`~resolver.buffer_evidence.assess_source_evidence` sizes the next refresh from.
+        """
+        if not key:
+            return False
+        record = self._key_rate_samples.get(key)
+        if record is None or record.block_index is None:
+            # No delivery of this film is on the books, so there is no position to have left and no
+            # stale evidence for a shallower window to be bought with.
+            return False
+        horizon = max(1, self.read_ahead_bytes // self.block_size)
+        if abs(int(block_index) - record.block_index) <= horizon:
+            return False
+        record.reanchor()
+        return True
 
     def _source_evidence(self, key: str, declared_bitrate_bps: Optional[int]) -> SourceEvidence:
         """What this item's declared bitrate and this link's measured rate are currently worth.
@@ -1217,6 +1248,7 @@ class ParallelTelegramStreamManager:
         bitrate_bps: Optional[int],
         background: bool,
         gov_snapshot: Optional[dict],
+        start_block: int,
     ) -> StreamBufferPlan:
         """Committed plan for one position, recording the item under watch.
 
@@ -1225,6 +1257,9 @@ class ParallelTelegramStreamManager:
         """
         if not background:
             self.note_playback_item(key, bitrate_bps)
+            # Named before the plan, not after it: the window this reader is handed is the
+            # correction the seek needs, and a background pull is not the viewer moving.
+            self.note_position_change(key, start_block)
         return self.committed_stream_buffer_plan(
             key=key, bitrate_bps=bitrate_bps, background=background, gov_snapshot=gov_snapshot,
         )
@@ -1494,7 +1529,9 @@ class ParallelTelegramStreamManager:
         return entry is not None and entry.expires_at > now
 
     def _store_fetched_block_locked(self, job: _Job, data: bytes, start_time: float) -> None:
-        self._record_block_rate_locked(job.cache_key, len(data), time.monotonic() - start_time)
+        self._record_block_rate_locked(
+            job.cache_key, len(data), time.monotonic() - start_time, job.block_index,
+        )
         cache_key = (job.cache_key, job.block_index)
         now = time.monotonic()
         expires_at = now + self.cache_ttl_seconds
@@ -1677,7 +1714,9 @@ class ParallelTelegramStreamManager:
         start_block = start_offset // B
         last_block = (end_offset - 1) // B
         gov_snap = self._governor_snapshot_safe()
-        plan = self._viewer_stream_buffer_plan(key, bitrate_bps, background, gov_snap)
+        plan = self._viewer_stream_buffer_plan(
+            key, bitrate_bps, background, gov_snap, start_block,
+        )
         read_ahead_blocks = plan.read_ahead_blocks
 
         consumer_token = _Consumer(playback_session_id)
