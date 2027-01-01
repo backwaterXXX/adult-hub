@@ -58,6 +58,8 @@ COPY tools/cover_priority_exec.py ./tools/cover_priority_exec.py
 COPY tools/cover_useful_hint.py ./tools/cover_useful_hint.py
 COPY tools/report_face_moment_gain.py ./tools/report_face_moment_gain.py
 COPY tools/report_playback_measurement.py ./tools/report_playback_measurement.py
+# Read-only and offline: it runs from either image against a copied log file.
+COPY tools/mp4_view_canary.py ./tools/mp4_view_canary.py
 COPY tools/verify_shadow_trial.py ./tools/verify_shadow_trial.py
 # The dry-run diagnostic has to answer from the container an operator is already in:
 # it is read-only, it ships no writer, and the admin panel is often the thing that is

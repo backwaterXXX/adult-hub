@@ -161,7 +161,9 @@ a window. Counts are names and totals — no ids, no file references, no per-req
 switch is off nothing is booked and no registry gauge is published, so `mp4_view` is `null`: an absent
 measurement, never a zero. Read it as "this window never looked" rather than "no viewer qualified"; the
 qualification of real sessions with an off switch is what the playback session diagnostics answer
-(`tools/report_playback_measurement.py`), not this counter.
+(`tools/report_playback_measurement.py`), not this counter.  The measured window is graded against a named
+GO condition by `tools/mp4_view_canary.py`, whose rollout and rollback procedure is
+`docs/p0view60-canary/README.md`.
 
 #### Adaptive background resource policy
 
