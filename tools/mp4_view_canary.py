@@ -847,7 +847,7 @@ def _linkage_checks(viewed: dict, report: Optional[dict], checks: list[dict],
         checks.append(_check(
             "playback-linkage", False,
             f"the report carries no {REPORT_SECTION}.kinds.playback row",
-            f"a report from the release that books playback delivery, for this window"))
+            "a report from the release that books playback delivery, for this window"))
         return
     events = int(playback.get("events") or 0)
     overload = int(playback.get("overload_requests") or 0)
