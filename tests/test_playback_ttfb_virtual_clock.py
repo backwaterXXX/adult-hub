@@ -336,6 +336,58 @@ class TTFBClockCase(unittest.IsolatedAsyncioTestCase):
                 await self._drain(*busy)
                 await mgr.close()
 
+    async def test_the_plan_cap_still_bounds_a_proven_region_and_only_there(self):
+        """buf65 P0-1: the widened cold window must not have retired the cap itself.
+
+        The seek queue above stopped asserting that ``_key_worker_limits`` refuses anything, on the
+        grounds -- stated in a comment and never measured -- that the cap still binds a proven region.
+        This is that measurement, so the claim is either true or a failing test.  Six readers of one
+        film, each asking for a block the lead read proved the link for: the film earned
+        ``stream_workers == 1``, so five of them have to wait for a slot, one of them has to show
+        queue time, and none of them may lose bytes on the wire.
+
+        The other half of the same decision is pinned here too, because it is a decision and not an
+        accident: a demand below the cushion is cold ground, and the plan answers with the whole pool
+        rather than the single worker the proven region earns.  That is what lets a scrub storm spend
+        three parallel slots on one film, and it is the price buf61 paid deliberately for holding the
+        seek window deep.  Saying so in an assertion is what keeps the next change from paying it by
+        surprise.
+        """
+        for pumps in (0, 4):
+            with self.subTest(pumps=pumps):
+                mgr, wire = production(), Wire()
+                busy = [asyncio.create_task(watch(mgr, wire, f"tg:t:cap{b}", 0, 12, f"s-cap{b}"))
+                        for b in range(pumps)]
+                if pumps:
+                    await asyncio.sleep(3.0)
+                key = "tg:t:proven-cap"
+                await first_byte(mgr, wire, key, 0, "s-lead", bitrate=2_000_000)
+                proven = mgr.committed_stream_buffer_plan(key=key, bitrate_bps=2_000_000,
+                                                          background=False, position_block=0)
+                self.assertEqual(proven.stream_workers, 1, "the lead read earned the shallow pool")
+                d0, b0 = mgr.denials, wire.bytes_ok + wire.bytes_wasted
+                rows = await asyncio.gather(*[
+                    first_byte(mgr, wire, key, (4 + i) * BLOCK, f"s-in{i}", bitrate=2_000_000)
+                    for i in range(6)])
+                self.assert_additive(rows)
+                self.assertGreaterEqual(mgr.denials - d0, 1,
+                                        "one worker per proven film: five demands were refused a slot")
+                self.assertGreater(max(r["queue"] for r in rows), 0.0,
+                                   "and the refusal is visible as waiting, not as a lost byte")
+                self.assertEqual([r["stopped"] for r in rows], [None] * 6,
+                                 "the cap queues a proven demand, it does not starve it")
+                self.assertEqual(wire.bytes_wasted, 0)
+                self.assertLessEqual((wire.bytes_ok + wire.bytes_wasted) - b0, 8 * BLOCK)
+                cold = mgr.committed_stream_buffer_plan(key=key, bitrate_bps=2_000_000,
+                                                        background=False, position_block=3000)
+                self.assertEqual((cold.stream_workers, cold.reason), (mgr.workers, "link_unproven"),
+                                 "the deep window is bought with the whole pool -- deliberate, and "
+                                 "the reason a scrub is not serialized the way a proven region is")
+                for t in busy:
+                    t.cancel()
+                await self._drain(*busy)
+                await mgr.close()
+
     async def test_jump_back_into_the_buffered_window_is_free_even_behind_viewers(self):
         for pumps in (0, 4):
             with self.subTest(pumps=pumps):
