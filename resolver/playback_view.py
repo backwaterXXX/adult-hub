@@ -1648,6 +1648,11 @@ async def _resolve_layout(*, builder, buf: bytearray, status: str, payload_start
         layout, source_start, reason = await tail_view.tail_layout(
             head=bytes(buf), total=total, budget=budget, fetch=fetch, manager=manager,
             file_key=file_key, stream_kwargs=_head_stream_kwargs(stream_kwargs), ref=ref)
+        if layout is None and reason in _INCONCLUSIVE_TAIL:
+            # The bridge could not finish reading, which is a fact about this moment and not about the
+            # file: publishing ``none`` would keep a viewable film out of the view for the life of the
+            # record, the same error ``BUILD_BUSY`` above is released for.
+            return ("inconclusive", None, 0, reason)
         if layout is None and not reason:
             reason = "head-shape"
         return ("layout", layout, source_start, reason)
@@ -1746,6 +1751,12 @@ def _decline(file_id: tuple, view: FileView, reason: str) -> None:
 
 
 #: Head reads that say nothing about the file: the request or the source stopped us, not the format.
+#: Tail refusals that say the read did not finish, not that the index is unusable: the decision pool was
+#: saturated, the source went away or missed its deadline.  ``tail-refused``, ``tail-budget``,
+#: ``tail-error``, ``tail-unverified`` and ``tail-head-drift`` are statements about the file and stay
+#: decisive, because re-reading a file that has no usable tail index only spends the budget again.
+_INCONCLUSIVE_TAIL = ("tail-busy", "tail-timeout", "tail-loop-closed", "tail-aborted", "tail-read")
+
 _INCONCLUSIVE_HEAD = ("head-over-request", "head-unavailable")
 
 

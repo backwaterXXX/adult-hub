@@ -281,6 +281,36 @@ class TestBuildsAreBounded(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((outcome, layout, reason), ("inconclusive", None, ""),
                          "a busy build was recorded as a verdict about the file itself")
 
+    async def _rejected(self, reason: str) -> tuple:
+        """``_resolve_layout`` for a head whose index lies behind the payload, refused under ``reason``."""
+        with mock.patch.object(playback_view.tail_view, "tail_layout",
+                               mock.AsyncMock(return_value=(None, 0, reason))):
+            return await playback_view._resolve_layout(
+                builder=mock.Mock(return_value=None), buf=bytearray(b"z" * 16), status="rejected",
+                payload_start=16, total=4096, budget=16, ref="tg:tail", file_key="tg:file:tail",
+                fetch=None, manager=None, stream_kwargs={})
+
+    async def test_a_tail_read_that_did_not_finish_leaves_the_file_undecided(self):
+        """The transient half of tjoin38: an unfinished tail read is not a verdict about the index.
+
+        Publishing ``none`` for it would keep a viewable film out of the view for the life of the record,
+        which is the error ``test_a_deferred_build_leaves_the_file_undecided`` exists for one line up.
+        """
+        for reason in playback_view._INCONCLUSIVE_TAIL:
+            with self.subTest(reason=reason):
+                outcome, layout, _start, named = await self._rejected(reason)
+                self.assertEqual((outcome, layout, named), ("inconclusive", None, reason),
+                                 f"a {reason} tail refusal was recorded as a verdict about the file")
+
+    async def test_a_tail_refusal_that_names_the_index_stays_a_verdict(self):
+        """The other half of the same list: what the read learned about the file is not re-tried."""
+        for reason in ("tail-refused", "tail-budget", "tail-error", "tail-unverified",
+                       "tail-head-drift"):
+            with self.subTest(reason=reason):
+                outcome, layout, _start, named = await self._rejected(reason)
+                self.assertEqual((outcome, layout, named), ("layout", None, reason),
+                                 f"a {reason} tail verdict was reopened instead of published")
+
     async def test_a_queued_build_decides_once_a_slot_frees_up(self):
         """The bound is a queue and not a refusal: waiting for a slot costs a moment, not the view."""
         layout = mp4_layout.Layout(header=b"z" * 16, file_size=4096)
