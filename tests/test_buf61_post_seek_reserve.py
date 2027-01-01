@@ -61,6 +61,7 @@ try:  # repo layout: the policy as shipped, inside the package
         SourceEvidence,
         assess_source_evidence,
         reserve_window,
+        _proven_at_position,
     )
 
     _REPO_PACKAGE = True
@@ -77,6 +78,7 @@ except ImportError:  # testguard: the same file staged flat next to this test
         SourceEvidence,
         assess_source_evidence,
         reserve_window,
+        _proven_at_position,
     )
 
     _REPO_PACKAGE = False
@@ -1167,7 +1169,8 @@ class LiveStreamPositionProvenance(unittest.IsolatedAsyncioTestCase):
         self.addCleanup(provider.release_all)
         key = "tg:t:mp4-view-shaped"
         cold_blocks = provider.hold(range(LIVE_COLD_BLOCK, LIVE_COLD_BLOCK + 2))
-        provider.hold(range(LIVE_HEAD_BLOCKS))   # the head is uncached: those bytes really move
+        head_blocks = provider.hold(range(LIVE_HEAD_BLOCKS))   # the head is uncached: those bytes
+        # really move, and the gate is what lets the case open them at the moment they should land.
 
         # What the film looked like before either reader: a settled pull of some other region.
         warm = mgr.stream(key, WARM_BLOCK * LIVE_BLOCK,
@@ -1190,6 +1193,7 @@ class LiveStreamPositionProvenance(unittest.IsolatedAsyncioTestCase):
         # these three fetches are booked against the film the viewer is watching.
         head = mgr.stream(key, 0, LIVE_BLOCK * LIVE_HEAD_BLOCKS, LIVE_TOTAL, provider,
                           account_id="acct-63", bitrate_bps=MEDIAN_BITRATE)
+        provider.release(head_blocks)   # the head is what the case is measuring, not a dead gate
         self.assertEqual(len(await self._read(head, LIVE_HEAD_BLOCKS)), LIVE_HEAD_BLOCKS)
         self.assertEqual(record.samples, LIVE_HEAD_BLOCKS * 2, "the head bytes were real deliveries")
         self.assertEqual((record.position_block_start, record.position_block_last), (0, 2))
@@ -1223,6 +1227,71 @@ class LiveStreamPositionProvenance(unittest.IsolatedAsyncioTestCase):
         await head.aclose()
         await viewer.aclose()
         await warm.aclose()
+
+    async def test_a_marching_viewer_does_not_stretch_the_series_a_head_read_began(self):
+        """A reader that walks past a foreign generation has to end it, not relocate it.
+
+        ``stream`` re-cuts its plan every fourth block and names the block it is drinking from, and
+        that refresh is the one demand in the life of a reader which never passed through
+        :meth:`ParallelTelegramStreamManager._viewer_stream_buffer_plan` -- so it was the one demand
+        nothing checked for a seek.  ``_note_position_window`` only moves the anchor, so it walked
+        ``block_index`` from the head read's ``1`` to ``4005`` and kept the series those two bytes
+        opened: :meth:`SampleRecord.at_position` judges a delivery against the anchor, so the cold
+        blocks landing there were booked into the head's reading, and
+        :func:`buffer_evidence._proven_at_position` then answered "measured" for the middle of a film
+        nobody had fetched.  ``position_block_start..position_block_last`` went ``[0, 1]`` ->
+        ``[0, 4005]`` across four thousand blocks of nothing.
+
+        The case above could not see it: it hands the record to ``_viewer_stream_buffer_plan``, which
+        does re-anchor.  This one drives the real loop.
+        """
+        mgr, provider = self.manager(), _GatedProvider()
+        self.addAsyncCleanup(mgr.close)
+        self.addCleanup(provider.release_all)
+        key = "tg:t:refresh-stretch"
+        # Two cold blocks held mid-air: the reader's next demand, already on its way, landing after a
+        # head read of the same film reopened the series somewhere four thousand blocks away.
+        stragglers = provider.hold([LIVE_COLD_BLOCK + 4, LIVE_COLD_BLOCK + 5])
+
+        viewer = mgr.stream(key, LIVE_COLD_BLOCK * LIVE_BLOCK, LIVE_BLOCK * 12, LIVE_TOTAL,
+                            provider, account_id="acct-63", bitrate_bps=MEDIAN_BITRATE)
+        self.assertEqual(len(await self._read(viewer, 4)), 4)
+        record = mgr._key_rate_samples[key]
+        self.assertEqual((record.epoch, record.block_index), (0, LIVE_COLD_BLOCK + 3),
+                         "the viewer is the only thing that has touched this film")
+
+        head_blocks = provider.hold(range(LIVE_HEAD_BLOCKS))
+        head = mgr.stream(key, 0, LIVE_BLOCK * LIVE_HEAD_BLOCKS, LIVE_TOTAL, provider,
+                          account_id="acct-63", bitrate_bps=MEDIAN_BITRATE)
+        pending = asyncio.ensure_future(head.__anext__())
+        await self._settle()
+        await self._started(provider, 0)
+        provider.release(head_blocks)
+        self.assertEqual(len(await asyncio.wait_for(pending, 20.0)), LIVE_BLOCK,
+                         "stream yields one block at a time, and this one was the head's")
+        self.assertEqual(len(await self._read(head, LIVE_HEAD_BLOCKS - 1)), LIVE_HEAD_BLOCKS - 1)
+        self.assertEqual(record.epoch, 1, "the head read opened a generation of its own")
+        self.assertEqual((record.position_block_start, record.position_block_last),
+                         (0, LIVE_HEAD_BLOCKS - 1))
+        self.assertFalse(record.reaches(LIVE_COLD_BLOCK),
+                         "two bytes of header are not evidence at the cold region")
+
+        provider.release(stragglers)
+        self.assertEqual(len(await self._read(viewer, 4)), 4)
+        self.assertEqual(record.epoch, 2, "a demand the record cannot reach is a seek, whoever "
+                                          "issued it -- including the refresh of a marching reader")
+        self.assertEqual((record.position_block_start, record.position_block_last),
+                         (LIVE_COLD_BLOCK + 4, LIVE_COLD_BLOCK + 5),
+                         "the series describes where its own blocks landed, and nothing in between")
+        self.assertFalse(record.reaches(2_000),
+                         "the middle of the film was never fetched, and may not read as measured")
+        self.assertFalse(record.reaches(0), "nor does the head's series survive being walked past")
+        self.assertTrue(record.reaches(LIVE_COLD_BLOCK + 4))
+        self.assertFalse(_proven_at_position(record, 2_000),
+                         "this is the answer the plan cut for the middle of the film gets, and the "
+                         "head's two bytes must not be what it is sized from")
+        await viewer.aclose()
+        await head.aclose()
 
 
 if __name__ == "__main__":

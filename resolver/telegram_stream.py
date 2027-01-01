@@ -161,6 +161,11 @@ _SESSION_CANCEL_BYTES_TRACKED = 256
 #: never be read back as one viewer's transfer.
 _SESSION_CANCEL_AMBIGUOUS = object()
 
+#: How often a running reader re-cuts its plan (:meth:`stream`), in blocks.  The same stride is
+#: the distance that reader is allowed to have travelled without that counting as a seek: a
+#: refresh walks the file, it does not jump through it.
+_PLAN_REFRESH_STRIDE_BLOCKS = 4
+
 
 class _Job:
     __slots__ = (
@@ -1097,7 +1102,7 @@ class ParallelTelegramStreamManager:
         except Exception:
             return None
 
-    def note_position_change(self, key: str, block_index: int) -> bool:
+    def note_position_change(self, key: str, block_index: int, travel: int = 0) -> bool:
         """Start a new position generation for ``key`` when this demand leaves the prefetched one.
 
         Called before the plan for a fresh reader is computed, because the plan is the thing that
@@ -1109,6 +1114,12 @@ class ParallelTelegramStreamManager:
         fall.  A resume, a step back inside the cushion or a reconnect one block on keeps its
         evidence; a seek to another region is recognised as one even when it is far short of the
         read-ahead ceiling.
+
+        ``travel`` is distance the asking reader is allowed to have covered on its own since the
+        series was anchored -- the stride of a plan refresh, which walks the file rather than
+        jumping through it.  A refreshing reader that is further away than the cushion plus that
+        stride is standing where another reader put the anchor, so it has to open its own series
+        instead of booking its bytes into someone else's.
 
         The new generation is anchored at the block that was asked for, so a fetch that was already
         on its way from the position being left stays a reading of the link rather than becoming the
@@ -1127,7 +1138,7 @@ class ParallelTelegramStreamManager:
             # stale evidence for a shallower window to be bought with.
             return False
         horizon = record.window_blocks or max(1, self.read_ahead_bytes // self.block_size)
-        if abs(int(block_index) - record.block_index) <= horizon:
+        if abs(int(block_index) - record.block_index) <= horizon + max(0, int(travel)):
             return False
         record.reanchor(block_index, horizon)
         return True
@@ -1703,6 +1714,13 @@ class ParallelTelegramStreamManager:
         cur_blk: int,
         consumer_token: object,
     ) -> int:
+        # A refresh is a demand like any other, and it is the one demand in the life of a reader that
+        # never passed through :meth:`_viewer_stream_buffer_plan`.  Without this the reader that
+        # travels far enough -- a scrub the player issued without reopening a window, a second
+        # account pulling the head of the film the first one is watching -- moves the anchor of a
+        # series it never measured and has its bytes booked into it.
+        if not background and not getattr(consumer_token, "superseded", False):
+            self.note_position_change(key, cur_blk, travel=_PLAN_REFRESH_STRIDE_BLOCKS)
         plan = self.committed_stream_buffer_plan(
             key=key, bitrate_bps=bitrate_bps, background=background, position_block=cur_blk,
         )
@@ -1788,7 +1806,7 @@ class ParallelTelegramStreamManager:
                 ):
                     return
 
-                if cur_blk > start_block and cur_blk % 4 == 0:
+                if cur_blk > start_block and cur_blk % _PLAN_REFRESH_STRIDE_BLOCKS == 0:
                     read_ahead_blocks = await self._maybe_refresh_adaptive_plan(
                         key, effective_job_key, bitrate_bps, background, cur_blk, consumer_token,
                     )
