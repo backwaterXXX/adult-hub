@@ -564,12 +564,15 @@ async def proxy_telegram_response(  # noqa: C901 - lease lifecycle and truthfuln
         # not evidence of anything and keeps the 206 B1 demanded, rather than turning a seek into a
         # multi-gigabyte transfer.  A seek that arrives with no session id at all cannot be checked by
         # either route: nothing here can tell whose bytes it is holding, so it is served as 0.8.37 served
-        # it, and README section 8 records that residue as the known limit of the rollback.
+        # it, and the rollback procedure (README, item 3 of "Rollback") records that residue as the known limit.
         presented_validator = request.headers.get("if-range")
         bound_etag = None
         if rng_raw and cache_invisible and playback_session_id is not None:
-            bound_etag = playback_view.session_etag(ref=ref, total=total,
-                                                    session_id=playback_session_id)
+            # Cold out of the registry this answer is a ledger read too, and it sits on the request path
+            # of every seek this process serves.
+            bound_etag = await services.asyncio.to_thread(
+                playback_view.session_etag, ref=ref, total=total,
+                session_id=playback_session_id)
             if range_policy.if_range_unsatisfied(presented_validator, bound_etag):
                 rng_raw = None
         elif rng_raw and playback_view.names_view_validator(presented_validator):
