@@ -333,6 +333,44 @@ _SILENCE_THRESHOLD_S = 5.0
 # key to every periodic log line.
 _PROVIDER_EVENTS = ("disconnect", "retry", "resume", "retry_exhausted")
 
+# MP4 view tallies: how many reads qualified for a byte-order view, and under
+# which named reason a qualified read stayed on the stored file. Aggregate
+# counters of allowlisted names only — no ids, no URLs, no per-request rows. A
+# name outside these sets is dropped, so no caller can widen the log line or
+# push a free-text message (which quotes byte counts) into it. The producing
+# module keeps its own copy of the same names in ``playback_view``.
+_MP4_VIEW_QUALIFY_OUTCOMES = frozenset({
+    "role", "no-session", "no-total", "no-file-id", "probe", "qualifies",
+})
+_MP4_VIEW_RAW_REASONS = frozenset({
+    "pinned-identity", "no-blocks", "probe", "registry-full", "pending-abandoned",
+    "veto", "pending-other", "pin-refused", "select-exception", "declined",
+    "no-layout-module", "no-block-size", "build-busy", "head-over-request",
+    "head-unavailable", "head-beyond-eof", "head-over-budget", "head-shape",
+    "layout-error", "layout-none", "head-length-drift", "layout-invalid",
+    "tail-busy", "tail-error", "tail-refused", "tail-read", "tail-budget",
+    "tail-timeout", "tail-aborted", "tail-loop-closed", "tail-unverified",
+    "tail-head-drift", "other",
+})
+
+
+def _mp4_view_gauges() -> Optional[Dict[str, object]]:
+    """The view registry's gauges, or ``None`` when they would be a false zero.
+
+    With ``MP4_VIEW_ENABLED`` off the registry is empty by construction, so publishing its
+    ``retained_bytes`` and pin counts would read as a measured budget nobody used. Reading them
+    costs a lock and an environment lookup and happens once per emitted record, never per read.
+    """
+    try:
+        from resolver import playback_view
+
+        if not playback_view.view_enabled():
+            return None
+        return playback_view.view_stats()
+    except Exception:
+        return None
+
+
 # Folded as extrema when a window closes into the since-start rollup; every other
 # field is a plain sum. Averages stay exact because the numerator and the
 # denominator both accumulate — the rollup never averages an average.
@@ -550,6 +588,10 @@ class TransferMetrics:
         self._sync_ranges = SyncRangeCounters()
         self._sync_seq = 0
         self._last_sync_line: Optional[Dict[str, int]] = None
+        # MP4 view tallies since process start.  Empty means nothing has been measured —
+        # ``mp4_view_record`` publishes that as an absent measurement, never as a zero.
+        self._mp4_view: Dict[str, int] = {}
+        self._mp4_view_raw: Dict[str, int] = {}
 
     @staticmethod
     def _bucket(role: str) -> str:
@@ -691,6 +733,48 @@ class TransferMetrics:
     def set_cache_resident_bytes(self, n: int) -> None:
         with self._lock:
             self._cache_resident_bytes = max(0, int(n))
+
+    # --- MP4 view: qualification and stored-fallback tallies -----------------
+
+    def note_mp4_view(self, outcome: str) -> None:
+        """Book one read the view gate classified (``qualifies``, ``no-session``, ...)."""
+        if not isinstance(outcome, str) or outcome not in _MP4_VIEW_QUALIFY_OUTCOMES:
+            return
+        with self._lock:
+            self._mp4_view[outcome] = self._mp4_view.get(outcome, 0) + 1
+
+    def note_mp4_view_raw(self, reason: str) -> None:
+        """Book one qualified read that stayed on the stored file, under the reason it got there."""
+        if not isinstance(reason, str) or reason not in _MP4_VIEW_RAW_REASONS:
+            return
+        with self._lock:
+            self._mp4_view_raw[reason] = self._mp4_view_raw.get(reason, 0) + 1
+
+    def _mp4_view_locked(
+        self, gauges: Optional[Dict[str, object]]
+    ) -> Optional[Dict[str, object]]:
+        """The view block of a record, built with the lock held.  Caller reads the gauges outside.
+
+        ``None`` is the difference between an unmeasured mechanism and one nobody qualified for: with
+        ``MP4_VIEW_ENABLED`` off no read is booked at all, and an empty block there would be read as
+        "zero qualifying viewers" instead of "nothing was looked at".  Inside the block a name that
+        never occurred is simply absent, so no zero has to be carried either.
+        """
+        if not self._mp4_view and not self._mp4_view_raw:
+            return None
+        record: Dict[str, object] = {
+            "qualify": dict(self._mp4_view),
+            "raw": dict(self._mp4_view_raw),
+        }
+        if gauges is not None:
+            record["registry"] = dict(gauges)
+        return record
+
+    def mp4_view_record(self) -> Optional[Dict[str, object]]:
+        """The view tallies since process start, or ``None`` while nothing has been measured."""
+        gauges = _mp4_view_gauges()
+        with self._lock:
+            return self._mp4_view_locked(gauges)
 
     # --- SEEK76 + SEEK79: consumer-idle measurement ---
 
@@ -922,7 +1006,12 @@ class TransferMetrics:
 
         ``source`` is window-scoped (TGMON2812): the samples accumulated since
         the last periodic record, not since process start.
+
+        ``mp4_view`` is the view tally, or null while the mechanism has measured nothing — an
+        absent measurement, never a zero. Its registry gauges are read before this lock, because
+        the registry takes a lock of its own.
         """
+        gauges = _mp4_view_gauges()
         with self._lock:
             return {
                 "cache_resident_bytes": self._cache_resident_bytes,
@@ -931,6 +1020,7 @@ class TransferMetrics:
                 "totals": self._totals_locked(),
                 "sync_ranges": self._sync_ranges.snapshot(),
                 "source": self._source_records_locked(),
+                "mp4_view": self._mp4_view_locked(gauges),
             }
 
     def _totals_locked(self) -> Dict[str, int]:
@@ -963,7 +1053,13 @@ class TransferMetrics:
         ``run_id`` yields the correct total without losing pre-first-tick
         traffic. ``logged_at`` provides a UTC wall-clock timestamp for
         external windowing (e.g. 24h boundaries).
+
+        ``mp4_view`` counts since process start, so an aggregator subtracts it per ``run_id`` like
+        any other cumulative counter — and it is null rather than empty until the view mechanism has
+        booked a read: with the switch off nothing is booked at all, which is an absent measurement
+        and not a zero.
         """
+        gauges = _mp4_view_gauges()
         with self._lock:
             now = time.monotonic()
             # SEEK76: update idle max before snapshotting.
@@ -1016,6 +1112,7 @@ class TransferMetrics:
                 "background": self._roles["background"].snapshot(),
                 "idle": idle_record,
                 "source": self._source_records_locked(),
+                "mp4_view": self._mp4_view_locked(gauges),
             }
             # TGMON2812: source samples are window-scoped, so a window is
             # reported once. The periodic loop restores these on a failed
@@ -1106,6 +1203,8 @@ class TransferMetrics:
             self._sync_ranges = SyncRangeCounters()
             self._sync_seq = 0
             self._last_sync_line = None
+            self._mp4_view = {}
+            self._mp4_view_raw = {}
 
 
 _METRICS = TransferMetrics()
