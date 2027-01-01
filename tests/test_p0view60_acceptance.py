@@ -22,10 +22,16 @@ lives outside the resolver is held locally: no network, no Telegram, no PostgreS
 """
 from __future__ import annotations
 
+import asyncio
+import contextlib
+import copy
+import io
+import json
 import os
 import sys
 import time
 import unittest
+import uuid
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest.mock import patch
@@ -37,6 +43,7 @@ sys.path.insert(0, str(_HERE / "fixtures"))
 import join38_scale_synth as synth
 import test_join38_e2e_scale as scale
 import test_serve38_e2e_range as e2e
+from common import transfer_priority
 from resolver import playback_view, transfer_metrics
 from tools import mp4_view_canary as canary
 
@@ -49,16 +56,95 @@ MiB = 1 << 20
 WALK_SECONDS = (0.5, 300.0, 1200.0, DEEP_SECONDS, DEEP_SECONDS + 8.0, 3600.0)
 #: Presentation instants (0.08 s each) one seek window must carry, both tracks.
 STOP_PAIRS = 6
+#: A range the gate has to book as qualified.  Only a read ``transport_choice`` counted on the
+#: ``qualifies`` side may be billed as an unserved view, and a fixture's own stop is twelve samples: its
+#: byte length is a property of the synthetic file, not of the rule under test.  Four times the probe
+#: line makes the assertions below about the booking rather than about the layout.
+QUALIFYING_WINDOW = 8 * playback_view.SMALL_PROBE_BYTES
 
 
 class _Thresholds:
-    """The tool's own defaults, read the way ``parse_thresholds`` reads argparse's namespace."""
+    """The tool's own ceilings, read the way ``parse_thresholds`` reads argparse's namespace.
+
+    ``min_window_seconds`` is the one default this suite cannot honour: its ticks are written seconds
+    apart, while the shipped default is the resolver's six-hour lapse grace, which no test can wait
+    out.  The window-length rule is proven on its own in ``test_p0view60_canary.py``; here the ticks
+    only have to be foldable, so the floor is switched off explicitly rather than silently.
+    """
 
     max_retained_bytes = canary.MAX_RETAINED_BYTES
     max_file_views = canary.MAX_FILE_VIEWS
     max_pins = canary.MAX_PINS
     max_pressure_share = 0.25
     min_qualified = 1
+    min_window_seconds = 0
+
+
+def _metric_lines(records) -> list[str]:
+    """The exact bytes the periodic logger writes for these records, marker and all."""
+    return [f"resolver[123]: transfer_metrics {transfer_metrics.format_period_log_line(record)}\n"
+            for record in records]
+
+
+def _cli_verdict(lines: list[str], *, window=None, report: str = None) -> tuple[int, dict]:
+    """Run the operator's own command line over these log lines, and read the verdict back.
+
+    Not the library call: the promotion is made by ``tools/mp4_view_canary.py`` as a program, with its
+    reader, its argparse defaults and its ``--json`` file, so that is the consumer this suite ties to
+    the producer.
+    """
+    with TemporaryDirectory() as tmp:
+        log = Path(tmp) / "resolver.log"
+        out = Path(tmp) / "verdict.json"
+        log.write_text("".join(lines), encoding="utf-8")
+        argv = ["--metrics-log", str(log), "--json", str(out),
+                "--min-window-seconds", str(_Thresholds.min_window_seconds)]
+        if window is not None:
+            argv += ["--since", str(window[0]), "--until", str(window[1])]
+        if report is not None:
+            argv += ["--report", report]
+        with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+            code = canary.main(argv)
+        return code, json.loads(out.read_text(encoding="utf-8"))
+
+
+def _failed(verdict: dict) -> list[str]:
+    return [check["name"] for check in verdict.get("checks", []) if check["ok"] is False]
+
+
+def _observed(verdict: dict, name: str) -> str:
+    return next((check["observed"] for check in verdict.get("checks", [])
+                 if check["name"] == name), "")
+
+
+def _linkage_report(start: float, end: float, *, truncated: bool = False,
+                   events: int = 40, cancelled: int = 0) -> dict:
+    """A linkage report from the tool that publishes it, stamped over the ticks' own interval.
+
+    ``playback_prewarm_view`` is the real producer of ``playback_vs_prewarm``, and ``iso_utc`` the real
+    producer of ``window``: the canary's cross-check is only worth anything if it is fed what the
+    release actually writes, not what a test remembers it writing.
+    """
+    from resolver import playback_measurement as measure
+    from tools import report_playback_measurement as producer
+
+    kinds = {kind: {"events": 0, "bytes": 0, "session_id_stated": 0, "session_id_coverage": None,
+                    "overload_requests": 0, "cancelled_requests": 0}
+             for kind in ("playback", "prewarm")}
+    kinds["playback"] = {"events": events, "bytes": events * 4 * (1 << 20),
+                         "session_id_stated": events,
+                         "session_id_coverage": measure._coverage(events, events),
+                         "overload_requests": 0, "cancelled_requests": cancelled}
+    kinds["prewarm"] = {"events": 5, "bytes": 5 * (1 << 20), "session_id_stated": 0,
+                        "session_id_coverage": None, "overload_requests": 0,
+                        "cancelled_requests": 0}
+    report: dict = {"background": {"kinds": kinds},
+                    "window": {"start": measure.iso_utc(start), "end": measure.iso_utc(end),
+                               "hours": (end - start) / 3600.0},
+                    "row_counts": {"events": events + 5, "truncated": truncated}}
+    report["playback_vs_prewarm"] = producer.playback_prewarm_view(report)
+    return report
+
 
 
 class _Walk(scale._Scale):
@@ -191,7 +277,7 @@ class TestTallyDescribesTheRealPath(_Walk):
             self.assertEqual(stats["bad_lines"], 0, "the release wrote a line the reader cannot parse")
             verdict = canary.build_verdict(
                 canary.tally(canary.fold_runs(records, None, None)),
-                canary.parse_thresholds(_Thresholds()), None)
+                canary.parse_thresholds(_Thresholds()), None, bad_lines=stats["bad_lines"])
         self.assertTrue(verdict["ok"],
                         f"a window that served {walked['fetched']} B refused its own verdict: "
                         f"{verdict.get('refused') or verdict['checks']}")
@@ -359,6 +445,270 @@ class TestSeekCostBeforeAndAfter(_Walk):
                              "the walk pushed the registry past its own retained-bytes ceiling")
         self.assertLessEqual(stats["file_views"], 4, "one viewer made more than one file view")
         self.assertLessEqual(stats["pins"], 4096, "one viewer out-pinned the default ledger")
+
+
+class TestDataFlowsFromProducerToConsumer(_Walk):
+    """The canary's two halves run against each other, on lines and reports the release itself made.
+
+    ``test_p0view60_canary.py`` proves the verdict rules on ticks a test wrote by hand.  That alone is
+    not enough: a tool can be perfectly consistent and still measure a log nobody emits, which is
+    exactly how this branch's report key, its ``seq == 1`` baseline and its treatment of a null
+    registry block were all wrong.  So every case here starts from
+    ``TransferMetrics.period_log_record()`` and ``format_period_log_line()`` — the bytes the resolver
+    appends — and hands them to ``tools/mp4_view_canary.py`` the way an operator does, as a command
+    line, with ``--json`` read back.
+
+    The shapes a promotion gate has to survive are the four the prompt names: a window that served
+    views, one whose counters reset, one that carried no traffic, and one whose data is incomplete.
+    """
+
+    async def _served_ticks(self, session_id: str = "p0view60flow001") -> list[dict]:
+        """Three real ticks around a real walk: baseline, one read, six seeks."""
+        metrics = transfer_metrics.get_transfer_metrics()
+        opened = metrics.period_log_record()
+        await self._open_start(session_id=session_id)
+        warmed = metrics.period_log_record()
+        await self._walk(session_id=session_id)
+        return [opened, warmed, metrics.period_log_record()]
+
+    async def test_the_command_line_an_operator_runs_goes_green_on_its_own_window(self):
+        records = await self._served_ticks()
+        start = canary.parse_instant(records[0]["logged_at"], "logged_at")
+        end = canary.parse_instant(records[-1]["logged_at"], "logged_at")
+        with TemporaryDirectory() as tmp:
+            path = Path(tmp) / "report.json"
+            path.write_text(json.dumps(_linkage_report(start, end)), encoding="utf-8")
+            code, verdict = _cli_verdict(_metric_lines(records), window=(start, end),
+                                         report=str(path))
+        self.assertEqual(code, 0,
+                         f"the tool refused the window its own release produced: "
+                         f"{verdict.get('refused') or _failed(verdict)}")
+        self.assertEqual(verdict["verdict"], "GO")
+        self.assertGreater(verdict["tally"]["viewed"], 0,
+                           "a served walk folded to no view-served read")
+        names = [check["name"] for check in verdict["checks"]]
+        for clause in ("playback-linkage", "playback-delivered", "playback-window",
+                       "session-coverage"):
+            self.assertIn(clause, names, f"the report cross-check never ran: {names}")
+
+    async def test_the_same_lines_withheld_or_broken_are_refused_not_guessed(self):
+        """Every way this window could be doctored leaves a mark, and the tool reads the mark."""
+        records = await self._served_ticks()
+        start = canary.parse_instant(records[0]["logged_at"], "logged_at")
+        end = canary.parse_instant(records[-1]["logged_at"], "logged_at")
+        with TemporaryDirectory() as tmp:
+            truncated = Path(tmp) / "truncated.json"
+            truncated.write_text(json.dumps(_linkage_report(start, end, truncated=True)),
+                                 encoding="utf-8")
+            cases = {
+                "no-registry": [self._strip(item, "registry") for item in records],
+                "qualify-vanished": records[:2] + [self._strip(records[-1], "qualify")],
+                "seq-hole": records[:1] + records[2:],
+            }
+            for name, mutated in cases.items():
+                with self.subTest(case=name):
+                    code, verdict = _cli_verdict(_metric_lines(mutated), window=(start, end))
+                    self.assertEqual(code, 2, f"{name} still cleared the gate: {verdict['checks']}")
+                    self.assertFalse(verdict["ok"])
+
+            with self.subTest(case="unparseable-line"):
+                lines = (_metric_lines(records[:1])
+                         + ['resolver[123]: transfer_metrics {"seq": 99, "mp4_view": \n']
+                         + _metric_lines(records[1:]))
+                code, verdict = _cli_verdict(lines, window=(start, end))
+                self.assertEqual(code, 2, "the tool went GO on a log it could not fully read")
+                self.assertIn("complete-read", _failed(verdict))
+                self.assertIn("not a readable", verdict.get("refused", ""))
+
+            with self.subTest(case="report-read-was-truncated"):
+                code, verdict = _cli_verdict(_metric_lines(records), window=(start, end),
+                                             report=str(truncated))
+                self.assertEqual(code, 2)
+                self.assertIn("playback-window", _failed(verdict))
+                self.assertIn("bounded", _observed(verdict, "playback-window"))
+
+    async def test_a_window_that_served_views_cannot_prove_what_it_did_not_book(self):
+        """The honest limit of the instrument, on a real GO: what the log cannot see stays unstated.
+
+        A producer that quietly stopped writing its stored fallbacks would fold to a clean window, and
+        no reading of these lines could tell.  The tool says so instead of implying otherwise, and that
+        statement is part of the contract this suite pins.
+        """
+        records = await self._served_ticks()
+        code, verdict = _cli_verdict(_metric_lines(records))
+        self.assertEqual(code, 0, f"the window refused itself: {verdict.get('refused')}")
+        self.assertTrue(verdict["not_proven_by_log"],
+                        "the verdict no longer admits what a log window cannot prove")
+
+    @staticmethod
+    def _strip(record: dict, key: str) -> dict:
+        clone = copy.deepcopy(record)
+        block = clone.get(canary.VIEW_KEY)
+        if isinstance(block, dict):
+            block.pop(key, None)
+        return clone
+
+    async def test_a_counter_that_resets_under_one_run_is_refused_where_a_restart_is_two(self):
+        """The reset case, both readings of it: an erased counter, and a process that really turned over."""
+        records = await self._served_ticks()
+        base = copy.deepcopy(records[0])
+        base["seq"] = records[-1]["seq"] + 1
+        base["logged_at"] = records[-1]["logged_at"] + 60.0
+        reset = _cli_verdict(_metric_lines(records + [base]))[1]
+        self.assertFalse(reset["ok"], "a since-start counter that fell back over was folded as growth")
+        self.assertIn("fell from", reset.get("refused", ""))
+
+        restarted = copy.deepcopy(base)
+        restarted["run_id"] = uuid.uuid4().hex[:12]
+        restarted["seq"] = 1
+        # A process that turned over starts its own since-start series from its own first read, and that
+        # read was served: the shape is the producer's, taken from a tick the walk really wrote.
+        restarted[canary.VIEW_KEY] = {"qualify": {"qualifies": 1}, "raw": {},
+                                      "registry": dict(records[-1][canary.VIEW_KEY]["registry"])}
+        code, verdict = _cli_verdict(_metric_lines(records + [restarted]))
+        self.assertEqual(code, 0,
+                         f"a second process was refused for being a second process: "
+                         f"{verdict.get('refused') or _failed(verdict)}")
+        self.assertIn("2 measured run(s)", _observed(verdict, "per-run"))
+        self.assertGreater(verdict["tally"]["viewed"], 0)
+
+    async def test_the_unserved_booking_follows_the_qualify_side_not_the_failure(self):
+        """A probe that met the same broken ledger books nothing, and a qualified read books one.
+
+        The two sides of one rule: ``transport_choice`` counts a small window ``probe``, the tool sets
+        probes aside on both sides of the tally, and a probe of a session that already holds view bytes
+        still rides that binding into ``select_view``.  Billing its failure as an unserved read would
+        subtract from a ``qualifies`` that never happened, and enough of them turn a healthy window into a
+        false NO-GO.
+        """
+        metrics = transfer_metrics.get_transfer_metrics()
+        kwargs = await self._captured_seam("p0view60probe01")
+        ledger = Path(playback_view.binding_store.binding_path())
+        ledger.parent.mkdir(parents=True, exist_ok=True)
+        ledger.write_bytes(b"{not the ledger the release writes")
+
+        for name, length in (("probe-sized", playback_view.SMALL_PROBE_BYTES // 2),
+                             ("qualified", QUALIFYING_WINDOW)):
+            before = dict((metrics.mp4_view_record() or {}).get("raw", {}))
+            with transfer_priority.transfer_role("playback"), \
+                    transfer_priority.playback_session_id_context(f"p0view60probe-{name}"):
+                with self.assertRaises(playback_view.ViewBindingError):
+                    await playback_view.select_view(**dict(kwargs, length=length))
+            after = dict((metrics.mp4_view_record() or {}).get("raw", {}))
+            booked = after.get("binding-error", 0) - before.get("binding-error", 0)
+            self.assertEqual(booked, 1 if name == "qualified" else 0,
+                             f"a {name} read booked {booked} unserved view read(s) on a ledger failure")
+
+    async def test_a_window_that_carried_no_view_traffic_says_it_measured_nothing(self):
+        """Brak ruchu: the switch off is an absent measurement, and must never fold to a clean zero."""
+        metrics = transfer_metrics.get_transfer_metrics()
+        opened = metrics.period_log_record()
+        stop = self._stop(DEEP_SECONDS)
+        with patch.dict(os.environ, {playback_view.FLAG_ENABLED: "false"}):
+            for index in range(3):
+                status, _h, _b, _e, _r = await self._get(
+                    self._range(stop["begin"], stop["length"]),
+                    session_id=f"p0view60idle{index:04d}")
+            self.assertEqual(status, 206)
+        closed = metrics.period_log_record()
+        self.assertEqual(opened[canary.VIEW_KEY], closed[canary.VIEW_KEY],
+                         "an off window moved the view tally: a null must stay a null, not an almost-null")
+        code, verdict = _cli_verdict(_metric_lines([opened, closed]))
+        self.assertEqual(code, 2, "a window that carried no view traffic cleared the gate")
+        self.assertTrue({"measured", "qualified"} & set(_failed(verdict)),
+                        f"it was refused for some reason other than having measured nothing: "
+                        f"{_failed(verdict)}")
+        self.assertNotEqual(verdict.get("verdict"), "GO")
+
+    async def test_an_unreadable_ledger_books_the_read_as_unserved_and_not_as_a_view(self):
+        """The fail-closed path: no bytes of either order went out, and the tally has to admit it."""
+        metrics = transfer_metrics.get_transfer_metrics()
+        before = metrics.period_log_record()
+        ledger = Path(playback_view.binding_store.binding_path())
+        ledger.parent.mkdir(parents=True, exist_ok=True)
+        ledger.write_bytes(b"{not the ledger the release writes")
+        booked = dict((metrics.mp4_view_record() or {}).get("raw", {}))
+        stop = self._stop(DEEP_SECONDS)
+        try:
+            status, _h, body, _e, _r = await self._get(
+                self._range(stop["begin"], QUALIFYING_WINDOW), session_id="p0view60ledger1")
+        except playback_view.ViewBindingError:
+            status, body = None, b""      # refused outright: the safe answer, and a booked one
+        after = metrics.period_log_record()
+        raw = dict((metrics.mp4_view_record() or {}).get("raw", {}))
+        self.assertEqual(body, b"", "a read the ledger refused to vouch for still delivered bytes")
+        self.assertNotEqual(status, 206, "a fail-closed ledger was answered with a bare 206")
+        refused = raw.get("binding-error", 0) - booked.get("binding-error", 0)
+        self.assertEqual(refused, 1, f"the refused read booked {raw} and not a binding-error")
+        self.assertIn("binding-error", canary.UNSERVED_REASONS)
+
+        code, verdict = _cli_verdict(_metric_lines([before, after]))
+        self.assertEqual(code, 2, "a window of ledger failures read as a success")
+        self.assertIn("served", _failed(verdict))
+        self.assertIn("none were served under a view", verdict.get("refused", ""))
+        # The count the tool reports is the count the path booked, not a number this suite remembers.
+        self.assertIn(f"{refused} left the path with no bytes at all", _observed(verdict, "served"))
+
+    async def test_a_viewer_that_hangs_up_before_the_answer_lands_is_booked_as_cancelled(self):
+        """The read left the path with no bytes because the reader went away; the canary bills it."""
+        session_id = "p0view60abort01"
+        kwargs = await self._captured_seam(session_id)
+        metrics = transfer_metrics.get_transfer_metrics()
+        before = metrics.period_log_record()
+        booked = dict((metrics.mp4_view_record() or {}).get("raw", {}))
+
+        async def _upstream_that_never_answers(*_args, **_kwargs):
+            await asyncio.Event().wait()
+
+        with patch.object(playback_view, "_stream_recovered_binding",
+                          _upstream_that_never_answers), \
+                patch.object(playback_view, "_stream_decided_binding",
+                             _upstream_that_never_answers), \
+                transfer_priority.transfer_role("playback"), \
+                transfer_priority.playback_session_id_context(session_id):
+            # The provider's two seam calls in their real order: qualify the read, then ask for bytes.
+            playback_view.transport_choice(ref=kwargs["ref"], file_key=kwargs["file_key"],
+                                           total=kwargs["total"], offset=kwargs["offset"],
+                                           length=kwargs["length"])
+            task = asyncio.ensure_future(playback_view.select_view(**kwargs))
+            await asyncio.sleep(0.05)
+            self.assertFalse(task.done(), "the read answered, so nothing was aborted")
+            task.cancel()
+            with self.assertRaises(asyncio.CancelledError):
+                await task
+        after = metrics.period_log_record()
+        raw = dict((metrics.mp4_view_record() or {}).get("raw", {}))
+        aborted = raw.get("cancelled", 0) - booked.get("cancelled", 0)
+        self.assertEqual(aborted, 1, f"an aborted read booked {raw} and not a cancellation")
+
+        code, verdict = _cli_verdict(_metric_lines([before, after]))
+        self.assertEqual(code, 2, "an aborted read counted as one the view served")
+        self.assertIn("served", _failed(verdict))
+        self.assertIn(f"{aborted} left the path with no bytes at all", _observed(verdict, "served"))
+
+    async def _captured_seam(self, session_id: str) -> dict:
+        """The arguments the real provider passes to ``select_view``, taken from a served read.
+
+        The read runs to completion first, so the session is genuinely bound and the abort below walks
+        the same keys production uses; only the wait for upstream bytes is held open, which is what a
+        viewer hanging up looks like from inside the resolver.
+        """
+        seen: dict = {}
+        real_select = playback_view.select_view
+
+        def _spy(**kwargs):
+            seen.update(kwargs)
+            return real_select(**kwargs)
+
+        stop = self._stop(300.0)
+        with patch.object(playback_view, "select_view", _spy):
+            _s, _h, _b, _e, _r = await self._get(self._range(stop["begin"], QUALIFYING_WINDOW),
+                                                 session_id=session_id)
+        self.assertTrue(seen, "the served read never reached the view seam to capture its arguments")
+        self.assertGreater(playback_view._window(seen["offset"], seen["length"], seen["total"]),
+                           playback_view.SMALL_PROBE_BYTES,
+                           "the captured read was a probe, so it never booked a qualified read")
+        return seen
 
 
 if __name__ == "__main__":
