@@ -361,6 +361,18 @@ class RandomContractRealSqlTest(PgTestCase):
                     self.assertEqual(
                         self.draw(seed=seed, limit=200, **kwargs).total_count, len(expected), str(kwargs))
 
+    def test_bound_like_wildcards_need_doubled_percent(self):
+        """Regression (CI head ab7a1a1): a LIKE executed with bound parameters must double every
+        literal percent or psycopg3 raises a placeholder ProgrammingError before SQL runs, exactly
+        what broke the 30k full-pool ranking query. A wildcard supplied as a bound value is fine."""
+        by_bound_value = self.conn.execute(
+            "SELECT id FROM videos WHERE id LIKE %s ORDER BY id", ("telegram:-1001:%",)).fetchall()
+        self.assertEqual(len(by_bound_value), 60)
+        doubled = self.conn.execute(
+            "SELECT id FROM videos WHERE id LIKE 'telegram:-100%%' AND id NOT LIKE 'telegram:-1009:%%' "
+            "ORDER BY md5(id || %s), id ASC", ("rndpg58-percent",)).fetchall()
+        self.assertEqual(len(doubled), self.ELIGIBLE)
+
     def test_ineligible_causes_stay_out_across_every_draw(self):
         seen = set()
         for seed in draw_seeds(15, namespace="ineligible"):
