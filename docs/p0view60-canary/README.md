@@ -1,0 +1,109 @@
+# `p0view60` — kontrolowane uruchomienie `MP4_VIEW_ENABLED` z rollbackiem
+
+Moduł: `resolver/playback_view.py` (+ `resolver/mp4_layout.py`, `resolver/playback_view_tail.py`),
+narzędzie werdyktu: `tools/mp4_view_canary.py` (offline, tylko odczyt pliku logów),
+testy: `tests/test_p0view60_canary.py` (43 przypadki, bez kodu resolvera),
+`tests/test_p0view60_acceptance.py` (11 przypadków na skali index45).
+
+Dokument opisuje *procedurę dla operatora*. Nic w niej nie zostało wykonane na tej maszynie:
+flaga w produkcji dalej jest `unset`, mechanizm jest nieaktywny, a `mp4_view` w logach to `null`.
+
+## Co już jest, a co było brak
+
+| warstwa | stan |
+|---|---|
+| decyzja i bramy (`layout38`, `tjoin38`, budżety, `MAX_BUILDS`) | w kodzie od 0.8.38, testy serve38/join38 |
+| trwałe wiązanie sesji z reprezentacją (`playback_binding_store`, fail-closed) | w kodzie, testy view-binding |
+| brak mieszania reprezentacji, walidator `ETag`/`If-Range`, fallback przed wysłaniem bajtów | w kodzie, testy serve38/wire38 |
+| pomiar (`mp4_view` w wierszu `transfer_metrics`, `null` gdy wyłączony) | w kodzie od 0.8.42 |
+| **werdykt GO/NO-GO z tego pomiaru** | **dodane tutaj** (`tools/mp4_view_canary.py`) |
+| **test, że tool i produkcyjna ścieżka podają te same liczby** | **dodane tutaj** (`test_p0view60_acceptance.py`) |
+| **restart procesu na skali 3.6 GiB z tym samym widokiem i tym samym walidatorem** | **dodane tutaj** |
+| **procedura uruchomienia z rollbackiem** | **dodane tutaj (ten dokument)** |
+
+## Warunek GO dla P0 (nazwany, jeden)
+
+Kanalizacja jest gotowa do przejścia z `OFF` na `OFF→ON (canary)`, gdy istnieje **jedno okno
+canary** (≥ 6 h, w godzinach ruchu), dla którego:
+
+```
+python3 tools/mp4_view_canary.py \
+  --metrics-log /var/log/adult-hub/resolver.log \
+  --report /reports/playback-$(date -u +%Y%m%d).json \
+  --since <start okna> --until <koniec okna> \
+  --max-file-views "${MP4_VIEW_MAX_FILES}" --max-pins "${MP4_VIEW_MAX_PINS}" \
+  --json /reports/mp4-view-canary.json
+echo $?   # 0 = GO
+```
+
+zwraca kod `0`, a w JSON-ie `verdict: "GO"` przy **wszystkich** poniższych klauzulach:
+
+| klauzula | próg | co znaczy FAIL |
+|---|---|---|
+| `measured` | ≥ 1 `run_id` z niepustym blokiem | okno było wyłączone — brak pomiaru, nie zero |
+| `qualified` | ≥ 1 odczyt zakwalifikowany | brama nie przepuściła żadnego odczytu (sesje bez `x-playback-session-id`) |
+| `tally-coherent` | `sum(raw) ≤ qualifies` | dwie połowy bloku opisują różne okna |
+| `served` | `qualifies − sum(raw) > 0` | widok był decydowany, ale nie obsługiwał żadnego odczytu |
+| `safety` | zero: `select-exception`, `pin-refused`, `layout-error`, `layout-invalid`, `head-length-drift`, `tail-unverified`, `tail-head-drift` | trafiono na plik, którego model nie obejmuje — natychmiastowy rollback |
+| `pressure` | ≤ 25% kwalifikacji: `build-busy`, `registry-full`, `pending-*`, `veto`, `tail-*` | budżety są za ciasne dla tego ruchu |
+| `ceiling:*` | `retained_bytes ≤ MP4_VIEW_*`, `file_views ≤ MAX_FILES`, `pins ≤ MAX_PINS` | rejestr wyszedł poza przyznany budżet |
+| `playback-delivered`, `playback-clean`, `session-coverage` | `events > 0`, `overload_requests = 0`, `cancelled_requests = 0`, `session_id_coverage ≥ 0.9` | odtwarzacz dostarczył, ale bufor przepełniał lub sesja porzuciła strumień |
+
+`exit 3` nie jest werdyktem: oznacza, że okna nie dało się odczytać (brak wierszy, uszkodzony
+plik, zły próg). Raportowanie „zero widoków” na podstawie `exit 3` jest błędem pomiaru.
+
+Czego okno logów **nie** dowodzi (tool wypisuje to przy każdym werdykcie, żeby brak klauzuli nie
+został przeczytany jako zdana): nie mieszanie reprezentacji w jednej odpowiedzi, przeżycie sesji
+przez restart, poprawna interleacja po przepisaniu `stco/co64`, koszt seeka przed/po. To są
+właściwości kodu — dowodzą ich `tests/test_p0view60_acceptance.py` i `tests/test_join38_e2e_scale.py`.
+
+## Przed włączeniem (offline, bez dotykania serwisu)
+
+1. Zamrozić baseline: niech `resolver.log` z ≥ 1 h sprzed okna wejdzie do raportu
+   `report_playback_measurement.py` (tylko `SELECT`, `BEGIN READ ONLY`), a `mp4_view_canary.py` na
+   tym samym oknie musi zwrócić **NO-GO z `measured=False`** — to potwierdza, że przed uruchomieniem
+   nic nie jest mierzone.
+2. Zapisać konfigurację, którą będzie się cofać: kopię `.env` i `docker compose config` dla
+   serwisu `resolver` (nazwa pliku z datą, poza repozytorium).
+3. Sprawdzić, że `MP4_VIEW_BINDING_PATH` wskazuje na wolumen trwały (`/data/cache/...`), bo
+   wiązania po restarcie są z tego pliku, a nie z RAM.
+4. Wybrać okno bez innych zmian wdrożeniowych (bez jednoczesnego `PLAYBACK_BUFFER_HYSTERESIS_ENABLED`
+   czy eksperymentów) — jeden zmieniony czynnik na raz.
+5. Zanotować, że kanary **nie wymaga** niczego poza istniejącymi wierszami `transfer_metrics`:
+   nic nie jest logowane dodatkowo, nic nie jest zapisywane w bazie.
+
+## Uruchomienie kontrolowane
+
+1. `.env`: `MP4_VIEW_ENABLED=true` (jedyną zmianą; resolver czyta tę nazwę per żądanie, więc
+   kierunek przełącza się dopiero przez recreate — patrz `CONFIGURATION.md`).
+2. Recreate jednego serwisa: `docker compose up -d --force-recreate resolver`.
+   Bez restartu Caddy, bez restartu `sync`, bez zmian w bazie i bez migracji.
+3. Pierwsze 15 minut przy terminalu: `docker compose logs --since 15m resolver | grep transfer_metrics`
+   i jeden szybki werdykt na bieżącym oknie. W tym oknie szukać zwłaszcza klauzuli `safety`.
+4. Okno obserwacji: ≥ 6 h ruchu z co najmniej jednym `run_id` (czyli bez restartów w środk — jeśli
+   nastąpi restart, `mp4_view_canary.py` policzy oba serie osobno, ale klauzula `measured` i progi
+   pressure/liczone są per `run_id`).
+5. Werdykt z sekcji powyżej. **GO = można zgłosić wypuszczenie flagi `ON` jako nowej domyślnej
+   wartości w kolejnym wydaniu**, decyzja pozostaje poza tym dokumentem.
+
+## Rollback (tej samej nocy, bez zależności od nowego obrazu)
+
+1. `.env`: `MP4_VIEW_ENABLED=false`, `docker compose up -d --force-recreate resolver`.
+   To wyłącznik opisany w `CONFIGURATION.md`: przy `false` moduł nie pinuje, nie decyduje i nie
+   przepisuje żadnych bajtów — ścieżka jest dokładnie tą z 0.8.37.
+2. Nic nie migruje się wstecz: ledger trwałych wiązań (`MP4_VIEW_BINDING_PATH`) można zostawić,
+   przy wyłączonym mechanizmie nie jest czytany; usunięcie pliku też jest bezpieczne.
+3. Sesje, które widziały bajki widoku przed wyłączeniem, po wyłączeniu dostają plik przechowywany —
+   nie ma już reprezentacji, z którą mogłyby zostać sklejone (brak decyzji = brak drugiego porządku).
+4. Po wyłączeniu ponownie puścić `mp4_view_canary.py` na oknie „po” w celu udokumentowania, że
+   `mp4_view` znowu jest `null` (klauzula `measured` musi wypaść jako FAIL — to oczekiwany obraz
+   poprawnego wyłączenia).
+5. Jeśli rollback wynikał z klauzuli `safety`: opisać plik, który ją wywołał, w
+   `<nazwa>-ALARM.md` w katalogu zadania i **nie włączać ponownie** bez testu odtwarzającego ten
+   kształt (`tests/fixtures/join38_scale_synth.py` pozwala opisać nowy kształt bez prawdziwych mediów).
+
+## Czego ta procedura nie robi
+
+Nie zmienia UI, nie dotyka panelu Agent Deck, nie włącza żadnych eksperymentów ani prewarmu innych
+filmów, nie wydaje poleć Caddy ani żadnemu obcemu serwisowi, nie zmienia ochrony `main`, nie
+uruchamia niczego na porcie administracyjnym i nie zapisuje niczego poza plikiem werdyktu (`--json`).
