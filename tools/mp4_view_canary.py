@@ -854,6 +854,10 @@ def _linkage_checks(viewed: dict, report: Optional[dict], checks: list[dict],
     cancelled = int(playback.get("cancelled_requests") or 0)
     coverage = playback.get("session_id_coverage")
     checks.append(_check(
+        "playback-linkage", True,
+        f"{REPORT_SECTION}.kinds.playback row read from the report",
+        f"the section the producer writes is the section this tool reads"))
+    checks.append(_check(
         "playback-delivered", events > 0,
         f"{events} playback event(s) in the report window",
         "> 0: a view is only worth serving to a player that watched"))

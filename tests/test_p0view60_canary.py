@@ -652,7 +652,7 @@ class TestMirrorsTheProducingVocabularies(unittest.TestCase):
                 base, shift = (part.strip() for part in factor.split("<<"))
                 factor = int(base) << int(shift)
             else:
-                factor = int(factor)
+                factor = float(factor) if "." in factor else int(factor)
             total *= factor
         return total
 
@@ -735,13 +735,12 @@ class TestMirrorsTheProducingVocabularies(unittest.TestCase):
         self.assertEqual(canary.MAX_PINS, high_pins)
 
     def test_the_minimum_window_is_the_lapse_grace_the_resolver_promises(self):
-        source = source_of("resolver/playback_view.py")
+        source = source_of("resolver/playback_binding_store.py")
         if source is None:
             self.skipTest("resolver sources not reachable")
-        match = None
         import re
 
-        match = re.search(r"^LAPSE_GRACE_SECONDS\s*=\s*([0-9*\s]+)$", source, re.MULTILINE)
+        match = re.search(r"^LAPSE_GRACE_SECONDS\s*=\s*([0-9.*\s]+)$", source, re.MULTILINE)
         self.assertIsNotNone(match, "the view's lapse grace is no longer a plain constant")
         self.assertEqual(canary.MIN_WINDOW_SECONDS, self.number(match.group(1)),
                          "a window shorter than the grace cannot show a binding expiring")
