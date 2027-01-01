@@ -10,7 +10,7 @@ import time
 import unittest
 from unittest import mock
 
-from resolver import client_catalog
+from resolver import client_catalog, desktop_artwork
 from resolver.client_catalog import (
     PerformerRef,
     performer_stats_state,
@@ -483,6 +483,67 @@ class TestColdRefreshSerialisation(unittest.TestCase):
                 mock.patch.object(client_catalog, "refresh_performer_stats",
                                   side_effect=RuntimeError("database is gone")):
             self.assertIsNone(client_catalog._ensure_performer_stats(None))
+
+
+class TestDisplayNameSharedByTwoIdentities(PerformerStatsTestCase):
+    """A second active catalog row reusing a display name makes the artwork route refuse it.
+
+    ``performer_stats.has_photo`` only records that a file was indexed, so the materialised list
+    kept advertising ``/api/v1/artwork/performer/<id>`` for an identity the route answers with 404:
+    the client could only ever paint a broken tile.  The list has to use the same attribution rule
+    as the route and as the detail endpoint, which already reports no photo here.
+    """
+
+    def setUp(self):
+        super().setUp()
+        with self.conn:
+            self.conn.execute(
+                "INSERT INTO performer_catalog (id, source, source_id, name, active) VALUES "
+                "('fansdb:anna-shadow', 'fansdb', 'anna-2', 'Anna Alpha', true)"
+            )
+        self.assertEqual(refresh_performer_stats(self.conn), 2)
+        # The production shape: the second identity owns no video of its own, so only one row of the
+        # shared name is materialised and the refresh itself cannot see the collision.
+        self.assertEqual(
+            self.conn.execute(
+                "SELECT count(*) FROM performer_stats WHERE lower(canonical_name) = 'anna alpha'"
+            ).fetchone()[0],
+            1,
+        )
+
+    def test_route_refuses_the_shared_name_and_the_list_stops_offering_it(self):
+        rows = {
+            row[0]: bool(row[1])
+            for row in self.conn.execute("SELECT canonical_id, has_photo FROM performer_stats")
+        }
+        self.assertTrue(rows["perf-anna"], "the materialised flag still sees the indexed file")
+        self.assertIsNone(desktop_artwork._resolve_performer_artwork(self.conn, "perf-anna", self.media_root))
+        self.assertIsNone(desktop_artwork._locate_artwork_file(self.conn, "performer", "perf-anna", "photo"))
+        self.assertIsNone(client_catalog.query_catalog_performer_detail(self.conn, "perf-anna").photo_url)
+
+        page = query_catalog_performers(self.conn, limit=50)
+        by_id = {item.id: item.photo_url for item in page.items}
+        self.assertIsNone(by_id["perf-anna"])
+
+    def test_a_name_one_identity_holds_keeps_its_artwork_url(self):
+        with self.conn:
+            self.conn.execute(
+                "INSERT INTO performer_catalog (id, source, source_id, name, active) VALUES "
+                "('perf-carla', 'stashdb', 'carla', 'Carla Solo', true)"
+            )
+            self.conn.execute(
+                "INSERT INTO performer_photos (name, thumb) VALUES ('Carla Solo', 'performers/anna.png')"
+            )
+            self.conn.execute(
+                "INSERT INTO videos (id, provider, title, duration, playable, performers) VALUES "
+                "('telegram:-100123:9:9', 'telegram', 'Nine', 900, 1, '[\"Carla Solo\"]'::jsonb)"
+            )
+        refresh_performer_stats(self.conn)
+
+        page = query_catalog_performers(self.conn, limit=50)
+        by_id = {item.id: item.photo_url for item in page.items}
+        self.assertEqual(by_id["perf-carla"], "/api/v1/artwork/performer/perf-carla")
+        self.assertIsNone(by_id["perf-anna"])
 
 
 if __name__ == "__main__":
