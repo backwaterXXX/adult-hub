@@ -71,6 +71,7 @@ class _Walk(scale._Scale):
                  for index in range(chunk, chunk + pairs)
                  for track in (synth.VIDEO, synth.AUDIO)]
         return {
+            "at": seconds,
             "chunk": chunk, "begin": begin, "length": length,
             "samples": sum(sizes),
             "stored_hull": self._stored_hull(chunk, pairs),
@@ -330,8 +331,19 @@ class TestSeekCostBeforeAndAfter(_Walk):
             self.assertLessEqual(stop["length"], stop["samples"] + 4096,
                                  f"a window of {stop['samples']} B of samples spanned "
                                  f"{stop['length']} B, and its stored span was {stop['stored_hull']} B")
-            self.assertGreater(stop["stored_hull"], 20 * MiB,
-                               "the stored span of this stop stopped being the defect")
+        # The defect is positional, and the suite is honest about that: the fixture's separation grows
+        # towards the end of the program, so only the deep positions pay the distance.  Asserting it
+        # for every stop would grade the wrong claim - and passed only where the file is already wide.
+        deep = next(stop for stop in walked["stops"] if stop["at"] == DEEP_SECONDS)
+        self.assertGreater(deep["stored_hull"], 100 * MiB,
+                           f"at 45 minutes the stored span of one window was {deep['stored_hull']} B")
+        self.assertGreater(deep["stored_hull"], 32 * deep["length"],
+                           "the stored distance stopped being orders of magnitude wider than "
+                           f"the {deep['length']} B the player needed")
+        shallow = [stop for stop in walked["stops"] if stop["at"] < DEEP_SECONDS]
+        self.assertTrue(any(stop["stored_hull"] < deep["stored_hull"] // 8 for stop in shallow),
+                        "the walk no longer spans both sides of the separation, so the deep "
+                        "numbers prove nothing about position")
 
     async def test_the_walk_touches_no_other_file_and_holds_the_registry_ceiling(self):
         await self._open_start()
