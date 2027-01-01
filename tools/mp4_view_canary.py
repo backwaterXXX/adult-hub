@@ -210,6 +210,10 @@ def iter_metric_lines(paths: Iterable[str]) -> tuple[list[dict], dict]:
         for raw in text.splitlines():
             index = raw.find(LOG_MARKER + "{")
             if index < 0:
+                if LOG_MARKER in raw:
+                    # A line that names the marker and carries no object is a tick this reader lost,
+                    # and a lost tick moves the baseline every difference is taken against.
+                    stats["bad_lines"] += 1
                 continue
             stats["lines"] += 1
             try:
@@ -374,6 +378,10 @@ def series_problem(run: dict) -> Optional[str]:
     seqs = sorted(set(run["seqs"]))
     if not seqs:
         return "no seq in these records (ticks cannot be ordered)"
+    if len(run["seqs"]) != run["ticks"]:
+        return (f"{run['ticks'] - len(run['seqs'])} of {run['ticks']} tick(s) carry no integer seq: a "
+                "tick that cannot be numbered folds to seq 0 and becomes a false baseline for every "
+                "difference taken after it")
     if len(seqs) != len(run["seqs"]):
         return "duplicate seq values (the same tick reached this file twice)"
     if seqs[-1] - seqs[0] + 1 != len(seqs):
@@ -591,11 +599,34 @@ def tally(runs: dict[str, dict]) -> dict:
                       measured_runs, unmeasured_runs)
 
 
+def _measured_runs(detail: dict[str, dict]) -> list[dict]:
+    """The processes in this window whose ticks actually published a view block."""
+    return [entry for entry in detail.values() if entry["measured"]]
+
+
 def _window_seconds(detail: dict[str, dict]) -> Optional[float]:
-    """How long the ticks this window actually read span, or ``None`` when they carry no clock."""
-    starts = [entry["at_min"] for entry in detail.values() if entry["at_min"] is not None]
-    ends = [entry["at_max"] for entry in detail.values() if entry["at_max"] is not None]
-    return max(ends) - min(starts) if starts and ends else None
+    """How long the view path was under measurement, summed over the runs that measured it.
+
+    Two facts were being confused here. The span from the first tick to the last is how long the
+    log ran; the coverage of the measured runs is how long anything was observed. Only the second
+    can promote on: six hours of ``mp4_view: null`` (the flag off, an older release) followed by two
+    minutes after a recreate is two minutes of evidence, not a six-hour window. The coverages add
+    rather than overlap, so a restart into a second measured run extends what was watched instead of
+    re-counting the idle stretch between the two.
+    """
+    spans = [entry["at_max"] - entry["at_min"] for entry in _measured_runs(detail)
+             if entry["at_min"] is not None and entry["at_max"] is not None]
+    return sum(max(0.0, span) for span in spans) if spans else None
+
+
+def _measured_bounds(detail: dict[str, dict]) -> tuple[Optional[float], Optional[float]]:
+    """The interval the measured ticks of this window really occupy, for a report to have to cover."""
+    dated = [entry for entry in _measured_runs(detail)
+             if entry["at_min"] is not None and entry["at_max"] is not None]
+    if not dated:
+        return None, None
+    return (min(entry["at_min"] for entry in dated),
+            max(entry["at_max"] for entry in dated))
 
 
 def _summarise(runs: dict, qualify: dict, raw: dict, gauges: dict, states: dict,
@@ -617,6 +648,7 @@ def _summarise(runs: dict, qualify: dict, raw: dict, gauges: dict, states: dict,
         "states": states,
         "per_run": detail,
         "window_seconds": _window_seconds(detail),
+        "measured_bounds": _measured_bounds(detail),
         "qualified": qualified,
         "classified": sum(qualify.values()),
         "probes": probes,
@@ -684,12 +716,14 @@ def _traffic_checks(viewed: dict, thresholds: dict, checks: list[dict]) -> str:
     """Was this window long enough, and busy enough on its own, to promote on?"""
     span = viewed["window_seconds"]
     required = thresholds["min_window_seconds"]
-    observed = "no dated tick in the window" if span is None else f"{span:.0f}s of ticks"
+    observed = ("no dated tick of a measured run in the window" if span is None
+                else f"{span:.0f}s measured across {viewed['measured_runs']} run(s)")
     ok = span is not None and span >= required
     checks.append(_check("window", ok, observed, f">= {required:.0f}s"))
     if not ok:
-        return (f"the window spans {observed}, too short to promote on: a since-start counter read "
-                "over minutes says nothing about an operator's hours")
+        return (f"the view path was measured for {observed}, too short to promote on: a since-start "
+                "counter read over minutes says nothing about an operator's hours, and the ticks "
+                "that published no view block add span without adding evidence")
     return ""
 
 
@@ -698,6 +732,10 @@ def _run_sentence(run_id: str, entry: dict, thresholds: dict) -> str:
 
     The ceilings are not re-asked here: the window's registry maxima are taken across runs, so a run
     that fits them fits the aggregate and one that does not is already named by ``ceiling:*``.
+
+    What is re-asked is whether this process served anything at all. Aggregating lets a busy, clean
+    ``run_id`` pay for a second one that only ever declined: the window then reports a mechanism that
+    works, when the release actually being promoted is the second one.
     """
     if not entry["measured"]:
         return ""
@@ -705,6 +743,15 @@ def _run_sentence(run_id: str, entry: dict, thresholds: dict) -> str:
         return f"{run_id}: nothing qualified"
     if entry["qualified"] < thresholds["min_qualified"]:
         return f"{run_id}: qualifies={entry['qualified']}"
+    billed = entry["stayed_stored"] + entry["unserved"]
+    if billed > entry["qualified"]:
+        return (f"{run_id}: stored={entry['stayed_stored']} + unserved={entry['unserved']} exceed "
+                f"qualifies={entry['qualified']} (the two halves cannot describe one process)")
+    if entry["viewed"] <= 0:
+        return f"{run_id}: nothing served under a view"
+    unjudged = _unjudged_total(entry["raw"])
+    if unjudged:
+        return f"{run_id}: {unjudged} read(s) could not be judged"
     share = _pressure_total(entry["raw"]) / entry["qualified"]
     if share > thresholds["max_pressure_share"]:
         return f"{run_id}: pressure {share:.0%}"
@@ -807,16 +854,25 @@ def _report_bounds(report: dict) -> tuple[Optional[float], Optional[float]]:
     return bounds[0], bounds[1]
 
 
-def _report_covers_window(report: dict, window: tuple) -> tuple[bool, str]:
-    """Whether the report describes the interval the tally folded, and what it said if it did not."""
+def _report_covers_window(report: dict, window: tuple,
+                          bounds: tuple = (None, None)) -> tuple[bool, str]:
+    """Whether the report describes the interval the tally folded, and what it said if it did not.
+
+    Without ``--since``/``--until`` the interval is the one the log itself names: the dated bounds of
+    the measured ticks. Borrowing the report's own bounds here would turn the clause into a tautology
+    -- a report from last week, or from five minutes, would pass a check that compares it with itself.
+    """
     start, end = window
     report_start, report_end = _report_bounds(report)
     if report_start is None or report_end is None:
         return False, "the report states no window it measured"
     if start is None:
-        start = report_start
+        start = bounds[0]
     if end is None:
-        end = report_end
+        end = bounds[1]
+    if start is None or end is None:
+        return False, ("neither --since/--until nor a dated measured tick bounds the tally, so there "
+                       "is no interval this report could be checked against")
     tolerance = REPORT_WINDOW_TOLERANCE_SECONDS
     if report_start - tolerance > start or report_end + tolerance < end:
         return False, (f"the tally covers {start:.0f}..{end:.0f} and the report covers "
@@ -828,6 +884,14 @@ def _report_covers_window(report: dict, window: tuple) -> tuple[bool, str]:
     return True, f"report window {report_start:.0f}..{report_end:.0f} covers the tally's window"
 
 
+def _count_of(row: dict, name: str) -> Optional[int]:
+    """A counter the report actually states, or ``None``: a missing field is not a measured zero."""
+    value = row.get(name)
+    if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+        return None
+    return value
+
+
 def _linkage_checks(viewed: dict, report: Optional[dict], checks: list[dict],
                     window: tuple) -> None:
     """Cross-check the delivered-bytes side, so a tally is never the only witness."""
@@ -837,10 +901,11 @@ def _linkage_checks(viewed: dict, report: Optional[dict], checks: list[dict],
             "no --report given: the view tally was not cross-checked against delivered playback",
             "optional: pass the report_playback_measurement.py JSON for the same window"))
         return
-    covers, detail = _report_covers_window(report, window)
+    covers, detail = _report_covers_window(report, window,
+                                           tuple(viewed.get("measured_bounds") or (None, None)))
     checks.append(_check(
         "playback-window", covers, detail,
-        f"the report must cover --since/--until within "
+        f"the report must cover the tally's own window within "
         f"{REPORT_WINDOW_TOLERANCE_SECONDS:.0f}s and not be a truncated read"))
     playback = _report_playback(report)
     if playback is None:
@@ -849,10 +914,19 @@ def _linkage_checks(viewed: dict, report: Optional[dict], checks: list[dict],
             f"the report carries no {REPORT_SECTION}.kinds.playback row",
             "a report from the release that books playback delivery, for this window"))
         return
-    events = int(playback.get("events") or 0)
-    overload = int(playback.get("overload_requests") or 0)
-    cancelled = int(playback.get("cancelled_requests") or 0)
+    stated = {name: _count_of(playback, name)
+              for name in ("events", "overload_requests", "cancelled_requests")}
     coverage = playback.get("session_id_coverage")
+    silent = sorted(name for name, value in stated.items() if value is None)
+    checks.append(_check(
+        "playback-counts", not silent,
+        "all three counters stated" if not silent else "not stated: " + ", ".join(silent),
+        "events, overload_requests and cancelled_requests each present as a non-negative integer: a "
+        "field the report never wrote is an absent measurement, not a clean zero"))
+    if silent:
+        return
+    events, overload, cancelled = (stated["events"], stated["overload_requests"],
+                                   stated["cancelled_requests"])
     checks.append(_check(
         "playback-linkage", True,
         f"{REPORT_SECTION}.kinds.playback row read from the report",
@@ -871,7 +945,6 @@ def _linkage_checks(viewed: dict, report: Optional[dict], checks: list[dict],
         f"session_id_coverage={coverage if coverage is not None else 'absent'}",
         ">= 0.9: the view binds a session, and an unstated session cannot be followed across "
         "requests"))
-    del viewed
 
 
 def _vocabulary_checks(viewed: dict, checks: list[dict]) -> str:
@@ -1125,6 +1198,14 @@ def main(argv: Optional[list[str]] = None) -> int:
     except UsageError as exc:
         print(f"mp4_view_canary: {exc}", file=sys.stderr)
         return 3
+    if any(getattr(args, name) == ceiling for name, ceiling in
+           (("max_file_views", MAX_FILE_VIEWS), ("max_pins", MAX_PINS),
+            ("max_retained_bytes", MAX_RETAINED_BYTES))):
+        # Passing the registry's own maxima only proves the mechanism refuses at the code ceiling. The
+        # deployment is configured far below it (MP4_VIEW_MAX_FILES=4, MP4_VIEW_MAX_PINS=4096), and a
+        # canary is graded against the budget it actually runs on.
+        print("  note: at least one --max-* was left at the registry's own ceiling, so the ceiling "
+              "clauses prove refusal at the code limit, not at the configured budget")
     print_verdict(verdict, stats)
     if args.json_out:
         _write_json(args.json_out, verdict)
