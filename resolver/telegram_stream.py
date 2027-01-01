@@ -137,13 +137,16 @@ class _Consumer:
     instead of re-opening the window it was just evicted from.
     """
 
-    __slots__ = ("superseded", "session_id")
+    __slots__ = ("superseded", "session_id", "block_index")
 
     def __init__(self, session_id: Optional[str] = None) -> None:
         self.superseded: bool = False
         # The session this reader streams for, carried onto the blocks it opens so an
         # abandoned transfer can be named afterwards.
         self.session_id: Optional[str] = session_id
+        # The block this reader is drinking from, so an answer given for the session describes
+        # the region the viewer is in.  ``None`` until a window is opened for it.
+        self.block_index: Optional[int] = None
 
 
 # Cause strength for an abandoned read.  A block retired by a jump is routinely also
@@ -1143,6 +1146,22 @@ class ParallelTelegramStreamManager:
         record.reanchor(block_index, horizon)
         return True
 
+    def _session_position(self, key: str,
+                          playback_session_id: Optional[str]) -> Optional[int]:
+        """The block this session's live reader is at, or ``None`` if no reader says so.
+
+        Maximal rather than most-recent: one session legitimately holds several overlapping
+        windows (Media3 opens parallel connections under one id), and a hint sized for the region
+        the farthest of them has reached cannot be wrong about the one behind it -- the deep end of
+        the film is what the answer must not claim to have measured.
+        """
+        if not key or not playback_session_id:
+            return None
+        positions = [token.block_index for token in
+                     self._session_streams.get((key, playback_session_id), {})
+                     if getattr(token, "block_index", None) is not None]
+        return max(positions) if positions else None
+
     def _note_position_window(self, key: str, block_index: int, blocks: int) -> None:
         """Record where the reader of ``key`` sits and how far its cushion now reaches.
 
@@ -1417,8 +1436,13 @@ class ParallelTelegramStreamManager:
             key=key, bitrate_bps=bitrate_bps or item_bitrate, gov_snapshot=gov_snap,
         )
         if watching:
+            # ``position_block`` is the viewer's own block, not a name the caller can point at: the
+            # record a film holds may have been anchored by some other reader of it, and a plan cut
+            # for no position is believed wherever that anchor happens to reach.  A session that
+            # named nothing (or whose reader has not opened a window yet) keeps the whole-film answer.
             plan = self.committed_stream_buffer_plan(
                 key=key, bitrate_bps=bitrate_bps or item_bitrate, gov_snapshot=gov_snap,
+                position_block=self._session_position(key, playback_session_id),
             )
         else:
             # Nobody is playing, so this call is observation: a client polling capabilities or
@@ -1647,6 +1671,8 @@ class ParallelTelegramStreamManager:
         playback_session_id: Optional[str],
     ) -> None:
         window_end = min(last_block, start_block + plan.read_ahead_blocks)
+        if not background:
+            consumer_token.block_index = start_block
         async with self._lock:
             self._active_streams_by_key[effective_job_key] += 1
             self._key_worker_limits[effective_job_key] = plan.stream_workers
@@ -1729,6 +1755,7 @@ class ParallelTelegramStreamManager:
         if not background and not getattr(consumer_token, "superseded", False):
             # The reader has travelled since the window opened, and the place it is drinking from
             # now is the one the next demand has to leave behind to count as a seek.
+            consumer_token.block_index = cur_blk
             self._note_position_window(key, cur_blk, plan.read_ahead_blocks)
         async with self._lock:
             self._key_worker_limits[effective_job_key] = plan.stream_workers

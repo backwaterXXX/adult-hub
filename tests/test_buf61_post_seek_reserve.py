@@ -1293,6 +1293,46 @@ class LiveStreamPositionProvenance(unittest.IsolatedAsyncioTestCase):
         await viewer.aclose()
         await head.aclose()
 
+    async def test_the_advice_a_session_is_given_describes_the_region_that_session_is_in(self):
+        """A head read of the same film may not make the viewer's buffering hint fast.
+
+        ``get_adaptive_advice`` answers for a session, and a session is a place: the client is told
+        how much to hold and how many connections to open.  Cut with no position, the answer follows
+        whichever generation the record last held -- so three bytes of header read for a bound view at
+        block 0, four thousand blocks below the viewer, turned a ``link_unproven`` 20 s into a
+        ``fast_start`` 12 s and one download.  The transfer path was never poisoned by that (every
+        real demand names its own block); the player was, which is the same rebuffer the reserve
+        exists to prevent, asked of the client instead of of the server.
+        """
+        mgr, provider = self.manager(), _GatedProvider()
+        self.addAsyncCleanup(mgr.close)
+        self.addCleanup(provider.release_all)
+        key = "tg:t:advice-position"
+        viewer = mgr.stream(key, LIVE_COLD_BLOCK * LIVE_BLOCK, LIVE_BLOCK * 8, LIVE_TOTAL,
+                            provider, account_id="acct-63", bitrate_bps=MEDIAN_BITRATE,
+                            playback_session_id="sess-advice")
+        self.assertEqual(len(await self._read(viewer, 6)), 6)
+        record = mgr._key_rate_samples[key]
+        self.assertGreaterEqual(record.block_index, LIVE_COLD_BLOCK + 4,
+                                "the anchor marched with the blocks that landed in its cushion")
+
+        head = mgr.stream(key, 0, LIVE_BLOCK * LIVE_HEAD_BLOCKS, LIVE_TOTAL, provider,
+                          account_id="acct-63", bitrate_bps=MEDIAN_BITRATE)
+        self.assertEqual(len(await self._read(head, LIVE_HEAD_BLOCKS)), LIVE_HEAD_BLOCKS)
+        self.assertEqual(record.epoch, 1, "the head read opened a generation of its own")
+        self.assertTrue(record.reaches(1))
+        self.assertFalse(record.reaches(LIVE_COLD_BLOCK))
+
+        advice = mgr.get_adaptive_advice(playback_session_id="sess-advice")
+        self.assertEqual((advice["reason"], advice["target_buffer_seconds"]),
+                         (RATE_UNPROVEN, MIDDLE_SECONDS),
+                         "the viewer is told the truth about the region the viewer is watching")
+        self.assertNotEqual(advice["recommended_profile"], "fast_start")
+        self.assertEqual(mgr._session_position(key, "sess-advice"), LIVE_COLD_BLOCK + 4,
+                         "the number came from the live window, not from what the client last said")
+        await viewer.aclose()
+        await head.aclose()
+
 
 if __name__ == "__main__":
     unittest.main()
