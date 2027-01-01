@@ -2,7 +2,7 @@
 
 Stdlib-only by design: the tool reads a log file and prints a verdict, so these tests write a log
 file and read the verdict back.  They also run under ``testguard`` (which mounts no project code),
-where the two source-mirror tests skip because the mirrored files are not reachable.
+where the source-mirror tests skip because the mirrored files are not reachable.
 
 The behaviour worth protecting is not the printing, it is the arithmetic: ``mp4_view`` counts since
 process start, and an aggregator that sums it or reads only its last value reports a number a
@@ -23,14 +23,24 @@ except ImportError:  # testguard stages the tool beside the test, at /src
 
 ROOT = Path(__file__).resolve().parents[1]
 
+#: A window is judged on its counters, not on how long the fixture ran for, so the arithmetic tests
+#: ask for no minimum span.  ``TestWindowSelection`` covers the span clause itself.
+NO_SPAN_FLOOR = ("--min-window-seconds", "0")
+
 
 def source_of(relative: str):
     path = ROOT / relative
     return path.read_text(encoding="utf-8") if path.is_file() else None
 
 
-def block(qualify=None, raw=None, registry=None):
+#: ``registry=None`` means "publish no registry object", which the tool must refuse to fold as zero.
+_OMIT = object()
+
+
+def block(qualify=None, raw=None, registry=_OMIT):
     value = {"qualify": qualify or {}, "raw": raw or {}}
+    if registry is _OMIT:
+        registry = {"file_views": 1, "pins": 4, "retained_bytes": 4096, "states": {"layout": 1}}
     if registry is not None:
         value["registry"] = registry
     return value
@@ -63,13 +73,25 @@ class LogCase(unittest.TestCase):
     def run_tool(self, records_or_path, *args):
         path = (records_or_path if isinstance(records_or_path, str)
                 else self.write_log(records_or_path))
-        return self.call(("--metrics-log", path) + args)
+        return self.call(("--metrics-log", path) + self._span(args))
 
     def verdict_for(self, records, *args):
         path = records if isinstance(records, str) else self.write_log(records)
         out = str(self.dir / "verdict.json")
-        code = self.call(("--metrics-log", path, "--json", out) + args)
+        code = self.call(("--metrics-log", path, "--json", out) + self._span(args))
         return code, json.loads(Path(out).read_text(encoding="utf-8"))
+
+    @staticmethod
+    def _span(args):
+        return args if "--min-window-seconds" in args else args + NO_SPAN_FLOOR
+
+    @staticmethod
+    def failed(verdict):
+        return {check["name"] for check in verdict["checks"] if check["ok"] is False}
+
+    @staticmethod
+    def observed(verdict, name):
+        return next(check["observed"] for check in verdict["checks"] if check["name"] == name)
 
 
 class TestFoldingIsNotSummation(LogCase):
@@ -110,16 +132,32 @@ class TestFoldingIsNotSummation(LogCase):
         # The budget question is "did it ever exceed": a tick that happens to end low is not proof.
         records = [
             tick(1, 100.0, block({"qualifies": 1}, {},
-                                 {"file_views": 4, "pins": 40, "retained_bytes": 90 * 1024 * 1024})),
+                                 {"file_views": 4, "pins": 40, "retained_bytes": 90 * 1024 * 1024,
+                                  "states": {"layout": 4, "pending": 2}})),
             tick(2, 160.0, block({"qualifies": 2}, {},
-                                 {"file_views": 1, "pins": 3, "retained_bytes": 1024})),
+                                 {"file_views": 1, "pins": 3, "retained_bytes": 1024,
+                                  "states": {"layout": 1, "pending": 0}})),
         ]
         code, verdict = self.verdict_for(records, "--max-retained-bytes", str(64 * 1024 * 1024))
         self.assertEqual((code, verdict["verdict"]), (2, "NO-GO"))
         self.assertEqual(verdict["tally"]["registry_max"]["retained_bytes"], 90 * 1024 * 1024)
-        failed = {check["name"] for check in verdict["checks"] if check["ok"] is False}
-        self.assertIn("ceiling:retained_bytes", failed)
-        self.assertEqual(verdict["tally"]["states_max"], {"pending": 0, "layout": 0, "none": 0})
+        self.assertIn("ceiling:retained_bytes", self.failed(verdict))
+        self.assertEqual(verdict["tally"]["states_max"], {"pending": 2, "layout": 4, "none": 0})
+
+    def test_a_block_without_a_registry_refuses_instead_of_folding_a_zero(self):
+        # ``transfer_metrics`` omits the gauges when it could not read the registry at all, so a
+        # window whose ceiling was never measured cannot report that the ceiling held.
+        code, verdict = self.verdict_for([tick(1, 100.0, block({"qualifies": 5}, {}, None))])
+        self.assertEqual((code, verdict["verdict"]), (2, "NO-GO"))
+        self.assertIn("publish no registry", verdict["refused"])
+
+    def test_a_registry_in_only_some_ticks_refuses_because_the_window_spans_the_gap(self):
+        code, verdict = self.verdict_for([
+            tick(1, 100.0, block({"qualifies": 2}, {}, None)),
+            tick(2, 160.0, block({"qualifies": 5}, {})),
+        ])
+        self.assertEqual((code, verdict["verdict"]), (2, "NO-GO"))
+        self.assertIn("publish no registry", verdict["refused"])
 
     def test_runs_are_never_merged_across_a_restart(self):
         # Two processes each serving one qualified read: the window saw two, and each series stands
@@ -131,6 +169,11 @@ class TestFoldingIsNotSummation(LogCase):
         viewed = canary.tally(canary.fold_runs(records, None, None))
         self.assertEqual(viewed["runs"], 2)
         self.assertEqual(viewed["qualified"], 8)
+
+    def test_a_record_without_a_run_id_refuses_because_two_processes_cannot_be_told_apart(self):
+        records = [{"seq": 1, "logged_at": 100.0, "mp4_view": block({"qualifies": 4}, {})}]
+        _code, verdict = self.verdict_for(records)
+        self.assertIn("no run_id", verdict["refused"])
 
     def test_a_seq_hole_refuses_the_window_because_zeroes_cannot_be_proved(self):
         code, verdict = self.verdict_for([
@@ -156,6 +199,36 @@ class TestFoldingIsNotSummation(LogCase):
         self.assertEqual((code, verdict["verdict"]), (2, "NO-GO"))
         self.assertIn("cannot fall inside one run", verdict["refused"])
 
+    def test_a_reset_that_recovers_before_the_last_tick_still_refuses(self):
+        # Ends alone are not a monotonicity check: 4 -> 1 -> 9 never falls between the two ends the
+        # old fold subtracted, yet the tick that dipped discarded every failure the window booked
+        # before it.  A counter cumulative since process start cannot do this to a real process.
+        code, verdict = self.verdict_for([
+            tick(3, 100.0, block({"qualifies": 4, "role": 3}, {"veto": 3})),
+            tick(4, 160.0, block({"qualifies": 1, "role": 0}, {"veto": 0})),
+            tick(5, 220.0, block({"qualifies": 9, "role": 4}, {"veto": 4})),
+        ])
+        self.assertEqual((code, verdict["verdict"]), (2, "NO-GO"))
+        self.assertIn("fell from 4 to 1", verdict["refused"])
+
+    def test_a_reset_to_a_null_tick_refuses_because_the_baseline_was_a_measurement(self):
+        code, verdict = self.verdict_for([
+            tick(2, 100.0, block({"qualifies": 7}, {})),
+            tick(3, 160.0, None),
+        ])
+        self.assertEqual((code, verdict["verdict"]), (2, "NO-GO"))
+        self.assertIn("cannot fall inside one run", verdict["refused"])
+
+    def test_timestamps_running_backwards_refuse_because_the_order_is_not_the_process_s(self):
+        # ``seq`` orders the ticks; a ``logged_at`` that contradicts it means these records did not
+        # come from one process clock, so no subtraction between them means anything.
+        code, verdict = self.verdict_for([
+            tick(2, 200.0, block({"qualifies": 3}, {})),
+            tick(3, 100.0, block({"qualifies": 8}, {})),
+        ])
+        self.assertEqual((code, verdict["verdict"]), (2, "NO-GO"))
+        self.assertIn("logged_at runs backwards", verdict["refused"])
+
 
 class TestWindowSelection(LogCase):
     def test_since_and_until_exclude_ticks_outside_the_canary_window(self):
@@ -167,21 +240,32 @@ class TestWindowSelection(LogCase):
         self.assertEqual(code, 2)
         self.assertIn("cannot be bounded by a single sample", verdict["refused"])
 
-    def test_an_undated_record_cannot_be_placed_in_a_dated_window(self):
+    def test_an_undated_record_refuses_a_dated_window_instead_of_being_dropped(self):
+        # A silently dropped tick moves the baseline the window subtracts, and the failures booked
+        # in the dropped tick vanish with it.
         records = [{"run_id": "r", "seq": 1, "mp4_view": block({"qualifies": 5}, {})}]
         viewed = canary.tally(canary.fold_runs(records, 1.0, 2.0))
-        self.assertEqual(viewed["runs"], 0)
+        self.assertEqual(viewed["runs"], 1)
+        self.assertFalse(viewed["usable"])
         _code, verdict = self.verdict_for(records, "--since", "1", "--until", "2")
-        self.assertIn("no transfer_metrics records fall in this window", verdict["refused"])
+        self.assertIn("carry no logged_at", verdict["refused"])
 
-    def test_an_unparseable_line_is_counted_and_skipped(self):
+    def test_an_empty_window_says_so_rather_than_reading_zeroes_as_clean(self):
+        records = [tick(1, 100.0, block({"qualifies": 5}, {}))]
+        code, verdict = self.verdict_for(records, "--since", "900", "--until", "1000")
+        self.assertEqual((code, verdict["verdict"]), (2, "NO-GO"))
+        self.assertIn("no transfer_metrics records fall in this window", verdict["refused"])
+        self.assertIn("traffic", self.failed(verdict))
+
+    def test_an_unparseable_line_refuses_because_the_evidence_is_incomplete(self):
         path = self.dir / "resolver.log"
         path.write_text("transfer_metrics {not json\n"
                         + records_text([tick(1, 100.0, block({"qualifies": 2}, {}))]),
                         encoding="utf-8")
         code, verdict = self.verdict_for(str(path))
-        self.assertEqual(code, 0)
-        self.assertEqual(verdict["verdict"], "GO")
+        self.assertEqual((code, verdict["verdict"]), (2, "NO-GO"))
+        self.assertIn("complete-read", self.failed(verdict))
+        self.assertIn("not a readable", verdict["refused"])
 
     def test_a_release_without_the_view_field_is_an_absent_measurement(self):
         records = [{"run_id": "r", "seq": 1, "logged_at": 100.0, "cumulative": {}}]
@@ -197,6 +281,40 @@ class TestWindowSelection(LogCase):
         code, verdict = self.verdict_for(records)
         self.assertEqual((code, verdict["verdict"]), (2, "NO-GO"))
         self.assertIn("spans two releases", verdict["refused"])
+
+    def test_ticks_that_only_span_minutes_are_not_long_enough_to_promote_on(self):
+        # The counters are cumulative since process start: an operator promoting on asks whether the
+        # view held for hours, and six hours is the resolver's own lapse grace.
+        records = [
+            tick(1, 1_767_139_200.0, None),
+            tick(2, 1_767_139_260.0, block({"qualifies": 30}, {})),
+        ]
+        code, verdict = self.verdict_for(records, "--min-window-seconds",
+                                          str(canary.MIN_WINDOW_SECONDS))
+        self.assertEqual((code, verdict["verdict"]), (2, "NO-GO"))
+        self.assertIn("window", self.failed(verdict))
+        self.assertIn("too short to promote on", verdict["refused"])
+
+    def test_a_window_of_ticks_spanning_hours_clears_the_traffic_clause(self):
+        records = [
+            tick(1, 1_767_139_200.0, None),
+            tick(2, 1_767_139_200.0 + 7 * 3600, block({"qualifies": 30}, {})),
+        ]
+        code, verdict = self.verdict_for(records, "--min-window-seconds",
+                                          str(canary.MIN_WINDOW_SECONDS))
+        self.assertEqual((code, verdict["verdict"]), (0, "GO"))
+        self.assertIn("window", {check["name"] for check in verdict["checks"] if check["ok"]})
+
+    def test_a_run_that_measured_nothing_is_carried_as_a_cost_not_a_second_opinion(self):
+        # A busy clean process must not pay for a second one that declined every read it was asked.
+        records = [
+            tick(1, 100.0, block({"qualifies": 20, "role": 2}, {"registry-full": 1}), run_id="run-a"),
+            tick(1, 120.0, block({"qualifies": 0, "role": 40}, {}), run_id="run-b"),
+        ]
+        code, verdict = self.verdict_for(records, "--min-qualified", "1")
+        self.assertEqual((code, verdict["verdict"]), (2, "NO-GO"))
+        self.assertIn("per-run", self.failed(verdict))
+        self.assertIn("run-b: nothing qualified", self.observed(verdict, "per-run"))
 
 
 class TestVerdictClauses(LogCase):
@@ -224,15 +342,13 @@ class TestVerdictClauses(LogCase):
                 records = [tick(1, 100.0, block({"qualifies": 10}, {reason: 1, "layout-none": 2}))]
                 code, verdict = self.verdict_for(records)
                 self.assertEqual((code, verdict["verdict"]), (2, "NO-GO"))
-                failed = {check["name"] for check in verdict["checks"] if check["ok"] is False}
-                self.assertEqual(failed, {"safety"})
+                self.assertEqual(self.failed(verdict), {"safety"})
 
     def test_pressure_reasons_are_bounded_rather_than_banned(self):
         records = [tick(1, 100.0, block({"qualifies": 10}, {"build-busy": 6}))]
         code, verdict = self.verdict_for(records, "--max-pressure-share", "0.25")
         self.assertEqual((code, verdict["verdict"]), (2, "NO-GO"))
-        failed = {check["name"] for check in verdict["checks"] if check["ok"] is False}
-        self.assertIn("pressure", failed)
+        self.assertIn("pressure", self.failed(verdict))
         code, _verdict = self.verdict_for(records, "--max-pressure-share", "0.7")
         self.assertEqual(code, 0)
 
@@ -241,6 +357,44 @@ class TestVerdictClauses(LogCase):
         code, verdict = self.verdict_for(records)
         self.assertEqual((code, verdict["verdict"]), (2, "NO-GO"))
         self.assertIn("none were served under a view", verdict["refused"])
+
+    def test_a_window_of_ledger_failures_never_reads_as_served_views(self):
+        # ``binding-error`` and ``cancelled`` book no served bytes: the request failed.  Counting a
+        # qualified read that left the path with no answer as a served view is the false GO the
+        # booking fix exists to prevent.
+        for reason in canary.UNSERVED_REASONS:
+            with self.subTest(reason=reason):
+                records = [tick(1, 100.0, block({"qualifies": 10}, {reason: 10}))]
+                viewed = canary.tally(canary.fold_runs(records, None, None))
+                self.assertEqual(viewed["viewed"], 0)
+                self.assertEqual(viewed["unserved"], 10)
+                code, verdict = self.verdict_for(records)
+                self.assertEqual((code, verdict["verdict"]), (2, "NO-GO"))
+                self.assertIn("served", self.failed(verdict))
+
+    def test_a_cancelled_read_counts_as_pressure_and_leaves_the_stored_total_alone(self):
+        records = [tick(1, 100.0, block({"qualifies": 10}, {"cancelled": 3, "layout-none": 2}))]
+        viewed = canary.tally(canary.fold_runs(records, None, None))
+        self.assertEqual(viewed["stayed_stored"], 2)
+        self.assertEqual(viewed["viewed"], 5)
+        code, verdict = self.verdict_for(records, "--max-pressure-share", "0.2")
+        self.assertEqual((code, verdict["verdict"]), (2, "NO-GO"))
+
+    def test_a_probe_is_billed_once(self):
+        # A small probe is a qualify outcome *and* a raw entry for the same read; folding it into the
+        # stored total too would subtract the read twice and fail a healthy window.
+        records = [tick(1, 100.0, block({"qualifies": 5, "probe": 5}, {"probe": 5}))]
+        viewed = canary.tally(canary.fold_runs(records, None, None))
+        self.assertEqual((viewed["probes"], viewed["stayed_stored"], viewed["viewed"]),
+                         (5, 0, 5))
+        code, verdict = self.verdict_for(records)
+        self.assertEqual((code, verdict["verdict"]), (0, "GO"))
+
+    def test_a_deployment_that_refused_to_judge_proves_nothing(self):
+        records = [tick(1, 100.0, block({"qualifies": 8}, {"no-layout-module": 4, "veto": 1}))]
+        code, verdict = self.verdict_for(records)
+        self.assertEqual((code, verdict["verdict"]), (2, "NO-GO"))
+        self.assertIn("judged", self.failed(verdict))
 
     def test_a_raw_tally_above_the_qualify_tally_is_incoherent(self):
         records = [tick(1, 100.0, block({"qualifies": 2}, {"build-busy": 5}))]
@@ -261,8 +415,7 @@ class TestVerdictClauses(LogCase):
         _code, loose = self.verdict_for(records)
         self.assertEqual(loose["verdict"], "GO")
         _code, tight = self.verdict_for(records, "--max-pins", "4096", "--max-file-views", "4")
-        failed = {check["name"] for check in tight["checks"] if check["ok"] is False}
-        self.assertEqual(failed, {"ceiling:file_views", "ceiling:pins"})
+        self.assertEqual(self.failed(tight), {"ceiling:file_views", "ceiling:pins"})
 
     def test_the_unprovable_properties_are_always_named(self):
         _code, verdict = self.verdict_for([tick(1, 100.0, block({"qualifies": 5}, {}))])
@@ -271,48 +424,93 @@ class TestVerdictClauses(LogCase):
 
 
 class TestReportLinkage(LogCase):
-    def report(self, playback):
+    #: 2026-12-30T18:00Z .. 2026-12-31T06:00Z, the twelve-hour window the README's example asks for.
+    START = 1_798_653_600.0
+    END = 1_798_696_800.0
+
+    def report(self, playback, **extra):
+        body = {"playback_vs_prewarm": {"kinds": {"playback": playback}}}
+        body.update(extra)
         path = self.dir / "report.json"
-        path.write_text(json.dumps({"playback_prewarm_view": {"kinds": {"playback": playback}}}),
-                        encoding="utf-8")
+        path.write_text(json.dumps(body), encoding="utf-8")
         return str(path)
 
+    def good_report(self, playback, **extra):
+        return self.report(playback, window={
+            "start": "2026-12-30T18:00:00Z", "end": "2026-12-31T06:00:00Z", "hours": 12}, **extra)
+
+    def clean_row(self, **overrides):
+        row = {"events": 80, "overload_requests": 0, "cancelled_requests": 0,
+               "session_id_coverage": 0.97}
+        row.update(overrides)
+        for name in [key for key, value in row.items() if value is None]:
+            del row[name]
+        return row
+
     def good_records(self):
-        return [tick(1, 100.0, block({"qualifies": 12}, {"layout-none": 2},
-                                     {"file_views": 2, "pins": 9, "retained_bytes": 1024}))]
+        return [tick(1, self.START, block({"qualifies": 12}, {"layout-none": 2},
+                                          {"file_views": 2, "pins": 9, "retained_bytes": 1024})),
+                tick(2, self.START + 6 * 3600, block({"qualifies": 12}, {"layout-none": 2},
+                                                     {"file_views": 2, "pins": 9,
+                                                      "retained_bytes": 1024}))]
 
     def test_a_report_that_shows_nothing_delivered_vetoes_the_window(self):
-        path = self.report({"events": 0, "overload_requests": 0, "cancelled_requests": 0,
-                            "session_id_coverage": 1.0})
+        path = self.good_report(self.clean_row(events=0, session_id_coverage=1.0))
         code = self.run_tool(self.good_records(), "--report", path)
         self.assertEqual(code, 2)
 
     def test_an_overflowed_buffer_vetoes_the_window(self):
-        path = self.report({"events": 80, "overload_requests": 3, "cancelled_requests": 0,
-                            "session_id_coverage": 0.99})
+        path = self.good_report(self.clean_row(overload_requests=3))
         code = self.run_tool(self.good_records(), "--report", path)
         self.assertEqual(code, 2)
 
     def test_an_abandoned_stream_vetoes_the_window(self):
-        path = self.report({"events": 80, "overload_requests": 0, "cancelled_requests": 5,
-                            "session_id_coverage": 0.99})
+        path = self.good_report(self.clean_row(cancelled_requests=5))
         code = self.run_tool(self.good_records(), "--report", path)
         self.assertEqual(code, 2)
 
     def test_sessions_the_log_cannot_follow_vetoes_the_window(self):
         for coverage in (0.5, None):
             with self.subTest(coverage=coverage):
-                row = {"events": 80, "overload_requests": 0, "cancelled_requests": 0}
-                if coverage is not None:
-                    row["session_id_coverage"] = coverage
-                code = self.run_tool(self.good_records(), "--report", self.report(row))
+                row = self.clean_row(session_id_coverage=coverage)
+                code = self.run_tool(self.good_records(), "--report", self.good_report(row))
                 self.assertEqual(code, 2)
 
     def test_a_matching_report_makes_the_window_a_go(self):
-        path = self.report({"events": 80, "overload_requests": 0, "cancelled_requests": 0,
-                            "session_id_coverage": 0.97})
+        path = self.good_report(self.clean_row())
         code = self.run_tool(self.good_records(), "--report", path)
         self.assertEqual(code, 0)
+
+    def test_a_report_under_the_key_the_producer_does_not_write_is_refused(self):
+        # The linkage section is named by ``report_playback_measurement.py``; reading a key it never
+        # publishes silently drops the cross-check, which is how a tally became the only witness.
+        path = self.dir / "report.json"
+        path.write_text(json.dumps({"playback_prewarm_view": {
+            "kinds": {"playback": self.clean_row()}}}), encoding="utf-8")
+        _code, verdict = self.verdict_for(self.good_records(), "--report", str(path))
+        self.assertEqual(verdict["verdict"], "NO-GO")
+        self.assertIn("playback-linkage", self.failed(verdict))
+
+    def test_a_report_that_states_no_window_cannot_be_trusted_to_cover_the_tally(self):
+        path = self.report(self.clean_row())
+        _code, verdict = self.verdict_for(self.good_records(), "--report", path)
+        self.assertIn("playback-window", self.failed(verdict))
+
+    def test_a_report_whose_window_stops_short_of_the_tally_is_refused(self):
+        path = self.dir / "report.json"
+        path.write_text(json.dumps({
+            "playback_vs_prewarm": {"kinds": {"playback": self.clean_row()}},
+            "window": {"start": "2026-12-30T18:00:00Z", "end": "2026-12-30T20:00:00Z", "hours": 2},
+        }), encoding="utf-8")
+        _code, verdict = self.verdict_for(
+            self.good_records(), "--report", str(path),
+            "--since", str(self.START), "--until", str(self.END), "--min-window-seconds", "0")
+        self.assertIn("playback-window", self.failed(verdict))
+
+    def test_a_truncated_report_read_is_a_floor_and_cannot_clear_a_threshold(self):
+        path = self.good_report(self.clean_row(), row_counts={"playback": 5000, "truncated": True})
+        _code, verdict = self.verdict_for(self.good_records(), "--report", path)
+        self.assertIn("playback-window", self.failed(verdict))
 
     def test_a_report_without_the_playback_section_is_refused(self):
         path = self.dir / "report.json"
@@ -339,6 +537,7 @@ class TestRefusalsAreNotVerdicts(LogCase):
         # interpreted means "no window was read", and the two exit codes must not collide.
         good = self.write_log([tick(1, 100.0, block({"qualifies": 5}, {}))])
         self.assertEqual(self.call(("--metrics-log", good, "--max-pressure-share", "9")), 3)
+        self.assertEqual(self.call(("--metrics-log", good, "--min-window-seconds", "-1")), 3)
         self.assertEqual(self.call(("--metrics-log", good, "--since", "yesterday-ish")), 3)
         self.assertEqual(self.call(("--metrics-log", good, "--until", "100", "--since", "200")), 3)
         self.assertEqual(self.call(("--metrics-log", good, "--report", good)), 3)
@@ -352,7 +551,7 @@ class TestRefusalsAreNotVerdicts(LogCase):
     def test_the_json_is_written_and_nothing_else_is_created(self):
         path = self.write_log([tick(1, 100.0, block({"qualifies": 5}, {}))])
         out = self.dir / "nested-verdict.json"
-        self.call(("--metrics-log", path, "--json", str(out)))
+        self.call(("--metrics-log", path, "--json", str(out)) + NO_SPAN_FLOOR)
         self.assertEqual(sorted(p.name for p in self.dir.iterdir()),
                          ["nested-verdict.json", "resolver.log"])
         self.assertIn("verdict", json.loads(out.read_text(encoding="utf-8")))
@@ -392,7 +591,8 @@ class TestReadOnlyAndImports(unittest.TestCase):
 
 
 class TestMirrorsTheProducingVocabularies(unittest.TestCase):
-    """The reason tables and ceilings are copies; a drift must fail here, not in a canary window."""
+    """The reason tables, ceilings and report keys are copies; a drift must fail here, not in a
+    canary window that quietly stopped reading one side."""
 
     def literal(self, source, name):
         import ast
@@ -409,6 +609,37 @@ class TestMirrorsTheProducingVocabularies(unittest.TestCase):
                 value = value.args[0]
             return ast.literal_eval(value)
         self.fail(f"{name} is no longer assigned in the source")
+
+    def subscript_names(self, source, owner):
+        """Every ``owner["key"] = ...`` assignment target in a file."""
+        import ast
+
+        tree = ast.parse(source)
+        found = set()
+        for node in ast.walk(tree):
+            if not isinstance(node, ast.Assign):
+                continue
+            for target in node.targets:
+                if (isinstance(target, ast.Subscript) and isinstance(target.value, ast.Name)
+                        and target.value.id == owner and isinstance(target.slice, ast.Constant)
+                        and isinstance(target.slice.value, str)):
+                    found.add(target.slice.value)
+        return found
+
+    def dict_keys(self, source, function):
+        """Every string key of any dict literal built inside one function."""
+        import ast
+
+        for node in ast.walk(ast.parse(source)):
+            if not isinstance(node, ast.FunctionDef) or node.name != function:
+                continue
+            found = set()
+            for inner in ast.walk(node):
+                if isinstance(inner, ast.Dict):
+                    found.update(key.value for key in inner.keys
+                                 if isinstance(key, ast.Constant) and isinstance(key.value, str))
+            return found
+        return set()
 
     def number(self, text):
         # Constants are written as products and shifts (96 * 1024 * 1024, 1 << 16) in the source,
@@ -457,12 +688,41 @@ class TestMirrorsTheProducingVocabularies(unittest.TestCase):
             with self.subTest(file=relative):
                 self.assertEqual(set(canary.RAW_REASONS), set(self.literal(source, name)))
 
-    def test_every_reason_is_classified_as_safety_or_pressure_or_benign(self):
-        covered = set(canary.SAFETY_REASONS) | set(canary.PRESSURE_REASONS)
-        self.assertLessEqual(covered, set(canary.RAW_REASONS))
-        self.assertTrue(set(canary.RAW_REASONS) - covered,
-                        "a reason nobody classified would be invisible in the verdict")
+    def test_every_reason_lands_in_exactly_one_outcome_and_a_known_judgement(self):
+        outcomes = [set(names) for names in canary.OUTCOME_BUCKETS]
+        for index, left in enumerate(outcomes):
+            for right in outcomes[index + 1:]:
+                self.assertFalse(left & right, f"{sorted(left & right)} is two outcomes at once")
+        self.assertEqual(set(canary.RAW_REASONS), set().union(*outcomes),
+                         "a reason with no outcome would fall into the stored total by subtraction")
         self.assertFalse(set(canary.SAFETY_REASONS) & set(canary.PRESSURE_REASONS))
+        self.assertFalse(set(canary.UNJUDGED_REASONS) & set(canary.SAFETY_REASONS))
+        for axis in (canary.SAFETY_REASONS, canary.PRESSURE_REASONS, canary.UNJUDGED_REASONS):
+            self.assertLessEqual(set(axis), set(canary.RAW_REASONS))
+        self.assertNotIn(canary.PROBE_REASON, canary.SAFETY_REASONS)
+        self.assertNotIn(canary.PROBE_REASON, canary.PRESSURE_REASONS)
+
+    def test_the_report_shape_is_the_one_the_producer_publishes(self):
+        # The linkage clause is a reader of another tool's JSON.  Every name it reaches for is
+        # mirrored here, because a renamed key drops the cross-check and leaves the tally as the
+        # only witness of a promotion.  ``tests/test_p0view60_acceptance.py`` calls the real
+        # producer end to end; this fails in a sandbox that mounts no project code.
+        producer = source_of("tools/report_playback_measurement.py")
+        consumer = source_of("resolver/playback_measurement.py")
+        if producer is None or consumer is None:
+            self.skipTest("report sources not reachable")
+        self.assertIn(canary.REPORT_SECTION, self.subscript_names(producer, "report"),
+                      "the canary reads a section the report no longer publishes")
+        section = self.dict_keys(producer, "playback_prewarm_view")
+        self.assertIn("kinds", section)
+        self.assertLessEqual({"events", "overload_requests", "cancelled_requests",
+                              "session_id_coverage"}, section,
+                             "the canary reads these from the report's per-kind playback row")
+        window = self.dict_keys(consumer, "build_report")
+        self.assertIn("window", window, "the report stopped stating the window it measured")
+        self.assertLessEqual({"start", "end"}, window, "the canary parses report.window.start/end")
+        self.assertIn("row_counts", self.subscript_names(consumer, "report"),
+                      "truncation is read from row_counts; the report stopped publishing it")
 
     def test_the_ceiling_defaults_are_the_registrys_own(self):
         source = source_of("resolver/playback_view.py")
@@ -474,22 +734,43 @@ class TestMirrorsTheProducingVocabularies(unittest.TestCase):
         self.assertEqual(canary.MAX_FILE_VIEWS, high_files)
         self.assertEqual(canary.MAX_PINS, high_pins)
 
+    def test_the_minimum_window_is_the_lapse_grace_the_resolver_promises(self):
+        source = source_of("resolver/playback_view.py")
+        if source is None:
+            self.skipTest("resolver sources not reachable")
+        match = None
+        import re
+
+        match = re.search(r"^LAPSE_GRACE_SECONDS\s*=\s*([0-9*\s]+)$", source, re.MULTILINE)
+        self.assertIsNotNone(match, "the view's lapse grace is no longer a plain constant")
+        self.assertEqual(canary.MIN_WINDOW_SECONDS, self.number(match.group(1)),
+                         "a window shorter than the grace cannot show a binding expiring")
+
 
 class TestDemoSelfCheck(unittest.TestCase):
+    def thresholds(self):
+        return {
+            "max_retained_bytes": canary.MAX_RETAINED_BYTES,
+            "max_file_views": canary.MAX_FILE_VIEWS,
+            "max_pins": canary.MAX_PINS,
+            "max_pressure_share": 0.25,
+            "min_qualified": 1,
+            "min_window_seconds": canary.MIN_WINDOW_SECONDS,
+        }
+
     def test_the_demo_window_is_a_go_and_is_folded_from_the_documented_lines(self):
         records = canary.demo_records()
         self.assertEqual(records[0]["mp4_view"], None,
                          "the demo must show the null-then-block shape a real ON tick has")
         viewed = canary.tally(canary.fold_runs(records, None, None))
         self.assertEqual(viewed["qualified"], 48)
-        self.assertEqual(viewed["viewed"], 36)
-        verdict = canary.build_verdict(viewed, {
-            "max_retained_bytes": canary.MAX_RETAINED_BYTES,
-            "max_file_views": canary.MAX_FILE_VIEWS,
-            "max_pins": canary.MAX_PINS,
-            "max_pressure_share": 0.25,
-            "min_qualified": 1,
-        }, None)
+        # 12 raw entries, one of them the probe that the qualify side already counted: the probe
+        # leaves the stored total alone, so 37 reads were served under a view and not 36.
+        self.assertEqual(viewed["probes"], 1)
+        self.assertEqual(viewed["stayed_stored"], 11)
+        self.assertEqual(viewed["viewed"], 37)
+        self.assertEqual(len(viewed["per_run"]), 2)
+        verdict = canary.build_verdict(viewed, self.thresholds(), None)
         self.assertEqual(verdict["verdict"], "GO")
 
     def test_the_demo_lines_parse_through_the_real_reader(self):
@@ -500,6 +781,12 @@ class TestDemoSelfCheck(unittest.TestCase):
             records, stats = canary.iter_metric_lines([str(path)])
         self.assertEqual(stats["bad_lines"], 0)
         self.assertEqual(len(records), len(canary.demo_lines()))
+
+    def test_the_demo_verdict_comes_out_of_the_real_command_line(self):
+        # The README tells an operator to run ``--demo`` as a self-check of these rules, so it has to
+        # pass with the shipped defaults rather than a test's patched thresholds.
+        with contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(canary.main(("--demo",)), 0)
 
 
 if __name__ == "__main__":

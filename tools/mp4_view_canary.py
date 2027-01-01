@@ -28,14 +28,25 @@ Folding rules, because the two halves of the block are different kinds of number
   reads from before the window).  A tick whose block is ``null`` is a known zero and serves as a
   baseline: that is exactly the shape the producing code uses for "nothing booked yet".  Restarted
   processes stay separated by ``run_id``, and a run whose ``seq`` has a hole contributes nothing,
-  because a window with missing ticks cannot prove a counter is zero.
+  because a window with missing ticks cannot prove a counter is zero.  Because those counters are
+  the only witness, every adjacent tick pair is checked for monotonicity and not just the two ends:
+  a reset inside one ``run_id`` would otherwise lower the number the verdict is built from, and a
+  booked failure would disappear with it.
 * ``registry`` gauges (``retained_bytes``, ``file_views``, ``pins``) are instantaneous, so no
   subtraction describes them: the window keeps their maximum, since the budget question is "did it
-  ever exceed" — which a final sample answers badly and a sum answers falsely.
+  ever exceed" — which a final sample answers badly and a sum answers falsely.  A measured block
+  that publishes no ``registry`` object is refused rather than folded as a zero, because the
+  producing code omits that key exactly when it could not read the registry at all.
+* a read the gate classified as ``probe`` is not a ``qualifies`` read, so the ``probe`` entry on the
+  raw side never subtracts from ``qualified``; and ``binding-error``/``cancelled`` booked no served
+  bytes at all, so they leave ``viewed`` rather than inflating it.  ``viewed`` is therefore
+  ``qualifies - stored-after-qualification - unserved``, which is the only reading under which a
+  window of ledger failures cannot score as a served view.
 
 What the block proves and what it cannot.  It can show that reads qualified, that views were served
-(``qualifies`` minus the booked ``raw`` reasons, i.e. qualified reads that still stayed on the
-stored file), that the safety-named failures never fired, and that the ceilings held.  It cannot
+(``qualifies`` minus the raw entries that name a stored answer, i.e. qualified reads that still
+stayed on the stored file, and minus the ones that left the path with no bytes at all), that the
+safety-named failures never fired, and that the ceilings held.  It cannot
 show that a single response stayed inside one representation, that a session survived a process
 restart on the same digest, or that the rewritten sample table interleaves correctly — those are
 properties of the code, proven in ``tests/test_p0view60_acceptance.py``, and this tool prints them
@@ -70,7 +81,7 @@ RAW_REASONS = (
     "layout-error", "layout-none", "head-length-drift", "layout-invalid",
     "tail-busy", "tail-error", "tail-refused", "tail-read", "tail-budget",
     "tail-timeout", "tail-aborted", "tail-loop-closed", "tail-unverified",
-    "tail-head-drift", "other",
+    "tail-head-drift", "binding-error", "cancelled", "other",
 )
 
 #: Each of these names means the mechanism reached for something it must not: an exception inside
@@ -81,7 +92,8 @@ RAW_REASONS = (
 #: exists to catch.
 SAFETY_REASONS = (
     "select-exception", "pin-refused", "layout-error", "layout-invalid",
-    "head-length-drift", "tail-unverified", "tail-head-drift",
+    "head-length-drift", "tail-unverified", "tail-head-drift", "tail-error",
+    "tail-read", "binding-error", "other",
 )
 #: These name capacity and timing, not correctness: the file stayed stored because the registry,
 #: the build slots or this session's wait budget said no.  Expected to be non-zero under load, so
@@ -91,6 +103,41 @@ PRESSURE_REASONS = (
     "veto", "tail-busy", "tail-budget", "tail-timeout", "tail-aborted",
     "tail-loop-closed",
 )
+#: A read that left the view path with no bytes at all.  ``binding-error`` is a durable binding the
+#: fail-closed store could not reproduce (the request failed), ``cancelled`` is the reader giving up
+#: while the decision was in flight.  Neither served a view and neither served the stored file, so
+#: subtracting them from ``qualifies`` as if they were stored answers would be wrong in both
+#: directions — they are removed from ``qualified`` before ``viewed`` is derived.
+UNSERVED_REASONS = ("binding-error", "cancelled")
+#: The read could not be judged because of this deployment rather than this file: no layout module,
+#: no block size.  A window full of these measured a misconfiguration, so it proves nothing.
+UNJUDGED_REASONS = ("no-layout-module", "no-block-size")
+#: A small probe is classified as ``probe`` on the qualify side and booked as ``probe`` on the raw
+#: side for the *same* read.  Folding it into the stored total would bill one read twice and turn a
+#: probe-heavy window into a false NO-GO.
+PROBE_REASON = "probe"
+#: Everything else: the read qualified and was answered from the stored file, for a reason that is
+#: this file's shape or this moment's capacity rather than a defect.  Expected under normal traffic.
+STORED_OUTCOME_REASONS = (
+    "pinned-identity", "no-blocks", "declined", "head-over-request", "head-unavailable",
+    "head-beyond-eof", "head-over-budget", "head-shape", "layout-none", "tail-refused",
+    "registry-full", "pending-abandoned", "pending-other", "build-busy", "veto",
+    "tail-busy", "tail-budget", "tail-timeout", "tail-aborted", "tail-loop-closed",
+    "no-layout-module", "no-block-size", "pin-refused", "select-exception", "layout-error",
+    "layout-invalid", "head-length-drift", "tail-error", "tail-read", "tail-unverified",
+    "tail-head-drift", "other",
+)
+#: The outcome axis: what happened to the read.  These three partition ``RAW_REASONS`` — the tests
+#: prove it, because a name in none of them would fall into the stored total by subtraction and read
+#: as a benign decline.  The judgement axes above (safety, pressure, unjudged) are a separate axis:
+#: they say how a verdict weighs a name, not which bytes the client got.
+OUTCOME_BUCKETS = (STORED_OUTCOME_REASONS, UNSERVED_REASONS, (PROBE_REASON,))
+
+#: The report key ``report_playback_measurement.py`` publishes its per-kind linkage under, and the
+#: window/truncation facts that key must carry before it can cross-check a tally.
+REPORT_SECTION = "playback_vs_prewarm"
+#: The report's own read is bounded, and a bounded read is a floor: it cannot clear a threshold.
+REPORT_WINDOW_TOLERANCE_SECONDS = 60.0
 
 #: The registry's own ceilings in ``resolver/playback_view.py``.  The defaults here are those
 #: ceilings, mirrored so a drift fails a test; passing the deployment's configured ``MP4_VIEW_MAX_*``
@@ -98,6 +145,13 @@ PRESSURE_REASONS = (
 MAX_RETAINED_BYTES = 96 * 1024 * 1024
 MAX_FILE_VIEWS = 64
 MAX_PINS = 65536
+
+#: How long a window of ticks must span to promote on.  The counters are cumulative since process
+#: start, so a five-minute ON window shows what five minutes of traffic did; the durability that
+#: actually worries an operator (lapse grace, pinned views across a seek, the registry under a real
+#: working set) has a timescale of hours.  ``LAPSE_GRACE_SECONDS`` in the resolver is six hours, and
+#: a window shorter than that cannot show a binding expiring at all.
+MIN_WINDOW_SECONDS = 6 * 3600
 
 #: The registry gauges the ceilings are read from; a view is ``layout`` once its header is decided,
 #: ``pending`` while a build is in flight, ``none`` once the file was settled as stored.
@@ -171,17 +225,30 @@ def iter_metric_lines(paths: Iterable[str]) -> tuple[list[dict], dict]:
     return records, stats
 
 
-def _in_window(record: dict, since: Optional[float], until: Optional[float]) -> bool:
-    if since is None and until is None:
-        return True
+def _stamp_of(record: dict) -> Optional[float]:
     stamp = record.get("logged_at")
-    if not isinstance(stamp, (int, float)):
-        return False  # an undated record cannot be placed in a dated window
+    if isinstance(stamp, bool) or not isinstance(stamp, (int, float)):
+        return None
+    return float(stamp)
+
+
+def _placement(record: dict, since: Optional[float], until: Optional[float]) -> str:
+    """``in``, ``out`` or ``undated``: where one record sits against the requested window.
+
+    ``undated`` is its own answer because a record the window cannot place must not be dropped in
+    silence: losing the tick that carries a booked failure removes it from the verdict instead of
+    reporting it.
+    """
+    if since is None and until is None:
+        return "in"
+    stamp = _stamp_of(record)
+    if stamp is None:
+        return "undated"
     if since is not None and stamp < since:
-        return False
+        return "out"
     if until is not None and stamp > until:
-        return False
-    return True
+        return "out"
+    return "in"
 
 
 # --------------------------------------------------------------------------- folding
@@ -237,6 +304,8 @@ def _new_run() -> dict:
     return {
         "seqs": [], "samples": [], "ticks": 0, "absent_ticks": 0, "malformed": None,
         "gauges": dict.fromkeys(GAUGE_KEYS, 0), "states": dict.fromkeys(STATE_KEYS, 0),
+        "blocks": 0, "gauged": 0, "undated": 0, "unnamed": False,
+        "at_min": None, "at_max": None,
     }
 
 
@@ -251,6 +320,10 @@ def _fold_record(state: dict, record: dict) -> None:
     if seq is not None:
         state["seqs"].append(seq)
     state["ticks"] += 1
+    logged_at = _stamp_of(record)
+    if logged_at is not None:
+        state["at_min"] = logged_at if state["at_min"] is None else min(state["at_min"], logged_at)
+        state["at_max"] = logged_at if state["at_max"] is None else max(state["at_max"], logged_at)
     kind, block = _tick(record)
     if kind == "absent":
         state["absent_ticks"] += 1
@@ -265,11 +338,13 @@ def _fold_record(state: dict, record: dict) -> None:
         except ValueError as exc:
             state["malformed"] = str(exc)
             return
-        _note_extrema(block, state["gauges"], state["states"])
-    logged_at = record.get("logged_at")
+        state["blocks"] += 1
+        if isinstance(block.get("registry"), dict):
+            state["gauged"] += 1
+            _note_extrema(block, state["gauges"], state["states"])
     state["samples"].append({
         "seq": seq if seq is not None else 0,
-        "at": logged_at if isinstance(logged_at, (int, float)) else 0.0,
+        "at": logged_at if logged_at is not None else 0.0,
         "qualify": counters["qualify"], "raw": counters["raw"], "real": kind == "block",
     })
 
@@ -278,9 +353,16 @@ def fold_runs(records: list[dict], since: Optional[float], until: Optional[float
     """Per ``run_id`` in the window: window-scoped counters, gauge maxima, series integrity."""
     runs: dict[str, dict] = {}
     for record in records:
-        if not _in_window(record, since, until):
+        placed = _placement(record, since, until)
+        if placed == "out":
             continue
-        state = runs.setdefault(str(record.get("run_id") or "?"), _new_run())
+        name = str(record.get("run_id") or "")
+        state = runs.setdefault(name or "?", _new_run())
+        if not name:
+            state["unnamed"] = True
+        if placed == "undated":
+            state["undated"] += 1
+            continue
         _fold_record(state, record)
     for state in runs.values():
         state["samples"].sort(key=lambda item: (item["seq"], item["at"]))
@@ -297,7 +379,39 @@ def series_problem(run: dict) -> Optional[str]:
     if seqs[-1] - seqs[0] + 1 != len(seqs):
         return (f"seq hole between {seqs[0]} and {seqs[-1]} ({len(seqs)} of "
                 f"{seqs[-1] - seqs[0] + 1} ticks present)")
+    stamps = [item["at"] for item in run["samples"] if item["at"]]
+    if any(later < earlier for earlier, later in zip(stamps, stamps[1:])):
+        return "logged_at runs backwards inside one run (the ticks are not the process's own order)"
     return None
+
+
+def _falls_within(field: str, name: str, samples: list[dict]) -> str:
+    """Why one counter name is not a since-start series, or ``""`` when every tick agrees with it."""
+    previous = 0
+    for sample in samples:
+        value = sample[field].get(name, 0)
+        if value < previous:
+            return (f"{field}.{name} fell from {previous} to {value} at seq {sample['seq']}: a "
+                    "since-start counter cannot fall inside one run")
+        previous = value
+    return ""
+
+
+def _monotonic(samples: list[dict]) -> str:
+    """Every counter name, against every adjacent tick pair — not just the two ends of the window.
+
+    The ends alone are not enough: a tick that resets in the middle and climbs back above its own
+    baseline hides the reset, and the failure the reset erased was booked in the tick that vanished.
+    A ``null`` tick after a block is the same defect wearing a different face, and folds to zero for
+    every name, so it is caught here too.
+    """
+    for field in ("qualify", "raw"):
+        names = {name for sample in samples for name in sample[field]}
+        for name in sorted(names):
+            problem = _falls_within(field, name, samples)
+            if problem:
+                return problem
+    return ""
 
 
 def _diff_field(field: str, base: dict[str, int], end: dict[str, int]) -> tuple[dict[str, int], str]:
@@ -316,6 +430,23 @@ def _diff_field(field: str, base: dict[str, int], end: dict[str, int]) -> tuple[
     return settled, ""
 
 
+def _bounded_difference(samples: list[dict]) -> tuple[dict[str, int], dict[str, int], str]:
+    """The window's two sides, taken between the ends of an already monotonic tick series."""
+    first, last = samples[0], samples[-1]
+    if first["seq"] == 1:
+        return dict(last["qualify"]), dict(last["raw"]), ""
+    if len(samples) == 1:
+        return {}, {}, (f"one tick only (seq {first['seq']}), and it is not the process's first: "
+                        "a since-start counter cannot be bounded by a single sample")
+    settled: dict[str, dict[str, int]] = {}
+    for field in ("qualify", "raw"):
+        side, problem = _diff_field(field, first[field], last[field])
+        if problem:
+            return {}, {}, problem
+        settled[field] = side
+    return settled["qualify"], settled["raw"], ""
+
+
 def window_counters(run: dict) -> tuple[dict[str, int], dict[str, int], bool, str]:
     """This run's window ``(qualify, raw)``, whether it measured anything, and why it may not bound.
 
@@ -323,38 +454,51 @@ def window_counters(run: dict) -> tuple[dict[str, int], dict[str, int], bool, st
     cumulative), so a window that reaches it needs no baseline subtracted.  A window that starts
     later does, and a window holding one such tick bounds nothing: it is refused rather than
     reported as a zero, because a since-start counter says nothing about the interval around it.
+    Either way the whole tick series has to be monotonic first: taking the last sample of a run whose
+    counters reset mid-window would silently discard the failures the earlier samples booked.
     """
     samples = run["samples"]
     if not samples or not any(item["real"] for item in samples):
         return {}, {}, False, ""
-    first, last = samples[0], samples[-1]
-    if first["seq"] == 1:
-        return dict(last["qualify"]), dict(last["raw"]), True, ""
-    if len(samples) == 1:
-        return {}, {}, True, (f"one tick only (seq {first['seq']}), and it is not the process's "
-                              "first: a since-start counter cannot be bounded by a single sample")
-    qualify, problem = _diff_field("qualify", first["qualify"], last["qualify"])
+    falling = _monotonic(samples)
+    if falling:
+        return {}, {}, True, falling
+    qualify, raw, problem = _bounded_difference(samples)
+    return qualify, raw, True, problem
+
+
+def _series_problems(run_id: str, run: dict) -> list[str]:
+    """Why this run's ticks cannot carry a verdict at all, in the order the fold meets them."""
+    label = f"run {run_id}"
+    problems: list[str] = []
+    if run["unnamed"]:
+        problems.append(f"{label}: a record carries no run_id, so two processes cannot be told "
+                        "apart and their since-start counters cannot be subtracted")
+    if run["malformed"]:
+        problems.append(f"{label}: {run['malformed']}")
+    if run["undated"]:
+        problems.append(f"{label}: {run['undated']} record(s) carry no logged_at, so a dated window "
+                        "cannot place them (a dropped tick moves the baseline it subtracts)")
+    problem = series_problem(run) if run["ticks"] else ""
     if problem:
-        return {}, {}, True, problem
-    raw, problem = _diff_field("raw", first["raw"], last["raw"])
-    if problem:
-        return {}, {}, True, problem
-    return qualify, raw, True, ""
+        problems.append(f"{label}: {problem}")
+    if run["ticks"] and run["absent_ticks"] == run["ticks"]:
+        problems.append(f"{label}: none of its {run['ticks']} tick(s) published a {VIEW_KEY} field "
+                        "(a release older than the view tally) — an absent measurement, not a zero")
+    elif run["absent_ticks"]:
+        problems.append(f"{label}: {run['absent_ticks']} of {run['ticks']} tick(s) carry no "
+                        f"{VIEW_KEY} field, so this window spans two releases")
+    if run["blocks"] != run["gauged"]:
+        problems.append(f"{label}: {run['blocks'] - run['gauged']} of {run['blocks']} view block(s) "
+                        "publish no registry, so the ceilings were never read here")
+    return problems
 
 
 def _fold_one_run(run_id: str, run: dict) -> tuple[dict, str]:
     """One run's contribution to the window, or the reason the whole verdict is unusable."""
-    if run["malformed"]:
-        return {}, f"run {run_id}: {run['malformed']}"
-    problem = series_problem(run) or ""
-    if problem:
-        return {}, f"run {run_id}: {problem}"
-    if run["ticks"] and run["absent_ticks"] == run["ticks"]:
-        return {}, (f"run {run_id}: none of its {run['ticks']} tick(s) published a {VIEW_KEY} "
-                    "field (a release older than the view tally) — an absent measurement, not a zero")
-    if run["absent_ticks"]:
-        return {}, (f"run {run_id}: {run['absent_ticks']} of {run['ticks']} tick(s) carry no "
-                    f"{VIEW_KEY} field, so this window spans two releases")
+    problems = _series_problems(run_id, run)
+    if problems:
+        return {}, "; ".join(problems)
     qualify, raw, measured, bounded = window_counters(run)
     if bounded:
         return {}, f"run {run_id}: {bounded}"
@@ -364,43 +508,101 @@ def _fold_one_run(run_id: str, run: dict) -> tuple[dict, str]:
         "raw": raw,
         "gauges": dict(run["gauges"]),
         "states": dict(run["states"]),
+        "at_min": run["at_min"],
+        "at_max": run["at_max"],
     }, ""
+
+
+def _split_raw(raw: dict[str, int]) -> tuple[int, int, int]:
+    """``(stayed_stored, unserved, probes)``: the three things a raw entry can have been."""
+    unserved = sum(raw.get(name, 0) for name in UNSERVED_REASONS)
+    probes = raw.get(PROBE_REASON, 0)
+    return sum(raw.values()) - unserved - probes, unserved, probes
+
+
+def _pressure_total(raw: dict[str, int]) -> int:
+    """Raw entries naming capacity or timing, with the reads the viewer gave up on."""
+    return sum(raw.get(name, 0) for name in PRESSURE_REASONS) + raw.get("cancelled", 0)
+
+
+def _unjudged_total(raw: dict[str, int]) -> int:
+    return sum(raw.get(name, 0) for name in UNJUDGED_REASONS)
+
+
+def _run_entry(folded: dict) -> dict:
+    """One measured process on its own terms, so a busy run cannot cover for a broken one."""
+    stayed, unserved, probes = _split_raw(folded["raw"])
+    qualified = folded["qualify"].get("qualifies", 0)
+    return {
+        "raw": dict(folded["raw"]),
+        "qualified": qualified,
+        "stayed_stored": stayed,
+        "unserved": unserved,
+        "probes": probes,
+        "viewed": qualified - stayed - unserved,
+        "gauges": dict(folded["gauges"]),
+        "measured": bool(folded["measured"]),
+        "at_min": folded["at_min"],
+        "at_max": folded["at_max"],
+    }
+
+
+def _merge(target: dict[str, int], extra: dict[str, int]) -> None:
+    for name, count in extra.items():
+        target[name] = target.get(name, 0) + count
+
+
+def _folded_runs(runs: dict) -> tuple[list[tuple[str, dict]], list[str]]:
+    """Every run the window can trust, plus the reasons the rest of them cannot be read at all."""
+    usable: list[tuple[str, dict]] = []
+    reasons: list[str] = []
+    for run_id, run in sorted(runs.items()):
+        folded, problem = _fold_one_run(run_id or "?", run)
+        if problem:
+            reasons.append(problem)
+            continue
+        usable.append((run_id or "?", folded))
+    return usable, reasons
 
 
 def tally(runs: dict[str, dict]) -> dict:
     """The window's single statement about the view path, folded across runs."""
+    usable, reasons = _folded_runs(runs)
     qualify: dict[str, int] = {}
     raw: dict[str, int] = {}
     gauges = dict.fromkeys(GAUGE_KEYS, 0)
     states = dict.fromkeys(STATE_KEYS, 0)
-    reasons: list[str] = []
-    measured_runs = 0
-    unmeasured_runs = 0
-    for run_id, run in sorted(runs.items()):
-        folded, problem = _fold_one_run(run_id, run)
-        if problem:
-            reasons.append(problem)
-            continue
-        if not folded.get("measured"):
+    detail: dict[str, dict] = {}
+    measured_runs = unmeasured_runs = 0
+    for run_id, folded in usable:
+        entry = _run_entry(folded)
+        detail[run_id] = entry
+        if not entry["measured"]:
             unmeasured_runs += 1
             continue
         measured_runs += 1
-        for name, count in folded["qualify"].items():
-            qualify[name] = qualify.get(name, 0) + count
-        for name, count in folded["raw"].items():
-            raw[name] = raw.get(name, 0) + count
+        _merge(qualify, folded["qualify"])
+        _merge(raw, folded["raw"])
         for key in gauges:
             gauges[key] = max(gauges[key], folded["gauges"][key])
         for name, value in folded["states"].items():
             states[name] = max(states.get(name, 0), value)
-    return _summarise(runs, qualify, raw, gauges, states, reasons,
+    return _summarise(runs, qualify, raw, gauges, states, reasons, detail,
                       measured_runs, unmeasured_runs)
 
 
+def _window_seconds(detail: dict[str, dict]) -> Optional[float]:
+    """How long the ticks this window actually read span, or ``None`` when they carry no clock."""
+    starts = [entry["at_min"] for entry in detail.values() if entry["at_min"] is not None]
+    ends = [entry["at_max"] for entry in detail.values() if entry["at_max"] is not None]
+    return max(ends) - min(starts) if starts and ends else None
+
+
 def _summarise(runs: dict, qualify: dict, raw: dict, gauges: dict, states: dict,
-               reasons: list[str], measured_runs: int, unmeasured_runs: int) -> dict:
+               reasons: list[str], detail: dict, measured_runs: int,
+               unmeasured_runs: int) -> dict:
     qualified = qualify.get("qualifies", 0)
-    stayed = sum(raw.values())
+    stayed, unserved, probes = _split_raw(raw)
     return {
         "usable": not reasons,
         "reasons": reasons,
@@ -413,10 +615,15 @@ def _summarise(runs: dict, qualify: dict, raw: dict, gauges: dict, states: dict,
         "unknown_raw_reasons": sorted(set(raw) - set(RAW_REASONS)),
         "gauges": gauges,
         "states": states,
+        "per_run": detail,
+        "window_seconds": _window_seconds(detail),
         "qualified": qualified,
         "classified": sum(qualify.values()),
+        "probes": probes,
+        "unserved": unserved,
+        "unjudged": _unjudged_total(raw),
         "stayed_stored": stayed,
-        "viewed": qualified - stayed,
+        "viewed": qualified - stayed - unserved,
     }
 
 
@@ -429,6 +636,9 @@ def _check(name: str, ok: Optional[bool], observed: str, required: str) -> dict:
 def _measurement_checks(viewed: dict, checks: list[dict]) -> str:
     """Does this window describe the view path at all, and did anything qualify?"""
     if not viewed["runs"]:
+        checks.append(_check(
+            "traffic", False, "no transfer_metrics record falls in this window",
+            "at least one tick of a run that measured the path"))
         return "no transfer_metrics records fall in this window"
     if viewed["measured_runs"] == 0:
         checks.append(_check(
@@ -456,14 +666,70 @@ def _gate_checks(viewed: dict, thresholds: dict, checks: list[dict]) -> str:
         f">= {thresholds['min_qualified']}"))
     if not ok:
         return "no read qualified in this window, so no view was ever served"
-    coherent = viewed["stayed_stored"] <= viewed["qualified"]
+    billed = viewed["stayed_stored"] + viewed["unserved"]
+    coherent = billed <= viewed["qualified"]
     checks.append(_check(
         "tally-coherent", coherent,
-        f"raw total={viewed['stayed_stored']} against qualifies={viewed['qualified']}",
-        "every stored-after-qualification read is also a qualified read"))
+        f"stored total={viewed['stayed_stored']} + unserved={viewed['unserved']} against "
+        f"qualifies={viewed['qualified']} (the {viewed['probes']} probe read(s) are booked on the "
+        "qualify side and are not billed twice)",
+        "every read that qualified and did not serve a view is accounted for once"))
     if not coherent:
         return ("the raw tally exceeds the qualify tally: the two halves of the block cannot "
                 "describe the same window")
+    return ""
+
+
+def _traffic_checks(viewed: dict, thresholds: dict, checks: list[dict]) -> str:
+    """Was this window long enough, and busy enough on its own, to promote on?"""
+    span = viewed["window_seconds"]
+    required = thresholds["min_window_seconds"]
+    observed = "no dated tick in the window" if span is None else f"{span:.0f}s of ticks"
+    ok = span is not None and span >= required
+    checks.append(_check("window", ok, observed, f">= {required:.0f}s"))
+    if not ok:
+        return (f"the window spans {observed}, too short to promote on: a since-start counter read "
+                "over minutes says nothing about an operator's hours")
+    return ""
+
+
+def _run_sentence(run_id: str, entry: dict, thresholds: dict) -> str:
+    """Why this one process would not pass on its own, or ``""`` when it would.
+
+    The ceilings are not re-asked here: the window's registry maxima are taken across runs, so a run
+    that fits them fits the aggregate and one that does not is already named by ``ceiling:*``.
+    """
+    if not entry["measured"]:
+        return ""
+    if entry["qualified"] <= 0:
+        return f"{run_id}: nothing qualified"
+    if entry["qualified"] < thresholds["min_qualified"]:
+        return f"{run_id}: qualifies={entry['qualified']}"
+    share = _pressure_total(entry["raw"]) / entry["qualified"]
+    if share > thresholds["max_pressure_share"]:
+        return f"{run_id}: pressure {share:.0%}"
+    return ""
+
+
+def _per_run_checks(viewed: dict, thresholds: dict, checks: list[dict]) -> str:
+    """Every process in the window has to stand on its own; the fold across them is not a licence.
+
+    Summing the halves lets a single busy, clean ``run_id`` carry the verdict for a second process
+    that spent the same window declining everything it was asked — which is the shape a regression
+    ships in, not the shape a promotion needs.
+    """
+    measured = {name: entry for name, entry in viewed["per_run"].items() if entry["measured"]}
+    weak = [sentence for run_id, entry in sorted(measured.items())
+            if (sentence := _run_sentence(run_id, entry, thresholds))]
+    idle = (f" ({viewed['unmeasured_runs']} run(s) never measured the path)"
+            if viewed["unmeasured_runs"] else "")
+    observed = (f"each of {len(measured)} measured run(s) met the thresholds on its own"
+                if not weak else "below threshold: " + "; ".join(weak))
+    checks.append(_check(
+        "per-run", not weak, observed + idle,
+        "every measured run_id qualifies and holds its pressure share on its own"))
+    if weak:
+        return "at least one process in this window fails the thresholds by itself"
     return ""
 
 
@@ -472,7 +738,7 @@ def _outcome_checks(viewed: dict, thresholds: dict, checks: list[dict]) -> str:
     checks.append(_check(
         "served", viewed["viewed"] > 0,
         f"viewed={viewed['viewed']} read(s) served under a view, stored={viewed['stayed_stored']} "
-        "kept the original bytes",
+        f"kept the original bytes, {viewed['unserved']} left the path with no bytes at all",
         "> 0: a window that qualified reads and served none of them under a view proves cost, "
         "not benefit"))
     if viewed["viewed"] <= 0:
@@ -484,16 +750,30 @@ def _outcome_checks(viewed: dict, thresholds: dict, checks: list[dict]) -> str:
         "clean" if not safety_hits else ", ".join(f"{name}={count}"
                                                  for name, count in sorted(safety_hits.items())),
         "zero across " + ", ".join(SAFETY_REASONS)))
-    pressure = {name: raw[name] for name in PRESSURE_REASONS if raw.get(name)}
-    total = sum(pressure.values())
+    if safety_hits:
+        return "the mechanism reached for something it must not: " + ", ".join(
+            sorted(safety_hits))
+    if viewed["unjudged"]:
+        checks.append(_check(
+            "judged", False,
+            f"{viewed['unjudged']} read(s) could not be judged for want of "
+            + ", ".join(f"{name}={count}" for name, count in sorted(raw.items())
+                        if name in UNJUDGED_REASONS),
+            f"zero across {', '.join(UNJUDGED_REASONS)}"))
+        return "this deployment refused to judge the files it was asked about"
+    checks.append(_check("judged", True, "every qualified read was judged", "zero unjudged"))
+    total = _pressure_total(raw)
     share = total / viewed["qualified"] if viewed["qualified"] else 1.0
+    pressure = {name: raw[name] for name in PRESSURE_REASONS if raw.get(name)}
+    if raw.get("cancelled"):
+        pressure["cancelled"] = raw["cancelled"]
     checks.append(_check(
         "pressure", share <= thresholds["max_pressure_share"],
         f"{total} of {viewed['qualified']} qualified read(s) declined for capacity or timing "
         f"({share:.1%}): " + (", ".join(f"{name}={count}" for name, count in sorted(pressure.items()))
                               or "none"),
         f"<= {thresholds['max_pressure_share']:.0%} (build-busy, registry-full, pending-*, veto, "
-        "tail-* capacity reasons)"))
+        "tail-* capacity reasons, cancelled)"))
     return ""
 
 
@@ -505,7 +785,51 @@ def _ceiling_checks(viewed: dict, thresholds: dict, checks: list[dict]) -> None:
             f"window max {viewed['gauges'][key]}", f"<= {limit}"))
 
 
-def _linkage_checks(viewed: dict, report: Optional[dict], checks: list[dict]) -> None:
+def _report_playback(report: dict) -> Optional[dict]:
+    """The report's ``playback`` row, read from the key its producer actually writes."""
+    section = report.get(REPORT_SECTION)
+    kinds = section.get("kinds") if isinstance(section, dict) else None
+    playback = kinds.get("playback") if isinstance(kinds, dict) else None
+    return playback if isinstance(playback, dict) else None
+
+
+def _report_bounds(report: dict) -> tuple[Optional[float], Optional[float]]:
+    """The window the report says it measured, as instants, or ``None`` for a bound it lacks."""
+    window = report.get("window")
+    if not isinstance(window, dict):
+        return None, None
+    bounds = []
+    for name in ("start", "end"):
+        try:
+            bounds.append(parse_instant(window.get(name), f"report.window.{name}"))
+        except UsageError:
+            bounds.append(None)
+    return bounds[0], bounds[1]
+
+
+def _report_covers_window(report: dict, window: tuple) -> tuple[bool, str]:
+    """Whether the report describes the interval the tally folded, and what it said if it did not."""
+    start, end = window
+    report_start, report_end = _report_bounds(report)
+    if report_start is None or report_end is None:
+        return False, "the report states no window it measured"
+    if start is None:
+        start = report_start
+    if end is None:
+        end = report_end
+    tolerance = REPORT_WINDOW_TOLERANCE_SECONDS
+    if report_start - tolerance > start or report_end + tolerance < end:
+        return False, (f"the tally covers {start:.0f}..{end:.0f} and the report covers "
+                       f"{report_start:.0f}..{report_end:.0f}")
+    rows = report.get("row_counts")
+    if isinstance(rows, dict) and rows.get("truncated") is True:
+        return False, ("the report's own read was bounded (row_counts.truncated), so its counts are "
+                       "a floor and cannot clear a threshold")
+    return True, f"report window {report_start:.0f}..{report_end:.0f} covers the tally's window"
+
+
+def _linkage_checks(viewed: dict, report: Optional[dict], checks: list[dict],
+                    window: tuple) -> None:
     """Cross-check the delivered-bytes side, so a tally is never the only witness."""
     if report is None:
         checks.append(_check(
@@ -513,14 +837,17 @@ def _linkage_checks(viewed: dict, report: Optional[dict], checks: list[dict]) ->
             "no --report given: the view tally was not cross-checked against delivered playback",
             "optional: pass the report_playback_measurement.py JSON for the same window"))
         return
-    section = report.get("playback_prewarm_view")
-    kinds = section.get("kinds") if isinstance(section, dict) else None
-    playback = kinds.get("playback") if isinstance(kinds, dict) else None
-    if not isinstance(playback, dict):
+    covers, detail = _report_covers_window(report, window)
+    checks.append(_check(
+        "playback-window", covers, detail,
+        f"the report must cover --since/--until within "
+        f"{REPORT_WINDOW_TOLERANCE_SECONDS:.0f}s and not be a truncated read"))
+    playback = _report_playback(report)
+    if playback is None:
         checks.append(_check(
             "playback-linkage", False,
-            "the report carries no playback_prewarm_view.kinds.playback row",
-            "a report from the release that books playback delivery, for this window"))
+            f"the report carries no {REPORT_SECTION}.kinds.playback row",
+            f"a report from the release that books playback delivery, for this window"))
         return
     events = int(playback.get("events") or 0)
     overload = int(playback.get("overload_requests") or 0)
@@ -564,20 +891,34 @@ def _refuse(checks: list[dict], reason: str) -> dict:
     }
 
 
-def build_verdict(viewed: dict, thresholds: dict, report: Optional[dict]) -> dict:
+def _reader_checks(bad_lines: int, checks: list[dict]) -> str:
+    """The reader's own omissions, so that every path to a verdict has to pass through them."""
+    if bad_lines > 0:
+        checks.append(_check(
+            "complete-read", False, f"{bad_lines} unparseable line(s) in the log", "zero"))
+        return (f"{bad_lines} line(s) in the log were not a readable {VIEW_KEY} record: a window "
+                "with evidence the tool could not fold is incomplete evidence, not a clean one")
+    return ""
+
+
+def build_verdict(viewed: dict, thresholds: dict, report: Optional[dict], *,
+                  window: tuple = (None, None), bad_lines: int = 0) -> dict:
     checks: list[dict] = []
+    stop = _reader_checks(bad_lines, checks)
+    if stop:
+        return _refuse(checks, stop)
     if not viewed["usable"]:
         return _refuse(checks, "the window is not usable: " + "; ".join(viewed["reasons"]))
     for stage in (_vocabulary_checks, _measurement_checks):
         stop = stage(viewed, checks)
         if stop:
             return _refuse(checks, stop)
-    for stage in (_gate_checks, _outcome_checks):
+    for stage in (_gate_checks, _outcome_checks, _traffic_checks, _per_run_checks):
         stop = stage(viewed, thresholds, checks)
         if stop:
             return _refuse(checks, stop)
     _ceiling_checks(viewed, thresholds, checks)
-    _linkage_checks(viewed, report, checks)
+    _linkage_checks(viewed, report, checks, window)
     # An ``n/a`` clause is a cross-check the operator did not ask for, not a failure: it cannot
     # turn the verdict, which is why it is printed instead of being scored.
     ok = all(check["ok"] is not False for check in checks)
@@ -631,11 +972,16 @@ def print_verdict(verdict: dict, stats: dict) -> None:
 # --------------------------------------------------------------------------- fixtures
 
 def demo_lines() -> list[str]:
-    """A window that would pass, shaped like a real ON tick: null first, then a full block."""
+    """A window that would pass, shaped like a real ON tick: null first, then a full block.
+
+    The two demo processes span seven hours of ``logged_at``, longer than ``MIN_WINDOW_SECONDS``:
+    a fixture that fitted in two minutes would talk itself out of its own verdict.
+    """
+    start = 1_767_139_200.0
     return [
-        json.dumps({"run_id": "demo-a", "seq": 1, "logged_at": 1_767_139_200.0, VIEW_KEY: None}),
+        json.dumps({"run_id": "demo-a", "seq": 1, "logged_at": start, VIEW_KEY: None}),
         json.dumps({
-            "run_id": "demo-a", "seq": 2, "logged_at": 1_767_139_260.0,
+            "run_id": "demo-a", "seq": 2, "logged_at": start + 7 * 3600,
             VIEW_KEY: {
                 "qualify": {"role": 3, "no-session": 2, "probe": 1, "qualifies": 41},
                 "raw": {"pinned-identity": 4, "build-busy": 2, "head-shape": 1,
@@ -645,7 +991,7 @@ def demo_lines() -> list[str]:
             },
         }),
         json.dumps({
-            "run_id": "demo-b", "seq": 1, "logged_at": 1_767_139_300.0,
+            "run_id": "demo-b", "seq": 1, "logged_at": start + 300,
             VIEW_KEY: {
                 "qualify": {"qualifies": 7, "no-total": 1},
                 "raw": {"veto": 1},
@@ -689,6 +1035,7 @@ def parse_thresholds(args: argparse.Namespace) -> dict:
         "max_pins": args.max_pins,
         "max_pressure_share": args.max_pressure_share,
         "min_qualified": args.min_qualified,
+        "min_window_seconds": args.min_window_seconds,
     }
     for name, value in thresholds.items():
         if value is None or value < 0:
@@ -724,6 +1071,9 @@ def build_parser() -> _Parser:
                              "timing (default 0.25)")
     parser.add_argument("--min-qualified", type=int, default=1,
                         help="reads that must have qualified for the window to count (default 1)")
+    parser.add_argument("--min-window-seconds", type=float, default=MIN_WINDOW_SECONDS,
+                        help=f"how long the ticks must span for a promotion (default "
+                             f"{MIN_WINDOW_SECONDS:.0f}s, the resolver's own lapse grace)")
     parser.add_argument("--json", dest="json_out", metavar="FILE",
                         help="write the verdict as JSON (atomic; nothing else is written)")
     parser.add_argument("--demo", action="store_true",
@@ -739,21 +1089,24 @@ def _write_json(path: str, verdict: dict) -> None:
     print(f"  written: {target}")
 
 
-def evaluate(records: list[dict], args: argparse.Namespace) -> dict:
+def evaluate(records: list[dict], args: argparse.Namespace,
+             stats: Optional[dict] = None) -> dict:
     since = parse_instant(args.since, "since")
     until = parse_instant(args.until, "until")
     if since is not None and until is not None and since > until:
         raise UsageError("--since is after --until")
     report = read_report(args.report) if args.report else None
     viewed = tally(fold_runs(records, since, until))
-    return build_verdict(viewed, parse_thresholds(args), report)
+    return build_verdict(viewed, parse_thresholds(args), report, window=(since, until),
+                         bad_lines=int((stats or {}).get("bad_lines") or 0))
 
 
 def main(argv: Optional[list[str]] = None) -> int:
     args = build_parser().parse_args(argv)
     try:
         if args.demo:
-            records, stats = demo_records(), {"lines": len(demo_lines()), "bad_lines": 0}
+            records = demo_records()
+            stats = {"lines": len(records), "bad_lines": 0}
         else:
             if not args.metrics_logs:
                 raise UsageError("no --metrics-log given (try --demo for a self-check)")
@@ -764,7 +1117,7 @@ def main(argv: Optional[list[str]] = None) -> int:
                       f"{', '.join(args.metrics_logs)} carries a {LOG_MARKER.strip()} {{json}} line. "
                       "Nothing is inferred from an empty log.")
                 return 3
-        verdict = evaluate(records, args)
+        verdict = evaluate(records, args, stats)
     except UsageError as exc:
         print(f"mp4_view_canary: {exc}", file=sys.stderr)
         return 3
