@@ -61,6 +61,10 @@ COPY tools/cover_useful_hint.py ./tools/cover_useful_hint.py
 COPY tools/report_face_moment_gain.py ./tools/report_face_moment_gain.py
 COPY tools/report_playback_measurement.py ./tools/report_playback_measurement.py
 COPY tools/verify_shadow_trial.py ./tools/verify_shadow_trial.py
+# The dry-run diagnostic has to answer from the container an operator is already in:
+# it is read-only, it ships no writer, and the admin panel is often the thing that is
+# unavailable when the question is asked.
+COPY tools/face_cast_dry_run.py ./tools/face_cast_dry_run.py
 
 EXPOSE 8090
 

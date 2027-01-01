@@ -306,6 +306,34 @@ All face-analysis and auto-cast flags default to disabled (`false` / `off`) and 
 | `FACE_CAST_IDENTITY_LINK_EVIDENCE` | `resolver` | `false` | Opt-in attribution of an alias conflict to a durable `performer_identity_links` record. On, a hit on a row with an operator-confirmed id-level link to the target is explained; a proposed candidate, a standing contradiction, or any row without a link still blocks. Nothing links rows by name and no application path confirms a link by itself. |
 | `FACE_ANALYSIS_RECOVERY_HOURS` | `resolver` | `1` | Age after which a `processing` analysis row whose worker died is returned to the queue (or closed as `failed`/`frames_missing` when its frames are gone). |
 
+#### Why Nothing Is Cast, Answered Inside the Image (0.8.41+, read-only)
+
+`tools/face_cast_dry_run.py` ships in both release images for the question the gate cannot answer.
+With `FACE_CAST_AUTO_MODE=off` every real decision is `mode_off`, which is exactly right for a
+writer and useless for an operator; the only other dry-run route was the admin endpoint, and the
+panel is often the thing that is unavailable when the question is asked. The command prints the
+supported dry-run's result **verbatim** (`actual`) and, beside it, aggregate cause counts from the
+same existing predicates run outside the short-circuit: `chain_first_refusal` (the stage the chain
+stopped at) and `co_occurring_causes` (everything else standing in the way — a real name/alias
+collision versus a string a synchronizer copied, a refused consent versus a consent row that was
+never written, an identity confirmation that is absent versus one the film's own metadata
+contradicts, a source or performer grant, proof age, unreadable data). Every bucket carries
+`decisions` and distinct `films`, so seven decisions about one film are
+never read as seven films, and `consistency` states whether the diagnostic agreed with the gate
+rather than asking to be trusted.
+
+Nothing is flipped, created or written: no mode or flag change, no consent row, no identity link,
+one server-declared `READ ONLY` transaction ended with `ROLLBACK`, consent rows read without
+`FOR SHARE`, no media, no admin endpoint, counts only — an emission guard refuses to print a
+payload that grew an identifier. Cost is bounded by `--limit` (the dry-run's own clamp) and
+`--budget`; a run that stopped early says so in `truncated` instead of passing a fragment off as
+the cohort. Code vocabulary and how to read the numbers: `docs/dryrun-3112/README.md`.
+
+```sh
+docker compose exec resolver python3 tools/face_cast_dry_run.py --limit 50 --hours 168
+docker compose exec sync python3 tools/face_cast_dry_run.py --actual-only   # real result only
+```
+
 #### SHADOW All-Faces Pass (0.8.17, Default OFF)
 
 One detection pass that keeps every usable face per frame next to the existing largest-face decision. Results are aggregate counters in a separate JSON ledger only - no cast, no identity rows, no crops, and no effect on auto-cast. With the flag off the legacy path is bit-identical.
