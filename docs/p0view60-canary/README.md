@@ -5,7 +5,8 @@ narzędzie werdyktu: `tools/mp4_view_canary.py` (offline, tylko odczyt pliku log
 testy: `tests/test_p0view60_canary.py` (64 przypadki, bez kodu resolvera),
 `tests/test_p0view60_acceptance.py` (19 przypadków na skali index45, w tym integracja
 producent→konsument danych), `tests/test_fix38r_representation.py` (6 przypadków walidatora
-`If-Range` po rollbacku).
+`If-Range` po rollbacku), `tests/test_repair31_view_budget.py` (para przypadków „niedokończony
+odczyt ogona nie jest wyrokiem”).
 
 Dokument opisuje *procedurę dla operatora*. Nic w niej nie zostało wykonane na tej maszynie:
 flaga w produkcji dalej jest `unset`, mechanizm jest nieaktywny, a `mp4_view` w logach to `null`.
@@ -34,7 +35,6 @@ REPORT=/reports/playback-$(date -u +%Y%m%d).json
 python3 tools/mp4_view_canary.py \
   --metrics-log "$LOG" --report "$REPORT" \
   --since <start okna> --until <koniec okna> \
-  --max-retained-bytes "${MP4_VIEW_MAX_RETAINED_BYTES:-536870912}" \
   --max-file-views "${MP4_VIEW_MAX_FILES:-4}" --max-pins "${MP4_VIEW_MAX_PINS:-4096}" \
   --json /reports/mp4-view-canary.json
 echo $?   # 0 = GO, 2 = NO-GO, 3 = okna nie dało się odczytać
@@ -52,7 +52,7 @@ zwraca kod `0`, a w JSON-ie `verdict: "GO"` przy **wszystkich** poniższych klau
 | `served` | `qualifies − stored − unserved > 0` | widok był decydowany, ale nie obsługiwał żadnego odczytu |
 | `safety` | zero: `select-exception`, `pin-refused`, `layout-error`, `layout-invalid`, `head-length-drift`, `tail-unverified`, `tail-head-drift`, `tail-error`, `tail-read`, `binding-error`, `other` | trafiono na plik albo na ledger, których model nie obejmuje — natychmiastowy rollback |
 | `judged` | zero: `no-layout-module`, `no-block-size` | wdrożenie odmówiło oceny plików; okno nic nie dowodzi |
-| `pressure` | ≤ 25% kwalifikacji: `build-busy`, `registry-full`, `pending-*`, `veto`, `tail-*`, `cancelled` | budżety są za ciasne dla tego ruchu |
+| `pressure` | ≤ 25% kwalifikacji: `build-busy`, `registry-full`, `pending-other`, `pending-abandoned`, `veto`, `tail-busy`, `tail-budget`, `tail-timeout`, `tail-aborted`, `tail-loop-closed`, `cancelled` | budżety są za ciasne dla tego ruchu |
 | `per-run` | każdy `run_id` z pomiarem spełnia progi sam | suma dwóch procesów przykrywa ten, który w tym oknie wyłącznie odmawiał |
 | `ceiling:*` | `retained_bytes`, `file_views`, `pins` ≤ sufitów z podań | rejestr wyszedł poza przyznany budżet |
 | `playback-window` | raport obejmuje `--since/--until` (±60 s) i `row_counts.truncated` jest `false` | liczy z obciętego odczytu — to podłoga, nie sufit |
@@ -71,10 +71,22 @@ inaczej okno pełne małych żądań dałoby fałszywe NO-GO. Księgowanie „be
 w `tests/test_p0view60_acceptance.py` mierzy obie połowy tej reguły na prawdziwym ledgerze.
 
 Ściany podań trzeba przepisać z wdrożenia, a nie zostawiać domyślne: tool porównuje `ceiling:*`
-z tym, co operator przekazał, więc domyślne `MAX_FILES=4` / `MAX_PINS=4096` udowadniają tylko,
-że rejestr zmieścił się we własnym suficie. `--min-window-seconds` ma domyślnie 21600 (tyle co
-`LAPSE_GRACE_SECONDS` w `playback_binding_store.py`); obniżenie go poniżej 6 h jest świadomą
-zmianą kryterium, nie detalem.
+z tym, co operator przekazał, więc jego własne sufity (`64` plików, `65536` powiązań) udowadniają
+tylko, że rejestr zmieścił się w maksimum kodu, a nie w budżecie wdrożenia. `--max-file-views` i
+`--max-pins` mają w resolverze domyślne `4` i `4096` (`_max_file_views` / `_max_pins` w
+`resolver/playback_view.py`), więc komenda powyżej bierze je z tych samych zmiennych środowiska co
+proces. `--max-retained-bytes` nie ma przełącznika wdrożenia: `_MAX_RETAINED_BYTES` jest stałą kodu
+(96 MiB) i domyślna wartość toola jest właśnie nią — podniesienie jej ponad to jest pytaniem, którego
+kod nie odpowiada. `--min-window-seconds` ma domyślnie 21600 (tyle co `LAPSE_GRACE_SECONDS` w
+`playback_binding_store.py`); obniżenie go poniżej 6 h jest świadomą zmianą kryterium, nie detalem.
+
+`tail-busy`, `tail-timeout`, `tail-aborted`, `tail-loop-closed` i `tail-read` nie zamykają już pliku:
+odczyt, który się nie skończył, oddaje claim do ponowienia (`_INCONCLUSIVE_TAIL`), więc w oknie mogą
+wystąpić kilka razy dla tego samego filmu. Cztery pierwsze są sygnałem budżetu (`pressure`);
+`tail-read` zostaje w `safety`, bo podniesiony wyjątek źródła na ścieżce widoku operator dalej czyta
+jak zdarzenie do wyłączenia — zmienia się tylko to, że nie jest już wyrokiem o pliku.
+`tail-refused`, `tail-budget`, `tail-error`, `tail-unverified` i `tail-head-drift` dalej są wyrokiem o
+pliku i po jednym razie.
 
 `exit 3` nie jest werdyktem: oznacza, że okna nie dało się odczytać (brak wierszy, uszkodzony
 plik, zły próg). Raportowanie „zero widoków” na podstawie `exit 3` jest błędem pomiaru.
