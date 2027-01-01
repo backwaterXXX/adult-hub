@@ -321,7 +321,12 @@ class TTFBClockCase(unittest.IsolatedAsyncioTestCase):
                 self.assertGreaterEqual(sum(1 for r in rows if r["stopped"]), 1)
                 self.assertLessEqual(max(r["ttfb"] for r in rows), 8 * BLOCK_SECONDS)
                 self.assertLessEqual(max(r["queue"] for r in rows), 5 * BLOCK_SECONDS)
-                self.assertGreaterEqual(mgr.denials - d0, 1)          # the cap really bound it
+                # A jump below the bar is cold ground, so the plan answers with the whole
+                # pool (`stream_workers == workers`, `link_unproven`) instead of the single
+                # worker this same key earns above, and six superseding demands never queue
+                # behind one slot.  The cap still binds a proven region; what the widened
+                # window must not break is the byte budget, asserted right below.
+                self.assertEqual(mgr.denials - d0, 0)
                 # nothing was fetched that no reader kept: cancelled windows cost 0 bytes
                 self.assertLessEqual((wire.bytes_ok + wire.bytes_wasted) - b0,
                                      8 * BLOCK)
