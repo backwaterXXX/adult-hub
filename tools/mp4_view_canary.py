@@ -856,7 +856,7 @@ def _linkage_checks(viewed: dict, report: Optional[dict], checks: list[dict],
     checks.append(_check(
         "playback-linkage", True,
         f"{REPORT_SECTION}.kinds.playback row read from the report",
-        f"the section the producer writes is the section this tool reads"))
+        "the section the producer writes is the section this tool reads"))
     checks.append(_check(
         "playback-delivered", events > 0,
         f"{events} playback event(s) in the report window",
