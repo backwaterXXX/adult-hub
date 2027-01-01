@@ -98,16 +98,20 @@ class RandomContractMockTransportTest(unittest.TestCase):
 
         def fake_query(conn, **kwargs):
             self.calls.append(kwargs)
-            return SimpleNamespace(
-                to_dict=lambda: {
+            # Mirrors PaginatedVideos.to_dict: the seed key exists only for random draws.
+            def to_dict():
+                payload = {
                     "items": [],
                     "total_count": 0,
                     "offset": kwargs.get("offset", 0),
                     "limit": kwargs.get("limit", 50),
                     "has_more": False,
-                    "seed": "server-echoed-seed" if kwargs.get("sort") == "random" else None,
                 }
-            )
+                if kwargs.get("sort") == "random":
+                    payload["seed"] = "server-echoed-seed"
+                return payload
+
+            return SimpleNamespace(to_dict=to_dict)
 
         patcher = patch("resolver.desktop_api.query_catalog_videos", side_effect=fake_query)
         self.fake_query = patcher.start()
@@ -213,7 +217,7 @@ class RandomContractRealSqlTest(PgTestCase):
 
     ELIGIBLE = 241
     CHANNELS = ("-1001", "-1002", "-1003", "-1004")
-    INELIGIBLE = ("ineligible-unplayable", "ineligible-zero-duration", "ineligible-dead", "ineligible-loser")
+    INELIGIBLE = ("ineligible-unplayable", "ineligible-no-source", "ineligible-dead", "ineligible-loser")
 
     def setUp(self):
         super().setUp()
@@ -239,7 +243,15 @@ class RandomContractRealSqlTest(PgTestCase):
             )
             self.conn.execute(
                 "INSERT INTO videos (id, provider, title, duration, playable) "
-                "VALUES ('ineligible-zero-duration', 'telegram', 'Zero', 0, 1)"
+                "VALUES ('ineligible-no-source', 'telegram', 'Deactivated source', 900, 1)"
+            )
+            # A deactivated primary source and no accessible backup. The duration stays valid:
+            # the videos duration trigger refuses any row under 420 seconds, so the
+            # "duration <= 0" branch of the visibility contract cannot be reached by INSERT.
+            self.conn.execute(
+                "INSERT INTO video_sources (video_id, source_id, provider, channel_id, priority, is_active, "
+                "created_at) VALUES ('ineligible-no-source', 'ineligible-no-source', 'telegram', "
+                "'-1009', 1, 0, now())"
             )
             self.conn.execute(
                 "INSERT INTO videos (id, provider, title, duration, playable) "
@@ -383,7 +395,9 @@ class RandomContractRealSqlTest(PgTestCase):
         unseeded = self.draw(offset=0, limit=20)
         self.assertFalse(unseeded.has_more, "unseeded offset=0 must keep has_more=False")
         self.assertEqual(unseeded.total_count, total)
-        self.assertIsNone(unseeded.seed)
+        # The derived hourly bucket is echoed even when the client sent no seed, so a client can
+        # pin this exact order by re-sending it; only a non-random query drops the seed key.
+        self.assertRegex(unseeded.seed or "", HOUR_RE)
 
         seeded = self.draw(seed="rndpg58-more", offset=0, limit=20)
         self.assertTrue(seeded.has_more)
@@ -448,7 +462,10 @@ class RandomContractRealSqlTest(PgTestCase):
         hidden_only = self.draw(seed="rndpg58-personal", limit=200, user_id="rndpg58_user", hidden_only=True)
         ids = {item.id for item in unwatched.items}
         self.assertNotIn(played, ids)
-        self.assertEqual(unwatched.total_count, base.total_count - 1)
+        self.assertNotIn(hidden, ids)
+        # An authenticated draw hides this user's hidden rows as well, so unwatched_only drops
+        # both fixtures compared with the anonymous pool.
+        self.assertEqual(unwatched.total_count, base.total_count - 2)
         self.assertEqual([item.id for item in hidden_only.items], [hidden])
 
         excluded = self.draw(
@@ -499,6 +516,7 @@ class RandomContractRealSqlTest(PgTestCase):
                 raise RandomWalkIncomplete("the request was cancelled")
             result = self.draw(
                 seed=params.get("seed"),
+                refresh=params.get("refresh") == "true",
                 offset=int(params["offset"]),
                 limit=int(params["limit"]),
             )

@@ -92,12 +92,22 @@ class RandomScale30kRealSqlTest(PgTestCase):
                 SELECT 'telegram:-1009:' || lpad(n::text, 6, '0') || ':' || lpad(n::text, 6, '0'),
                        'telegram',
                        'Ineligible ' || n,
-                       CASE WHEN mod(n, 4) = 1 THEN 0 ELSE 900 END,
+                       900,
                        CASE WHEN mod(n, 4) = 0 THEN 0 ELSE 1 END
                 FROM generate_series(1, %s) AS n
                 ON CONFLICT (id) DO NOTHING
                 """,
                 (INELIGIBLE_PER_CAUSE * 4,),
+            )
+            # A deactivated primary source with no accessible backup. The duration itself stays
+            # valid: the videos_duration trigger refuses any row under 420 seconds, so a
+            # "duration <= 0" row cannot even exist in the catalog.
+            conn.execute(
+                """
+                INSERT INTO video_sources (video_id, source_id, provider, channel_id, priority, is_active, created_at)
+                SELECT id, id, 'telegram', '-1009', 1, 0, now() FROM videos
+                WHERE id LIKE 'telegram:-1009:%' AND mod(right(id, 6)::int, 4) = 1
+                """
             )
             conn.execute(
                 """
@@ -302,7 +312,8 @@ class RandomScale30kRealSqlTest(PgTestCase):
         unseeded = query_catalog_videos(self.conn, sort="random", offset=0, limit=50)
         self.assertEqual(unseeded.total_count, ELIGIBLE_TOTAL)
         self.assertFalse(unseeded.has_more, "unseeded offset=0 must keep has_more=False")
-        self.assertIsNone(unseeded.seed)
+        # An unseeded draw still echoes the derived hourly bucket as its seed.
+        self.assertRegex(unseeded.seed or "", r"\A\d{10}\Z")
 
         seeded = query_catalog_videos(self.conn, sort="random", seed="rndpg58-more", offset=0, limit=50)
         self.assertTrue(seeded.has_more)
