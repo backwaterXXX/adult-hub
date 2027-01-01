@@ -336,6 +336,8 @@ class TestSeekCostBeforeAndAfter(_Walk):
     async def test_the_walk_touches_no_other_file_and_holds_the_registry_ceiling(self):
         await self._open_start()
         walked = await self._walk()
+        self.assertGreater(walked["fetched"], 0,
+                           "the walk fetched no bytes, so the single-file claim below would be vacuous")
         keys = {key.split("|v38:")[0] for key, _block in self.mgr._cache}
         self.assertEqual(len(keys), 1, f"one viewer reached {len(keys)} files: {sorted(keys)[:3]}")
         self.assertTrue(next(iter(keys)).startswith("tg:"),
