@@ -554,11 +554,31 @@ async def proxy_telegram_response(  # noqa: C901 - lease lifecycle and truthfuln
         # the range there turned a seek into a whole multi-gigabyte transfer on a code path that serves no
         # view at all.  With no bound view and no validator presented, every line here is a no-op and the
         # response is the one 0.8.37 produced.
+        #
+        # rollback38: turning the switch off stops this module binding new views; it does not stop a
+        # player that was served view bytes before the flip from returning their validator, and a 206 of
+        # stored bytes answering that splices the two orders inside one playback -- the failure the whole
+        # binding exists to prevent.  So a validator that names view bytes is honoured even off, but only
+        # when the durable ledger still vouches for it as *this* session's digest.  A token nobody can
+        # account for -- a stale client, another file's digest, a scanner replaying one it once saw -- is
+        # not evidence of anything and keeps the 206 B1 demanded, rather than turning a seek into a
+        # multi-gigabyte transfer.  A seek that arrives with no session id at all cannot be checked by
+        # either route: nothing here can tell whose bytes it is holding, so it is served as 0.8.37 served
+        # it, and README section 8 records that residue as the known limit of the rollback.
+        presented_validator = request.headers.get("if-range")
         bound_etag = None
         if rng_raw and cache_invisible and playback_session_id is not None:
             bound_etag = playback_view.session_etag(ref=ref, total=total,
                                                     session_id=playback_session_id)
-            if range_policy.if_range_unsatisfied(request.headers.get("if-range"), bound_etag):
+            if range_policy.if_range_unsatisfied(presented_validator, bound_etag):
+                rng_raw = None
+        elif rng_raw and playback_view.names_view_validator(presented_validator):
+            # The witness is a record in a file, and a stalled volume must not hold the loop that is
+            # serving every other transfer here.  A token this module cannot account for is not evidence
+            # of anything, and keeps its 206.
+            if await services.asyncio.to_thread(
+                    playback_view.confirms_view_validator, ref=ref, total=total,
+                    session_id=playback_session_id, validator=presented_validator):
                 rng_raw = None
 
         rng = services.parse_range_request(rng_raw, total)
@@ -629,8 +649,16 @@ async def proxy_telegram_response(  # noqa: C901 - lease lifecycle and truthfuln
         # the request that bound this session to a representation advertises that representation.  A
         # response that is not stated to be session-private must not carry one: its reader could return
         # the token on a later playback seek and be spliced onto bytes it never validated.
-        view_etag = playback_view.session_etag(ref=ref, total=total,
-                                               session_id=playback_session_id)
+        #
+        # The registry answers from the durable ledger when its own cache is cold, which is disk I/O, so
+        # the question goes to a worker thread: the event loop here is the one every other transfer in
+        # this process is served by.  Off the flag or off a named session there is nothing to ask, and
+        # no thread is spent.
+        view_etag = None
+        if cache_invisible and playback_session_id is not None:
+            view_etag = await services.asyncio.to_thread(
+                playback_view.session_etag, ref=ref, total=total,
+                session_id=playback_session_id)
         if partial_headers is not None and cache_invisible and view_etag is not None:
             partial_headers["ETag"] = view_etag
 

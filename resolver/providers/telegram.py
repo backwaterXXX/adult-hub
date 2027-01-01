@@ -1226,7 +1226,12 @@ class TelegramProvider(BaseProvider):
         if total_int > 0:
             target_doc_id = getattr(target_doc, "id", None) or unique_id
             cache_key = f"tg:{channel_ref}:{message_id}:{target_doc_id}:{total_int}"
-            choice = playback_view.transport_choice(
+            # The choice reads the durable binding ledger, which is synchronous disk I/O: a slow or
+            # stalled mount would otherwise block every other transfer on this event loop.  Off-loop it
+            # costs one thread hop, and `to_thread` carries the contextvars the metrics below attribute
+            # transfers by.
+            choice = await asyncio.to_thread(
+                playback_view.transport_choice,
                 ref=ref, file_key=cache_key, total=total_int, offset=offset, length=length,
                 blocks=use_parallel if blocks is None else blocks)
         if choice != playback_view.TRANSPORT_VIEW and not use_parallel:
