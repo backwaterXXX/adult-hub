@@ -2812,7 +2812,7 @@ def _performers_page_from_stats(
     if state is None:
         return None
     return _query_performers_from_stats(
-        conn, q=q, letter=letter, photo_only=photo_only, sort=sort,
+        conn, tables, q=q, letter=letter, photo_only=photo_only, sort=sort,
         direction=direction, offset=offset, limit=limit,
         base_artwork_url=base_artwork_url,
     )
@@ -3497,6 +3497,7 @@ def refresh_performer_stats(conn: Any, media_root: Any = None) -> int:
 
 def _query_performers_from_stats(
     conn: Any,
+    tables: set[str],
     *,
     q: str | None,
     letter: str | None,
@@ -3551,11 +3552,22 @@ def _query_performers_from_stats(
         )
 
     artwork_base = base_artwork_url.rstrip("/")
+    # ``has_photo`` is a materialised flag about the file; it knows nothing about an identity
+    # conflict, and the artwork route refuses a display name two active catalog rows share.
+    # Re-asking here keeps the list from advertising an artwork URL that can never load.
+    conflicts = performer_photo_files.shared_canonical_conflicts(
+        conn, tables, [
+            str(row[1] if isinstance(row, (list, tuple)) else row["canonical_name"] or "").strip()
+            for row in rows
+        ]
+    )
     items = []
     for row in rows:
         performer_id = str(row[0] if isinstance(row, (list, tuple)) else row["canonical_id"]).strip()
         performer_name = str(row[1] if isinstance(row, (list, tuple)) else row["canonical_name"]).strip()
         has_photo = bool(row[3] if isinstance(row, (list, tuple)) else row["has_photo"])
+        if performer_name.strip().lower() in conflicts:
+            has_photo = False
         items.append(
             PerformerRef(
                 id=performer_id,
