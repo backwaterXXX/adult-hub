@@ -10,7 +10,7 @@ import time
 import unittest
 from unittest import mock
 
-from resolver import client_catalog
+from resolver import client_catalog, desktop_artwork
 from resolver.client_catalog import (
     PerformerRef,
     performer_stats_state,
@@ -483,6 +483,79 @@ class TestColdRefreshSerialisation(unittest.TestCase):
                 mock.patch.object(client_catalog, "refresh_performer_stats",
                                   side_effect=RuntimeError("database is gone")):
             self.assertIsNone(client_catalog._ensure_performer_stats(None))
+
+
+class TestDisplayNameSharedByTwoIdentities(PerformerStatsTestCase):
+    """A second active catalog row reusing a display name makes the artwork route refuse it.
+
+    ``performer_stats.has_photo`` only records that a file was indexed, so the materialised list
+    kept advertising ``/api/v1/artwork/performer/<id>`` for an identity the route answers with 404:
+    the client could only ever paint a broken tile.  The list has to use the same attribution rule
+    as the route and as the detail endpoint, which already reports no photo here.
+    """
+
+    def setUp(self):
+        super().setUp()
+        with self.conn:
+            self.conn.execute(
+                "INSERT INTO performer_catalog (id, source, source_id, name, active) VALUES "
+                "('fansdb:anna-shadow', 'fansdb', 'anna-2', 'Anna Alpha', true)"
+            )
+        self.assertEqual(refresh_performer_stats(self.conn), 2)
+        # The production shape: one row carries the shared name, keyed by whichever identity the
+        # videos are attributed to, so the second catalog row never reaches the materialised rows
+        # and the refresh cannot count it.  ``has_photo`` stays true on top of that.
+        shared = self.conn.execute(
+            "SELECT canonical_id, video_count, has_photo FROM performer_stats "
+            "WHERE lower(canonical_name) = 'anna alpha'"
+        ).fetchall()
+        self.assertEqual(len(shared), 1, "the shared name is materialised exactly once")
+        self.shared_id, self.shared_videos, self.shared_has_photo = shared[0]
+        self.assertGreaterEqual(self.shared_videos, 1, "the row is a listed performer, not a blank")
+        self.assertTrue(self.shared_has_photo, "the flag only speaks about the indexed file")
+
+    def photo_urls(self) -> dict[str, str | None]:
+        return {
+            item.name: item.photo_url
+            for item in query_catalog_performers(self.conn, limit=50).items
+        }
+
+    def test_route_refuses_the_shared_name_and_the_list_stops_offering_it(self):
+        for performer_id in ("perf-anna", "fansdb:anna-shadow"):
+            self.assertIsNone(
+                desktop_artwork._resolve_performer_artwork(self.conn, performer_id, self.media_root),
+                "neither identity may serve a photo the name cannot be attributed to",
+            )
+            self.assertIsNone(
+                desktop_artwork._locate_artwork_file(self.conn, "performer", performer_id, "photo")
+            )
+        detail = client_catalog.query_catalog_performer_detail(self.conn, self.shared_id)
+        self.assertIsNotNone(detail)
+        self.assertIsNone(detail.photo_url)
+
+        # The inconsistency this fixes: the table says there is a photo (pinned in ``setUp``), the
+        # route refuses it, so the list has to withhold the URL instead of sending the client after
+        # a guaranteed 404.
+        self.assertIsNone(self.photo_urls()["Anna Alpha"])
+
+    def test_a_name_one_identity_holds_keeps_its_artwork_url(self):
+        with self.conn:
+            self.conn.execute(
+                "INSERT INTO performer_catalog (id, source, source_id, name, active) VALUES "
+                "('perf-carla', 'stashdb', 'carla', 'Carla Solo', true)"
+            )
+            self.conn.execute(
+                "INSERT INTO performer_photos (name, thumb) VALUES ('Carla Solo', 'performers/anna.png')"
+            )
+            self.conn.execute(
+                "INSERT INTO videos (id, provider, title, duration, playable, performers) VALUES "
+                "('telegram:-100123:9:9', 'telegram', 'Nine', 900, 1, '[\"Carla Solo\"]'::jsonb)"
+            )
+        refresh_performer_stats(self.conn)
+
+        urls = self.photo_urls()
+        self.assertEqual(urls["Carla Solo"], "/api/v1/artwork/performer/perf-carla")
+        self.assertIsNone(urls["Anna Alpha"])
 
 
 if __name__ == "__main__":
