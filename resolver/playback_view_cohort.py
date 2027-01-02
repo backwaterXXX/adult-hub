@@ -293,29 +293,35 @@ def _write_locked(path: Path, policy: dict[str, Any], granted: dict[str, float])
 
 # --- in-process cache: a hot playback Range read must not stat or read a file every time.  The cache
 # holds the parsed policy and, for a deny, needs no disk; only a genuine grant writes (see grant).
+# ``_FAILED`` distinguishes a cached read/parse failure (fail closed) from ``None`` (no file -> off).
+_FAILED = object()
 _CACHE: dict[str, Any] = {"path": None, "at": 0.0, "entry": None}
 
 
-def _cached(path: Path, now: float) -> tuple[bool, Optional[tuple[dict[str, Any], dict[str, float]]]]:
+def _cached(path: Path, now: float) -> tuple[bool, Any]:
     """(fresh, loaded).  ``fresh`` is False when the caller must consult the file itself."""
     with _LOCAL_LOCK:
-        if _CACHE["path"] == str(path) and now - _CACHE["at"] < _CACHE_SECONDS:
+        if _CACHE["path"] == str(path) and 0.0 <= now - _CACHE["at"] < _CACHE_SECONDS:
             return True, _CACHE["entry"]
     return False, None
 
 
-def _remember(path: Path, entry: Optional[tuple[dict[str, Any], dict[str, float]]], now: float) -> None:
+def _remember(path: Path, entry: Any, now: float) -> None:
     with _LOCAL_LOCK:
         _CACHE["path"] = str(path)
         _CACHE["at"] = now
         _CACHE["entry"] = entry
 
 
+def _invalidate_locked() -> None:
+    _CACHE["path"] = None
+    _CACHE["at"] = 0.0
+    _CACHE["entry"] = None
+
+
 def _invalidate() -> None:
     with _LOCAL_LOCK:
-        _CACHE["path"] = None
-        _CACHE["at"] = 0.0
-        _CACHE["entry"] = None
+        _invalidate_locked()
 
 
 def evaluate(device_id: Optional[str], session_id: Optional[str], *,
@@ -332,9 +338,11 @@ def evaluate(device_id: Optional[str], session_id: Optional[str], *,
         try:
             entry = _load(resolved, moment)
         except CohortError:
-            _remember(resolved, None, moment)
+            _remember(resolved, _FAILED, moment)
             return False, "bad-data"
         _remember(resolved, entry, moment)
+    if entry is _FAILED:
+        return False, "bad-data"
     if entry is None:
         return False, "off"
     policy, live = entry
@@ -387,7 +395,7 @@ def _record_grant(path: Path, device_id: str, session_id: str, now: float) -> tu
                         del live[oldest]
                 policy["_deadline_raw"] = _iso_deadline(policy["deadline"])
                 _write_locked(path, policy, live)
-                _invalidate()
+                _invalidate_locked()
                 return allowed, reason
             finally:
                 _release(fd)

@@ -190,19 +190,22 @@ The document (version `1`) authorises a new view only for a device the operator 
 * **Fixed UTC deadline and hard cap hold across a restart** and are independent of any worker: expiry is
   evaluated against wall-clock time in the resolver request path itself, and granted slots are written back
   into the same file's `granted` map (hashed, never a raw id), so `max_new_sessions` survives a restart.
-* **Immediate stop for new sessions** — set `stop_new_sessions` to `true` (or raise the deadline past
-  `now`): a *new* binding is refused within the 5 s read cache, no recreate needed. An already-bound session
-  keeps the byte order it was served — this gate only refuses to *start* one, so representations are never
-  mixed within a seance. The blunt kill switch remains `MP4_VIEW_ENABLED=false` plus a recreate.
+* **Immediate stop for new sessions** — set `stop_new_sessions` to `true` (or move `deadline_utc` into
+  the past): a *new* binding is refused within the 5 s read cache, no recreate needed. An already-bound
+  session keeps the byte order it was served — this gate only refuses to *start* one, so representations
+  are never mixed within a seance. The blunt kill switch remains `MP4_VIEW_ENABLED=false` plus a recreate.
 * **Fail closed** — an absent file is inert; an unreadable, corrupt, wrong-version or incomplete file
-  authorises nothing (every device served the stored file). Absent or erroneous data means no experiment.
+  authorises nothing (every device served the stored file), and the refusal stands for the whole cache
+  window rather than decaying into "inert". Absent or erroneous data means no experiment.
 
 Delivery is through the maintained compose stack only: the path is passed to the `resolver` in
 `docker-compose.yml`, `compose.standalone.yml`, `release/standalone/docker-compose.yml` and
 `docker-compose.dev.yml`, and the file itself lives on the already-mounted `/data` volume — the operator
 writes it there (the supported data-volume mechanism, like the binding ledger), no host or Caddy change,
-nothing patched into a running container. Rollback is deleting the file or setting `"enabled": false`, after
-which the gate is inert again.
+nothing patched into a running container. **Stopping a trial means `stop_new_sessions` (or a deadline in
+the past), not deleting the file:** deleting it or setting `"enabled": false` makes the gate inert, and
+inert while `MP4_VIEW_ENABLED=true` is the *unrestricted* switch again — every self-named playback session
+starts a view. Remove the document only after the master gate is off.
 
 The cohort's own outcomes are tallied **separately** from the canary, on the same periodic
 `transfer_metrics` line under `mp4_view.cohort`: `allow`, `no-device`, `not-allowed`, `deadline`,

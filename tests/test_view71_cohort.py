@@ -16,6 +16,7 @@ import json
 import os
 import shutil
 import tempfile
+import threading
 import unittest
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -87,7 +88,7 @@ class _Gate(unittest.TestCase):
         self.write(self.policy())
         ok, why = cohort.grant_new_session(DEVICE, SESSION, now=self.now(), path=self.path)
         self.assertEqual((ok, why), (True, "allow"), "the named device must qualify")
-        ok, why = cohort.grant_new_session(DEVICE_B, SESSION, now=self.now(minute=1),
+        ok, why = cohort.grant_new_session(DEVICE_B, SESSION, now=self.now(minutes=1),
                                             path=self.path)
         self.assertEqual((ok, why), (False, "not-allowed"), "an unnamed device must not")
 
@@ -135,11 +136,11 @@ class _Gate(unittest.TestCase):
         ok, why = cohort.grant_new_session(DEVICE, SESSION, now=self.now(), path=self.path)
         self.assertEqual((ok, why), (True, "allow"))
         # A second distinct session of the same device is at the cap.
-        ok, why = cohort.grant_new_session(DEVICE, OTHER_SESSION, now=self.now(minute=1),
+        ok, why = cohort.grant_new_session(DEVICE, OTHER_SESSION, now=self.now(minutes=1),
                                            path=self.path)
         self.assertEqual((ok, why), (False, "limit"))
         # The already-granted session is renewed, not double counted.
-        ok, why = cohort.grant_new_session(DEVICE, SESSION, now=self.now(minute=2),
+        ok, why = cohort.grant_new_session(DEVICE, SESSION, now=self.now(minutes=2),
                                            path=self.path)
         self.assertEqual((ok, why), (True, "allow"))
 
@@ -150,7 +151,7 @@ class _Gate(unittest.TestCase):
         ok, _ = cohort.grant_new_session(DEVICE, SESSION, now=self.now(), path=self.path)
         self.assertTrue(ok)
         cohort.clear_cache()  # stand in for a new process / new worker
-        ok, why = cohort.grant_new_session(DEVICE, OTHER_SESSION, now=self.now(minute=1),
+        ok, why = cohort.grant_new_session(DEVICE, OTHER_SESSION, now=self.now(minutes=1),
                                            path=self.path)
         self.assertEqual((ok, why), (False, "limit"), "the cap must not reset across a restart")
         self.assertTrue(json.loads(self.path.read_text())["granted"], "grants are durable in the file")
@@ -158,7 +159,7 @@ class _Gate(unittest.TestCase):
     def test_two_devices_get_two_slots(self):
         self.write(self.policy(max_new_sessions=2, allow_devices=[DEVICE, DEVICE_B]))
         ok1, _ = cohort.grant_new_session(DEVICE, SESSION, now=self.now(), path=self.path)
-        ok2, _ = cohort.grant_new_session(DEVICE_B, SESSION, now=self.now(minute=1), path=self.path)
+        ok2, _ = cohort.grant_new_session(DEVICE_B, SESSION, now=self.now(minutes=1), path=self.path)
         self.assertTrue(ok1 and ok2)
 
     def test_grant_map_never_stores_a_raw_identifier(self):
@@ -179,7 +180,7 @@ class _Gate(unittest.TestCase):
         ok, _ = cohort.grant_new_session(DEVICE, SESSION, now=self.now(), path=self.path)
         self.assertTrue(ok)
         self.write(self.policy(stop_new_sessions=True))  # operator flips the stop
-        ok, why = cohort.grant_new_session(DEVICE, OTHER_SESSION, now=self.now(minute=1),
+        ok, why = cohort.grant_new_session(DEVICE, OTHER_SESSION, now=self.now(minutes=1),
                                            path=self.path)
         self.assertEqual((ok, why), (False, "stopped"))
 
@@ -252,6 +253,98 @@ class _Gate(unittest.TestCase):
         self.assertEqual((ok, why), (False, "deadline"))
         ok, why = cohort.evaluate(DEVICE, SESSION, now=_BASE.timestamp() + 29, path=self.path)
         self.assertEqual((ok, why), (True, "allow"))
+
+    # --- PR #63 regressions: deadlock (F1) and cached fail-open (F2) ---------------------------
+
+    def _run_bounded(self, fn, timeout: float = 2.0):
+        outcome: dict[str, object] = {}
+
+        def target() -> None:
+            try:
+                outcome["value"] = fn()
+            except BaseException as exc:  # pragma: no cover - surfaced by assertion
+                outcome["error"] = exc
+
+        worker = threading.Thread(target=target, daemon=True)
+        worker.start()
+        worker.join(timeout=timeout)
+        self.assertFalse(worker.is_alive(), "cohort call exceeded bounded timeout (deadlock)")
+        self.assertNotIn("error", outcome)
+        return outcome.get("value")
+
+    def test_grant_new_session_bounded_and_invalidates_cache(self):
+        self.write(self.policy(max_new_sessions=1))
+        t0 = self.now()
+        self.assertEqual(cohort.evaluate(DEVICE, SESSION, now=t0, path=self.path), (True, "allow"))
+        result = self._run_bounded(
+            lambda: cohort.grant_new_session(DEVICE, SESSION, now=t0, path=self.path))
+        self.assertEqual(result, (True, "allow"))
+        # Cache was invalidated by the grant write, so the cap holds immediately without clear_cache.
+        self.assertEqual(cohort.evaluate(DEVICE, OTHER_SESSION, now=t0 + 0.5, path=self.path),
+                         (False, "limit"))
+        self.assertEqual(cohort.evaluate(DEVICE, SESSION, now=t0 + 0.5, path=self.path),
+                         (True, "allow"))
+
+    def test_corrupt_document_stays_bad_data_while_cached_and_recovers_after_expiry(self):
+        self.path.write_text("{ not json", encoding="utf-8")
+        cohort.clear_cache()
+        t0 = self.now()
+        self.assertEqual(cohort.evaluate(DEVICE, SESSION, now=t0, path=self.path),
+                         (False, "bad-data"))
+        # Replace with a valid policy without clearing cache: still bad-data until cache expiry.
+        self.path.write_text(json.dumps(self.policy()), encoding="utf-8")
+        self.assertEqual(cohort.evaluate(DEVICE, SESSION, now=t0 + 1.0, path=self.path),
+                         (False, "bad-data"))
+        self.assertEqual(
+            cohort.grant_new_session(DEVICE, SESSION, now=t0 + cohort._CACHE_SECONDS - 0.1,
+                                     path=self.path),
+            (False, "bad-data"))
+        self.assertEqual(
+            cohort.evaluate(DEVICE, SESSION, now=t0 + cohort._CACHE_SECONDS, path=self.path),
+            (True, "allow"))
+
+    def test_cached_corrupt_document_stays_bad_data_after_delete_until_expiry(self):
+        self.path.write_text("{ not json", encoding="utf-8")
+        cohort.clear_cache()
+        t0 = self.now()
+        self.assertEqual(cohort.evaluate(DEVICE, SESSION, now=t0, path=self.path),
+                         (False, "bad-data"))
+        self.path.unlink()
+        self.assertEqual(cohort.evaluate(DEVICE, SESSION, now=t0 + 1.0, path=self.path),
+                         (False, "bad-data"))
+        self.assertEqual(
+            cohort.evaluate(DEVICE, SESSION, now=t0 + cohort._CACHE_SECONDS, path=self.path),
+            (False, "off"))
+
+    def test_missing_and_disabled_stay_off_and_respect_cache_expiry(self):
+        t0 = self.now()
+        self.assertFalse(self.path.exists())
+        self.assertEqual(cohort.evaluate(DEVICE, SESSION, now=t0, path=self.path), (False, "off"))
+        self.path.write_text(json.dumps(self.policy()), encoding="utf-8")
+        self.assertEqual(cohort.evaluate(DEVICE, SESSION, now=t0 + 1.0, path=self.path),
+                         (False, "off"))
+        self.assertEqual(
+            cohort.evaluate(DEVICE, SESSION, now=t0 + cohort._CACHE_SECONDS, path=self.path),
+            (True, "allow"))
+
+        self.write(self.policy(enabled=False))
+        self.assertEqual(cohort.evaluate(DEVICE, SESSION, now=t0, path=self.path), (False, "off"))
+        self.path.write_text(json.dumps(self.policy(enabled=True)), encoding="utf-8")
+        self.assertEqual(cohort.evaluate(DEVICE, SESSION, now=t0 + 1.0, path=self.path),
+                         (False, "off"))
+        self.assertEqual(
+            cohort.evaluate(DEVICE, SESSION, now=t0 + cohort._CACHE_SECONDS, path=self.path),
+            (True, "allow"))
+
+    def test_cache_reloads_when_clock_moves_backwards(self):
+        self.path.write_text("{ not json", encoding="utf-8")
+        cohort.clear_cache()
+        t0 = self.now() + 10.0
+        self.assertEqual(cohort.evaluate(DEVICE, SESSION, now=t0, path=self.path),
+                         (False, "bad-data"))
+        self.path.write_text(json.dumps(self.policy()), encoding="utf-8")
+        self.assertEqual(cohort.evaluate(DEVICE, SESSION, now=t0 - 1.0, path=self.path),
+                         (True, "allow"))
 
 
 if __name__ == "__main__":  # pragma: no cover - the runner discovers this file

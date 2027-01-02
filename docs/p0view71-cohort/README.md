@@ -61,7 +61,11 @@ więc zmiana `allow_devices`/`deadline_utc`/`stop_new_sessions` jest widziana w 
   bajtów w jednym seansie.
 * **Całkowite, twarde:** `MP4_VIEW_ENABLED=false` + recreate resolvera (ten sam wyłącznik
   co zawsze).
-* **Rollback eksperymentu:** usuń plik lub ustaw `"enabled": false` → koorta inertna.
+* **Rollback eksperymentu:** `stop_new_sessions: true` albo `deadline_utc` w przeszłości → żadne nowe
+  wiązanie nie startuje. **Nie** usuwanie pliku: przy otwartej bramie głównej usunięcie dokumentu (lub
+  `"enabled": false`) czyni koortę *inertną*, a inertna koorta przy `MP4_VIEW_ENABLED=true` to znowu
+  przełącznik globalny — view startuje dla każdej zgłoszonej sesji. Plik usuń dopiero po wyłączeniu
+  bramy głównej.
 * **Awaria danych:** uszkodzony plik sam w sobie zamyka eksperyment (fail-closed), bez
   interwencji.
 

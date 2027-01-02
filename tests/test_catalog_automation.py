@@ -885,6 +885,9 @@ class ManualCastEditAuditTest(Fixture):
                video_id: str = "test:v1", older_than: float | None = None) -> None:
         """One audit row through :func:`record_metadata_change`, which journals moved fields only."""
         with self.conn:
+            self.conn.execute(
+                "INSERT INTO video_duplicate_jobs (id, action, state, payload, created_at, updated_at)"
+                " VALUES (%s, 'metadata_update', 'done', '{}', now(), now())", (job_id,))
             self.assertTrue(admin_audit_events.record_metadata_change(
                 self.conn, job_id=job_id, video_id=video_id,
                 before={field: before}, after={field: after},

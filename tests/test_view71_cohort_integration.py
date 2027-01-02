@@ -18,6 +18,7 @@ import os
 import shutil
 import sys
 import tempfile
+import threading
 import time
 import types
 import unittest
@@ -78,6 +79,8 @@ class CohortTransport(unittest.IsolatedAsyncioTestCase):
             cohort.FLAG_COHORT_PATH: str(self.cohort_file),
         })
         self.env.start()
+        playback_view.reset_state()
+        self.addCleanup(playback_view.reset_state)
         self.addCleanup(self.env.stop)
         self.addCleanup(cohort.clear_cache)
         self.addCleanup(shutil.rmtree, self.binding_dir, True)
@@ -87,8 +90,7 @@ class CohortTransport(unittest.IsolatedAsyncioTestCase):
         """Stand in for layout38 at the import path production uses, and build a file to judge."""
         fake = types.ModuleType("resolver.mp4_layout")
         fake.build_layout = layout_double.build_layout
-        sys.modules["resolver.mp4_layout"] = fake
-        self.addCleanup(sys.modules.pop, "resolver.mp4_layout", None)
+        self.enterContext(patch.dict(sys.modules, {"resolver.mp4_layout": fake}))
         self.module = layout_double
         self.file = layout_double.build_file(video=8, middle=40, audio=8, pad=BLOCK)
         self.total = len(self.file["bytes"])
@@ -235,3 +237,80 @@ class CohortTransport(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.transport(STRANGER, SESSION), playback_view.TRANSPORT_VIEW,
                          "deleting the cohort must restore the switch-only behaviour")
         self.assertEqual(self.cohort_metric(), {})
+
+    # --- PR #63 regressions: deadlock (F1) and cached fail-open (F2) ---------------------------
+
+    def _transport_bounded(self, device, session, *, timeout: float = 2.0) -> str:
+        outcome: dict[str, object] = {}
+
+        def target() -> None:
+            try:
+                outcome["value"] = self.transport(device, session)
+            except BaseException as exc:  # pragma: no cover - surfaced by assertion
+                outcome["error"] = exc
+
+        worker = threading.Thread(target=target, daemon=True)
+        worker.start()
+        worker.join(timeout=timeout)
+        self.assertFalse(worker.is_alive(), "transport_choice exceeded bounded timeout (deadlock)")
+        self.assertNotIn("error", outcome)
+        return outcome["value"]  # type: ignore[return-value]
+
+    def test_first_allowed_transport_choice_does_not_deadlock(self):
+        self.publish_double()
+        self.cohort_on()
+        self.assertEqual(self._transport_bounded(ALLOWED, SESSION), playback_view.TRANSPORT_VIEW)
+        self.assertEqual(self.cohort_metric().get("allow"), 1)
+        self.assertIsNone(self.cohort_metric().get("bad-data"))
+
+    def test_corrupt_cohort_fails_closed_across_cache_window_and_recovers(self):
+        self.publish_double()
+        self.cohort_file.write_text("{ not json", encoding="utf-8")
+        cohort.clear_cache()
+        t0 = time.time()
+        clock = [t0]
+        s3 = "7f3a9c1e-2b48-4d0a-9e61-2222view71"
+        s4 = "7f3a9c1e-2b48-4d0a-9e61-3333view71"
+        s5 = "7f3a9c1e-2b48-4d0a-9e61-4444view71"
+        with patch.object(cohort, "_now", side_effect=lambda: clock[0]):
+            self.assertEqual(self.transport(ALLOWED, SESSION), playback_view.TRANSPORT_IDENTITY)
+            clock[0] = t0 + 1.0
+            self.assertEqual(self.transport(STRANGER, OTHER), playback_view.TRANSPORT_IDENTITY)
+            # Replace with a valid policy without clearing cache: still fails closed inside window.
+            self.cohort_file.write_text(json.dumps({
+                "v": 1,
+                "enabled": True,
+                "deadline_utc": _iso_ts(t0 + 10 * 86400),
+                "max_new_sessions": 25,
+                "stop_new_sessions": False,
+                "allow_devices": [ALLOWED],
+            }), encoding="utf-8")
+            clock[0] = t0 + 2.0
+            self.assertEqual(self.transport(ALLOWED, s3), playback_view.TRANSPORT_IDENTITY)
+            self.assertEqual(self.cohort_metric().get("bad-data"), 3)
+            self.assertIsNone(self.cohort_metric().get("allow"))
+            # Once the cache window expires, the repaired document governs normally.
+            clock[0] = t0 + cohort._CACHE_SECONDS
+            self.assertEqual(self.transport(STRANGER, s4), playback_view.TRANSPORT_IDENTITY)
+            self.assertEqual(self._transport_bounded(ALLOWED, s5), playback_view.TRANSPORT_VIEW)
+            self.assertEqual(self.cohort_metric().get("not-allowed"), 1)
+            self.assertEqual(self.cohort_metric().get("allow"), 1)
+
+    def test_unconfigured_and_disabled_stay_inert_across_cache_window(self):
+        self.publish_double()
+        t0 = time.time()
+        clock = [t0]
+        with patch.object(cohort, "_now", side_effect=lambda: clock[0]):
+            self.assertEqual(self.transport(STRANGER, SESSION), playback_view.TRANSPORT_VIEW)
+            clock[0] = t0 + 1.0
+            self.assertEqual(self.transport(STRANGER, OTHER), playback_view.TRANSPORT_VIEW)
+            self.assertEqual(self.cohort_metric(), {})
+
+            self.cohort_on(enabled=False)
+            clock[0] = t0 + 2.0
+            self.assertEqual(self.transport(STRANGER, "7f3a9c1e-2b48-4d0a-9e61-5555view71"),
+                             playback_view.TRANSPORT_VIEW)
+            clock[0] = t0 + 3.0
+            self.assertEqual(self.transport(STRANGER, "7f3a9c1e-2b48-4d0a-9e61-6666view71"),
+                             playback_view.TRANSPORT_VIEW)
+            self.assertEqual(self.cohort_metric(), {})
