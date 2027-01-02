@@ -24,6 +24,7 @@ Synthetic only: file text, invented names in comments. No performer, film, id or
 from __future__ import annotations
 
 import ast
+import json
 import os
 import re
 import unittest
@@ -136,17 +137,34 @@ class TestTheFixtureReadsReachCi(unittest.TestCase):
         self.assertIn('_source("common/face_cast_causes.py", "causes.src")', source)
         self.assertIn('_source("common/phash_schedule_face.py", "phash_settings.src")', source)
 
-    def test_the_audit_column_unwrap_follows_the_wrapper_the_driver_actually_builds(self):
+    def test_the_audit_column_unwrap_reads_every_shape_the_column_arrives_in(self):
+        """Executed, not grepped: the audit read must survive the driver's real wrapper.
+
+        The first .44 run failed here because the helper unwrapped an attribute the pinned
+        psycopg does not have. Reading only ``.obj`` then broke this suite's own wrapper test,
+        so both carrier shapes - and the bare dict and jsonb text the fakes hand over - are
+        checked against the shipped function itself.
+        """
         source = _read("tests/test_cast70_no_write_causes.py")
         if source is None:
             self.skipTest("tests/test_cast70_no_write_causes.py not reachable in this runtime")
-        unwrapper = _func_source(source, "_as_dict")
-        self.assertTrue(unwrapper, "_as_dict must exist to read the audit column")
-        # psycopg 3.2 (pinned in resolver/sync requirements.lock) keeps the value on ``.obj``,
-        # which is also what the green metadata-enrichment tests read.
-        self.assertIn('"obj"', unwrapper)
-        self.assertNotIn("adapted", unwrapper,
-                         "no such attribute on the pinned driver: the read was CI-broken")
+        body = _func_source(source, "_as_dict")
+        self.assertTrue(body, "_as_dict must exist to read the audit column")
+        namespace = {"json": json}
+        exec(compile(body, "test_cast70_no_write_causes._as_dict", "exec"), namespace)
+        as_dict = namespace["_as_dict"]
+        payload = {"performers": {"before": ["Alpha One"], "after": []}}
+
+        class Carrier:          # psycopg 3.2.10 Jsonb: the value sits on ``obj``
+            obj = payload
+
+        class Adapted:          # this suite's own wrapper: the value sits on ``adapted``
+            adapted = payload
+
+        self.assertEqual(as_dict(Carrier()), payload, "the pinned driver's wrapper must read")
+        self.assertEqual(as_dict(Adapted()), payload, "the suite's own wrapper must still read")
+        self.assertEqual(as_dict(dict(payload)), payload, "a plain mapping must read unchanged")
+        self.assertEqual(as_dict(json.dumps(payload)), payload, "jsonb text must read too")
 
 
 class TestTheVersionBumpAgrees(unittest.TestCase):
