@@ -625,10 +625,16 @@ async def proxy_telegram_response(  # noqa: C901 - lease lifecycle and truthfuln
         # Binding also writes request.state, so the usage row of this very request
         # reports the session the download window was superseded by.  Already bound above, so
         # this returns the memoised value.
+        # view71: the trusted paired-device identifier, taken from the verified client session the
+        # authenticated stream handler recorded -- never a client header, user agent or socket address.
+        # Absent (a legacy/LAN or unsigned read that carried no paired session) means no device, which
+        # the MP4 view cohort gate reads as "not eligible", so nothing new is bound to a view.
+        device_id = getattr(getattr(request, "state", None), "usage_device_id", None)
         playback_session_id = _extract_playback_session_id(request)
 
         with transfer_priority.transfer_role("background" if role in {"background", "probe"} else "playback"), \
-             transfer_priority.playback_session_id_context(playback_session_id):
+             transfer_priority.playback_session_id_context(playback_session_id), \
+             transfer_priority.playback_device_id_context(device_id):
             stream = await _open_download(services, prov, ref, offset, length)
             # The first chunk decides whether the response can carry bytes at all: a message that no
             # longer exists must answer 404 here, before the status line and headers are sent.

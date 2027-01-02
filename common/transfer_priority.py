@@ -309,6 +309,12 @@ _TRANSFER_ROLE: contextvars.ContextVar[str] = contextvars.ContextVar(
 _PLAYBACK_SESSION_ID: contextvars.ContextVar[str | None] = contextvars.ContextVar(
     "adult_hub_playback_session_id", default=None
 )
+# view71: the trusted paired-device identifier a playback request was authenticated with.  It is set
+# server-side from the verified client session, never from a client header, user agent or socket
+# address, so the MP4 view cohort gate can scope itself to a device the operator actually paired.
+_PLAYBACK_DEVICE_ID: contextvars.ContextVar[str | None] = contextvars.ContextVar(
+    "adult_hub_playback_device_id", default=None
+)
 
 
 def current_transfer_role() -> str:
@@ -317,6 +323,10 @@ def current_transfer_role() -> str:
 
 def current_playback_session_id() -> str | None:
     return _PLAYBACK_SESSION_ID.get()
+
+
+def current_playback_device_id() -> str | None:
+    return _PLAYBACK_DEVICE_ID.get()
 
 
 @contextmanager
@@ -335,3 +345,12 @@ def playback_session_id_context(session_id: str | None):
         yield
     finally:
         _PLAYBACK_SESSION_ID.reset(token)
+
+
+@contextmanager
+def playback_device_id_context(device_id: str | None):
+    token = _PLAYBACK_DEVICE_ID.set(device_id)
+    try:
+        yield
+    finally:
+        _PLAYBACK_DEVICE_ID.reset(token)
