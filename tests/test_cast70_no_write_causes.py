@@ -226,7 +226,11 @@ class AuditDb:
 
 
 def _as_dict(changes):
-    return json.loads(changes) if isinstance(changes, (str, bytes)) else dict(changes or {})
+    """The jsonb value as a mapping, whichever side of the driver it arrived on."""
+    unwrapped = getattr(changes, "adapted", changes)  # psycopg Jsonb wrapper in CI
+    if isinstance(unwrapped, (str, bytes)):
+        return json.loads(unwrapped)
+    return dict(unwrapped or {})
 
 
 def event(video_id="v-1", *, created_at=1, audit_id=1, changes=None,
@@ -396,6 +400,13 @@ class ManualRemovalTest(unittest.TestCase):
         self.assertNotIn("performers", stored,
                          "the writer now journals an untouched cast, so the newest audit row is"
                          " no longer a statement about the cast")
+
+    def test_a_wrapped_jsonb_value_reads_as_the_mapping_it_carries(self):
+        """The driver hands the column back wrapped; the test's fake does not."""
+        class Wrapped:
+            adapted = {"performers": {"before": ["Alpha One"], "after": []}}
+
+        self.assertEqual(sorted(_as_dict(Wrapped())), ["performers"])
 
     def test_a_history_that_never_mentioned_the_cast_is_not_a_removal(self):
         store = AuditDb([event(changes=moved("title", "Old", "New"))])
