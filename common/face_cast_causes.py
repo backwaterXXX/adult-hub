@@ -18,6 +18,10 @@ This module answers that second question without touching the first one:
 * the walk is **checked against the chain** rather than trusted: the earliest cause it finds
   must be the very stage the chain stopped at, across the whole chain, and any divergence is
   counted in ``consistency`` instead of being quietly averaged away;
+* ``no_write_causes`` tallies the answers the auto path gives **around** the chain - the
+  operator switch, the once-per-job replay guard, the pilot's own cap - straight from the
+  reused dry-run's rows, so a cohort that writes nothing says whether the switch, a gate or an
+  earlier decision is what stopped it;
 * it **decides nothing** and creates nothing: no consent, no identity link, no flag, no
   mode change, no audit row.
 
@@ -74,6 +78,17 @@ GATE_ORDER = (
     "promo_or_compilation_excluded", "manual_override_present", "rejected_or_skipped_claim",
     "already_in_cast", "no_independent_confirmation", "conflicting_metadata_sources",
 )
+
+#: The answers the auto path gives *around* the gate chain, none of which is a gate: the
+#: operator switch (``refuse_before_gates`` and the kill switch), the once-per-job replay guard
+#: (``_already_recorded_auto_apply``) and the pilot's own cap. ``GATE_ORDER`` cannot rank them -
+#: that table is the chain's own precedence, and the suite pins the switch outside it - so
+#: without this axis a cohort that writes no film at all reads as a cohort the chain admitted.
+SWITCH_REFUSALS = ("settings_unavailable", "decision_not_auto", "mode_off", "kill_switch_off")
+ALREADY_DECIDED_REFUSALS = ("already_applied", "already_reverted", "revert_conflict")
+OPERATOR_CAP_REFUSALS = ("pilot_apply_cap_reached",)
+#: The one code in this axis that is not a reason for writing nothing.
+WOULD_WRITE = "would_write"
 
 #: Which of the gate's independent proofs confirmed a film, named by family only. The
 #: confirming string the chain returns is ``scene_match:<provider>:<scene id>`` or
@@ -237,6 +252,47 @@ def _earliest(stages: list[Any]) -> Any:
     """The stage a non-short-circuiting walk would have stopped at."""
     known = [_gate_stage(value) for value in stages if value]
     return min(known) if known else None
+
+
+def _stopper_axis(reason: str) -> str:
+    """Which answer around the chain produced this refusal - or ``gate`` for the chain itself."""
+    if reason in SWITCH_REFUSALS:
+        return "switch"
+    if reason in ALREADY_DECIDED_REFUSALS:
+        return "already_decided"
+    if reason in OPERATOR_CAP_REFUSALS:
+        return "operator_cap"
+    return "gate" if reason in GATE_ORDER else "outside_the_chain"
+
+
+def _stopper_code(item: dict[str, Any]) -> str:
+    """One decision's reason for writing nothing, as a countable code.
+
+    The decision is read from the reused dry-run's own row rather than re-derived: a preview
+    that disagrees with ``actual`` would be a second implementation of the gate, which is the
+    failure mode this module exists to avoid.
+    """
+    verdict = str(item.get("verdict") or "")
+    if verdict == "would_apply":
+        return WOULD_WRITE
+    reason = str(item.get("reason") or "") or verdict
+    return f"{_stopper_axis(reason)}|{reason}" if reason else "answer_absent"
+
+
+def _stopper_tally(items: list[dict[str, Any]]) -> _Tally:
+    """Why the pipeline writes nothing, per decision and per film. Counts, never records.
+
+    A film key is this run's own row number, so two decisions on one film stay one film here
+    exactly as they do in every other bucket of the report.
+    """
+    tally = _Tally()
+    keys: dict[str, int] = {}
+    for item in items:
+        video_id = str(item.get("video_id") or "")
+        if not video_id:
+            continue
+        tally.add(_stopper_code(item), keys.setdefault(video_id, len(keys) + 1))
+    return tally
 
 
 # ---------------------------------------------------------------------------
@@ -935,6 +991,10 @@ def _assemble(*, actual: dict[str, Any], first: _Tally, causes: _Tally, stats: d
         "actual": {key: value for key, value in actual.items() if key != "items"},
         "chain_first_refusal": first.as_dict(),
         "co_occurring_causes": causes.as_dict(),
+        # The switch, the replay guard and the pilot cap are not gates, so they are absent from
+        # the two buckets above by design. This is where they belong: the reason a cohort that
+        # passes every gate still writes nothing.
+        "no_write_causes": _stopper_tally(items).as_dict(),
         "films": {
             "decisions": evaluated if verdicts_read else None,
             # The cohort's own films, from the reused dry-run's rows: a number about the data,

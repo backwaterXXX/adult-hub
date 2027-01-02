@@ -567,7 +567,14 @@ def _proven_material(conn, record: dict[str, Any], movie: dict[str, Any]) -> dic
 
 
 def _manual_removal(conn, record: dict[str, Any], movie: dict[str, Any]) -> bool:
-    """A person took this name off this film after it was claimed."""
+    """A person took this name off this film after it was claimed.
+
+    The last word has to come from the last edit that said anything about the cast.
+    ``record_metadata_change`` journals only the fields that moved, so an audit row for a
+    later title or tag fix carries no ``performers`` entry at all: reading simply the newest
+    row would let an unrelated edit retire a person's decision about the cast, and the next
+    pass would put the deleted name back.
+    """
     payload = record.get("payload") or {}
     name = _flatten(payload.get("performer_name") or payload.get("candidate")
                     or payload.get("normalized") or "")
@@ -576,6 +583,7 @@ def _manual_removal(conn, record: dict[str, Any], movie: dict[str, Any]) -> bool
     row = conn.execute(
         "SELECT changes FROM admin_audit_events WHERE object_type = 'video'"
         " AND object_id = %s AND event_type = 'metadata_update'"
+        " AND changes -> 'performers' IS NOT NULL"
         " ORDER BY created_at DESC, id DESC LIMIT 1",
         (str(record.get("video_id")),)).fetchone()
     if row is None:
@@ -1054,9 +1062,9 @@ def _defer_seconds(count: int, rule_id: str | None = None) -> int:
     return min(DEFER_BACKOFF_BASE_SECONDS * (2 ** step), ceiling)
 
 
-def _state_matches(conn, record: dict[str, Any], rule_version: int,
-                   now: float, rule_id: str | None = None) -> bool:
-    """Whether the same inputs already reached the same conclusion.
+def _settled_conclusion(conn, record: dict[str, Any], rule_version: int, now: float,
+                        rule_id: str | None = None) -> str | None:
+    """The stored conclusion, when the same inputs still reach it - else ``None``.
 
     A changed claim is evaluated again immediately. An unchanged one is not,
     except when the rule that would answer it is no longer the rule that answered
@@ -1064,22 +1072,27 @@ def _state_matches(conn, record: dict[str, Any], rule_version: int,
     deciding any more - and except a deferral whose retry came due: waiting is a
     decision with a time on it, so it is revisited on that schedule rather than on
     every pass.
+
+    The answer is the stored decision rather than a yes/no flag because "nothing was
+    written" is a different finding for a claim that is waiting, refused, or already
+    settled on a person: a report that folded the three together could not say what a
+    rule change would actually release.
     """
     row = conn.execute(
         "SELECT rule_id, decision, evaluated_hash, next_attempt_at"
         " FROM automation_proposal_state WHERE proposal_id = %s",
         (str(record.get("proposal_id")),)).fetchone()
     if row is None:
-        return False
+        return None
     if rule_id is not None and str(row[0]) != str(rule_id):
-        return False
+        return None
     if str(row[2]) != _payload_hash(record, rule_version):
-        return False
+        return None
     if str(row[1]) == DECISION_DEFER:
         due = _seconds(row[3])
         if due is None or due <= now:
-            return False
-    return True
+            return None
+    return str(row[1])
 
 
 def _seconds(value: Any) -> float | None:
@@ -1357,7 +1370,10 @@ def _idle_report(*, dry_run: bool = False, stopped: bool = False,
         "auto_applied": 0, "closed": 0, "archived": 0, "deferred": 0,
         "review": 0, "rejected": 0, "failed": 0, "changes": 0,
         "cast_first": 0, "cast_widened": 0, "samples": [], "pending": 0,
-        "held_back": 0, "rules": {}, "truncated": False,
+        "held_back": 0, "rules": {}, "no_writes": {}, "truncated": False,
+        # ``None`` is "this pass never got to read it", which is not the same answer as an
+        # empty mapping - the same rule the cause diagnostics apply to a refused section.
+        "pending_by_conclusion": None,
     }
 
 
@@ -1735,6 +1751,7 @@ def _process_claim_record(conn, record: dict[str, Any], report: dict[str, Any], 
                               answers_fn=batch_lookup)
         if wanted and evaluation.rule_id not in wanted:
             report["out_of_scope"] += 1
+            _note_no_write(report, "out_of_scope", evaluation.rule_id)
             return
         in_scope = True
         if not dry_run:
@@ -1745,16 +1762,21 @@ def _process_claim_record(conn, record: dict[str, Any], report: dict[str, Any], 
             if wanted and evaluation.rule_id not in wanted:
                 in_scope = False
                 report["out_of_scope"] += 1
+                _note_no_write(report, "out_of_scope", evaluation.rule_id)
                 return
         version = int((rules.get(evaluation.rule_id) or {}).get("rule_version") or 1)
-        if _state_matches(conn, record, version, current, rule_id=evaluation.rule_id):
+        settled = _settled_conclusion(conn, record, version, current,
+                                      rule_id=evaluation.rule_id)
+        if settled is not None:
             if not dry_run:
                 _refresh_state_inputs(conn, record)
             report["unchanged"] += 1
+            _note_no_write(report, "settled", evaluation.rule_id, settled)
             return
         defer_count = _defer_count(conn, str(record["proposal_id"]))
         if dry_run:
             _count_dry_run(report, conn, record, evaluation)
+            _tally_rule_decision(report, evaluation)
             return
         outcome = _with_row_savepoint(
             conn, _handle, conn, record, evaluation, actor=actor,
@@ -1774,8 +1796,7 @@ def _process_claim_record(conn, record: dict[str, Any], report: dict[str, Any], 
                              "rule_id": getattr(evaluation, "rule_id", None),
                              "error": type(exc).__name__, "detail": str(exc)[:200]})
         return
-    bucket = report["rules"].setdefault(evaluation.rule_id, {})
-    bucket[evaluation.decision] = bucket.get(evaluation.decision, 0) + 1
+    _tally_rule_decision(report, evaluation)
     _add_sample(report, {"proposal_id": record.get("proposal_id"),
                          "kind": record.get("kind"), "rule_id": evaluation.rule_id,
                          "decision": evaluation.decision, "details": evaluation.details})
@@ -1806,6 +1827,22 @@ def _queue_rows(conn, *, columns_sql: str, settled: str, dry_run: bool, batch: i
         + ("" if dry_run else " FOR UPDATE OF p SKIP LOCKED"),
         tuple(arguments),
     ).fetchall()
+
+
+#: The pending queue grouped by the conclusion already stored for each claim. The queue
+#: predicate skips a row whose stored fingerprint still holds, so without this grouping the
+#: rows a pass never saw are indistinguishable from rows that do not exist.
+_PENDING_CONCLUSIONS_SQL = (
+    "SELECT coalesce(s.decision, 'unsettled'), count(*)"
+    " FROM video_proposals p"
+    " LEFT JOIN automation_proposal_state s ON s.proposal_id = p.proposal_id"
+    " WHERE p.status = 'pending' GROUP BY 1"
+)
+
+
+def _pending_by_conclusion(conn) -> dict[str, int]:
+    return {str(row[0]): int(row[1])
+            for row in conn.execute(_PENDING_CONCLUSIONS_SQL).fetchall()}
 
 
 def run(conn, *, dry_run: bool = False, limit: int = DEFAULT_BATCH,
@@ -1909,8 +1946,15 @@ def run(conn, *, dry_run: bool = False, limit: int = DEFAULT_BATCH,
                               "changes": 0, "cast_first": 0, "cast_widened": 0,
                               "samples": [], "pending": pending_total,
                               "held_back": max(0, pending_total - len(rows)),
-                              "rules": {}, "truncated": len(rows) >= batch,
-                              "stopped": False, "stop_error": None}
+                              "rules": {}, "no_writes": {}, "truncated": len(rows) >= batch,
+                              "stopped": False, "stop_error": None,
+                              "pending_by_conclusion": None}
+    if dry_run:
+        # A preview is read by someone asking "why is nothing happening", so it has to answer
+        # for the rows it did not look at as well as the ones it did: ``considered: 0`` with a
+        # nonzero ``pending`` is a settled queue or a short batch window, and only this
+        # grouping says which. Counts per stored conclusion - no film, no proposal, no name.
+        report["pending_by_conclusion"] = _pending_by_conclusion(conn)
     for record in records:
         if _stop_mid_run(conn, report):
             break
@@ -2019,16 +2063,39 @@ def _with_row_savepoint(conn, operation, *args, **kwargs):
 
 def _count_dry_run(report: dict[str, Any], conn, record: dict[str, Any],
                    evaluation: Evaluation) -> None:
+    """Preview one claim: the counter it lands in, and why it is not a write.
+
+    A preview that answers ``auto_applied: 0`` has not answered the operator's next question,
+    because three different queues read the same way - claims waiting on a name, claims held
+    for a person, claims the rules refuse outright. ``no_writes`` keeps them apart by rule and
+    decision: codes, never a film, a proposal or a name.
+    """
     if evaluation.decision == DECISION_AUTO_APPLY:
         report["auto_applied"] += 1
-    elif evaluation.decision == DECISION_REJECT:
-        report["rejected"] += 1
+        return
+    if evaluation.decision == DECISION_REJECT:
+        bucket, decision = "rejected", DECISION_REJECT
     elif evaluation.decision == DECISION_DEFER:
-        report["deferred"] += 1
+        bucket, decision = "deferred", DECISION_DEFER
     elif _should_archive_optional(conn, record, evaluation):
-        report["archived"] += 1
+        bucket, decision = "archived", "archive"
     else:
-        report["review"] += 1
+        bucket, decision = "review", DECISION_REVIEW
+    report[bucket] += 1
+    _note_no_write(report, "not_a_write", evaluation.rule_id, decision)
+
+
+def _tally_rule_decision(report: dict[str, Any], evaluation: Evaluation) -> None:
+    bucket = report["rules"].setdefault(evaluation.rule_id, {})
+    bucket[evaluation.decision] = bucket.get(evaluation.decision, 0) + 1
+
+
+def _note_no_write(report: dict[str, Any], code: str, rule_id: str | None = None,
+                   decision: str | None = None) -> None:
+    """One more claim this pass wrote nothing about, filed under why."""
+    key = "|".join(str(part) for part in (code, rule_id, decision) if part)
+    stops = report.setdefault("no_writes", {})
+    stops[key] = stops.get(key, 0) + 1
 
 
 # --------------------------------------------------------------------------- #
