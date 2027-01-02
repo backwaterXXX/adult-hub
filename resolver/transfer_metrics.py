@@ -357,6 +357,9 @@ _MP4_VIEW_RAW_REASONS = frozenset({
     "binding-error", "cancelled",
     # A source or layout fault inside the lazy window: no byte of either representation went out.
     "window-exception",
+    # As above for a fault the decision machinery has no clause for; ``select-exception`` and
+    # ``layout-invalid`` both claim the stored file answered, and here nothing did.
+    "decision-exception",
 })
 
 

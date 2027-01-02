@@ -45,12 +45,14 @@ from unittest.mock import patch
 os.environ.setdefault("DATABASE_URL", "")
 
 try:  # repository layout: the shipped modules, inside their packages
+    from common import transfer_priority
     from resolver import playback_view
     from resolver.transfer_metrics import format_period_log_line, get_transfer_metrics
     from tools import mp4_view_canary as canary
 except ImportError:  # testguard stages the reviewed files flat into /src, with no project package
     import mp4_view_canary as canary  # type: ignore[no-redef]
     import playback_view  # type: ignore[no-redef]
+    import transfer_priority  # type: ignore[no-redef]
     from transfer_metrics import format_period_log_line, get_transfer_metrics  # type: ignore[no-redef]
 
 HEAD_LEN = 64 * 1024
@@ -59,6 +61,8 @@ BLOCK = 256 * 1024          # one virtual block: what a stream manager asks the 
 SHIFT = 1024 * 1024         # the view's payload sits a megabyte into the stored file
 TOTAL = 4 * 1024 * 1024
 QUALIFIED = HEAD_LEN + 2 * BLOCK   # > SMALL_PROBE_BYTES, so the read is tallied as a qualifier
+REF = "telegram:-1002003004005:7777:rcapi843fictional"   # a fictional file, as every ref here is
+FILE_KEY = "tg:chan:1:doc:57524"
 
 
 class _Rotated:
@@ -209,6 +213,90 @@ class TestDebtIsPaid(WindowCase):
         self.assertEqual(self.booked(), {})
 
 
+class TestTheDecisionPaysItsOwnFaults(WindowCase):
+    """The bookings :func:`transport_choice` makes are debts the *decision* has to settle as well.
+
+    The class above covers the lazy window, which is the last thing a qualified read does.  Before it
+    are two calls that can also end with nothing: ``transport_choice`` books the qualification and then
+    runs the ledger and the registry, and ``select_view`` runs the whole decision machine -- a head
+    read, a tail pump, a layout proof, a claim.  Both had clauses for the ways this file knows a read
+    can fail (a fail-closed ledger refusing, a reader going away) and none for a fault it does not: an
+    :exc:`OSError` from a mount that went away mid-``fsync``, an unexpected shape from a foreign layout
+    module, a ``TypeError`` from a registry record this file cannot read.  Such a fault escapes with its
+    ``qualifies`` unpaid, and an unpaid qualification is a served view as far as the log can tell -- the
+    same defect, one call earlier than the window.
+
+    The name is ``decision-exception``, not ``select-exception`` or ``layout-invalid``, for the reason
+    the window's name was chosen the same way: those two book the *stored* file answering, and here
+    nothing answered -- ``resolver/providers/telegram.py`` iterates what ``select_view`` returned and
+    has no fallback of its own.  It is a SAFETY reason in the aggregator, because an exception this
+    vocabulary has to catch generically is exactly the discovery an ON window is for.
+    """
+
+    def setUp(self) -> None:
+        super().setUp()
+        env = patch.dict(os.environ, {playback_view.FLAG_ENABLED: "true"})
+        env.start()
+        self.addCleanup(env.stop)
+
+    @contextlib.contextmanager
+    def watching(self, session: str = "sess-window"):
+        """The provider's own context for one playback read of one session."""
+        with transfer_priority.transfer_role("playback"), \
+                transfer_priority.playback_session_id_context(session):
+            yield
+
+    def qualify(self) -> dict:
+        record = self.metrics.mp4_view_record() or {}
+        return dict(record.get("qualify") or {})
+
+    def test_a_choice_that_faults_pays_the_qualification_it_booked(self):
+        with self.watching(), patch.object(
+                playback_view, "_bound_transport", side_effect=OSError("ledger mount went away")):
+            with self.assertRaises(OSError):
+                playback_view.transport_choice(ref=REF, file_key=FILE_KEY, total=TOTAL,
+                                               offset=HEAD_LEN, length=2 * BLOCK)
+        self.assertEqual(self.qualify(), {"qualifies": 1}, "the read really did qualify")
+        self.assertEqual(self.booked(), {"decision-exception": 1})
+
+    async def test_a_decision_that_faults_pays_the_qualification_it_booked(self):
+        with self.watching(), patch.object(
+                playback_view, "_select_bound_view",
+                side_effect=ConnectionResetError("provider dropped the head")):
+            with self.assertRaises(ConnectionResetError):
+                await playback_view.select_view(ref=REF, file_key=FILE_KEY, total=TOTAL,
+                                                offset=HEAD_LEN, length=2 * BLOCK,
+                                                fetch=_Source(), manager=_Blocks(),
+                                                stream_kwargs={"account_id": "acct-1"})
+        self.assertEqual(self.booked(), {"decision-exception": 1})
+
+    async def test_a_decision_that_was_never_qualified_books_no_debt(self):
+        # A probe-sized read is booked as ``probe``, not ``qualifies``: it never entered the served-view
+        # arithmetic, so paying a debt it does not owe would move a number that is already right.
+        with self.watching(), patch.object(
+                playback_view, "_select_bound_view", side_effect=ConnectionResetError("dropped")):
+            with self.assertRaises(ConnectionResetError):
+                await playback_view.select_view(ref=REF, file_key=FILE_KEY, total=TOTAL,
+                                                offset=HEAD_LEN, length=PIECE, fetch=_Source(),
+                                                manager=_Blocks(),
+                                                stream_kwargs={"account_id": "acct-1"})
+        self.assertEqual(self.booked(), {})
+        self.assertEqual(self.qualify(), {}, "the qualify side is booked by transport_choice, not here")
+
+    async def test_a_refused_ledger_is_still_booked_as_the_ledger(self):
+        # The new clause must not swallow the old one: which failure happened is the difference between
+        # "this deployment cannot write its bindings" and "this file broke the model".
+        with self.watching(), patch.object(
+                playback_view, "_select_bound_view",
+                side_effect=playback_view.ViewBindingError("durable binding unwritable")):
+            with self.assertRaises(playback_view.ViewBindingError):
+                await playback_view.select_view(ref=REF, file_key=FILE_KEY, total=TOTAL,
+                                                offset=HEAD_LEN, length=2 * BLOCK, fetch=_Source(),
+                                                manager=_Blocks(),
+                                                stream_kwargs={"account_id": "acct-1"})
+        self.assertEqual(self.booked(), {"binding-error": 1})
+
+
 class TestTheProducerLineCarriesIt(WindowCase):
     """The claim the fix exists for, checked through the aggregator's own reader.
 
@@ -252,6 +340,12 @@ class TestTheProducerLineCarriesIt(WindowCase):
     @staticmethod
     def failed(verdict: dict) -> dict:
         return {check["name"]: check for check in verdict["checks"] if check["ok"] is False}
+
+    @contextlib.contextmanager
+    def _watching(self, session: str = "sess-window"):
+        with transfer_priority.transfer_role("playback"), \
+                transfer_priority.playback_session_id_context(session):
+            yield
 
     async def drive(self, mode: str) -> None:
         """One qualified read through the gate's own booking and the window's own bytes."""
@@ -308,6 +402,61 @@ class TestTheProducerLineCarriesIt(WindowCase):
         # which is the number the fix moved out of the served column.
         self.assertEqual(self.failed(verdict)["safety"]["observed"], "window-exception=1")
         self.assertIn("window-exception", verdict["refused"])
+
+    async def test_a_decision_that_faulted_is_deducted_from_the_views_too(self):
+        # The producer books it and the aggregator knows the name: it is neither an unknown reason (which
+        # would land in ``stored`` by subtraction and read as a benign decline) nor a served view.  The
+        # second read of the window is what makes the SAFETY clause visible -- a window whose only
+        # qualified read faulted is refused by ``served`` before it ever reaches the safety list.
+        log = Path(self._tmp.name) / "resolver.log"
+        self.tick(log)
+        playback_view._book_qualify("qualifies")
+        with self._watching(), patch.object(playback_view, "_select_bound_view",
+                                            side_effect=OSError("binding mount went away")):
+            with self.assertRaises(OSError):
+                await playback_view.select_view(ref=REF, file_key=FILE_KEY, total=TOTAL,
+                                                offset=HEAD_LEN, length=2 * BLOCK, fetch=_Source(),
+                                                manager=_Blocks(),
+                                                stream_kwargs={"account_id": "acct-1"})
+        await self.drive("ok")
+        self.tick(log)
+        tally = self.tally(log)
+        self.assertEqual((tally["qualified"], tally["stayed_stored"], tally["unserved"]), (2, 0, 1))
+        self.assertEqual(tally["viewed"], 1, "the faulting read left the path with no bytes at all")
+        self.assertEqual(tally["unknown_raw_reasons"], [])
+        verdict = self.verdict(log)
+        self.assertEqual(verdict["verdict"], "NO-GO")
+        self.assertEqual(self.failed(verdict)["safety"]["observed"], "decision-exception=1")
+        self.assertIn("decision-exception", verdict["refused"])
+
+    async def test_a_retried_attempt_moves_the_counts_and_not_the_views(self):
+        """he-mp65 P2, measured: one HTTP request whose first attempt faulted is two qualifications.
+
+        ``retry_stream`` re-runs :meth:`TelegramBaseClient._download_range_once`, which is where the
+        provider calls ``transport_choice``, so a request that failed before its first byte books
+        ``qualifies`` again -- and the durable-binding pin it takes on the same path books its own raw
+        reason again.  The absolute counts are therefore per *attempt*, not per request, which is the
+        property this test pins: an attempt that ends stored pays for itself, so ``viewed`` -- the
+        number a promotion is actually read from -- does not move.  What a retry-heavy window does
+        distort is any floor set on ``--min-qualified``: it is reached with fewer real viewers, and an
+        operator setting one should know the counters count transfers.
+        """
+        def decide(*args, **kwargs):
+            playback_view._book_raw("pinned-identity")   # what the real path books on this answer
+            return playback_view.TRANSPORT_IDENTITY
+
+        log = Path(self._tmp.name) / "resolver.log"
+        self.tick(log)
+        with self._watching(), patch.object(playback_view, "_bound_transport", side_effect=decide):
+            for _ in range(2):
+                self.assertEqual(playback_view.transport_choice(
+                    ref=REF, file_key=FILE_KEY, total=TOTAL, offset=HEAD_LEN, length=2 * BLOCK),
+                    playback_view.TRANSPORT_IDENTITY)
+        self.tick(log)
+        tally = self.tally(log)
+        self.assertEqual((tally["qualified"], tally["stayed_stored"], tally["unserved"]), (2, 2, 0))
+        self.assertEqual(tally["viewed"], 0,
+                         "two bookings of one request that never served a view are still no views")
 
 
 if __name__ == "__main__":

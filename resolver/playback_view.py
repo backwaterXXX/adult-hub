@@ -1130,9 +1130,10 @@ VIEW_RAW_REASONS = frozenset({
     "pinned-identity", "no-blocks", "probe", "registry-full", "pending-abandoned", "veto",
     "pending-other", "pin-refused", "select-exception",
     # The read qualified and left the path with no bytes of either kind: the fail-closed ledger could
-    # not reproduce this viewer's binding, or the reader went away while the decision was in flight.
-    # Both are booked by :func:`select_view` / :func:`transport_choice`, and neither is a stored answer.
-    "binding-error", "cancelled", "window-exception",
+    # not reproduce this viewer's binding, the reader went away while the decision was in flight, or the
+    # decision itself faulted.  All three are booked by :func:`select_view` / :func:`transport_choice`,
+    # and none of them is a stored answer.
+    "binding-error", "cancelled", "window-exception", "decision-exception",
     # The decision itself.  ``declined`` stands in for a stored verdict whose reason was never set.
     "declined", "no-layout-module", "no-block-size", "build-busy",
     # What the head read learned, or failed to learn.
@@ -1268,6 +1269,11 @@ def transport_choice(*, ref: str, file_key: str, total: Any, offset: int,
         # canary can only read as a served view.
         if qualified:
             _book_raw("binding-error")
+        raise
+    except Exception:
+        # The same debt for a fault the fail-closed path does not name (see :func:`select_view`).
+        if qualified:
+            _book_raw("decision-exception")
         raise
 
 
@@ -1434,10 +1440,11 @@ async def select_view(*, ref: str, file_key: str, total: int, offset: int,
     cached under the stored key, so falling through costs no second provider trip.
 
     A read that qualified (booked by ``transport_choice``) and then left this function without bytes of
-    either kind still has to be accounted for, or the window counts it as a served view.  The two ways
-    that happens are the fail-closed ledger refusing to reproduce a binding, and the reader going away
-    mid-decision; both are booked here, at the one place that knows the read was qualified.  A probe-sized
-    seek into an existing binding is not such a read, and books nothing.
+    either kind still has to be accounted for, or the window counts it as a served view.  The ways that
+    happens are the fail-closed ledger refusing to reproduce a binding, the reader going away
+    mid-decision, and the decision faulting with something this file has no clause for; all three are
+    booked here, at the one place that knows the read was qualified.  A probe-sized seek into an
+    existing binding is not such a read, and books nothing.
     """
     keys = _binding_keys(ref=ref, file_key=file_key, total=total, offset=offset)
     if keys is None:
@@ -1458,6 +1465,16 @@ async def select_view(*, ref: str, file_key: str, total: int, offset: int,
     except ViewBindingError:
         if booked:
             _book_raw("binding-error")
+        raise
+    except Exception:
+        # A fault the fail-closed ledger does not name -- a registry write that died, an unpacking this
+        # file has no clause for.  Not ``select-exception`` or ``layout-invalid``, both of which mean
+        # "the mechanism faulted and the stored file answered": nothing answers here.  The provider
+        # iterates what this returns and has no fallback of its own
+        # (``resolver/providers/telegram.py``), so the request went out with no bytes of either
+        # representation, and an unbooked qualification reads as a view the viewer watched.
+        if booked:
+            _book_raw("decision-exception")
         raise
 
 

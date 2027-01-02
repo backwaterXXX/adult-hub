@@ -49,8 +49,8 @@ zwraca kod `0`, a w JSON-ie `verdict: "GO"` przy **wszystkich** poniższych klau
 | `traffic` (`window`) | odczytane `logged_at` rozciągnięte o ≥ `--min-window-seconds` | okno za krótkie, by awansować: licznik „od startu” czytany przez minuty nie mówi nic o godzinach operatora |
 | `qualified` | ≥ 1 odczyt zakwalifikowany | brama nie przepuściła żadnego odczytu (sesje bez `x-playback-session-id`) |
 | `tally-coherent` | `stored + unserved ≤ qualifies` | dwie połowy bloku opisują różne okna |
-| `served` | `qualifies − stored − unserved > 0` | widok był decydowany, ale nie obsługiwał żadnego odczytu (do `unserved` należą `binding-error`, `cancelled` i `window-exception` — odczyt, który wyszedł bez bajtów żadnej z reprezentacji) |
-| `safety` | zero: `select-exception`, `pin-refused`, `layout-error`, `layout-invalid`, `head-length-drift`, `tail-unverified`, `tail-head-drift`, `tail-error`, `tail-read`, `binding-error`, `window-exception`, `other` | trafiono na plik albo na ledger, których model nie obejmuje — natychmiastowy rollback |
+| `served` | `qualifies − stored − unserved > 0` | widok był decydowany, ale nie obsługiwał żadnego odczytu (do `unserved` należą `binding-error`, `cancelled`, `window-exception` i `decision-exception` — odczyt, który wyszedł bez bajtów żadnej z reprezentacji) |
+| `safety` | zero: `select-exception`, `pin-refused`, `layout-error`, `layout-invalid`, `head-length-drift`, `tail-unverified`, `tail-head-drift`, `tail-error`, `tail-read`, `binding-error`, `window-exception`, `decision-exception`, `other` | trafiono na plik albo na ledger, których model nie obejmuje — natychmiastowy rollback |
 | `judged` | zero: `no-layout-module`, `no-block-size` | wdrożenie odmówiło oceny plików; okno nic nie dowodzi |
 | `pressure` | ≤ 25% kwalifikacji: `build-busy`, `registry-full`, `pending-other`, `pending-abandoned`, `veto`, `tail-busy`, `tail-budget`, `tail-timeout`, `tail-aborted`, `tail-loop-closed`, `cancelled` | budżety są za ciasne dla tego ruchu |
 | `per-run` | każdy `run_id` z pomiarem spełnia progi sam | suma dwóch procesów przykrywa ten, który w tym oknie wyłącznie odmawiał |
@@ -66,7 +66,7 @@ przekrojowe nigdy nie działały.
 `probe` jest odłożone po obu stronach zestawienia: małe okno jest księżone po stronie kwalifikacji
 jako `probe`, a nie `qualifies`, więc i jego ewentualna porażka nie wolno obciążać `unserved` —
 inaczej okno pełne małych żądań dałoby fałszywe NO-GO. Księgowanie „bez bajtów” (`binding-error`,
-`cancelled`, `window-exception`) robi więc tylko odczyt zakwalifikowany; pilnuje go
+`cancelled`, `window-exception`, `decision-exception`) robi więc tylko odczyt zakwalifikowany; pilnuje go
 `_booked_as_qualified` w `resolver/playback_view.py`, a test
 `test_the_unserved_booking_follows_the_qualify_side_not_the_failure` w
 `tests/test_p0view60_acceptance.py` mierzy obie połowy tej reguły na prawdziwym ledgerze.
@@ -79,6 +79,22 @@ generatora w trakcie czytania rzuca `RuntimeError`, zanim ciało w ogóle zobacz
 odpowiedziało — `resolver/providers/telegram.py` podaje ten generator wprost odpowiedzi i nie ma
 ścieżki awaryjnej. `tests/test_rcapi843_window_booking.py` liczy obie księgi na prawdziwym
 `period_log_record` i na klauzuli `safety` werdyktu.
+Reguła sięga też wstecz, na samo decydowanie: `transport_choice` księguje kwalifikację, a `select_view`
+prowadzi maszynę decyzji (odczyt nagłówka, tail, proof układu) i oba miejsca łapał dotąd tylko
+`ViewBindingError` oraz `CancelledError`. Wyjątek, którego ten plik nie nazwie — odmontowany ledger pod
+czasem `fsync`, obcy moduł układu, zapis rejestru, którego kod nie umie przeczytać — wychodził stamtąd z
+długiem niezapłaconym, czyli dla loga wyglądał jak obejrzany widok. Księguje się więc jako
+`decision-exception`: to samo „żadna reprezentacja nie odpowiedziała”, jedna klauzula przed oknem.
+
+Liczniki są za-podejścia, nie za-żądania (he-mp65 P2). `retry_stream` powtarza całe
+`_download_range_once`, a właśnie tam provider woła `transport_choice`, więc żądanie, które poległo przed
+pierwszym bajtem i zostało ponowione, kwalifikuje się dwa razy. `viewed` tego nie zmienia, bo każde
+podejście księguje też własny wynik (`pinned-identity`, `binding-error`, `window-exception`, a teraz
+`decision-exception`) — przesuwa się suma bezwzględna, więc próg postawiony na `--min-qualified` trzeba
+czytać jako liczbę transferów, nie widzów. Bez dedupu może zostać właśnie dlatego: pominięcie
+powtórki po stronie kwalifikacji zostawiłoby drugi wynik bez pary i dałoby `stored > qualifies`, czyli
+fałszywe NO-GO na linku, który po prostu powtórzył.
+
 
 Ściany podań trzeba przepisać z wdrożenia, a nie zostawiać domyślne: tool porównuje `ceiling:*`
 z tym, co operator przekazał, więc jego własne sufity (`64` plików, `65536` powiązań) udowadniają
