@@ -12,7 +12,7 @@ import json
 import threading
 import unittest
 
-from common import automation, db, lost_cast
+from common import admin_audit_events, automation, db, lost_cast
 from common.proposals import upsert_proposal
 from pg_helper import PgTestCase, TEST_URL
 
@@ -862,6 +862,121 @@ class WakeupAndLockTest(Fixture):
                 self.assertEqual(rep["considered"], 0)
         finally:
             other.close()
+
+
+class ManualCastEditAuditTest(Fixture):
+    """The cast-edit last word, executed by PostgreSQL instead of by a faithful fake.
+
+    ``_manual_removal`` is the only guard that keeps a name a person deleted from the cast from
+    being written back by the next pass, and the fix this release carries lives inside the SQL
+    predicate it sends. Every other test of it drives a hand-built emulator, so the statement
+    itself had never been run against a real server: this class writes the audit rows with the
+    writer the admin screen uses and reads them through the reader, on the real schema and with
+    real ``jsonb``. Synthetic names only.
+    """
+
+    def _record(self, name: str = "Jane Doe", video_id: str = "test:v1") -> dict:
+        return {"video_id": video_id, "kind": "cast", "payload": {"performer_name": name}}
+
+    def _vetoes(self, record: dict) -> bool:
+        return automation._manual_removal(self.conn, record, {"id": record["video_id"]})
+
+    def _audit(self, job_id: str, field: str, before, after, *,
+               video_id: str = "test:v1", older_than: float | None = None) -> None:
+        """One audit row through :func:`record_metadata_change`, which journals moved fields only."""
+        with self.conn:
+            self.assertTrue(admin_audit_events.record_metadata_change(
+                self.conn, job_id=job_id, video_id=video_id,
+                before={field: before}, after={field: after},
+                before_overrides={}, after_overrides={}, fields=[field]))
+            if older_than is not None:
+                self.conn.execute(
+                    "UPDATE admin_audit_events"
+                    " SET created_at = created_at - make_interval(secs => %s)"
+                    " WHERE event_key = %s", (float(older_than), f"metadata:{job_id}:{video_id}"))
+
+    def test_a_hand_deleted_name_vetoes_through_the_real_column(self):
+        self.video(performers=cast())
+        self._audit("j-1", "performers", ["Jane Doe"], [])
+        self.assertTrue(self._vetoes(self._record()))
+
+    def test_an_unrelated_later_edit_leaves_the_cast_decision_standing(self):
+        """The shipped fix: the newest row is not automatically the last word about the cast."""
+        self.video(performers=cast("Ada Lovelace"))
+        self._audit("j-1", "performers", ["Jane Doe", "Ada Lovelace"], ["Ada Lovelace"],
+                    older_than=7200)
+        self._audit("j-2", "title", "Film One", "Film One (fixed)", older_than=60)
+        newest = self.conn.execute(
+            "SELECT changes FROM admin_audit_events WHERE object_id = 'test:v1'"
+            " ORDER BY created_at DESC, id DESC LIMIT 1").fetchone()[0]
+        newest = newest if isinstance(newest, dict) else json.loads(newest)
+        self.assertIn("title", newest)
+        self.assertNotIn("performers", newest,
+                         "the writer now journals an untouched cast, so the premise is gone")
+        self.assertTrue(self._vetoes(self._record()))
+
+    def test_a_later_cast_edit_that_put_the_name_back_releases_the_veto(self):
+        """Not an over-broad veto: a person who restored the name has withdrawn the objection."""
+        self.video(performers=cast("Ada Lovelace"))
+        self._audit("j-1", "performers", ["Jane Doe", "Ada Lovelace"], ["Ada Lovelace"],
+                    older_than=7200)
+        self._audit("j-2", "performers", ["Ada Lovelace"], ["Ada Lovelace", "Jane Doe"],
+                    older_than=60)
+        self.assertFalse(self._vetoes(self._record()))
+
+    def test_the_later_of_two_edits_in_the_same_second_has_the_last_word(self):
+        """One timestamp on both rows, so only the ``id DESC`` tie-breaker can order them."""
+        self.video(performers=cast("Ada Lovelace"))
+        self._audit("j-1", "performers", ["Jane Doe", "Ada Lovelace"], ["Ada Lovelace"])
+        self._audit("j-2", "performers", ["Ada Lovelace"], ["Ada Lovelace", "Jane Doe"])
+        with self.conn:
+            self.conn.execute(
+                "UPDATE admin_audit_events SET created_at = TIMESTAMPTZ '2027-01-01 00:00:00+00'")
+        distinct = self.conn.execute(
+            "SELECT count(DISTINCT created_at) FROM admin_audit_events").fetchone()[0]
+        self.assertEqual(int(distinct), 1, "the tie this test is about did not happen")
+        self.assertFalse(self._vetoes(self._record()))
+
+    def test_another_films_cast_edit_is_not_this_films_veto(self):
+        self.video(performers=cast())
+        self.video(video_id="test:other", performers=cast())
+        self._audit("j-1", "performers", ["Jane Doe"], [], video_id="test:other")
+        self.assertFalse(self._vetoes(self._record()))
+        self.assertTrue(self._vetoes(self._record(video_id="test:other")))
+
+    def test_the_pass_still_refuses_to_write_a_deleted_name_back_after_an_unrelated_edit(self):
+        """The engine, on real rows: the claim stays a person's decision, not a silent rewrite."""
+        self.video()
+        self.performer("perf-1", "Jane Doe")
+        proposal_id = self.name_proposal(name="Jane Doe")
+        self._audit("j-1", "performers", ["Jane Doe"], [], older_than=7200)
+        self._audit("j-2", "title", "Film One", "Film One (fixed)", older_than=60)
+
+        report = self.run_automation()
+
+        self.assertEqual(report["review"], 1)
+        self.assertEqual(self.status(proposal_id)["status"], "pending")
+        row = self.conn.execute(
+            "SELECT rule_id, details FROM automation_decisions WHERE proposal_id = %s",
+            (proposal_id,)).fetchone()
+        self.assertEqual(row[0], "review.manual_override")
+        details = row[1] if isinstance(row[1], dict) else json.loads(row[1])
+        self.assertTrue(details["removed_by_hand"])
+
+    def test_a_preview_says_why_it_wrote_nothing_from_the_real_tables(self):
+        """``no_writes`` and ``pending_by_conclusion`` are SQL too, and had never been planned."""
+        self.video()
+        self.performer("perf-1", "Jane Doe")
+        self.name_proposal(name="Jane Doe")
+
+        report = self.run_automation(dry_run=True)
+
+        self.assertEqual(report["considered"], 1)
+        self.assertTrue(any(code.startswith("not_a_write|") for code in report["no_writes"]),
+                        f"a preview that wrote nothing has to say why: {report['no_writes']}")
+        self.assertEqual(report["pending_by_conclusion"], {"unsettled": 1})
+        # The per-rule tally the preview used to leave empty: the rule that answered, once.
+        self.assertEqual(report["rules"].get("review.identity_assignment"), {"review": 1})
 
 
 if __name__ == "__main__":
