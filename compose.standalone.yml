@@ -35,7 +35,7 @@ services:
       start_period: 10s
 
   migration:
-    image: ${SYNC_IMAGE:-ghcr.io/backwaterxxx/adult-hub-sync:${APP_VERSION:-0.8.43}}
+    image: ${SYNC_IMAGE:-ghcr.io/backwaterxxx/adult-hub-sync:${APP_VERSION:-0.8.44}}
     build:
       context: .
       dockerfile: sync/Dockerfile
@@ -59,7 +59,7 @@ services:
       - ${STANDALONE_CONFIG_PATH:-./standalone/config.yaml}:/config/config.yaml:ro
 
   resolver:
-    image: ${RESOLVER_IMAGE:-ghcr.io/backwaterxxx/adult-hub-resolver:${APP_VERSION:-0.8.43}}
+    image: ${RESOLVER_IMAGE:-ghcr.io/backwaterxxx/adult-hub-resolver:${APP_VERSION:-0.8.44}}
     build:
       context: .
       dockerfile: resolver/Dockerfile
@@ -138,6 +138,11 @@ services:
       # the presentation-order view of an MP4 instead of its stored byte order. Read from the
       # container environment per request, so either direction needs a resolver recreate.
       - MP4_VIEW_ENABLED=${MP4_VIEW_ENABLED:-false}
+      # view71 cohort: a small JSON file on the durable data volume that narrows the view above to the
+      # paired devices the operator named, with a fixed UTC deadline and a hard cap on new sessions.
+      # Absent or malformed it is inert (fail closed to the switch alone); content edits are read per
+      # request through a 5s cache, so a stop needs no recreate, but enabling the view still does.
+      - MP4_VIEW_COHORT_PATH=${MP4_VIEW_COHORT_PATH:-/data/cache/mp4-view-cohort.json}
       # Playback-first transfer priority (0.8.4); set PLAYBACK_PRIORITY_ENABLED=false to roll back.
       - PLAYBACK_PRIORITY_ENABLED=${PLAYBACK_PRIORITY_ENABLED:-true}
       - BACKGROUND_RESOURCE_OPTIMIZATION_ENABLED=${BACKGROUND_RESOURCE_OPTIMIZATION_ENABLED:-true}
@@ -219,7 +224,7 @@ services:
 
 
   sync:
-    image: ${SYNC_IMAGE:-ghcr.io/backwaterxxx/adult-hub-sync:${APP_VERSION:-0.8.43}}
+    image: ${SYNC_IMAGE:-ghcr.io/backwaterxxx/adult-hub-sync:${APP_VERSION:-0.8.44}}
     build:
       context: .
       dockerfile: sync/Dockerfile
@@ -353,7 +358,7 @@ services:
 
 
   telegram-auth:
-    image: ${RESOLVER_IMAGE:-ghcr.io/backwaterxxx/adult-hub-resolver:${APP_VERSION:-0.8.43}}
+    image: ${RESOLVER_IMAGE:-ghcr.io/backwaterxxx/adult-hub-resolver:${APP_VERSION:-0.8.44}}
     build:
       context: .
       dockerfile: resolver/Dockerfile

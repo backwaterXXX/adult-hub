@@ -10,7 +10,7 @@ import time
 import unittest
 from unittest import mock
 
-from resolver import client_catalog
+from resolver import client_catalog, desktop_artwork
 from resolver.client_catalog import (
     PerformerRef,
     performer_stats_state,
@@ -483,6 +483,183 @@ class TestColdRefreshSerialisation(unittest.TestCase):
                 mock.patch.object(client_catalog, "refresh_performer_stats",
                                   side_effect=RuntimeError("database is gone")):
             self.assertIsNone(client_catalog._ensure_performer_stats(None))
+
+
+class TestDisplayNameSharedByTwoIdentities(PerformerStatsTestCase):
+    """A second active catalog row reusing a display name makes the artwork route refuse it.
+
+    ``performer_stats.has_photo`` only records that a file was indexed, so the materialised list
+    kept advertising ``/api/v1/artwork/performer/<id>`` for an identity the route answers with 404:
+    the client could only ever paint a broken tile.  The list has to use the same attribution rule
+    as the route and as the detail endpoint, which already reports no photo here.
+    """
+
+    def setUp(self):
+        super().setUp()
+        with self.conn:
+            self.conn.execute(
+                "INSERT INTO performer_catalog (id, source, source_id, name, active) VALUES "
+                "('fansdb:anna-shadow', 'fansdb', 'anna-2', 'Anna Alpha', true)"
+            )
+        self.assertEqual(refresh_performer_stats(self.conn), 2)
+        # The production shape: one row carries the shared name, keyed by whichever identity the
+        # videos are attributed to, so the second catalog row never reaches the materialised rows
+        # and the refresh cannot count it.  ``has_photo`` stays true on top of that.
+        shared = self.conn.execute(
+            "SELECT canonical_id, video_count, has_photo FROM performer_stats "
+            "WHERE lower(canonical_name) = 'anna alpha'"
+        ).fetchall()
+        self.assertEqual(len(shared), 1, "the shared name is materialised exactly once")
+        self.shared_id, self.shared_videos, self.shared_has_photo = shared[0]
+        self.assertGreaterEqual(self.shared_videos, 1, "the row is a listed performer, not a blank")
+        self.assertTrue(self.shared_has_photo, "the flag only speaks about the indexed file")
+
+    def photo_urls(self) -> dict[str, str | None]:
+        return {
+            item.name: item.photo_url
+            for item in query_catalog_performers(self.conn, limit=50).items
+        }
+
+    def test_route_refuses_the_shared_name_and_the_list_stops_offering_it(self):
+        for performer_id in ("perf-anna", "fansdb:anna-shadow"):
+            self.assertIsNone(
+                desktop_artwork._resolve_performer_artwork(self.conn, performer_id, self.media_root),
+                "neither identity may serve a photo the name cannot be attributed to",
+            )
+            self.assertIsNone(
+                desktop_artwork._locate_artwork_file(self.conn, "performer", performer_id, "photo")
+            )
+        detail = client_catalog.query_catalog_performer_detail(self.conn, self.shared_id)
+        self.assertIsNotNone(detail)
+        self.assertIsNone(detail.photo_url)
+
+        # The inconsistency this fixes: the table says there is a photo (pinned in ``setUp``), the
+        # route refuses it, so the list has to withhold the URL instead of sending the client after
+        # a guaranteed 404.
+        self.assertIsNone(self.photo_urls()["Anna Alpha"])
+
+    def test_a_name_one_identity_holds_keeps_its_artwork_url(self):
+        with self.conn:
+            self.conn.execute(
+                "INSERT INTO performer_catalog (id, source, source_id, name, active) VALUES "
+                "('perf-carla', 'stashdb', 'carla', 'Carla Solo', true)"
+            )
+            self.conn.execute(
+                "INSERT INTO performer_photos (name, thumb) VALUES ('Carla Solo', 'performers/anna.png')"
+            )
+            self.conn.execute(
+                "INSERT INTO videos (id, provider, title, duration, playable, performers) VALUES "
+                "('telegram:-100123:9:9', 'telegram', 'Nine', 900, 1, '[\"Carla Solo\"]'::jsonb)"
+            )
+        refresh_performer_stats(self.conn)
+
+        urls = self.photo_urls()
+        self.assertEqual(urls["Carla Solo"], "/api/v1/artwork/performer/perf-carla")
+        self.assertIsNone(urls["Anna Alpha"])
+
+
+class TestSharedNameAttributionCost(PerformerStatsTestCase):
+    """The list re-reads the attribution rule once per page, about the names that page shows.
+
+    ``_query_performers_from_stats`` asks ``shared_canonical_conflicts`` so a materialised
+    ``has_photo`` cannot advertise artwork the route refuses.  Asked per row that becomes an N+1 on
+    the hottest catalog endpoint; asked for the whole table it lets a conflict on one page silence
+    artwork that loads fine on the next.
+    """
+
+    def setUp(self):
+        super().setUp()
+        with self.conn:
+            # One display name under two active identities, spelled differently: the route refuses
+            # the name, so the list has to refuse it whatever casing got materialised.
+            self.conn.execute(
+                "INSERT INTO performer_catalog (id, source, source_id, name, active) VALUES "
+                "('fansdb:anna-shadow', 'fansdb', 'anna-2', 'ANNA ALPHA', true),"
+                "('perf-carla', 'stashdb', 'carla', 'Carla Solo', true),"
+                "('perf-zoe', 'stashdb', 'zoe', 'Zoe Only', true)"
+            )
+            self.conn.execute(
+                "INSERT INTO performer_photos (name, thumb) VALUES "
+                "('Carla Solo', 'performers/anna.png'),"
+                "('Zoe Only', 'performers/anna.png')"
+            )
+            self.conn.execute(
+                "INSERT INTO videos (id, provider, title, duration, playable, performers) VALUES "
+                "('telegram:-100123:9:9', 'telegram', 'Nine', 900, 1, '[\"Carla Solo\"]'::jsonb),"
+                "('telegram:-100123:10:10', 'telegram', 'Ten', 900, 1, '[\"Zoe Only\"]'::jsonb)"
+            )
+        refresh_performer_stats(self.conn)
+        # Both identities of the shared name exist in the catalog; which one owns the single
+        # materialised row is the resolver's choice, so the fixture is pinned by name.
+        self.assertEqual(
+            {str(row[0]).strip().lower() for row in self.conn.execute(
+                "SELECT canonical_name FROM performer_stats"
+            ).fetchall()},
+            {"anna alpha", "bella beta", "carla solo", "zoe only"},
+        )
+
+    def measured_page(self, **kwargs):
+        """Return ``(page, statements, attribution statements)`` for one list request."""
+        with mock.patch.object(self.conn, "execute", wraps=self.conn.execute) as execute:
+            page = query_catalog_performers(self.conn, **kwargs)
+        statements = [str(call.args[0]) for call in execute.call_args_list if call.args]
+        # ``HAVING count`` exists only in the attribution queries of common/performer_photos.py.
+        return page, len(statements), [sql for sql in statements if "HAVING count" in sql]
+
+    def asked_names(self, **kwargs):
+        """Return ``(page, names the page asked the attribution rule about)``."""
+        with mock.patch.object(
+            client_catalog.performer_photo_files, "shared_canonical_conflicts",
+            wraps=client_catalog.performer_photo_files.shared_canonical_conflicts,
+        ) as lookup:
+            page = query_catalog_performers(self.conn, **kwargs)
+        self.assertEqual(lookup.call_count, 1, "one attribution ask per page")
+        return page, [str(name) for name in lookup.call_args.args[2]]
+
+    def test_the_attribution_cost_is_flat_in_the_rows_on_the_page(self):
+        self.measured_page(limit=50)  # settle the materialised state outside the measurement
+        thin, thin_total, thin_attr = self.measured_page(limit=1)
+        wide, wide_total, wide_attr = self.measured_page(limit=50)
+        self.assertEqual(len(thin.items), 1)
+        self.assertGreater(len(wide.items), 1, "the wide page really carries more rows")
+        self.assertEqual(len(thin_attr), len(wide_attr), "a bounded pair of asks, not one per row")
+        self.assertEqual(thin_total, wide_total, "a fuller page must not cost more statements")
+
+    def test_only_the_names_on_the_page_are_asked_about(self):
+        self.asked_names(limit=50)
+        first, first_names = self.asked_names(limit=2, offset=0)
+        second, second_names = self.asked_names(limit=2, offset=2)
+        self.assertEqual([item.name for item in first.items], first_names)
+        self.assertEqual([item.name for item in second.items], second_names)
+        self.assertFalse(set(first_names) & set(second_names), "pages must not ask about each other")
+
+    def test_the_shared_name_is_refused_whatever_the_casing(self):
+        urls = {item.name.strip().lower(): item.photo_url
+                for item in query_catalog_performers(self.conn, limit=50).items}
+        self.assertIsNone(urls["anna alpha"], "the catalog spells the duplicate 'ANNA ALPHA'")
+        self.assertEqual(urls["carla solo"], "/api/v1/artwork/performer/perf-carla")
+        self.assertEqual(urls["zoe only"], "/api/v1/artwork/performer/perf-zoe")
+        for performer_id in ("perf-anna", "fansdb:anna-shadow"):
+            self.assertIsNone(
+                desktop_artwork._resolve_performer_artwork(self.conn, performer_id, self.media_root),
+                "neither identity may serve artwork for a name two active rows share",
+            )
+            detail = client_catalog.query_catalog_performer_detail(self.conn, performer_id)
+            self.assertIsNotNone(detail, "the identity itself is still a profile")
+            self.assertIsNone(detail.photo_url, "the profile must not offer what the route refuses")
+
+    def test_every_offered_artwork_url_can_actually_load(self):
+        """The invariant behind the fix: a URL on the list is a URL the route serves."""
+        for kwargs in ({}, {"photo_only": True}):
+            with self.subTest(**kwargs):
+                offered = [item for item in query_catalog_performers(self.conn, limit=50, **kwargs).items
+                           if item.photo_url is not None]
+                self.assertTrue(offered, "the fixture has artwork to offer, so the check cannot pass empty")
+                for item in offered:
+                    self.assertIsNotNone(
+                        desktop_artwork._resolve_performer_artwork(self.conn, item.id, self.media_root),
+                        f"the list offered artwork for {item.name!r}, which the route then refuses",
+                    )
 
 
 if __name__ == "__main__":

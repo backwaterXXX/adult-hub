@@ -61,6 +61,7 @@ Configure these settings in `.env` or Compose only when tuning specific performa
 | `MP4_VIEW_ENABLED` | `false` | Serve a self-identified playback session a view of the MP4 — same length and packet bytes, chunk offsets rewritten so the head plays in presentation order — instead of the stored byte order. Ships off (0.8.38); one name drives the whole mechanism and the resolver reads it per request, so either direction needs a recreate. |
 | `MP4_VIEW_BINDING_PATH` | `/data/cache/mp4-view-bindings.json` | Durable hashed per-session representation ledger for the safe MP4 view, on the persistent data volume; fail-closed when unreadable or unwritable. |
 | `MP4_VIEW_BINDING_TTL_SECONDS` | `21600` | Lifetime of one durable view binding (6 hours; bounded `0.05..604800`). A session that is still reading extends it once less than half of it remains, so one long stream costs at most one write every 3 hours; a record past its horizon is still honoured for another 6 hours. |
+| `MP4_VIEW_COHORT_PATH` | `/data/cache/mp4-view-cohort.json` | view71: path to a durable JSON document that narrows `MP4_VIEW_ENABLED` to specific paired devices for a bounded trial. Inert when absent; fail-closed (authorises nothing) when unreadable, corrupt or incomplete. Schema and semantics in the "Cohort gate" note below. |
 | `TELEGRAM_DOWNLOAD_BLOCK_TIMEOUT_SECONDS` | `45` | Per-block stall timeout; failed blocks retry immediately. |
 | `TELEGRAM_SESSION_PATH` | `/data/telegram.session` | MTProto session database path (falls back to legacy `/cache/telegram.session` if present). |
 | `TELEGRAM_SIGNATURE_CHANNEL` | `""` | Telegram handle used in video captions to detect cast lists. |
@@ -164,6 +165,55 @@ qualification of real sessions with an off switch is what the playback session d
 (`tools/report_playback_measurement.py`), not this counter.  The measured window is graded against a named
 GO condition by `tools/mp4_view_canary.py`, whose rollout and rollback procedure is
 `docs/p0view60-canary/README.md`.
+
+##### Cohort gate for a bounded trial (0.8.43+, inert by default)
+
+The one switch above is process-global: set on, every self-named session qualifies at once. `view71` adds
+an optional **narrowing** layer that sits on top of it and is a no-op unless a small JSON document is
+present at `MP4_VIEW_COHORT_PATH` (default `/data/cache/mp4-view-cohort.json`, on the persistent data
+volume). Nothing here turns the mechanism on — `MP4_VIEW_ENABLED` remains the master gate; the cohort only
+decides which devices may *begin* a view while that gate happens to be open. An unconfigured install (no
+file, or `"enabled": false`) behaves exactly as the section above describes.
+
+The document (version `1`) authorises a new view only for a device the operator named:
+
+```json
+{"v":1,"enabled":true,"deadline_utc":"2027-01-08T00:00:00Z","max_new_sessions":25,
+ "stop_new_sessions":false,"allow_devices":["<trusted-paired-device-id>"],"granted":{}}
+```
+
+* **Selection is by a trusted paired-device identifier only** — the `device_id` the client session was
+  authenticated with, never a user agent, the client-chosen `X-Playback-Session-Id`, or a socket address.
+  A read with no paired device (a browser Range request that never carried an authenticated session) is
+  served the stored file, so **the web Range path cannot be enrolled in a cohort** until it authenticates a
+  paired device; that is a stated limitation, not a silent grant.
+* **Fixed UTC deadline and hard cap hold across a restart** and are independent of any worker: expiry is
+  evaluated against wall-clock time in the resolver request path itself, and granted slots are written back
+  into the same file's `granted` map (hashed, never a raw id), so `max_new_sessions` survives a restart.
+* **Immediate stop for new sessions** — set `stop_new_sessions` to `true` (or move `deadline_utc` into
+  the past): a *new* binding is refused within the 5 s read cache, no recreate needed. An already-bound
+  session keeps the byte order it was served — this gate only refuses to *start* one, so representations
+  are never mixed within a seance. The blunt kill switch remains `MP4_VIEW_ENABLED=false` plus a recreate.
+* **Fail closed** — an absent file is inert; an unreadable, corrupt, wrong-version or incomplete file
+  authorises nothing (every device served the stored file), and the refusal stands for the whole cache
+  window rather than decaying into "inert". Absent or erroneous data means no experiment.
+
+Delivery is through the maintained compose stack only: the path is passed to the `resolver` in
+`docker-compose.yml`, `compose.standalone.yml`, `release/standalone/docker-compose.yml` and
+`docker-compose.dev.yml`, and the file itself lives on the already-mounted `/data` volume — the operator
+writes it there (the supported data-volume mechanism, like the binding ledger), no host or Caddy change,
+nothing patched into a running container. **Stopping a trial means `stop_new_sessions` (or a deadline in
+the past), not deleting the file:** deleting it or setting `"enabled": false` makes the gate inert, and
+inert while `MP4_VIEW_ENABLED=true` is the *unrestricted* switch again — every self-named playback session
+starts a view. Remove the document only after the master gate is off.
+
+The cohort's own outcomes are tallied **separately** from the canary, on the same periodic
+`transfer_metrics` line under `mp4_view.cohort`: `allow`, `no-device`, `not-allowed`, `deadline`,
+`stopped`, `limit`, `bad-data`. It is booked only when a cohort is configured (never `off`), so a stock
+install measures nothing here, and `tools/mp4_view_canary.py` (a `measure71` tool, left untouched) reads
+its own `qualify`/`raw`/`registry` and ignores this key. A cohort denial is booked on the canary's `raw`
+side as the benign, already-known `pinned-identity` reason, so the existing canary stays coherent across a
+cohort window.
 
 #### Adaptive background resource policy
 
