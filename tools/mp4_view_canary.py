@@ -81,7 +81,7 @@ RAW_REASONS = (
     "layout-error", "layout-none", "head-length-drift", "layout-invalid",
     "tail-busy", "tail-error", "tail-refused", "tail-read", "tail-budget",
     "tail-timeout", "tail-aborted", "tail-loop-closed", "tail-unverified",
-    "tail-head-drift", "binding-error", "cancelled", "other",
+    "tail-head-drift", "binding-error", "cancelled", "window-exception", "other",
 )
 
 #: Each of these names means the mechanism reached for something it must not: an exception inside
@@ -93,7 +93,7 @@ RAW_REASONS = (
 SAFETY_REASONS = (
     "select-exception", "pin-refused", "layout-error", "layout-invalid",
     "head-length-drift", "tail-unverified", "tail-head-drift", "tail-error",
-    "tail-read", "binding-error", "other",
+    "tail-read", "binding-error", "window-exception", "other",
 )
 #: These name capacity and timing, not correctness: the file stayed stored because the registry,
 #: the build slots or this session's wait budget said no.  Expected to be non-zero under load, so
@@ -108,7 +108,7 @@ PRESSURE_REASONS = (
 #: while the decision was in flight.  Neither served a view and neither served the stored file, so
 #: subtracting them from ``qualifies`` as if they were stored answers would be wrong in both
 #: directions — they are removed from ``qualified`` before ``viewed`` is derived.
-UNSERVED_REASONS = ("binding-error", "cancelled")
+UNSERVED_REASONS = ("binding-error", "cancelled", "window-exception")
 #: The read could not be judged because of this deployment rather than this file: no layout module,
 #: no block size.  A window full of these measured a misconfiguration, so it proves nothing.
 UNJUDGED_REASONS = ("no-layout-module", "no-block-size")

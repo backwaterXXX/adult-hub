@@ -1132,7 +1132,7 @@ VIEW_RAW_REASONS = frozenset({
     # The read qualified and left the path with no bytes of either kind: the fail-closed ledger could
     # not reproduce this viewer's binding, or the reader went away while the decision was in flight.
     # Both are booked by :func:`select_view` / :func:`transport_choice`, and neither is a stored answer.
-    "binding-error", "cancelled",
+    "binding-error", "cancelled", "window-exception",
     # The decision itself.  ``declined`` stands in for a stored verdict whose reason was never set.
     "declined", "no-layout-module", "no-block-size", "build-busy",
     # What the head read learned, or failed to learn.
@@ -1342,7 +1342,8 @@ async def _stream_recovered_binding(entry: BoundView, *, session_id: str, file_i
                                     pin_key: tuple, ref: str, file_key: str, offset: int,
                                     length: Optional[int], total: int,
                                     fetch: Callable[[int, int], Awaitable[bytes]], manager: Any,
-                                    stream_kwargs: Optional[dict]) -> AsyncIterator[bytes]:
+                                    stream_kwargs: Optional[dict],
+                                    booked: bool = False) -> AsyncIterator[bytes]:
     """Bytes for a session the ledger already bound to a view: rebuilt, re-bound, then streamed.
 
     Every failure here is a :class:`ViewBindingError` rather than a fall-through to stored bytes: this
@@ -1371,14 +1372,16 @@ async def _stream_recovered_binding(entry: BoundView, *, session_id: str, file_i
     if not pinned:
         raise ViewBindingError(f"durable view binding could not be retained for {ref}")
     return _stream_view(served, offset=offset, length=length, total=total, fetch=fetch,
-                        manager=manager, file_key=file_key, stream_kwargs=stream_kwargs)
+                        manager=manager, file_key=file_key, stream_kwargs=stream_kwargs,
+                        booked=booked)
 
 
 async def _stream_decided_binding(entry: Any, *, session_id: str, file_id: tuple, pin_key: tuple,
                                   ref: str, file_key: str, offset: int, length: Optional[int],
                                   total: int, fetch: Callable[[int, int], Awaitable[bytes]],
                                   manager: Any,
-                                  stream_kwargs: Optional[dict]) -> Optional[AsyncIterator[bytes]]:
+                                  stream_kwargs: Optional[dict],
+                                  booked: bool = False) -> Optional[AsyncIterator[bytes]]:
     """Bytes for a session with no durable view record yet: decide, bind, then stream, or None.
 
     ``None`` is the answer whenever the file turns out not to be a view — the source or layout faulted,
@@ -1417,7 +1420,8 @@ async def _stream_decided_binding(entry: Any, *, session_id: str, file_id: tuple
         _book_raw("pin-refused")
         return None
     return _stream_view(served, offset=offset, length=length, total=total, fetch=fetch,
-                        manager=manager, file_key=file_key, stream_kwargs=stream_kwargs)
+                        manager=manager, file_key=file_key, stream_kwargs=stream_kwargs,
+                        booked=booked)
 
 
 async def select_view(*, ref: str, file_key: str, total: int, offset: int,
@@ -1446,7 +1450,7 @@ async def select_view(*, ref: str, file_key: str, total: int, offset: int,
     try:
         return await _select_bound_view(keys, ref=ref, file_key=file_key, offset=offset,
                                         length=length, fetch=fetch, manager=manager,
-                                        stream_kwargs=stream_kwargs)
+                                        stream_kwargs=stream_kwargs, booked=booked)
     except asyncio.CancelledError:
         if booked:
             _book_raw("cancelled")
@@ -1460,7 +1464,8 @@ async def select_view(*, ref: str, file_key: str, total: int, offset: int,
 async def _select_bound_view(keys: tuple, *, ref: str, file_key: str, offset: int,
                              length: Optional[int],
                              fetch: Callable[[int, int], Awaitable[bytes]], manager: Any,
-                             stream_kwargs: Optional[dict]) -> Optional[AsyncIterator[bytes]]:
+                             stream_kwargs: Optional[dict],
+                             booked: bool = False) -> Optional[AsyncIterator[bytes]]:
     """The bound half of :func:`select_view`, after the read has qualified."""
     session_id, file_id, pin_key, total_int = keys
     entry = _REGISTRY.pinned(pin_key, fail_closed=True)
@@ -1474,11 +1479,12 @@ async def _select_bound_view(keys: tuple, *, ref: str, file_key: str, offset: in
         return await _stream_recovered_binding(
             entry, session_id=session_id, file_id=file_id, pin_key=pin_key, ref=ref,
             file_key=file_key, offset=offset, length=length, total=total_int, fetch=fetch,
-            manager=manager, stream_kwargs=stream_kwargs)
+            manager=manager, stream_kwargs=stream_kwargs, booked=booked)
     return await _stream_decided_binding(entry, session_id=session_id, file_id=file_id,
                                          pin_key=pin_key, ref=ref, file_key=file_key, offset=offset,
                                          length=length, total=total_int, fetch=fetch,
-                                         manager=manager, stream_kwargs=stream_kwargs)
+                                         manager=manager, stream_kwargs=stream_kwargs,
+                                         booked=booked)
 
 
 async def _pending_claim(file_id: tuple, session_id: str, ref: str,
@@ -1905,15 +1911,57 @@ async def _aclose(stream: Any) -> None:
 
 
 def _stream_view(view: FileView, *, offset: int, length: Optional[int], total: int, fetch,
-                 manager, file_key: str, stream_kwargs: Optional[dict]):
+                 manager, file_key: str, stream_kwargs: Optional[dict],
+                 booked: bool = False):
     return _virtual_window(view, offset=offset, length=length, total=total, fetch=fetch,
                            manager=manager, file_key=file_key,
-                           stream_kwargs=dict(stream_kwargs or {}))
+                           stream_kwargs=dict(stream_kwargs or {}), booked=booked)
 
 
 async def _virtual_window(view: FileView, *, offset: int, length: Optional[int], total: int,
-                          fetch, manager, file_key: str, stream_kwargs: dict):
-    """Serve ``[offset, offset+length)`` of the transformed file, head first, then payload runs."""
+                          fetch, manager, file_key: str, stream_kwargs: dict,
+                          booked: bool = False):
+    """Serve ``[offset, offset+length)`` of the transformed file, head first, then payload runs.
+
+    ``booked`` says this read was tallied as qualified on the way in.  The answer is lazy, so the
+    qualification and the bytes are decided milliseconds apart by a *reader*: a client that
+    disconnects, a source that throws, or a span that comes back short all leave this generator
+    before it emitted anything, and :func:`select_view` -- which returned successfully -- has no way
+    to know.  The canary computes ``viewed = qualifies - stayed - unserved``, so a qualified read that
+    served no byte of either representation was otherwise counted as a view delivered.  The first piece
+    handed over clears the debt; anything that ends the window before that books it.
+
+    Two exits, and only two.  A reader that goes away is a cancelled read -- closing the generator
+    cannot happen while a pull is in flight (it raises ``RuntimeError`` before the body is reached), so
+    the disconnect always arrives as :exc:`asyncio.CancelledError`, never as ``GeneratorExit``.  A
+    window nobody ever pulled cannot be booked from here at all, because its body never ran; every
+    caller in this tree hands the generator straight to an ``async for``.
+    """
+    pieces = _window_pieces(view, offset=offset, length=length, total=total, fetch=fetch,
+                            manager=manager, file_key=file_key, stream_kwargs=stream_kwargs)
+    try:
+        async for piece in pieces:
+            booked = False
+            yield piece
+    except asyncio.CancelledError:
+        if booked:
+            _book_raw("cancelled")
+        raise
+    except Exception:
+        # A source or layout fault inside the window.  Not ``select-exception``, which names a fault
+        # the selection *recovered* from by serving stored bytes: nothing here recovers, because the
+        # caller hands this generator straight to the response (resolver/providers/telegram.py) and
+        # an exception from it ends the request with no bytes of either kind.
+        if booked:
+            _book_raw("window-exception")
+        raise
+    finally:
+        await _aclose(pieces)
+
+
+async def _window_pieces(view: FileView, *, offset: int, length: Optional[int], total: int,
+                         fetch, manager, file_key: str, stream_kwargs: dict):
+    """The bytes of one window: the stored head it overlaps, then the assembled payload runs."""
     head_len = view.head_len
     end = total if length is None else min(total, offset + int(length))
     if offset >= end:

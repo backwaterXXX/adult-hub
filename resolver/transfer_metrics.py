@@ -355,6 +355,8 @@ _MP4_VIEW_RAW_REASONS = frozenset({
     # A qualified read that got no bytes of either kind: the fail-closed binding
     # ledger refused, or the reader was cancelled mid-decision. Not a stored answer.
     "binding-error", "cancelled",
+    # A source or layout fault inside the lazy window: no byte of either representation went out.
+    "window-exception",
 })
 
 

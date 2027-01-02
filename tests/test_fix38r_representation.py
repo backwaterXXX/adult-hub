@@ -679,24 +679,53 @@ class TestARollbackKeepsTheWitnessItWrote(_Fix):
         # No session means no scope to ask, so the request stays exactly as 0.8.37 answered it.  The
         # residue is recorded in the canary README: a seek that lost its session header while holding
         # view bytes cannot be recognised from the header alone.
-        await self._bound_view()
+        etag = await self._bound_view()
         begin = self.head_len + 4 * CHUNK
         with patch.dict(os.environ, {playback_view.FLAG_ENABLED: "false"}):
+            # The validator this session really was handed, so the stored answer below cannot be the
+            # one an unrecognised token earns: the ledger does vouch for it, and only the missing
+            # session -- the half that names which viewer to look it up for -- makes it unusable.
+            self.assertTrue(playback_view.confirms_view_validator(
+                ref=REF, total=self.total, session_id=SESSION, validator=etag),
+                "the token is live, which is what makes the anonymous read the interesting case")
             _s, headers, body, _e, _r = await self._get(self._window(4, 1), session_id=None,
-                                                         if_range=FOREIGN)
+                                                         if_range=etag)
         self.assertEqual(headers.get("content-range"), f"bytes {begin}-{begin + CHUNK - 1}/{self.total}")
         self.assertEqual(body, self.file["bytes"][begin:begin + CHUNK])
 
     async def test_an_unreadable_ledger_vouches_for_nothing(self):
-        await self._bound_view()
+        """A ledger that cannot be read answers "no view bytes" even to the token it issued.
+
+        That is the accepted trade (B1: an unaccountable token must not tax an ordinary seek with a
+        whole-file transfer), and it is also why the rollback runbook says the file is never deleted:
+        the answer for a viewer that *does* hold ``"v38-…"`` bytes is then a stored 206 spliced into a
+        playback that started as a view.  So this case is written to read the corrupt file at all --
+        restart-shaped, cache cold -- and it is written against the session's own validator, because
+        a foreign token would pass the assertion for a reason that has nothing to do with the ledger.
+        """
+        etag = await self._bound_view()
         begin = self.head_len + 4 * CHUNK
+        playback_view.reset_state()           # a process that has to answer from disk, as on rollback
         self._corrupt_ledger()
-        with patch.dict(os.environ, {playback_view.FLAG_ENABLED: "false"}):
+        reads = []
+        real = playback_view.binding_store.load_scope_records
+
+        def counted(scope, **kw):
+            reads.append(scope)
+            return real(scope, **kw)
+
+        with patch.dict(os.environ, {playback_view.FLAG_ENABLED: "false"}), \
+                patch.object(playback_view.binding_store, "load_scope_records", counted):
+            self.assertFalse(playback_view.confirms_view_validator(
+                ref=REF, total=self.total, session_id=SESSION, validator=etag),
+                "the token this session was actually given is not vouched for by a broken ledger")
             self.assertFalse(playback_view.confirms_view_validator(
                 ref=REF, total=self.total, session_id=SESSION, validator=FOREIGN))
-            status, _h, body, _e, _r = await self._get(self._window(4, 1), if_range=FOREIGN)
+            self.assertTrue(reads, "the corrupt file was on the path, not a warm five-second cache")
+            status, _h, body, _e, _r = await self._get(self._window(4, 1), if_range=etag)
         self.assertEqual(status, 206, "a broken ledger was read as proof that view bytes were held")
-        self.assertEqual(body, self.file["bytes"][begin:begin + CHUNK])
+        self.assertEqual(body, self.file["bytes"][begin:begin + CHUNK],
+                         "and the answer is stored bytes: the documented splice risk of deleting it")
 
 
 if __name__ == "__main__":

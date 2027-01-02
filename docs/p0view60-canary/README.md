@@ -49,8 +49,8 @@ zwraca kod `0`, a w JSON-ie `verdict: "GO"` przy **wszystkich** poniższych klau
 | `traffic` (`window`) | odczytane `logged_at` rozciągnięte o ≥ `--min-window-seconds` | okno za krótkie, by awansować: licznik „od startu” czytany przez minuty nie mówi nic o godzinach operatora |
 | `qualified` | ≥ 1 odczyt zakwalifikowany | brama nie przepuściła żadnego odczytu (sesje bez `x-playback-session-id`) |
 | `tally-coherent` | `stored + unserved ≤ qualifies` | dwie połowy bloku opisują różne okna |
-| `served` | `qualifies − stored − unserved > 0` | widok był decydowany, ale nie obsługiwał żadnego odczytu |
-| `safety` | zero: `select-exception`, `pin-refused`, `layout-error`, `layout-invalid`, `head-length-drift`, `tail-unverified`, `tail-head-drift`, `tail-error`, `tail-read`, `binding-error`, `other` | trafiono na plik albo na ledger, których model nie obejmuje — natychmiastowy rollback |
+| `served` | `qualifies − stored − unserved > 0` | widok był decydowany, ale nie obsługiwał żadnego odczytu (do `unserved` należą `binding-error`, `cancelled` i `window-exception` — odczyt, który wyszedł bez bajtów żadnej z reprezentacji) |
+| `safety` | zero: `select-exception`, `pin-refused`, `layout-error`, `layout-invalid`, `head-length-drift`, `tail-unverified`, `tail-head-drift`, `tail-error`, `tail-read`, `binding-error`, `window-exception`, `other` | trafiono na plik albo na ledger, których model nie obejmuje — natychmiastowy rollback |
 | `judged` | zero: `no-layout-module`, `no-block-size` | wdrożenie odmówiło oceny plików; okno nic nie dowodzi |
 | `pressure` | ≤ 25% kwalifikacji: `build-busy`, `registry-full`, `pending-other`, `pending-abandoned`, `veto`, `tail-busy`, `tail-budget`, `tail-timeout`, `tail-aborted`, `tail-loop-closed`, `cancelled` | budżety są za ciasne dla tego ruchu |
 | `per-run` | każdy `run_id` z pomiarem spełnia progi sam | suma dwóch procesów przykrywa ten, który w tym oknie wyłącznie odmawiał |
@@ -66,9 +66,19 @@ przekrojowe nigdy nie działały.
 `probe` jest odłożone po obu stronach zestawienia: małe okno jest księżone po stronie kwalifikacji
 jako `probe`, a nie `qualifies`, więc i jego ewentualna porażka nie wolno obciążać `unserved` —
 inaczej okno pełne małych żądań dałoby fałszywe NO-GO. Księgowanie „bez bajtów” (`binding-error`,
-`cancelled`) robi więc tylko odczyt zakwalifikowany; pilnuje go `_booked_as_qualified` w
-`resolver/playback_view.py`, a test `test_the_unserved_booking_follows_the_qualify_side_not_the_failure`
-w `tests/test_p0view60_acceptance.py` mierzy obie połowy tej reguły na prawdziwym ledgerze.
+`cancelled`, `window-exception`) robi więc tylko odczyt zakwalifikowany; pilnuje go
+`_booked_as_qualified` w `resolver/playback_view.py`, a test
+`test_the_unserved_booking_follows_the_qualify_side_not_the_failure` w
+`tests/test_p0view60_acceptance.py` mierzy obie połowy tej reguły na prawdziwym ledgerze.
+Reguła sięga też dalej niż sama decyzja: `select_view` zwraca generator, a bajty powstają dopiero w
+`_virtual_window`, więc pierwszy przekazany kawałek spłaca dług kwalifikacji, a wszystko, co kończy
+okno przed nim, jest księżone — `cancelled` dla czytelnika, który zniknął (jedyna droga, bo zamknięcie
+generatora w trakcie czytania rzuca `RuntimeError`, zanim ciało w ogóle zobaczy `GeneratorExit`) i
+`window-exception` dla usterki źródła w oknie. Ta druga nazwa celowo nie jest `select-exception` ani
+`layout-invalid`: te znaczą „mechanizm się pomylił, odpowiedział plik przechowywany”, a tu nic nie
+odpowiedziało — `resolver/providers/telegram.py` podaje ten generator wprost odpowiedzi i nie ma
+ścieżki awaryjnej. `tests/test_rcapi843_window_booking.py` liczy obie księgi na prawdziwym
+`period_log_record` i na klauzuli `safety` werdyktu.
 
 Ściany podań trzeba przepisać z wdrożenia, a nie zostawiać domyślne: tool porównuje `ceiling:*`
 z tym, co operator przekazał, więc jego własne sufity (`64` plików, `65536` powiązań) udowadniają
@@ -132,9 +142,20 @@ właściwości kodu — dowodzą ich `tests/test_p0view60_acceptance.py` i `test
    To wyłącznik opisany w `CONFIGURATION.md`: przy `false` moduł nie pinuje, nie decyduje i nie
    przepisuje żadnych bajtów — ścieżka jest dokładnie tą z 0.8.37.
 2. Nic nie migruje się wstecz: ledger trwałych wiązań (`MP4_VIEW_BINDING_PATH`) zostaw — jest jedyną
-   odpowiedzią na pytanie, czy czyjś `If-Range` to wciąż bajty widoku (pkt 3 poniżej). Usunięcie pliku
-   jest bezpieczne dla spójności bajtów (brak świadka = brak 200 z whole-representation), ale kasuje
-   ten świadka dla graczy, którzy wciąż trzymają walidator, więc przy rollbacku go nie kasujemy.
+   odpowiedzią na pytanie, czy czyjś `If-Range` to wciąż bajty widoku (pkt 3 poniżej).
+   **Usunięcie albo uszkodzenie tego pliku NIE jest bezpieczne dla spójności bajtów: to jest właśnie
+   utrata świadka.** `confirms_view_validator` odpowiada `False` na każdy walidator, którego ledger nie
+   rozpoznaje, a `False` znaczy „ten klient nie trzyma bajtów widoku” — więc klient z prawdziwym
+   `If-Range: "v38-…"` dostaje **206 z pliku przechowywanego**, czyli drugą reprezentację w odtwarzaniu,
+   które już zaczęło się od bajtów widoku: dwa różne porządki fragmentów sklecone w jeden plik. Tak dzieje
+   się dla każdego takiego klienta w oknie `LAPSE_GRACE_SECONDS` (i dłużej, jeśli trzyma sesję), a
+   jedyną ceną pozostawienia pliku jest to, że wyłączenie flagi nie kasuje wiązań — czego rollback i tak
+   nie obiecuje. Dlatego pliku przy rollbacku się nie kasuje, nie nadpisuje i nie restore'uje ze
+   starszego volume'u.
+   Uwaga dla testów i dla szybkiej oceny po `docker compose up`: odpowiedź o ledgerze jest trzymana
+   5 s w cache'u procesu (`_DURABLE_CACHE_SECONDS`), więc proces, który już czytał to wiązanie, może
+   odpowiedzieć z pamięci i nie dotknąć uszkodzonego pliku. Dowód, że odczyt trafił na dysk, wymaga
+   procesu po `reset_state()` (albo po recreate) — nie wystarczy „sprawdzić od razu po zepsuciu pliku”.
 3. Sesje, które widziały bajty widoku przed wyłączeniem, a trzymają ich walidator `If-Range`,
    nie dostają już 206 z pliku przechowywanego: `playback_view.confirms_view_validator` czyta trwałe
    wiązanie pomimo wyłączonej flagi, a zgodny walidator `"v38-…"` zdejmuje `Range` → cały plik jako
