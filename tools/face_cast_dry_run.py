@@ -20,6 +20,10 @@ gate. It prints two readings of the same cohort and never mixes them:
   the ones the first refusal hides. That is what separates a real identity collision from an
   absent confirmation, a refused consent from a consent row that was never written, and a
   missing fingerprint from a missing film.
+* ``no_write_causes`` - the answers that stand *around* the chain, tallied from the real
+  verdicts: the operator switch, the once-per-job replay guard, the pilot's cap, a gate of the
+  chain, or nothing at all (``would_write``). With ``auto_mode=off`` this is the bucket that
+  says why a cohort whose gates all stand open still writes no film.
 
 Counts, not records: ``decisions`` and distinct ``films`` per code, never a film id, job id,
 performer name, alias, cast value, token or verification note. A shape check
