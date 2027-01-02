@@ -82,6 +82,9 @@ services:
       # Same switch as the deployable stacks so the view path can be rehearsed here; the resolver
       # reads it per request, so it stays off until an operator sets it on the host.
       MP4_VIEW_ENABLED: "${MP4_VIEW_ENABLED:-false}"
+      # view71 cohort: JSON file on the durable data volume narrowing the view to named paired devices,
+      # with a fixed UTC deadline and hard cap; absent it is inert, a stop is read per request.
+      MP4_VIEW_COHORT_PATH: "${MP4_VIEW_COHORT_PATH:-/data/cache/mp4-view-cohort.json}"
       TRANSFER_METRICS_LOG_ENABLED: "${TRANSFER_METRICS_LOG_ENABLED:-true}"
       TRANSFER_METRICS_LOG_INTERVAL_SECONDS: "${TRANSFER_METRICS_LOG_INTERVAL_SECONDS:-300}"
       PHASH_UPLOAD_ENABLED: "false"

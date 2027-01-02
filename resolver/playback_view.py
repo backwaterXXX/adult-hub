@@ -36,6 +36,7 @@ from collections import OrderedDict
 from typing import Any, AsyncIterator, Awaitable, Callable, Optional
 
 from resolver import playback_binding_store as binding_store
+from resolver import playback_view_cohort as cohort
 from resolver import playback_view_tail as tail_view
 
 _LOGGER = logging.getLogger(__name__)
@@ -1103,14 +1104,16 @@ def _file_identity_of(bucket_key: tuple) -> tuple:
 # --------------------------------------------------------------------------- provider seam
 
 
-def _context() -> tuple[Optional[str], Optional[str]]:
+def _context() -> tuple[Optional[str], Optional[str], Optional[str]]:
     try:
         from common import transfer_priority
     except Exception:  # pragma: no cover - import surface is stable
-        return None, None
+        return None, None, None
     session = getattr(transfer_priority, "current_playback_session_id", lambda: None)()
     role = getattr(transfer_priority, "current_transfer_role", lambda: None)()
-    return (str(session) if session else None), (str(role) if role else None)
+    device = getattr(transfer_priority, "current_playback_device_id", lambda: None)()
+    return ((str(session) if session else None), (str(role) if role else None),
+            (str(device) if device else None))
 
 
 TRANSPORT_OFF = "off"
@@ -1182,6 +1185,65 @@ def _book_raw(reason: str, *, fail_closed: bool = False) -> None:
         _LOGGER.debug("mp4 view fallback tally unavailable", exc_info=True)
 
 
+def _book_cohort(reason: str) -> None:
+    """Tally one view71 cohort decision on its own metric, never the canary's.
+
+    A broken tally costs a number, never a response; the reason is clamped to the gate's fixed
+    vocabulary so a fault cannot widen a log line with free text.
+    """
+    if not reason:
+        return
+    try:
+        from resolver.transfer_metrics import get_transfer_metrics
+
+        get_transfer_metrics().note_mp4_view_cohort(
+            reason if reason in cohort.COHORT_REASONS else "bad-data")
+    except Exception:  # pragma: no cover - telemetry cannot fail a read
+        _LOGGER.debug("mp4 view cohort tally unavailable", exc_info=True)
+
+
+def _cohort_allows_new(session_id: Optional[str]) -> bool:
+    """Whether the view71 cohort lets THIS session *begin* a view right now.
+
+    The trusted paired-device id is read from the same request context the auth layer filled
+    (:func:`_context`), never from a client header, so a viewer this module cannot attribute to a paired
+    device is treated exactly like absent data and refused.
+
+    Inert unless a cohort document is present: an unconfigured install (reason ``off``) answers True and
+    books nothing, so the transport decision is exactly the one that shipped before this module and the
+    master ``MP4_VIEW_ENABLED`` gate alone governs.  When a cohort is configured the gate is asked by the
+    trusted paired-device id, a slot is durably granted on approval (so the fixed deadline and hard cap
+    hold across a restart, independent of any worker), and every answer is booked to :func:`_book_cohort`.
+    """
+    _session, _role, device_id = _context()
+    try:
+        allowed, reason = cohort.grant_new_session(device_id, session_id)
+    except Exception:  # pragma: no cover - the gate must fail closed, never raise into a read
+        _LOGGER.debug("mp4 view cohort gate unavailable", exc_info=True)
+        _book_cohort("bad-data")
+        return False
+    if reason == "off":
+        return True
+    _book_cohort(reason)
+    return allowed
+
+
+def _fresh_view_transport(session_id: str, pin_key: tuple) -> str:
+    """Start a view for a session that has none yet, or pin it to the stored file if the cohort refuses.
+
+    This is the *only* place the view71 cohort can turn a would-be view into stored bytes, and it is
+    reached solely where a brand-new binding would begin -- never for a session already bound -- so a
+    seance under way keeps the byte order it was served and representations are never mixed.  A refusal
+    pins ``identity`` (a benign, already-canary-known stored outcome) and books it, so the canary tally
+    stays coherent while the cohort's own reason rides the separate ``mp4_view.cohort`` metric.
+    """
+    if _cohort_allows_new(session_id):
+        return TRANSPORT_VIEW
+    _REGISTRY.pin(pin_key, _IDENTITY)
+    _book_raw("pinned-identity")
+    return TRANSPORT_IDENTITY
+
+
 def _stored_reason(view: Optional[FileView], *, blocks: bool = True) -> str:
     """The tally name for a read served stored bytes while a record of this file is at hand.
 
@@ -1207,13 +1269,17 @@ def _binding_keys(*, ref: str, file_key: str, total: Any,
     document does not state — is answered ``None`` and nothing is remembered about it, so the
     transport those reads use is exactly the one that shipped in 0.8.37.
 
+    The trusted paired-device identifier a view71 cohort scopes by is *not* part of this tuple: it is
+    read straight from the request context (:func:`_cohort_allows_new`) at the one point that would
+    start a new binding, so widening the binding keys a dozen tests unpack was never necessary.
+
     The switch is read first and nothing is booked when it is off: with the mechanism off this module
     learns nothing about a read either, so the tally reports an absent measurement rather than a zero
     (see ``TransferMetrics.mp4_view_record``).  With it on, the reason a read was refused is booked.
     """
     if not view_enabled():
         return None
-    session_id, role = _context()
+    session_id, role, _device = _context()
     total_int = _positive_total(total)
     if role != "playback":
         _book_qualify("role")
@@ -1279,7 +1345,12 @@ def transport_choice(*, ref: str, file_key: str, total: Any, offset: int,
 
 def _bound_transport(session_id: str, file_id: tuple, pin_key: tuple, *, window: int,
                      blocks: bool) -> str:
-    """The transport for a qualified read, reading and writing the binding ledger as it goes."""
+    """The transport for a qualified read, reading and writing the binding ledger as it goes.
+
+    The view71 cohort gate is consulted only where the read would *start* a new view, never for a
+    session already bound (the two early returns above), so an ongoing seance is never moved between
+    representations by a cohort edit; the trusted device it scopes by is read from the request context.
+    """
     entry = _REGISTRY.pinned(pin_key, fail_closed=True)
     if entry == _IDENTITY:
         _book_raw("pinned-identity")
@@ -1289,7 +1360,7 @@ def _bound_transport(session_id: str, file_id: tuple, pin_key: tuple, *, window:
     view = entry if isinstance(entry, FileView) else _REGISTRY.view(file_id)
     if view is not None:
         if _bound_view_is_viewable(view, session_id) and (blocks or view.state == "layout"):
-            return TRANSPORT_VIEW
+            return _fresh_view_transport(session_id, pin_key)
         # Stored bytes are about to be delivered, so the session is bound here: a decision that
         # settles later must not change what this viewer is already watching.
         raw_reason = _stored_reason(view, blocks=blocks)
@@ -1306,7 +1377,7 @@ def _bound_transport(session_id: str, file_id: tuple, pin_key: tuple, *, window:
         # eviction (gate38r B2).  Guessing stored there would splice two byte orders into one playback, so
         # the read judges the file the way an opening read does and both processes answer the same way for
         # the same bytes.  Bounded by the same head budget and paid once per file, off the payload entirely.
-        return TRANSPORT_VIEW
+        return _fresh_view_transport(session_id, pin_key)
     # A probe is answered from the stored file without judging anything: bind the session now so no later
     # decision changes what it is watching.
     _REGISTRY.pin(pin_key, _IDENTITY)
@@ -1483,7 +1554,12 @@ async def _select_bound_view(keys: tuple, *, ref: str, file_key: str, offset: in
                              fetch: Callable[[int, int], Awaitable[bytes]], manager: Any,
                              stream_kwargs: Optional[dict],
                              booked: bool = False) -> Optional[AsyncIterator[bytes]]:
-    """The bound half of :func:`select_view`, after the read has qualified."""
+    """The bound half of :func:`select_view`, after the read has qualified.
+
+    The view71 cohort gate already ran in :func:`transport_choice`, the seam the provider acts on, and a
+    new view is only ever reached through it; re-checking here would double-book the cohort metric for a
+    session the gate already granted.
+    """
     session_id, file_id, pin_key, total_int = keys
     entry = _REGISTRY.pinned(pin_key, fail_closed=True)
     if entry == _IDENTITY:

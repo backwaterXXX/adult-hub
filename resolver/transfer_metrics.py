@@ -361,6 +361,12 @@ _MP4_VIEW_RAW_REASONS = frozenset({
     # ``layout-invalid`` both claim the stored file answered, and here nothing did.
     "decision-exception",
 })
+# view71: the answers of the cohort gate, a SEPARATE measurement from the canary's qualify/raw so a
+# bounded trial can be read on its own axis.  ``off`` (no cohort configured) is deliberately absent: the
+# gate is inert then and books nothing, so an untouched install measures nothing here either.
+_MP4_VIEW_COHORT_REASONS = frozenset({
+    "allow", "no-device", "not-allowed", "deadline", "stopped", "limit", "bad-data",
+})
 
 
 def _mp4_view_gauges() -> Optional[Dict[str, object]]:
@@ -601,6 +607,8 @@ class TransferMetrics:
         # ``mp4_view_record`` publishes that as an absent measurement, never as a zero.
         self._mp4_view: Dict[str, int] = {}
         self._mp4_view_raw: Dict[str, int] = {}
+        # view71: the cohort gate's own tally, a separate axis from the canary above.
+        self._mp4_view_cohort: Dict[str, int] = {}
 
     @staticmethod
     def _bucket(role: str) -> str:
@@ -759,6 +767,18 @@ class TransferMetrics:
         with self._lock:
             self._mp4_view_raw[reason] = self._mp4_view_raw.get(reason, 0) + 1
 
+    def note_mp4_view_cohort(self, reason: str) -> None:
+        """Book one view71 cohort decision (``allow``, ``deadline``, ``no-device``, ...).
+
+        A separate measurement from the canary's qualify/raw: it counts which devices the bounded trial
+        admitted and why the rest were refused, on the trusted paired-device axis.  ``off`` is never
+        booked (an unconfigured gate is inert), so this stays an absent measurement on a stock install.
+        """
+        if not isinstance(reason, str) or reason not in _MP4_VIEW_COHORT_REASONS:
+            return
+        with self._lock:
+            self._mp4_view_cohort[reason] = self._mp4_view_cohort.get(reason, 0) + 1
+
     def _mp4_view_locked(
         self, gauges: Optional[Dict[str, object]]
     ) -> Optional[Dict[str, object]]:
@@ -769,12 +789,14 @@ class TransferMetrics:
         "zero qualifying viewers" instead of "nothing was looked at".  Inside the block a name that
         never occurred is simply absent, so no zero has to be carried either.
         """
-        if not self._mp4_view and not self._mp4_view_raw:
+        if not self._mp4_view and not self._mp4_view_raw and not self._mp4_view_cohort:
             return None
         record: Dict[str, object] = {
             "qualify": dict(self._mp4_view),
             "raw": dict(self._mp4_view_raw),
         }
+        if self._mp4_view_cohort:
+            record["cohort"] = dict(self._mp4_view_cohort)
         if gauges is not None:
             record["registry"] = dict(gauges)
         return record
@@ -1214,6 +1236,7 @@ class TransferMetrics:
             self._last_sync_line = None
             self._mp4_view = {}
             self._mp4_view_raw = {}
+            self._mp4_view_cohort = {}
 
 
 _METRICS = TransferMetrics()
