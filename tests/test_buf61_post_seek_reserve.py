@@ -785,6 +785,101 @@ class ManagerPositionWiring(unittest.TestCase):
         self.assertTrue(mgr.note_position_change(key, inside + 1),
                         "one block past it is a seek, seconds of media away")
 
+    def test_a_prewarm_only_series_holds_the_configured_read_ahead_as_its_horizon(self):
+        """hy-buf65 P2 (second half), pinned as a decision rather than tightened inside an RC.
+
+        ``window_blocks`` is written by a *viewer* plan (:meth:`_note_position_window`).  A file that
+        has only ever been prewarmed in the background therefore has no cushion on record, and
+        :meth:`note_position_change` falls back to the configured read-ahead -- 64 blocks of 512 KiB at
+        the constructor default, 128 at ``DEFAULT_TELEGRAM_READ_AHEAD_BYTES``.  The first viewer of such
+        a file who opens inside that span is not recognised as having left the prewarm, so it is sized
+        from the prewarm's readings: the near-seek keeps the answer v0.8.42 gave, which is the one shape
+        this step does not correct.
+
+        Tightening the fallback was weighed and refused for this release.  Any threshold below the
+        read-ahead also turns an ordinary resume into a seek, discarding a position series a
+        reconnecting client had just earned and holding its window deep -- a second, unmeasured policy
+        change smuggled into the release whose ON window is meant to measure the first.  The error here
+        is under-correction only: the prewarm's region really was read over this link, so the window is
+        sized from a real reading, never from a place the record cannot reach.  The case therefore
+        asserts the number and its two-sided consequence: change the fallback and this fails, with the
+        reason written down.
+        """
+        mgr = ParallelTelegramStreamManager(workers=3, global_workers=6)
+        capacity = mgr.read_ahead_bytes // mgr.block_size
+        key = self.armed(mgr, "tg:t:prewarm-horizon")
+        record = mgr._key_rate_samples[key]
+        self.assertEqual(record.window_blocks, 0, "a background prewarm records no cushion")
+
+        last = record.block_index                 # the prewarm's last delivery, not its first demand
+        near = last + capacity - 1                # the last block the fallback still calls "no seek"
+        plan = mgr._viewer_stream_buffer_plan(key, MEDIAN_BITRATE, False, {}, near)
+        self.assertEqual(record.epoch, 0, "the demand was not recognised as leaving the prewarm")
+        self.assertTrue(_proven_at_position(record, near),
+                        "so the plan is cut from the prewarm's own readings, which is the gap")
+        self.assertNotEqual(plan.reason, RATE_UNPROVEN,
+                            "and the answer it gets is the shallow one the warm region earned")
+        self.assertGreaterEqual(record.window_blocks, 1,
+                                "the viewer that was served this way now has a cushion on record")
+        after = WARM_BLOCK + record.window_blocks + 1
+        self.assertTrue(mgr.note_position_change(key, after),
+                        "from here on the near-seek is measured against that cushion, not the ceiling")
+
+        mgr2 = ParallelTelegramStreamManager(workers=3, global_workers=6)
+        key2 = self.armed(mgr2, "tg:t:prewarm-beyond")
+        far = last + capacity + 1
+        self.assertTrue(mgr2.note_position_change(key2, far),
+                        "one block past the read-ahead the same demand is a seek")
+        held = mgr2._viewer_stream_buffer_plan(key2, MEDIAN_BITRATE, False, {}, far)
+        self.assertEqual(held.reason, RATE_UNPROVEN, "and the cold region is refused the warm answer")
+
+    def test_a_late_sample_from_the_place_being_left_holds_the_window_deeper_never_shallower(self):
+        """hy-buf65 P2 (first half): real, safe-sided, and on released code -- so pinned, not changed.
+
+        :meth:`SampleRecord.note` books *every* delivery into the link estimate, ``last_rate_bps``
+        included, whatever region it was fetched for: the number is a property of the connection, and a
+        block that finished its trip after a seek did use that connection.  :func:`_swinging` reads that
+        field, so one straggler from the place being left -- a delivery 20x off the believed rate --
+        suppresses ``can_relax`` at the position the viewer actually occupies, and the window stays a
+        step deeper than its own readings had earned.
+
+        That is an error in the direction the ladder is allowed to be wrong in: it can never under-buffer
+        a viewer, which is the failure this whole line of work exists to remove.  The proposed
+        alternative (compare the last *position* sample with ``position_rate_bps``) would also silence
+        the swing detector for the samples it was written for, on a file two readers pull at once, and
+        ``_swinging`` is join40/adapt40 policy already shipped -- not PR #57's.  Pinning the shape here
+        is what an RC branch can honestly do with it: the day the comparison changes, the direction of
+        the change has to be argued against this case.
+        """
+        mgr = self.manager()
+        key = self.armed(mgr)
+        held = mgr._viewer_stream_buffer_plan(key, MEDIAN_BITRATE, False, {}, COLD_BLOCK)
+        record = mgr._key_rate_samples[key]
+        fast_s = (BLOCK * 8.0) / _rate_for(60.0)
+        for index in range(held.read_ahead_blocks):
+            mgr._record_block_rate_locked(key, BLOCK, fast_s, COLD_BLOCK + index)
+        self.assertTrue(record.proven_at_position, "the cold region has its own readings now")
+        settled = mgr._source_evidence(key, MEDIAN_BITRATE, COLD_BLOCK)
+        self.assertTrue(settled.can_relax, "and the ladder is willing to shrink for them")
+        shallow = mgr.committed_stream_buffer_plan(key=key, bitrate_bps=MEDIAN_BITRATE,
+                                                   position_block=COLD_BLOCK)
+        self.assertLess(shallow.read_ahead_blocks, held.read_ahead_blocks,
+                        "the readings had earned a smaller window before anything interfered")
+
+        straggler_s = (BLOCK * 8.0) / _rate_for(2.0)      # a crawl, from the region being left
+        mgr._record_block_rate_locked(key, BLOCK, straggler_s, WARM_BLOCK)
+        self.assertEqual(record.position_samples, held.read_ahead_blocks,
+                         "an out-of-position delivery books no reading of this position")
+        self.assertAlmostEqual(record.last_rate_bps, _rate_for(2.0),
+                               msg="and yet it is the number the swing detector looks at")
+        disturbed = mgr._source_evidence(key, MEDIAN_BITRATE, COLD_BLOCK)
+        self.assertFalse(disturbed.can_relax, "so the earned shrink is refused by a sample from "
+                                              "somewhere else in the file")
+        deeper = mgr.committed_stream_buffer_plan(key=key, bitrate_bps=MEDIAN_BITRATE,
+                                                  position_block=COLD_BLOCK)
+        self.assertGreaterEqual(deeper.read_ahead_blocks, shallow.read_ahead_blocks,
+                                "and the refusal only ever costs cushion, never a rebuffer")
+
     def test_a_straggler_from_the_position_being_left_cannot_prove_the_new_one(self):
         # The transfer path books every delivered block, so the only thing standing between an
         # in-flight fetch and a false "this region is measured" claim is the cushion on the record.
