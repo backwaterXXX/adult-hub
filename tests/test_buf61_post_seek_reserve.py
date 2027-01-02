@@ -26,7 +26,8 @@ This file drives it five ways:
   hysteresis flag opted in for one construction;
 * :class:`LiveStreamPositionProvenance` -- the same claims through the transfer path itself, reading
   bytes off a real ``await manager.stream(...)``: a fetch that was still in flight when the viewer
-  sought, and a second reader whose deliveries belong to another part of the file.
+  sought, and a second reader whose deliveries belong to another part of the file -- plus the
+  technical head read of an MP4 view, which is bytes about a file rather than a place inside one.
 
 No service, port, database, provider or media is involved: the link is arithmetic, the clocks are
 the test's own, and nothing is activated.  Runs in two places.  Under CI, the whole file.  Offline
@@ -1332,6 +1333,90 @@ class LiveStreamPositionProvenance(unittest.IsolatedAsyncioTestCase):
                          "the number came from the live window, not from what the client last said")
         await viewer.aclose()
         await head.aclose()
+
+    async def test_a_read_of_the_head_leaves_the_viewer_where_the_viewer_is(self):
+        """``track_position=False``: bytes *about* a file are not evidence of a place inside it.
+
+        The series a viewer earns is expensive -- blocks of the cold region, to get past
+        ``MIN_POSITION_SAMPLES_TO_SIZE`` -- and the deciding read of the same key used to spend it in
+        one call.  An MP4 view is proved by fetching the *head of the stored file* (and, for a tail
+        index, its end) while a viewer of that same key streams from block 4000: the demand opens at
+        block 0, :meth:`ParallelTelegramStreamManager.note_position_change` reads that as a distance
+        past the cushion, and the re-anchor it performs is a seek nobody made -- ``epoch`` forward,
+        ``block_index`` at the header, the viewer's ``position_samples`` back to zero and its next plan
+        cut from an unproven position.  That is buf65 P2; ``stream(track_position=False)`` is the
+        answer, and :func:`playback_view._head_stream_kwargs` is the only caller that asks for it.
+
+        The warm blocks are read from 4 rather than from 0 so that the head this case then asks for is
+        bytes the manager has never served: a cache hit would let the read pass through without ever
+        reaching the provider, and the claim would be about nothing.  The last third is the pair that
+        makes the flag the thing under test rather than an inert keyword -- the same read, with
+        tracking left on, does re-anchor.
+        """
+        from resolver import playback_view  # the seam itself, not a restatement of it
+
+        mgr, provider = self.manager(), _GatedProvider()
+        self.addAsyncCleanup(mgr.close)
+        self.addCleanup(provider.release_all)
+        key = "tg:t:track-position"
+        viewer_kwargs = {"account_id": "acct-63", "bitrate_bps": MEDIAN_BITRATE,
+                         "playback_session_id": "sess-track"}
+
+        warm = mgr.stream(key, 4 * LIVE_BLOCK, LIVE_BLOCK * 3, LIVE_TOTAL, provider,
+                          account_id="acct-63", bitrate_bps=MEDIAN_BITRATE, background=True)
+        self.assertEqual(len(await self._read(warm, 3)), 3)
+        viewer = mgr.stream(key, LIVE_COLD_BLOCK * LIVE_BLOCK, LIVE_BLOCK * 8, LIVE_TOTAL,
+                            provider, **viewer_kwargs)
+        self.assertEqual(len(await self._read(viewer, 6)), 6)
+
+        record = mgr._key_rate_samples[key]
+        anchored = (record.epoch, record.block_index, record.position_block_start,
+                    record.position_block_last, record.position_samples, record.window_blocks)
+        self.assertEqual(anchored[0], 1, "the viewer's own seek is the one generation this film has")
+        self.assertEqual(anchored[2], LIVE_COLD_BLOCK, "the series begins where the viewer asked for")
+        self.assertGreaterEqual(anchored[4], MIN_POSITION_SAMPLES_TO_SIZE,
+                                "the cold region has readings of its own to size a plan from")
+        self.assertTrue(record.proven_at_position)
+        self.assertTrue(record.reaches(LIVE_COLD_BLOCK + 3))
+        self.assertFalse(record.reaches(0), "and it says nothing about the header")
+        self.assertFalse(_proven_at_position(record, 2_000))
+
+        head_kwargs = playback_view._head_stream_kwargs(viewer_kwargs)
+        self.assertIs(head_kwargs["track_position"], False,
+                      "a deciding read may not be the thing that says where the film is watched")
+        self.assertNotIn("playback_session_id", head_kwargs,
+                         "streamqa38 B6: it is not the session's window either")
+        self.assertEqual(head_kwargs["bitrate_bps"], MEDIAN_BITRATE,
+                         "and it is still the same file, sized for the same item")
+
+        samples_before = record.samples
+        head = mgr.stream(key, 0, LIVE_BLOCK * LIVE_HEAD_BLOCKS, LIVE_TOTAL, provider, **head_kwargs)
+        self.assertEqual(len(await self._read(head, LIVE_HEAD_BLOCKS)), LIVE_HEAD_BLOCKS)
+        self.assertEqual([blk for blk in provider.landed if blk < 3], [0, 1, 2],
+                         "the deciding read fetched its own blocks rather than being served from a "
+                         "history this case had already filled")
+        self.assertEqual(
+            (record.epoch, record.block_index, record.position_block_start,
+             record.position_block_last, record.position_samples, record.window_blocks), anchored,
+            "the viewer kept the position, the cushion and the readings it had earned")
+        self.assertGreaterEqual(record.samples, samples_before,
+                                "the head may add a link reading of its own, and it may be too quick "
+                                "to clear the rate floor; what it may not do is take one away")
+        self.assertTrue(_proven_at_position(record, LIVE_COLD_BLOCK))
+        self.assertGreaterEqual(mgr._session_position(key, "sess-track"), LIVE_COLD_BLOCK,
+                                "the advice the session is given still points at the session")
+        await head.aclose()
+
+        tracked = mgr.stream(key, 0, LIVE_BLOCK * LIVE_HEAD_BLOCKS, LIVE_TOTAL, provider,
+                             **{k: v for k, v in viewer_kwargs.items() if k != "playback_session_id"})
+        self.assertEqual(len(await self._read(tracked, LIVE_HEAD_BLOCKS)), LIVE_HEAD_BLOCKS)
+        self.assertEqual(record.epoch, anchored[0] + 1,
+                         "the same blocks, asked for by a reader that did claim a position, are a seek")
+        self.assertLess(record.block_index, LIVE_COLD_BLOCK,
+                        "and the anchor moved to the header: this is the damage the flag prevents")
+        await viewer.aclose()
+        await tracked.aclose()
+        await warm.aclose()
 
 
 if __name__ == "__main__":

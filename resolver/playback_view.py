@@ -1864,14 +1864,21 @@ async def _proof(layout: Any, total: int, budget: int, ref: str,
 
 
 def _head_stream_kwargs(stream_kwargs: dict) -> dict:
-    """``stream_kwargs`` for a deciding read: the same blocks, without the session's window address.
+    """``stream_kwargs`` for a deciding read: the same blocks, without the session's address or claim.
 
     A head block is evidence about the file, not the window the viewer is watching.  Registered as that
     window, the session's own next request supersedes it: the manager cancels the in-flight fetch, the
     claimant is handed ``CancelledError`` instead of a verdict, and the file stays undecided for everybody
     else (streamqa38 B6 -- one viewer's giving up may not un-decide the file).
+
+    It also may not be taken for the viewer moving.  Without ``track_position`` the deciding read lands
+    at block 0 (or at the tail) of a key another reader is streaming from block 4000, and the manager
+    re-anchors that key's sample series there: the viewer's proven position is gone, its next plan is
+    the unproven one, and bytes measured at two ends of a file are one series (buf65 P2).
     """
-    return {key: value for key, value in stream_kwargs.items() if key != "playback_session_id"}
+    kwargs = {key: value for key, value in stream_kwargs.items() if key != "playback_session_id"}
+    kwargs["track_position"] = False
+    return kwargs
 
 
 async def _read_head_block(buf: bytearray, *, manager, file_key: str, total: int,

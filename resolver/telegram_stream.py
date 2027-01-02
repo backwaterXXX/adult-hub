@@ -137,10 +137,14 @@ class _Consumer:
     instead of re-opening the window it was just evicted from.
     """
 
-    __slots__ = ("superseded", "session_id", "block_index")
+    __slots__ = ("superseded", "session_id", "block_index", "tracks")
 
-    def __init__(self, session_id: Optional[str] = None) -> None:
+    def __init__(self, session_id: Optional[str] = None, tracks_position: bool = True) -> None:
         self.superseded: bool = False
+        # Whether this reader may say where the film is being watched.  A technical read of the same
+        # key -- an MP4 view head block, a tail-index pump -- is bytes *about* the file, and its
+        # offset is nowhere the viewer is.
+        self.tracks: bool = bool(tracks_position)
         # The session this reader streams for, carried onto the blocks it opens so an
         # abandoned transfer can be named afterwards.
         self.session_id: Optional[str] = session_id
@@ -1310,6 +1314,7 @@ class ParallelTelegramStreamManager:
         background: bool,
         gov_snapshot: Optional[dict],
         start_block: int,
+        tracks_position: bool = True,
     ) -> StreamBufferPlan:
         """Committed plan for one position, recording the item under watch.
 
@@ -1321,6 +1326,15 @@ class ParallelTelegramStreamManager:
                 key=key, bitrate_bps=bitrate_bps, background=background, gov_snapshot=gov_snapshot,
             )
         self.note_playback_item(key, bitrate_bps)
+        if not tracks_position:
+            # The bytes a viewer will never watch: deciding an MP4 view reads the head of the stored
+            # file, and the tail pump reads its end.  Sized with no claim on a position, because the
+            # alternative was letting a technical offset end the generation of the reader that is
+            # actually watching -- which is a deeper window and more workers, paid for by a seek that
+            # nobody made.
+            return self.committed_stream_buffer_plan(
+                key=key, bitrate_bps=bitrate_bps, background=background, gov_snapshot=gov_snapshot,
+            )
         # Named before the plan, not after it: the window this reader is handed is the correction
         # the seek needs, and a background pull is not the viewer moving.
         self.note_position_change(key, start_block)
@@ -1745,14 +1759,18 @@ class ParallelTelegramStreamManager:
         # travels far enough -- a scrub the player issued without reopening a window, a second
         # account pulling the head of the film the first one is watching -- moves the anchor of a
         # series it never measured and has its bytes booked into it.
-        if not background and not getattr(consumer_token, "superseded", False):
+        # A reader whose window was superseded is draining the position the session left, and a
+        # technical reader never held one: both keep their bytes, neither gets to say where the film
+        # is being watched.
+        tracks = (not background and getattr(consumer_token, "tracks", True)
+                  and not getattr(consumer_token, "superseded", False))
+        if tracks:
             self.note_position_change(key, cur_blk, travel=_PLAN_REFRESH_STRIDE_BLOCKS)
         plan = self.committed_stream_buffer_plan(
-            key=key, bitrate_bps=bitrate_bps, background=background, position_block=cur_blk,
+            key=key, bitrate_bps=bitrate_bps, background=background,
+            position_block=cur_blk if tracks else None,
         )
-        # A reader whose window was superseded is draining the position the session left: it keeps
-        # its bytes, it does not get to say where the film is being watched.
-        if not background and not getattr(consumer_token, "superseded", False):
+        if tracks:
             # The reader has travelled since the window opened, and the place it is drinking from
             # now is the one the next demand has to leave behind to count as a seek.
             consumer_token.block_index = cur_blk
@@ -1785,8 +1803,16 @@ class ParallelTelegramStreamManager:
         background: bool = False,
         bitrate_bps: Optional[int] = None,
         playback_session_id: Optional[str] = None,
+        track_position: bool = True,
     ) -> AsyncIterator[bytes]:
-        """Stream byte range with adaptive parallel fetching and prefetching."""
+        """Stream byte range with adaptive parallel fetching and prefetching.
+
+        ``track_position=False`` is for a read that fetches bytes *about* the file rather than the
+        bytes a viewer is watching -- it takes a plan sized without a position claim and leaves the
+        position generation of the key alone.  Callers of that kind are the MP4 view's head block and
+        tail-index pump (``playback_view._head_stream_kwargs``), which read the stored key while a
+        viewer of the same key is streaming from somewhere else.
+        """
         if self._closed:
             raise RuntimeError("ParallelTelegramStreamManager is closed")
         _validate_stream_request(key, offset, length, total)
@@ -1806,11 +1832,11 @@ class ParallelTelegramStreamManager:
         last_block = (end_offset - 1) // B
         gov_snap = self._governor_snapshot_safe()
         plan = self._viewer_stream_buffer_plan(
-            key, bitrate_bps, background, gov_snap, start_block,
+            key, bitrate_bps, background, gov_snap, start_block, track_position,
         )
         read_ahead_blocks = plan.read_ahead_blocks
 
-        consumer_token = _Consumer(playback_session_id)
+        consumer_token = _Consumer(playback_session_id, track_position)
         registered_jobs: Dict[Tuple[str, int], _Job] = {}
         current_pinned: Optional[_CacheEntry] = None
         idle = _IdleTracker(get_transfer_metrics(), background)
