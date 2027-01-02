@@ -1355,7 +1355,7 @@ def _bound_transport(session_id: str, file_id: tuple, pin_key: tuple, *, window:
     if entry == _IDENTITY:
         _book_raw("pinned-identity")
         return TRANSPORT_IDENTITY
-    if isinstance(entry, BoundView):
+    if isinstance(entry, BoundView) or (isinstance(entry, FileView) and entry.state == "layout"):
         return TRANSPORT_VIEW
     view = entry if isinstance(entry, FileView) else _REGISTRY.view(file_id)
     if view is not None:

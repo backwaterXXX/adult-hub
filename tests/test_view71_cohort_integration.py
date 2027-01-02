@@ -234,7 +234,9 @@ class CohortTransport(unittest.IsolatedAsyncioTestCase):
         self.cohort_file.unlink()  # rollback: remove the cohort document
         cohort.clear_cache()
         get_transfer_metrics().reset()
-        self.assertEqual(self.transport(STRANGER, SESSION), playback_view.TRANSPORT_VIEW,
+        self.assertEqual(self.transport(STRANGER, SESSION), playback_view.TRANSPORT_IDENTITY,
+                         "deleting the cohort must not move an already-bound identity session")
+        self.assertEqual(self.transport(STRANGER, OTHER), playback_view.TRANSPORT_VIEW,
                          "deleting the cohort must restore the switch-only behaviour")
         self.assertEqual(self.cohort_metric(), {})
 
