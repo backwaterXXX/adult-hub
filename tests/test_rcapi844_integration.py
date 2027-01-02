@@ -115,6 +115,40 @@ class TestTheRenameCompleted(unittest.TestCase):
         self.assertGreaterEqual(source.count("_settled_conclusion"), 2)
 
 
+class TestTheFixtureReadsReachCi(unittest.TestCase):
+    """The class of bug that made the first .44 CI red: a sandbox-only read in a CI-run test.
+
+    ``tests/test_cast67_alias_consent.py`` stages module text either from the repository
+    (``_source``) or, in the testguard sandbox, from an untracked ``*.src`` fixture. Reading a
+    fixture through the fixture-only ``_text`` helper outside the ``ImportError`` branch is a
+    test that can only ever pass in the sandbox - it raises FileNotFoundError on the runner.
+    """
+
+    _SANDBOX_ONLY = ('_text("causes.src")', '_text("phash_settings.src")')
+
+    def test_no_ci_run_test_reads_a_src_fixture_without_a_repo_fallback(self):
+        source = _read("tests/test_cast67_alias_consent.py")
+        if source is None:
+            self.skipTest("tests/test_cast67_alias_consent.py not reachable in this runtime")
+        for call in self._SANDBOX_ONLY:
+            self.assertNotIn(call, source, f"{call} never resolves on the CI runner")
+        # The repo-aware form is what replaced it - asserted positively so a deletion cannot pass.
+        self.assertIn('_source("common/face_cast_causes.py", "causes.src")', source)
+        self.assertIn('_source("common/phash_schedule_face.py", "phash_settings.src")', source)
+
+    def test_the_audit_column_unwrap_follows_the_wrapper_the_driver_actually_builds(self):
+        source = _read("tests/test_cast70_no_write_causes.py")
+        if source is None:
+            self.skipTest("tests/test_cast70_no_write_causes.py not reachable in this runtime")
+        unwrapper = _func_source(source, "_as_dict")
+        self.assertTrue(unwrapper, "_as_dict must exist to read the audit column")
+        # psycopg 3.2 (pinned in resolver/sync requirements.lock) keeps the value on ``.obj``,
+        # which is also what the green metadata-enrichment tests read.
+        self.assertIn('"obj"', unwrapper)
+        self.assertNotIn("adapted", unwrapper,
+                         "no such attribute on the pinned driver: the read was CI-broken")
+
+
 class TestTheVersionBumpAgrees(unittest.TestCase):
     # Mirrors the release-image contract, at integration granularity: the bump this branch
     # makes must leave the whole release train naming one version, with no stale pre-release
