@@ -659,7 +659,7 @@ class ChainOrderTest(unittest.TestCase):
         self.assertEqual(reasons, {"settings_unavailable", "decision_not_auto", "mode_off"})
 
     def test_gate_order_vocabulary_matches_the_causes_module(self):
-        causes = _text("causes.src")
+        causes = _source("common/face_cast_causes.py", "causes.src")
         for code in ("ambiguous_performer_alias", "performer_not_opted_in",
                      "material_not_opted_in", "source_not_opted_in",
                      "source_requires_existing_cast", "mode_off"):
@@ -695,8 +695,9 @@ class E10VersusAutoTest(unittest.TestCase):
         self.assertIn("default_enabled=False", SRC_AUTOMATION)
         self.assertIn("UPDATE automation_rules SET enabled = %s", SRC_AUTOMATION)
         self.assertEqual(SRC_AUTOMATION.count("face_cast_settings"), 0)
-        self.assertIn("auto_apply_enabled", _text("phash_settings.src"))
-        self.assertNotIn("automation_rules", _text("phash_settings.src"))
+        phash = _source("common/phash_schedule_face.py", "phash_settings.src")
+        self.assertIn("auto_apply_enabled", phash)
+        self.assertNotIn("automation_rules", phash)
 
     def test_switching_the_panel_off_does_not_stop_e10(self):
         # report: scan65 §7/§8 - panel off, AUTO qualified 0 of 153, yet E10 wrote

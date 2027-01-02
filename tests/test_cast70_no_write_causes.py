@@ -227,7 +227,9 @@ class AuditDb:
 
 def _as_dict(changes):
     """The jsonb value as a mapping, whichever side of the driver it arrived on."""
-    unwrapped = getattr(changes, "adapted", changes)  # psycopg Jsonb wrapper in CI
+    # psycopg 3.2 keeps the wrapped value on ``.obj`` (the sandbox hands a plain dict);
+    # unwrapping any other shape is what makes the read CI-correct instead of CI-only-green.
+    unwrapped = getattr(changes, "obj", changes)
     if isinstance(unwrapped, (str, bytes)):
         return json.loads(unwrapped)
     return dict(unwrapped or {})
