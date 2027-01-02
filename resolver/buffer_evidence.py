@@ -12,13 +12,27 @@ ladder used to consume both unconditionally, and each of them can lie:
   session that ended hours ago still sizes the next one, and a process left idle keeps quoting the
   link it saw before it went quiet;
 * the average carries no spread either, so a last sample that is several times the running mean --
-  a swinging link, a burst, a retry -- is quoted as "fast and stable".
+  a swinging link, a burst, a retry -- is quoted as "fast and stable";
+* and the average is anchored at the bytes that were actually delivered, which were delivered at
+  the position the viewer was watching *before* the last seek.  A far seek lands on a region nobody
+  has fetched from, and the window there is sized from the history of somewhere else: the shallowest
+  setting, on the fewest connections, at the one moment the cushion is empty.
 
 Two of those errors cost bytes, one costs the viewer a stall, and the last costs them the first
 frame, so this module takes the middle line: an input it cannot believe is answered with the
 setting the resolver already ships when nothing was measured at all (``balanced`` for a missing or
 swinging rate, the unknown-item plan for an unbeliefable bitrate).  It never invents a fourth
 window depth and it never touches a ceiling.
+
+A seek is the one case where the reading is not a lie and is still the wrong number, so the record
+carries a position generation alongside the link history: the readings survive the seek as the
+estimate of the link, and a fresh series starts at the new place, which is what the window is
+allowed to be shrunk or deepened from next time it is refreshed.  The generation is bounded by the
+cushion its reader was handed, because a delivery is only evidence for the position it was fetched
+at -- blocks still arriving from the place the viewer left, from an idle prewarm of another region
+or from the ranges a decided view reads to lay a file out are not measurements of here.  The
+entitlement is asked of the reader a plan is being cut for, because one film with two readers has
+two positions and one record.
 
 Nothing here reserves, fetches or expires anything: the caller keeps the RAM ceiling, the
 reservation budget, the block lifetime and the hysteresis commit, and applies them after the
@@ -52,6 +66,15 @@ CONTRADICTION_RATIO = 100.0
 MAX_RATE_AGE_SECONDS = 120.0
 #: Last sample against the running mean: further apart than this is a swinging link, not a fast one.
 MAX_RATE_SPREAD_RATIO = 3.0
+#: Post-seek deliveries needed before the position reading may deepen the window.  The same
+#: corroboration :attr:`SampleRecord.corroborated` asks for before a spread is judged: the first
+#: block at a new position pays for the connection and the cold region around it, and one such
+#: block must not spend the deepest window on every frame-accurate step-back the player takes.
+MIN_POSITION_SAMPLES_TO_SIZE = 2
+#: Weight of the newest delivery in a re-anchored position series.  Not a new policy number: it is
+#: the weight ``ParallelTelegramStreamManager._record_block_rate_locked`` already uses on the
+#: per-file average, so the position reading converges no slower than the one it corrects.
+POSITION_SAMPLE_WEIGHT = 0.4
 
 # Ladder, unchanged: these are the depths ``compute_stream_buffer_plan`` already advertises.
 MIDDLE_SECONDS = 20.0
@@ -70,6 +93,10 @@ BITRATE_DECLARED = "declared"
 BITRATE_MISSING = "missing"
 BITRATE_IMPLAUSIBLE = "bitrate_implausible"
 BITRATE_CONTRADICTED = "bitrate_contradicted"
+#: The one answer a link that has not been proven *here* gets, whether it is unproven because its
+#: last block disagrees with its mean or because nothing landed since the position moved.
+#: Deliberately not a new word: the released reason already means "not entitled to a shallower
+#: window", and the advice surface and the pilot tooling name reasons, not causes.
 RATE_UNPROVEN = "link_unproven"
 
 RATE_OWN = "own"
@@ -110,14 +137,57 @@ class SampleRecord:
     """How much delivery was actually observed, so an average is not mistaken for evidence.
 
     Written by the transfer path, read by the policy.  ``samples`` is a count of delivered blocks,
-    ``last_seen`` and ``last_rate`` are on the caller's monotonic clock.
+    ``last_seen`` and ``last_rate`` are on the caller's monotonic clock.  ``epoch`` counts the
+    playback positions those deliveries were spread over: while it is zero the history is one
+    position and the ``position_*`` fields stay empty, and after :meth:`reanchor` they describe
+    only the blocks delivered since the position moved.
+
+    ``block_index`` is where that generation sits in the file and ``window_blocks`` how far from it
+    a delivery may be and still belong to it -- the cushion the reader of this position was handed.
+    A block from outside it is a real reading of the link and a false reading of the position, so it
+    raises ``samples`` and leaves the position series alone.  That is what keeps a fetch that was
+    still running when the viewer sought, an idle prewarm of another region, a second viewer of the
+    same film and the byte ranges the MP4 view reads to decide a file from silently re-entitling the
+    window the viewer left behind.  ``window_blocks`` of zero means nobody has named a cushion yet:
+    every delivery belongs, which is how the record behaved before any position was tracked.
+
+    The series also knows the span it was measured across (``position_block_start`` to
+    ``position_block_last``), because entitlement is asked of it by a *reader*, and two readers of one
+    film are not one position: :meth:`reaches` is what a plan cut for a block has to satisfy, not
+    merely "some blocks landed somewhere since the last seek".
     """
 
     samples: int = 0
     last_seen: Optional[float] = None
     last_rate_bps: Optional[float] = None
+    epoch: int = 0
+    position_samples: int = 0
+    position_rate_bps: Optional[float] = None
+    position_block_start: Optional[int] = None
+    position_block_last: Optional[int] = None
+    block_index: Optional[int] = None
+    window_blocks: int = 0
 
-    def note(self, rate_bps: object, now: float) -> None:
+    def at_position(self, block_index: int) -> bool:
+        """Whether bytes delivered at ``block_index`` are bytes for the position being measured."""
+        if self.block_index is None or self.window_blocks <= 0:
+            return True
+        return abs(int(block_index) - self.block_index) <= self.window_blocks
+
+    def reaches(self, block_index: int) -> bool:
+        """Whether ``block_index`` is a position this series was measured for.
+
+        The span is the series with the cushion added at each end: a reader marching through the
+        region it proved stays entitled, one asking from a thousand blocks away does not, and a
+        generation that was never re-anchored has no span to fail.
+        """
+        if self.epoch == 0 or self.position_block_start is None:
+            return True
+        reach = max(1, int(self.window_blocks))
+        return (self.position_block_start - reach <= int(block_index)
+                <= self.position_block_last + reach)
+
+    def note(self, rate_bps: object, now: float, block_index: Optional[int] = None) -> None:
         """Book one delivered block.  A rate that is not a rate is not a sample."""
         rate = _positive_finite(rate_bps)
         if rate is None:
@@ -125,6 +195,56 @@ class SampleRecord:
         self.samples += 1
         self.last_rate_bps = rate
         self.last_seen = float(now)
+        if block_index is not None and self.at_position(int(block_index)):
+            block = int(block_index)
+            self.block_index = block
+            if self.epoch:
+                previous = self.position_rate_bps
+                self.position_samples += 1
+                self.position_rate_bps = (
+                    rate if previous is None
+                    else POSITION_SAMPLE_WEIGHT * rate + (1.0 - POSITION_SAMPLE_WEIGHT) * previous
+                )
+                if self.position_block_start is None:
+                    self.position_block_start = self.position_block_last = block
+                else:
+                    self.position_block_start = min(self.position_block_start, block)
+                    self.position_block_last = max(self.position_block_last, block)
+
+    def note_window(self, block_index: int, blocks: int) -> None:
+        """Say where the reader of this position now sits, and how far its cushion reaches.
+
+        Booked from the demand side (a reader opening, a plan refresh) rather than from deliveries:
+        the position the viewer is watching is what the next seek has to leave, and a shrinking
+        window must not strand the blocks its own reader already has in flight.
+        """
+        if blocks <= 0:
+            return
+        self.block_index = int(block_index)
+        self.window_blocks = int(blocks)
+
+    def reanchor(self, block_index: Optional[int] = None, window_blocks: int = 0) -> int:
+        """The watched position moved off the prefetched window: start measuring it again.
+
+        Nothing is forgotten.  The readings above stay what they always were -- an estimate of the
+        link -- and stop being permission to *shrink* the window, because the next block has to be
+        delivered before anyone knows what this region of the file costs.
+
+        A caller that names the block the reader landed on anchors the new generation there, so the
+        deliveries that were already on their way from the place being left stay link readings only.
+        Without a named block the anchor is left to the first delivery, and the cushion is unknown
+        until the next plan is recorded, which is how a position series is begun.
+        """
+        self.epoch += 1
+        self.position_samples = 0
+        self.position_rate_bps = None
+        self.position_block_start = None
+        self.position_block_last = None
+        if block_index is None:
+            self.window_blocks = 0
+            return self.epoch
+        self.note_window(block_index, max(1, int(window_blocks)))
+        return self.epoch
 
     def age_seconds(self, now: float) -> Optional[float]:
         if self.last_seen is None:
@@ -140,6 +260,19 @@ class SampleRecord:
         """Two readings or more, so a spread can be computed at all."""
         return self.samples >= 2
 
+    @property
+    def proven_at_position(self) -> bool:
+        """Whether enough blocks have landed here for this position to have its own reading.
+
+        One threshold for both uses: the block that must not buy a shallower window on its own
+        (:func:`assess_source_evidence`) is not the block that may deepen one either.
+        """
+        return self.epoch == 0 or self.position_samples >= MIN_POSITION_SAMPLES_TO_SIZE
+
+    def sizing_position_rate_bps(self) -> Optional[float]:
+        """The position reading, once enough blocks at this position have delivered it."""
+        return _positive_finite(self.position_rate_bps) if self.proven_at_position else None
+
 
 @dataclass(frozen=True)
 class SourceEvidence:
@@ -152,6 +285,10 @@ class SourceEvidence:
     samples: int
     rate_age_seconds: Optional[float]
     can_relax: bool
+    #: Delivery measured at the position being watched, once enough blocks landed there to be a
+    #: reading.  Kept apart from ``rate_bps`` because the two answer different questions: what the
+    #: link has been doing, and what it is doing here.
+    position_rate_bps: Optional[float] = None
 
     def sizing_bitrate_bps(self) -> int:
         """Bitrate to derive bytes from: the shipped floor over the believed declaration."""
@@ -168,10 +305,18 @@ class SourceEvidence:
         return "default" if self.bitrate_state == BITRATE_MISSING else self.bitrate_state
 
     def headroom(self) -> Optional[float]:
-        """Delivery divided by demand, or ``None`` when either side is not believed."""
+        """Delivery divided by demand, or ``None`` when either side is not believed.
+
+        The pessimistic side of the two readings: bytes delivered before a seek say what the link
+        can do, bytes delivered after it say what the viewer is about to be fed, and a window sized
+        from the faster of the two is the window that starves.
+        """
         rate = _positive_finite(self.rate_bps)
         if rate is None or self.bitrate_bps is None:
             return None
+        position = _positive_finite(self.position_rate_bps)
+        if position is not None:
+            rate = min(rate, position)
         return rate / float(self.sizing_bitrate_bps())
 
 
@@ -248,6 +393,26 @@ def _swinging(rate: Optional[float], state: str, record: Optional[SampleRecord])
     )
 
 
+def _proven_at_position(record: Optional[SampleRecord], asking_block: Optional[int] = None) -> bool:
+    """Whether the film has a reading taken where the viewer now is.
+
+    Asked of the item's own record whatever reading ended up sizing the window, because the two
+    questions are independent: ``which number do I trust for the link`` belongs to
+    :func:`_believed_rate`, ``was that number measured here`` belongs to the record.  A record that
+    booked nothing says nothing, exactly as in ``_qualifying``, and a caller outside the transfer
+    path (no record at all) is judged as it was before.
+
+    ``asking_block`` is the position the plan being cut serves.  Without it the answer is the one
+    buf61 shipped -- some blocks landed since the last seek; with it a reader that is not standing
+    where those blocks landed is refused too, which is the difference between a position correction
+    and a token one on a file two readers are pulling at once.
+    """
+    if record is None:
+        return True
+    return record.proven_at_position and (
+        asking_block is None or record.reaches(int(asking_block)))
+
+
 def assess_source_evidence(
     *,
     declared_bitrate_bps: object,
@@ -256,6 +421,7 @@ def assess_source_evidence(
     process_rate_bps: object,
     now: float,
     process_record: Optional[SampleRecord] = None,
+    asking_block: Optional[int] = None,
 ) -> SourceEvidence:
     """Decide what the two inputs are worth, before any window is derived from them.
 
@@ -263,6 +429,15 @@ def assess_source_evidence(
     never wrote -- has no age and no spread to judge.  That is how a caller outside the transfer
     path (a diagnostic, a test double) hands the planner a number it is asking to be believed, and
     it is taken at face value exactly as the released ladder took it.
+
+    A record the transfer path re-anchored at a new position is believed for the link and refused as
+    permission to shrink: the shallowest setting is the one the reader that just landed on a cold
+    region of the file cannot afford, and it comes back once two blocks have landed there -- the
+    same corroboration the reading deepens from, so a single cold block neither buys nor spends.
+    The refusal survives the fallback to a process prior, because a pause longer than the reading's
+    age does not un-seek the viewer: the region is as unmeasured as it was the moment they sought.
+    ``asking_block`` names the reader the answer is being cut for, so a series proven by the bytes
+    another reader is drinking does not entitle this one either.
     """
     bitrate = plausible_bitrate(declared_bitrate_bps)
     state = _bitrate_state(declared_bitrate_bps, bitrate)
@@ -279,6 +454,8 @@ def assess_source_evidence(
     booked = own_record if rate_state == RATE_OWN else None
     # Shrinking the window is the only claim that needs more than a plausible bitrate: another
     # film's download, a stale reading or a swinging one may all keep the depth, none may buy it.
+    # A reading taken before the last seek is the same kind of claim as those three -- it may keep
+    # the depth the position it measured earned, it may not buy a shallower one here.
     return SourceEvidence(
         bitrate_bps=bitrate,
         bitrate_state=state,
@@ -286,9 +463,11 @@ def assess_source_evidence(
         rate_state=rate_state,
         samples=booked.samples if booked else 0,
         rate_age_seconds=booked.age_seconds(now) if booked else None,
+        position_rate_bps=booked.sizing_position_rate_bps() if booked is not None else None,
         can_relax=(
             rate is not None and bitrate is not None
             and not _swinging(rate, rate_state, own_record)
+            and _proven_at_position(_qualifying(own_record), asking_block)
         ),
     )
 

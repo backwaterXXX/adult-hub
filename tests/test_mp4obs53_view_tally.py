@@ -323,7 +323,10 @@ class ViewDecisionTally(unittest.IsolatedAsyncioTestCase):
         with self.assertRaises(asyncio.CancelledError):
             await self._select(self._cancelled_source)
         _qualify, raw = self._counts()
-        self.assertEqual(raw, {})
+        # p0view60: giving up mid-read still took a qualified read off the player, so it is booked as
+        # an unserved view rather than vanishing from the tally.  What must stay unbooked is a
+        # *fallback* reason: nothing fell back to the stored file here, the reader went away.
+        self.assertEqual(raw, {"cancelled": 1})
         # A reader giving up says nothing about the file, so the claim goes back rather than being
         # published as a verdict: the entry stays undecided for a later read, unblessed and undeclined.
         stats = playback_view.view_stats()

@@ -40,6 +40,9 @@ OPERATOR_TOOLS = (
     # "Why is AUTO casting nothing" has to be answerable from the image: a dry-run that
     # only exists in a checkout, or only behind the admin endpoint, is not a diagnostic.
     "tools/face_cast_dry_run.py",
+    # The MP4 View canary verdict has to be readable from the container the operator is watching
+    # the flag from: a GO that only exists in a checkout cannot gate a rollout.
+    "tools/mp4_view_canary.py",
 )
 
 

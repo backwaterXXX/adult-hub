@@ -321,11 +321,92 @@ class TTFBClockCase(unittest.IsolatedAsyncioTestCase):
                 self.assertGreaterEqual(sum(1 for r in rows if r["stopped"]), 1)
                 self.assertLessEqual(max(r["ttfb"] for r in rows), 8 * BLOCK_SECONDS)
                 self.assertLessEqual(max(r["queue"] for r in rows), 5 * BLOCK_SECONDS)
-                self.assertGreaterEqual(mgr.denials - d0, 1)          # the cap really bound it
+                # A jump below the bar is cold ground, so the plan answers with the whole
+                # pool (`stream_workers == workers`, `link_unproven`) instead of the single
+                # worker this same key earns above, and six superseding demands never queue
+                # behind one slot.  The cap still binds a proven region; what the widened
+                # window must not break is the byte budget, asserted right below.
+                # The "still binds a proven region" clause is measured by
+                # test_the_plan_cap_still_bounds_a_proven_region_and_a_far_query_of_it, and its cold arm
+                # shows the widen needs the jump itself: a query about far ground, with no seek on
+                # this key, is answered with one worker rather than the pool.
+                self.assertEqual(mgr.denials - d0, 0)
                 # nothing was fetched that no reader kept: cancelled windows cost 0 bytes
                 self.assertLessEqual((wire.bytes_ok + wire.bytes_wasted) - b0,
                                      8 * BLOCK)
                 self.assertEqual(wire.bytes_wasted, 0)
+                for t in busy:
+                    t.cancel()
+                await self._drain(*busy)
+                await mgr.close()
+
+    async def test_the_plan_cap_still_bounds_a_proven_region_and_a_far_query_of_it(self):
+        """buf65 P0-1: the widened cold window must not have retired the cap itself.
+
+        The seek queue above stopped asserting that ``_key_worker_limits`` refuses anything, on the
+        grounds -- stated in a comment and never measured -- that the cap still binds a proven region.
+        This is that measurement, so the claim is either true or a failing test.  Six readers of one
+        film, each asking for a block the lead read proved the link for: the film earned
+        ``stream_workers == 1``, so five of them have to wait for a slot, one of them has to show
+        queue time, and none of them may lose bytes on the wire.
+
+        The other half is the correction the first run of this test produced.  It was written to pin
+        the widen PR #57 describes -- a demand below the cushion is cold ground, so the plan answers
+        with the whole pool -- as a second arm of the same measurement.  That is true of a *jump*,
+        which is what the seek queue above exercises, and it is not true of a query: no demand of
+        this key ever left the region the lead read proved, so no position claim exists for the ladder
+        to refuse, and a query about block 3000 is answered with the same single worker block 5 earns.
+        The whole pool for unproven ground needs the seek, so it is pinned with that precondition in
+        ``tests/test_buf61_post_seek_reserve.py``, over real stream bytes.  What this fixture can say
+        about a key that never jumped is the cap holding at a distance and the depth never buying
+        shallower than the occupied place, and that is what the cold arm asserts.
+        """
+        for pumps in (0, 4):
+            with self.subTest(pumps=pumps):
+                mgr, wire = production(), Wire()
+                busy = [asyncio.create_task(watch(mgr, wire, f"tg:t:cap{b}", 0, 12, f"s-cap{b}"))
+                        for b in range(pumps)]
+                if pumps:
+                    await asyncio.sleep(3.0)
+                key = "tg:t:proven-cap"
+                await first_byte(mgr, wire, key, 0, "s-lead", bitrate=2_000_000)
+                proven = mgr.committed_stream_buffer_plan(key=key, bitrate_bps=2_000_000,
+                                                          background=False, position_block=0)
+                self.assertEqual(proven.stream_workers, 1, "the lead read earned the shallow pool")
+                d0, b0 = mgr.denials, wire.bytes_ok + wire.bytes_wasted
+                rows = await asyncio.gather(*[
+                    first_byte(mgr, wire, key, (4 + i) * BLOCK, f"s-in{i}", bitrate=2_000_000)
+                    for i in range(6)])
+                self.assert_additive(rows)
+                self.assertGreaterEqual(mgr.denials - d0, 1,
+                                        "one worker per proven film: five demands were refused a slot")
+                self.assertGreater(max(r["queue"] for r in rows), 0.0,
+                                   "and the refusal is visible as waiting, not as a lost byte")
+                self.assertEqual([r["stopped"] for r in rows], [None] * 6,
+                                 "the cap queues a proven demand, it does not starve it")
+                self.assertEqual(wire.bytes_wasted, 0)
+                self.assertLessEqual((wire.bytes_ok + wire.bytes_wasted) - b0, 8 * BLOCK)
+                # The far query is answered exactly like the occupied one, and pinning that is the
+                # point: the widen PR #57 sells needs a position claim to refuse, and a key that never
+                # jumped has none. Both numbers were measured, not read off the policy -- on one arm
+                # of this fixture the far query answers (1 worker, fast_stable_link, 12.0 s), and once
+                # a real demand has jumped the same key, ``epoch == 1`` and the pool answers
+                # (mgr.workers, link_unproven, 20.0 s). The widen is pinned over stream bytes that
+                # landed after a seek in the post-seek suite's live class; here what a query alone must
+                # never do is spend slots no seek earned.
+                warm = mgr.committed_stream_buffer_plan(key=key, bitrate_bps=2_000_000,
+                                                        background=False, position_block=5)
+                cold = mgr.committed_stream_buffer_plan(key=key, bitrate_bps=2_000_000,
+                                                        background=False, position_block=3000)
+                self.assertEqual(cold.stream_workers, 1,
+                                 "no seek means no claim to refuse, so block 3000 of a film read at "
+                                 "block 4 still gets the one worker the proven region earns")
+                self.assertNotEqual(cold.reason, "link_unproven",
+                                    "unproven ground is a statement about a position a seek left "
+                                    "behind, not about a block number nobody asked to play")
+                self.assertGreaterEqual(cold.buffer_seconds, warm.buffer_seconds,
+                                        "a place the reader never occupied may hold the reserve "
+                                        "deeper, never lighter than the occupied one earns")
                 for t in busy:
                     t.cancel()
                 await self._drain(*busy)

@@ -333,12 +333,13 @@ _SILENCE_THRESHOLD_S = 5.0
 # key to every periodic log line.
 _PROVIDER_EVENTS = ("disconnect", "retry", "resume", "retry_exhausted")
 
-# MP4 view tallies: how many reads qualified for a byte-order view, and under
-# which named reason a qualified read stayed on the stored file. Aggregate
-# counters of allowlisted names only — no ids, no URLs, no per-request rows. A
-# name outside these sets is dropped, so no caller can widen the log line or
-# push a free-text message (which quotes byte counts) into it. The producing
-# module keeps its own copy of the same names in ``playback_view``.
+# MP4 view tallies: how many reads qualified for a byte-order view, under which
+# named reason a qualified read stayed on the stored file, and under which one it
+# left the path with no bytes at all.  Aggregate counters of allowlisted names
+# only — no ids, no URLs, no per-request rows.  A name outside these sets is
+# dropped, so no caller can widen the log line or push a free-text message (which
+# quotes byte counts) into it.  The producing module keeps its own copy of the
+# same names in ``playback_view``.
 _MP4_VIEW_QUALIFY_OUTCOMES = frozenset({
     "role", "no-session", "no-total", "no-file-id", "probe", "qualifies",
 })
@@ -351,6 +352,14 @@ _MP4_VIEW_RAW_REASONS = frozenset({
     "tail-busy", "tail-error", "tail-refused", "tail-read", "tail-budget",
     "tail-timeout", "tail-aborted", "tail-loop-closed", "tail-unverified",
     "tail-head-drift", "other",
+    # A qualified read that got no bytes of either kind: the fail-closed binding
+    # ledger refused, or the reader was cancelled mid-decision. Not a stored answer.
+    "binding-error", "cancelled",
+    # A source or layout fault inside the lazy window: no byte of either representation went out.
+    "window-exception",
+    # As above for a fault the decision machinery has no clause for; ``select-exception`` and
+    # ``layout-invalid`` both claim the stored file answered, and here nothing did.
+    "decision-exception",
 })
 
 

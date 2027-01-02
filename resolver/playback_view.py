@@ -540,10 +540,16 @@ class _Registry:
             self._trim_views({id(view)})
 
     def release(self, file_id: tuple, view: FileView) -> None:
-        """Retire an undecided claim: a failed head read is not evidence about the file."""
+        """Retire an undecided claim: a failed head read is not evidence about the file.
+
+        The veto goes with the claim.  It was one connection giving up on this attempt, and the session
+        it belonged to is already bound to the stored bytes it was served; leaving it set would make the
+        next claimant decline a file nobody has judged.
+        """
         with self._lock:
             view.state = "pending"
             view.claimant = None
+            view.veto = False
             view.retries += 1
             if view.retries > 3:
                 self._drop_view_locked(file_id)
@@ -572,11 +578,17 @@ class _Registry:
             return dict(loaded)
 
     def _scope_entries(self, scope: str) -> dict[str, str]:
-        """Live bindings of one scope.  A lapsed record is honoured where bytes are chosen, not here."""
-        now = time.time()
+        """Bindings this session may still be served from.
+
+        The same horizon the bytes are chosen with: ``_ledger_record`` honours a record inside the lapse
+        grace, so a validator must cover it too.  Dropping it here advertised no ``ETag`` for a session
+        that was about to be served view bytes, and its next conditional range request fell back to a
+        whole-file 200.
+        """
+        floor = time.time() - binding_store.LAPSE_GRACE_SECONDS
         return {file_hash: representation
                 for file_hash, (representation, expires) in self._scope_records(scope).items()
-                if expires > now}
+                if expires > floor}
 
     def _persist(self, bucket_key: tuple, representation: str) -> bool:
         if not view_enabled():
@@ -1006,6 +1018,11 @@ def bound_digest(*, ref: str, file_key: str, total: int,
                                  _pin_key(session_id, ref=ref, file_key=file_key, total=int(total)))
 
 
+# Opening of every validator that names view bytes.  A client can only return what it was given, so
+# this string is the sole public witness of which byte order a client is holding.
+VIEW_ETAG_PREFIX = '"v38-'
+
+
 def session_etag(*, ref: str, total: Any, session_id: Optional[str]) -> Optional[str]:
     """The ETag of the view this session is bound to, or None when none may be advertised.
 
@@ -1016,7 +1033,46 @@ def session_etag(*, ref: str, total: Any, session_id: Optional[str]) -> Optional
         return None
     digest = _REGISTRY.session_digest(session_id=session_id, ref=ref,
                                       total=_positive_total(total))
-    return f'"v38-{digest}"' if digest else None
+    return f'{VIEW_ETAG_PREFIX}{digest}"' if digest else None
+
+
+def names_view_validator(raw: Any) -> bool:
+    """Whether a presented validator could name view bytes at all -- a prefix test, no ledger read."""
+    text = str(raw or "").strip()
+    return text.startswith(VIEW_ETAG_PREFIX) or text.startswith(VIEW_ETAG_PREFIX[1:])
+
+
+def _validator_digest(raw: Any) -> Optional[str]:
+    """The digest a view validator carries, or None when the token is not one.
+
+    Both spellings are accepted: the quoted form this module writes, and the bare one an intermediary may
+    have folded the quotes out of.  Dropping the witness there would be the whole point of the header.
+    """
+    text = str(raw or "").strip()
+    for prefix in (VIEW_ETAG_PREFIX, VIEW_ETAG_PREFIX[1:]):
+        if text.startswith(prefix):
+            return text[len(prefix):].strip('"').strip() or None
+    return None
+
+
+def confirms_view_validator(*, ref: str, total: Any, session_id: Optional[str],
+                            validator: Any) -> bool:
+    """Whether this session was really served the view bytes ``validator`` names.
+
+    The rollback question.  With the switch off this module binds no new view, but a player that got view
+    bytes while it was on keeps returning their validator, and only the durable ledger still knows it
+    issued them.  So this asks past the flag: the digest every binding of this ``(session, ref, total)``
+    agrees on, the same one ``session_etag`` would have advertised, against the token presented.
+
+    ``False`` answers for anything it cannot vouch for, an unreadable ledger included.  A token nobody can
+    account for is not evidence that anyone holds view bytes, and treating it as such would tax an
+    ordinary seek with a whole-file transfer -- the trade the representation review already refused (B1).
+    """
+    digest = _validator_digest(validator)
+    if not digest or not session_id or not ref:
+        return False
+    return _REGISTRY.session_digest(session_id=session_id, ref=ref,
+                                    total=_positive_total(total)) == digest
 
 
 def _pin_key(session_id: str, *, ref: str, file_key: str, total: int) -> tuple:
@@ -1065,14 +1121,19 @@ TRANSPORT_VIEW = "view"
 #: operator can tell *why* a read was served the stored file without turning the switch on to guess.
 VIEW_QUALIFY_OUTCOMES = ("role", "no-session", "no-total", "no-file-id", "probe", "qualifies")
 
-#: Every reason this module can name for a qualified read that stayed on stored bytes.  The tally
-#: books only these names: a head read that died with a sentence of free text (``tail_view`` quotes
-#: a window length in its own abort messages) is booked as ``other``, so no identifier or byte
-#: count can ride into a log line through a counter.
+#: Every reason this module can name for a qualified read: it stayed on stored bytes, or it left
+#: the path with no bytes at all.  The tally books only these names: a head read that died with a
+#: sentence of free text (``tail_view`` quotes a window length in its own abort messages) is booked
+#: as ``other``, so no identifier or byte count can ride into a log line through a counter.
 VIEW_RAW_REASONS = frozenset({
     # Chosen before the file was judged: this viewer is already bound, or has no way to read a head.
     "pinned-identity", "no-blocks", "probe", "registry-full", "pending-abandoned", "veto",
     "pending-other", "pin-refused", "select-exception",
+    # The read qualified and left the path with no bytes of either kind: the fail-closed ledger could
+    # not reproduce this viewer's binding, the reader went away while the decision was in flight, or the
+    # decision itself faulted.  All three are booked by :func:`select_view` / :func:`transport_choice`,
+    # and none of them is a stored answer.
+    "binding-error", "cancelled", "window-exception", "decision-exception",
     # The decision itself.  ``declined`` stands in for a stored verdict whose reason was never set.
     "declined", "no-layout-module", "no-block-size", "build-busy",
     # What the head read learned, or failed to learn.
@@ -1106,8 +1167,9 @@ def _book_qualify(outcome: str) -> None:
 def _book_raw(reason: str, *, fail_closed: bool = False) -> None:
     """Tally why one read stayed on stored bytes.
 
-    ``fail_closed`` reads raise instead of serving stored bytes, so they book nothing: a durable
-    binding that could not be reproduced is an error the viewer sees, not a fallback to count.
+    ``fail_closed`` reads raise instead of serving stored bytes, so they book nothing here: the read
+    left the path with no bytes of either kind, which is ``binding-error`` for
+    :func:`select_view` and :func:`transport_choice` to book, not a fallback to count.
     """
     if fail_closed or not reason:
         return
@@ -1183,8 +1245,9 @@ def transport_choice(*, ref: str, file_key: str, total: Any, offset: int,
     parallel streaming).  Without it no decision may *start*, but a session already inside a view
     continues there: abandoning it would splice two representations into one playback.
 
-    Cheap and synchronous: an env lookup, a context read, registry lookups.  Never blocks, never
-    decides, never allocates.
+    Cheap and synchronous: an env lookup, a context read, registry lookups.  Never decides, never
+    allocates.  It does read the durable binding ledger, which is disk I/O: a caller on an event loop
+    runs it through :func:`asyncio.to_thread` (:mod:`resolver.providers.telegram`).
     """
     keys = _binding_keys(ref=ref, file_key=file_key, total=total, offset=offset)
     if keys is None:
@@ -1196,7 +1259,27 @@ def transport_choice(*, ref: str, file_key: str, total: Any, offset: int,
         return TRANSPORT_OFF
     session_id, file_id, pin_key, total_int = keys
     window = _window(offset, length, total_int)
-    _book_qualify("probe" if window <= SMALL_PROBE_BYTES else "qualifies")
+    qualified = _booked_as_qualified(offset, length, total_int)
+    _book_qualify("qualifies" if qualified else "probe")
+    try:
+        return _bound_transport(session_id, file_id, pin_key, window=window, blocks=blocks)
+    except ViewBindingError:
+        # The read qualified and the ledger refused to say what this session was bound to, so no bytes
+        # of either kind go out.  Booking nothing would leave the qualify entry standing alone, which the
+        # canary can only read as a served view.
+        if qualified:
+            _book_raw("binding-error")
+        raise
+    except Exception:
+        # The same debt for a fault the fail-closed path does not name (see :func:`select_view`).
+        if qualified:
+            _book_raw("decision-exception")
+        raise
+
+
+def _bound_transport(session_id: str, file_id: tuple, pin_key: tuple, *, window: int,
+                     blocks: bool) -> str:
+    """The transport for a qualified read, reading and writing the binding ledger as it goes."""
     entry = _REGISTRY.pinned(pin_key, fail_closed=True)
     if entry == _IDENTITY:
         _book_raw("pinned-identity")
@@ -1246,6 +1329,17 @@ def _window(offset: int, length: Optional[int], total: int) -> int:
     return max(0, end - int(offset))
 
 
+def _booked_as_qualified(offset: int, length: Optional[int], total: int) -> bool:
+    """Whether ``transport_choice`` booked this read on the ``qualifies`` side of the tally.
+
+    A small window is booked as ``probe`` and the canary sets probes aside on both sides of the tally, yet
+    a probe still rides an existing binding into :func:`select_view` -- a session that was served view
+    bytes keeps them for its next seek whatever its length.  Booking an unserved read for such a probe
+    would bill it against a ``qualifies`` that never happened.
+    """
+    return _window(offset, length, int(total)) > SMALL_PROBE_BYTES
+
+
 class ViewBindingError(RuntimeError):
     """A durable view binding could not be reproduced; serving stored bytes would splice orders."""
 
@@ -1254,7 +1348,8 @@ async def _stream_recovered_binding(entry: BoundView, *, session_id: str, file_i
                                     pin_key: tuple, ref: str, file_key: str, offset: int,
                                     length: Optional[int], total: int,
                                     fetch: Callable[[int, int], Awaitable[bytes]], manager: Any,
-                                    stream_kwargs: Optional[dict]) -> AsyncIterator[bytes]:
+                                    stream_kwargs: Optional[dict],
+                                    booked: bool = False) -> AsyncIterator[bytes]:
     """Bytes for a session the ledger already bound to a view: rebuilt, re-bound, then streamed.
 
     Every failure here is a :class:`ViewBindingError` rather than a fall-through to stored bytes: this
@@ -1283,14 +1378,16 @@ async def _stream_recovered_binding(entry: BoundView, *, session_id: str, file_i
     if not pinned:
         raise ViewBindingError(f"durable view binding could not be retained for {ref}")
     return _stream_view(served, offset=offset, length=length, total=total, fetch=fetch,
-                        manager=manager, file_key=file_key, stream_kwargs=stream_kwargs)
+                        manager=manager, file_key=file_key, stream_kwargs=stream_kwargs,
+                        booked=booked)
 
 
 async def _stream_decided_binding(entry: Any, *, session_id: str, file_id: tuple, pin_key: tuple,
                                   ref: str, file_key: str, offset: int, length: Optional[int],
                                   total: int, fetch: Callable[[int, int], Awaitable[bytes]],
                                   manager: Any,
-                                  stream_kwargs: Optional[dict]) -> Optional[AsyncIterator[bytes]]:
+                                  stream_kwargs: Optional[dict],
+                                  booked: bool = False) -> Optional[AsyncIterator[bytes]]:
     """Bytes for a session with no durable view record yet: decide, bind, then stream, or None.
 
     ``None`` is the answer whenever the file turns out not to be a view — the source or layout faulted,
@@ -1329,7 +1426,8 @@ async def _stream_decided_binding(entry: Any, *, session_id: str, file_id: tuple
         _book_raw("pin-refused")
         return None
     return _stream_view(served, offset=offset, length=length, total=total, fetch=fetch,
-                        manager=manager, file_key=file_key, stream_kwargs=stream_kwargs)
+                        manager=manager, file_key=file_key, stream_kwargs=stream_kwargs,
+                        booked=booked)
 
 
 async def select_view(*, ref: str, file_key: str, total: int, offset: int,
@@ -1340,6 +1438,13 @@ async def select_view(*, ref: str, file_key: str, total: int, offset: int,
 
     ``None`` means "serve the file exactly as 0.8.37 does".  Head blocks read while deciding are
     cached under the stored key, so falling through costs no second provider trip.
+
+    A read that qualified (booked by ``transport_choice``) and then left this function without bytes of
+    either kind still has to be accounted for, or the window counts it as a served view.  The ways that
+    happens are the fail-closed ledger refusing to reproduce a binding, the reader going away
+    mid-decision, and the decision faulting with something this file has no clause for; all three are
+    booked here, at the one place that knows the read was qualified.  A probe-sized seek into an
+    existing binding is not such a read, and books nothing.
     """
     keys = _binding_keys(ref=ref, file_key=file_key, total=total, offset=offset)
     if keys is None:
@@ -1347,6 +1452,38 @@ async def select_view(*, ref: str, file_key: str, total: int, offset: int,
         # view representation exists only for a viewer this module can keep consistent across its own
         # requests, and an anonymous one cannot be identified again on the next seek.
         return None
+    *_, total_int = keys
+    booked = _booked_as_qualified(offset, length, total_int)
+    try:
+        return await _select_bound_view(keys, ref=ref, file_key=file_key, offset=offset,
+                                        length=length, fetch=fetch, manager=manager,
+                                        stream_kwargs=stream_kwargs, booked=booked)
+    except asyncio.CancelledError:
+        if booked:
+            _book_raw("cancelled")
+        raise
+    except ViewBindingError:
+        if booked:
+            _book_raw("binding-error")
+        raise
+    except Exception:
+        # A fault the fail-closed ledger does not name -- a registry write that died, an unpacking this
+        # file has no clause for.  Not ``select-exception`` or ``layout-invalid``, both of which mean
+        # "the mechanism faulted and the stored file answered": nothing answers here.  The provider
+        # iterates what this returns and has no fallback of its own
+        # (``resolver/providers/telegram.py``), so the request went out with no bytes of either
+        # representation, and an unbooked qualification reads as a view the viewer watched.
+        if booked:
+            _book_raw("decision-exception")
+        raise
+
+
+async def _select_bound_view(keys: tuple, *, ref: str, file_key: str, offset: int,
+                             length: Optional[int],
+                             fetch: Callable[[int, int], Awaitable[bytes]], manager: Any,
+                             stream_kwargs: Optional[dict],
+                             booked: bool = False) -> Optional[AsyncIterator[bytes]]:
+    """The bound half of :func:`select_view`, after the read has qualified."""
     session_id, file_id, pin_key, total_int = keys
     entry = _REGISTRY.pinned(pin_key, fail_closed=True)
     if entry == _IDENTITY:
@@ -1359,11 +1496,12 @@ async def select_view(*, ref: str, file_key: str, total: int, offset: int,
         return await _stream_recovered_binding(
             entry, session_id=session_id, file_id=file_id, pin_key=pin_key, ref=ref,
             file_key=file_key, offset=offset, length=length, total=total_int, fetch=fetch,
-            manager=manager, stream_kwargs=stream_kwargs)
+            manager=manager, stream_kwargs=stream_kwargs, booked=booked)
     return await _stream_decided_binding(entry, session_id=session_id, file_id=file_id,
                                          pin_key=pin_key, ref=ref, file_key=file_key, offset=offset,
                                          length=length, total=total_int, fetch=fetch,
-                                         manager=manager, stream_kwargs=stream_kwargs)
+                                         manager=manager, stream_kwargs=stream_kwargs,
+                                         booked=booked)
 
 
 async def _pending_claim(file_id: tuple, session_id: str, ref: str,
@@ -1527,9 +1665,17 @@ async def _resolve_layout(*, builder, buf: bytearray, status: str, payload_start
             return ("inconclusive", None, 0, "")
         return ("layout", layout, payload_start, reason)
     if status == "rejected":
+        # A tail index is head evidence too, so it is read without the viewer's window address: with it,
+        # this session's next request supersedes these fetches and the file stays undecided for everybody
+        # else -- the same streamqa38 B6 fact ``_read_head_block`` already acts on.
         layout, source_start, reason = await tail_view.tail_layout(
             head=bytes(buf), total=total, budget=budget, fetch=fetch, manager=manager,
-            file_key=file_key, stream_kwargs=stream_kwargs, ref=ref)
+            file_key=file_key, stream_kwargs=_head_stream_kwargs(stream_kwargs), ref=ref)
+        if layout is None and reason in _INCONCLUSIVE_TAIL:
+            # The bridge could not finish reading, which is a fact about this moment and not about the
+            # file: publishing ``none`` would keep a viewable film out of the view for the life of the
+            # record, the same error ``BUILD_BUSY`` above is released for.
+            return ("inconclusive", None, 0, reason)
         if layout is None and not reason:
             reason = "head-shape"
         return ("layout", layout, source_start, reason)
@@ -1628,6 +1774,12 @@ def _decline(file_id: tuple, view: FileView, reason: str) -> None:
 
 
 #: Head reads that say nothing about the file: the request or the source stopped us, not the format.
+#: Tail refusals that say the read did not finish, not that the index is unusable: the decision pool was
+#: saturated, the source went away or missed its deadline.  ``tail-refused``, ``tail-budget``,
+#: ``tail-error``, ``tail-unverified`` and ``tail-head-drift`` are statements about the file and stay
+#: decisive, because re-reading a file that has no usable tail index only spends the budget again.
+_INCONCLUSIVE_TAIL = ("tail-busy", "tail-timeout", "tail-loop-closed", "tail-aborted", "tail-read")
+
 _INCONCLUSIVE_HEAD = ("head-over-request", "head-unavailable")
 
 
@@ -1729,14 +1881,21 @@ async def _proof(layout: Any, total: int, budget: int, ref: str,
 
 
 def _head_stream_kwargs(stream_kwargs: dict) -> dict:
-    """``stream_kwargs`` for a deciding read: the same blocks, without the session's window address.
+    """``stream_kwargs`` for a deciding read: the same blocks, without the session's address or claim.
 
     A head block is evidence about the file, not the window the viewer is watching.  Registered as that
     window, the session's own next request supersedes it: the manager cancels the in-flight fetch, the
     claimant is handed ``CancelledError`` instead of a verdict, and the file stays undecided for everybody
     else (streamqa38 B6 -- one viewer's giving up may not un-decide the file).
+
+    It also may not be taken for the viewer moving.  Without ``track_position`` the deciding read lands
+    at block 0 (or at the tail) of a key another reader is streaming from block 4000, and the manager
+    re-anchors that key's sample series there: the viewer's proven position is gone, its next plan is
+    the unproven one, and bytes measured at two ends of a file are one series (buf65 P2).
     """
-    return {key: value for key, value in stream_kwargs.items() if key != "playback_session_id"}
+    kwargs = {key: value for key, value in stream_kwargs.items() if key != "playback_session_id"}
+    kwargs["track_position"] = False
+    return kwargs
 
 
 async def _read_head_block(buf: bytearray, *, manager, file_key: str, total: int,
@@ -1776,15 +1935,57 @@ async def _aclose(stream: Any) -> None:
 
 
 def _stream_view(view: FileView, *, offset: int, length: Optional[int], total: int, fetch,
-                 manager, file_key: str, stream_kwargs: Optional[dict]):
+                 manager, file_key: str, stream_kwargs: Optional[dict],
+                 booked: bool = False):
     return _virtual_window(view, offset=offset, length=length, total=total, fetch=fetch,
                            manager=manager, file_key=file_key,
-                           stream_kwargs=dict(stream_kwargs or {}))
+                           stream_kwargs=dict(stream_kwargs or {}), booked=booked)
 
 
 async def _virtual_window(view: FileView, *, offset: int, length: Optional[int], total: int,
-                          fetch, manager, file_key: str, stream_kwargs: dict):
-    """Serve ``[offset, offset+length)`` of the transformed file, head first, then payload runs."""
+                          fetch, manager, file_key: str, stream_kwargs: dict,
+                          booked: bool = False):
+    """Serve ``[offset, offset+length)`` of the transformed file, head first, then payload runs.
+
+    ``booked`` says this read was tallied as qualified on the way in.  The answer is lazy, so the
+    qualification and the bytes are decided milliseconds apart by a *reader*: a client that
+    disconnects, a source that throws, or a span that comes back short all leave this generator
+    before it emitted anything, and :func:`select_view` -- which returned successfully -- has no way
+    to know.  The canary computes ``viewed = qualifies - stayed - unserved``, so a qualified read that
+    served no byte of either representation was otherwise counted as a view delivered.  The first piece
+    handed over clears the debt; anything that ends the window before that books it.
+
+    Two exits, and only two.  A reader that goes away is a cancelled read -- closing the generator
+    cannot happen while a pull is in flight (it raises ``RuntimeError`` before the body is reached), so
+    the disconnect always arrives as :exc:`asyncio.CancelledError`, never as ``GeneratorExit``.  A
+    window nobody ever pulled cannot be booked from here at all, because its body never ran; every
+    caller in this tree hands the generator straight to an ``async for``.
+    """
+    pieces = _window_pieces(view, offset=offset, length=length, total=total, fetch=fetch,
+                            manager=manager, file_key=file_key, stream_kwargs=stream_kwargs)
+    try:
+        async for piece in pieces:
+            booked = False
+            yield piece
+    except asyncio.CancelledError:
+        if booked:
+            _book_raw("cancelled")
+        raise
+    except Exception:
+        # A source or layout fault inside the window.  Not ``select-exception``, which names a fault
+        # the selection *recovered* from by serving stored bytes: nothing here recovers, because the
+        # caller hands this generator straight to the response (resolver/providers/telegram.py) and
+        # an exception from it ends the request with no bytes of either kind.
+        if booked:
+            _book_raw("window-exception")
+        raise
+    finally:
+        await _aclose(pieces)
+
+
+async def _window_pieces(view: FileView, *, offset: int, length: Optional[int], total: int,
+                         fetch, manager, file_key: str, stream_kwargs: dict):
+    """The bytes of one window: the stored head it overlaps, then the assembled payload runs."""
     head_len = view.head_len
     end = total if length is None else min(total, offset + int(length))
     if offset >= end:
