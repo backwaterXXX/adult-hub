@@ -297,6 +297,59 @@ class TestTheDecisionPaysItsOwnFaults(WindowCase):
         self.assertEqual(self.booked(), {"binding-error": 1})
 
 
+class TestTheDistinctionIsAtTheSeam(WindowCase):
+    """The reserve's rule is about what a read *is*, so it is proved where the reads are made.
+
+    :func:`playback_view._head_stream_kwargs` has one job: a read that collects evidence about a file
+    must not be taken for a place inside it.  Four calls in the shipped tree reach
+    ``ParallelTelegramStreamManager.stream`` -- the provider's own read, the window being served, the
+    head block and the tail-index bridge -- and only the last two are technical.  This class pins the
+    two seams no other case here drives, so the rule cannot be applied once and lost on the way to the
+    fourth caller.
+    """
+
+    VIEWER = {"account_id": "acct-1", "job_key": "acct-1", "playback_session_id": "sess-window",
+              "bitrate_bps": 7_000_000}
+
+    async def test_a_served_window_still_says_where_the_viewer_is(self):
+        """The view is the viewer's own bytes: taking the address away would blind the reserve."""
+        manager = _Blocks()
+        stream = playback_view._stream_view(
+            self.view, offset=HEAD_LEN, length=BLOCK, total=TOTAL, fetch=_Source("ok"),
+            manager=manager, file_key=FILE_KEY, stream_kwargs=dict(self.VIEWER), booked=True)
+        self.assertTrue(await stream.__anext__())
+        self.assertEqual(len(manager.calls), 1, "the window read through one stream")
+        key, _offset, _length, kwargs = manager.calls[0]
+        self.assertEqual(key, self.view.virtual_key(FILE_KEY),
+                         "a view is read under its own key, which is why it may keep the address")
+        self.assertEqual(kwargs.get("playback_session_id"), "sess-window")
+        self.assertTrue(kwargs.get("track_position", True),
+                        "and being a place inside the file, it is tracked like one")
+        self.assertEqual(self.booked(), {}, "the first byte paid the qualification")
+
+    async def test_the_tail_bridge_inherits_the_rule_from_the_caller_that_wraps_it(self):
+        """The bridge is a third technical read, and it is the caller that makes it one."""
+        seen: dict = {}
+
+        async def bridge(**kwargs):
+            seen.update(kwargs)
+            return None, 0, "tail-refused"
+
+        with patch.object(playback_view.tail_view, "tail_layout", bridge):
+            outcome = await playback_view._resolve_layout(
+                builder=None, buf=bytearray(b"h" * 4096), status="rejected", payload_start=0,
+                total=TOTAL, budget=BLOCK, ref=REF, file_key=FILE_KEY, fetch=_Source("ok"),
+                manager=_Blocks(), stream_kwargs=dict(self.VIEWER))
+        self.assertEqual(outcome[0], "layout")
+        kwargs = seen["stream_kwargs"]
+        self.assertIs(kwargs.get("track_position"), False,
+                      "an index read behind the payload says nothing about where anybody is")
+        self.assertNotIn("playback_session_id", kwargs,
+                         "and it is not this session's claim on the stored key either")
+        self.assertEqual(kwargs.get("bitrate_bps"), 7_000_000, "what it does say is kept")
+        self.assertEqual(seen.get("file_key"), FILE_KEY)
+
+
 class TestTheProducerLineCarriesIt(WindowCase):
     """The claim the fix exists for, checked through the aggregator's own reader.
 
